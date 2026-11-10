@@ -20,6 +20,7 @@ VINEXT = ROOT / 'node_modules' / 'vinext' / 'dist' / 'cli.js'
 PORTABLE = (ROOT / 'web-dist/index.html').is_file()
 WEB_SERVER = ROOT / 'portable_web.py'
 FRONTEND_STARTUP_GRACE = 180
+BACKEND_STARTUP_GRACE = 180
 HEARTBEAT_INTERVAL = 30
 HEARTBEAT = DATA / 'supervisor-heartbeat.json'
 
@@ -111,15 +112,23 @@ def frontend_healthy():
     return process is not None and is_our_frontend(process) and frontend_http_healthy()
 
 
-def frontend_starting(processes):
+def service_starting(processes, grace):
     now = time.time()
     for process in processes:
         try:
-            if now - process.create_time() < FRONTEND_STARTUP_GRACE:
+            if process.is_running() and 0 <= now - process.create_time() < grace:
                 return True
         except (psutil.Error, OSError, ValueError):
             pass
     return False
+
+
+def frontend_starting(processes):
+    return service_starting(processes, FRONTEND_STARTUP_GRACE)
+
+
+def backend_starting(processes):
+    return service_starting(processes, BACKEND_STARTUP_GRACE)
 
 
 @contextmanager
@@ -230,12 +239,16 @@ def main():
         while True:
             alive = backend_healthy()
             failures = 0 if alive else failures + 1
+            backend_processes = [p for p in psutil.process_iter() if is_our_backend(p)]
             # A missing process is recovered immediately; a nonresponsive one
-            # needs three failed probes to avoid restarting on a brief spike.
-            if not alive and (failures >= 3 or not any(is_our_backend(p) for p in psutil.process_iter())):
+            # gets time to initialize its local database before failed probes
+            # can recycle it. Cold disk reads must not cause a restart loop.
+            if not alive and (not backend_processes or (
+                failures >= 3 and not backend_starting(backend_processes)
+            )):
                 try:
                     restart_backend()
-                    append_supervisor_log('数据服务失联，已自动恢复')
+                    append_supervisor_log('数据服务未就绪，已发起启动；等待健康检查确认')
                     failures = 0
                 except Exception as error:
                     append_supervisor_log('数据服务恢复失败：' + str(error))

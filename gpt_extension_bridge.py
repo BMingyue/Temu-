@@ -6,14 +6,14 @@ from datetime import datetime,timezone
 
 LOCK=threading.RLock()
 STATE={'last_seen':None,'page':'','status':'未连接','message':'请安装并启用浏览器生图助手'}
-EXTENSION_VERSION='0.4.15'
+EXTENSION_VERSION='0.5.0'
 # 0.3.40 tightens generated-image detection and sends richer no-image
 # diagnostics.  Older builds must not claim newly prepared tasks because they
 # can count an assistant attachment card as a generated result.
-COMPATIBLE_EXTENSION_VERSIONS=('0.3.40','0.4.0','0.4.1','0.4.2','0.4.3','0.4.4','0.4.5','0.4.6','0.4.7','0.4.8','0.4.9','0.4.10','0.4.11','0.4.12','0.4.13','0.4.14','0.4.15')
-WORKFLOW_EXTENSION_VERSIONS=('0.4.0','0.4.1','0.4.2','0.4.3','0.4.4','0.4.5','0.4.6','0.4.7','0.4.8','0.4.9','0.4.10','0.4.11','0.4.12','0.4.13','0.4.14','0.4.15')
-UNATTENDED_EXTENSION_VERSIONS=('0.4.6','0.4.7','0.4.8','0.4.9','0.4.10','0.4.11','0.4.12','0.4.13','0.4.14','0.4.15')
-SOURCE_EDIT_EXTENSION_VERSIONS=('0.4.8','0.4.9','0.4.10','0.4.11','0.4.12','0.4.13','0.4.14','0.4.15')
+COMPATIBLE_EXTENSION_VERSIONS=('0.3.40','0.4.0','0.4.1','0.4.2','0.4.3','0.4.4','0.4.5','0.4.6','0.4.7','0.4.8','0.4.9','0.4.10','0.4.11','0.4.12','0.4.13','0.4.14','0.4.15','0.4.16','0.4.17','0.4.18','0.4.19','0.5.0')
+WORKFLOW_EXTENSION_VERSIONS=('0.4.0','0.4.1','0.4.2','0.4.3','0.4.4','0.4.5','0.4.6','0.4.7','0.4.8','0.4.9','0.4.10','0.4.11','0.4.12','0.4.13','0.4.14','0.4.15','0.4.16','0.4.17','0.4.18','0.4.19','0.5.0')
+UNATTENDED_EXTENSION_VERSIONS=('0.4.6','0.4.7','0.4.8','0.4.9','0.4.10','0.4.11','0.4.12','0.4.13','0.4.14','0.4.15','0.4.16','0.4.17','0.4.18','0.4.19','0.5.0')
+SOURCE_EDIT_EXTENSION_VERSIONS=('0.4.8','0.4.9','0.4.10','0.4.11','0.4.12','0.4.13','0.4.14','0.4.15','0.4.16','0.4.17','0.4.18','0.4.19','0.5.0')
 WORKERS={}
 BROWSERS=('chrome','edge','firefox')
 PREFERENCE_ORDER=('edge','chrome','firefox')
@@ -36,6 +36,10 @@ RESPONSE_STALE_SECONDS=10*60
 REFRESH_COMMAND_SECONDS=2*60
 CIRCUIT_FAILURE_COUNT=3
 CIRCUIT_COOLDOWN_SECONDS=30*60
+CLAIM_BLANK_SECONDS=15
+CLAIM_READINESS_TTL=180
+CLAIM_READINESS_LIMIT=256
+CLAIM_READINESS={}
 def now():return datetime.now(timezone.utc).isoformat()
 def _timestamp(value,default=0):
  try:return datetime.fromisoformat(str(value).replace('Z','+00:00')).timestamp()
@@ -381,7 +385,7 @@ def unattended_action(data,body):
  import gpt_unattended
  with LOCK:
   if body.get('action')=='recover-skipped':
-   return gpt_unattended.recover_selected(data,body.get('ids'),body.get('browsers'))
+   return gpt_unattended.recover_selected(data,body.get('ids'),body.get('browsers'),prioritize=body.get('prioritize',False))
   if body.get('action')=='account-quota':
    browser=body.get('browser')
    if body.get('job_id'):
@@ -394,11 +398,16 @@ def unattended_action(data,body):
    return {'ok':True,'account':gpt_unattended.block_account(data,browser,body.get('quota_text'),body.get('worker_id'))}
   raise ValueError('未知的无人值守操作')
 
-def pause_many(data,idents):
+def pause_many(data,idents,queued_only=False):
+ if type(queued_only) is not bool:raise ValueError('仅暂停排队任务的设置无效')
  ids=normalize_job_ids(idents);paused=[];protected=[]
  with LOCK:
   for ident in ids:
-   try:pause(data,ident);paused.append(ident)
+   try:
+    # Check inside the claim lock: a job may have started after the caller
+    # selected its queued IDs. Maintenance must not interrupt that new owner.
+    if queued_only and _read(data,ident).get('batch_phase')!='queued':protected.append(ident);continue
+    pause(data,ident);paused.append(ident)
    except (ValueError,OSError):protected.append(ident)
  return {'ok':True,'paused':len(paused),'protected':len(protected),'message':f'已暂停 {len(paused)} 个任务；{len(protected)} 个已结束或处于发送临界状态的任务保持原样'}
 
@@ -583,13 +592,46 @@ def _recover_stale_responses(jobs,data):
    _trace(job,'response_refresh_requested','十分钟无新图片，工作台请求扩展后台刷新原对话')
    _write(data,job)
 
+def _unmatched_presend_draft(job):
+ """A fixed foreign-draft refusal is not a generation/attachment outage."""
+ if (job.get('workflow_mode')!='single_image_chat_v1'
+     or job.get('failure_reason')!='workflow_attachment_not_ready'
+     or job.get('batch_phase') not in ('needs_review','failed')
+     or job.get('error')!='准备上传时输入框已有其他草稿，已停止上传'):
+  return False
+ steps=job.get('steps');number=job.get('current_step')
+ if type(number) is not int or not isinstance(steps,list) or not 1<=number<=len(steps):return False
+ step=steps[number-1]
+ if (not isinstance(step,dict) or type(step.get('number')) is not int or step.get('number')!=number or step.get('phase')!='ready'
+     or not isinstance(step.get('step_token'),str) or not step['step_token']
+     or any(step.get(key) for key in ('send_started_at','sent_at','user_message_id'))):return False
+ if number==1 and any(job.get(key) for key in ('send_started_at','sent_at','user_message_id')):return False
+ unsafe={'sending','sent','send_pending','attachment_repair_sending','workflow_sending','workflow_sent','workflow_send_pending','workflow_attachment_repair_sending'}
+ logs=job.get('logs') or []
+ if not isinstance(logs,list):return False
+ for entry in logs:
+  if not isinstance(entry,dict):return False
+  if entry.get('event') not in unsafe:continue
+  details=entry.get('details') or {}
+  if not isinstance(details,dict):return False
+  token=details.get('step_token')
+  if isinstance(token,str) and token:
+   if token==step['step_token']:return False
+   continue
+  logged=details.get('step')
+  if type(logged) is int:logged_number=logged
+  elif isinstance(logged,str) and re.fullmatch(r'[1-9][0-9]*',logged):logged_number=int(logged)
+  else:return False
+  if not 1<=logged_number<=len(steps) or logged_number==number:return False
+ return True
+
 def _generation_circuit(jobs,browser=None,worker=None):
  """Pause only the failing profile; omit worker for browser aggregates."""
  terminal=[]
  for job in jobs:
   if _in_scope(job,browser,worker):
    if job.get('completed_at'):terminal.append((_timestamp(job['completed_at']),True,job))
-   elif job.get('failed_at') and job.get('failure_reason') in ('response_timeout','generation_failed','presend_page_lost','workflow_page_not_ready','workflow_response_timeout','workflow_attachment_not_ready'):
+   elif job.get('failed_at') and job.get('failure_reason') in ('response_timeout','generation_failed','presend_page_lost','workflow_page_not_ready','workflow_response_timeout','workflow_attachment_not_ready') and not _unmatched_presend_draft(job):
     terminal.append((_timestamp(job['failed_at']),False,job))
   for entry in job.get('logs') or []:
    if entry.get('event')!='auto_requeue':continue
@@ -637,6 +679,38 @@ def start_maintenance(data,stop=None,interval=5):
  thread=threading.Thread(target=run,name='gpt-task-maintenance',daemon=True)
  thread.start();return stop,thread
 
+def _claim_tab_id(session,worker):
+ if not worker:return None
+ match=re.fullmatch(re.escape(worker)+r':tab-(0|[1-9][0-9]{0,9})',session)
+ if not match:return None
+ value=int(match.group(1))
+ return value if value<=2147483647 else None
+
+def _claim_readiness_key(data,browser,worker,session):
+ if _claim_tab_id(session,worker) is None:return None
+ return (os.path.normcase(str(Path(data).resolve())),browser,worker,session)
+
+def _prune_claim_readiness():
+ # Accessed only while holding LOCK; no page contents or durable state.
+ current=time.monotonic()
+ for key,row in list(CLAIM_READINESS.items()):
+  if current<row['last_seen'] or current-row['last_seen']>=CLAIM_READINESS_TTL:CLAIM_READINESS.pop(key,None)
+ while len(CLAIM_READINESS)>CLAIM_READINESS_LIMIT:
+  CLAIM_READINESS.pop(min(CLAIM_READINESS,key=lambda key:CLAIM_READINESS[key]['last_seen']))
+
+def _claim_page_wait(key):
+ if key is None:return {'task':None,'page_readiness_wait':True,'message':'页面来源尚未确认，暂不领取新任务'}
+ current=time.monotonic();row=CLAIM_READINESS.get(key)
+ if row is None:
+  if len(CLAIM_READINESS)>=CLAIM_READINESS_LIMIT:
+   CLAIM_READINESS.pop(min(CLAIM_READINESS,key=lambda item:CLAIM_READINESS[item]['last_seen']))
+  row={'first_blank':current,'last_seen':current,'observations':0};CLAIM_READINESS[key]=row
+ row['last_seen']=current;row['observations']=min(2,row['observations']+1)
+ remaining=max(0,int(CLAIM_BLANK_SECONDS-(current-row['first_blank'])+0.999))
+ if current-row['first_blank']>=CLAIM_BLANK_SECONDS and row['observations']>=2:
+  CLAIM_READINESS.pop(key,None);return None
+ return {'task':None,'page_readiness_wait':True,'wait_seconds':remaining,'message':'等待 GPT 页面稳定后再领取新任务'}
+
 def claim(data,body):
  browser,worker=_identity(body)
  version=str(body.get('version',''))
@@ -644,25 +718,43 @@ def claim(data,body):
  if not session:raise ValueError('扩展会话无效')
  if version not in COMPATIBLE_EXTENSION_VERSIONS:raise ValueError(f'扩展版本过旧，请重新加载 {EXTENSION_VERSION}')
  with LOCK:
+  if 'expected_job_id' in body:
+   import gpt_expected_claim
+   return gpt_expected_claim.expected_job_claim(data,body['expected_job_id'],browser,worker,session,version,read_job=_read,owns=_owns,payload=_payload,active_phases=ACTIVE_PHASES,workflow_versions=WORKFLOW_EXTENSION_VERSIONS,source_edit_versions=SOURCE_EDIT_EXTENSION_VERSIONS)
+  lifecycle_scope=None
+  if version=='0.5.0' and 'lifecycle_job_ids' in body:
+   scope_ids=body['lifecycle_job_ids']
+   if not isinstance(scope_ids,list) or len(scope_ids)>556 or any(not isinstance(ident,str) or not re.fullmatch(r'[a-f0-9]{32}',ident) for ident in scope_ids) or len(set(scope_ids))!=len(scope_ids):raise ValueError('生命周期任务范围无效')
+   lifecycle_scope=set(scope_ids)
+   if not lifecycle_scope:return {'task':None,'lifecycle_scope_empty':True,'message':'本轮没有授权的新任务'}
+  precheck=version in ('0.4.17','0.4.18','0.4.19','0.5.0') and type(body.get('draft_present')) is bool
+  readiness_key=_claim_readiness_key(data,browser,worker,session)
+  _prune_claim_readiness()
+  contradicted=precheck and body['draft_present'] is False and bool(body.get('draft_workflow_marker') or body.get('draft_signature'))
+  if not precheck or body['draft_present'] or contradicted:CLAIM_READINESS.pop(readiness_key,None)
   jobs=[]
   for p in (Path(data)/'image-jobs').glob('*/job.json'):
    try:jobs.append(json.loads(p.read_text(encoding='utf-8')))
    except (OSError,ValueError):pass
   import gpt_unattended
-  gpt_unattended.maintenance(data,jobs)
-  _recover_stale_presend(jobs,data)
-  _recover_stale_sending(jobs,data)
-  _recover_stale_responses(jobs,data)
+  if version!='0.5.0':
+   gpt_unattended.maintenance(data,jobs)
+   _recover_stale_presend(jobs,data)
+   _recover_stale_sending(jobs,data)
+   _recover_stale_responses(jobs,data)
   for stalled in jobs:
-   if stalled.get('runner') is None and stalled.get('batch_phase') in ('waiting','sent','downloading'):
+   if version!='0.5.0' and stalled.get('runner') is None and stalled.get('batch_phase') in ('waiting','sent','downloading'):
     stalled.update(batch_phase='needs_review',status='待检查，可续传；队列已释放',paused_at=now(),claim_session='')
     _trace(stalled,'parked','收图重试已用尽，保留已下载图片与原对话，不再阻塞其他任务');_write(data,stalled)
   account=gpt_unattended.account(data,browser,worker)
   if account['blocked']:
+   CLAIM_READINESS.pop(readiness_key,None)
    return {'task':None,'account_blocked':True,'wait_seconds':account['wait_seconds'],'message':account['message']}
   # Active work wins over queue order, including uncertain sends awaiting repair.
   active=sorted([j for j in jobs if j.get('batch_phase') in ACTIVE_PHASES and _in_scope(j,browser,worker)],key=lambda j:j.get('claimed_at',''))
   if active:
+   if version=='0.5.0':return {'task':None,'active_job_requires_expected':True,'message':'已有在途任务；只允许显式原任务续接'}
+   CLAIM_READINESS.pop(readiness_key,None)
    job=active[0]
    if job.get('workflow_input_mode')=='single_source_edit' and version not in SOURCE_EDIT_EXTENSION_VERSIONS:return {'task':None,'message':'一对一原图修复需要生图助手0.4.8，请重新打开专用Chrome'}
    if job.get('workflow_mode')=='single_image_chat_v1' and version not in WORKFLOW_EXTENSION_VERSIONS:return {'task':None,'message':'逐张聊天预设需要 0.4.0 或更新的生图助手，请重新加载扩展'}
@@ -677,9 +769,11 @@ def claim(data,body):
    return _payload(job)
   remaining=_task_gap_remaining(jobs,browser,worker)
   if remaining:
+   CLAIM_READINESS.pop(readiness_key,None)
    return {'task':None,'wait_seconds':remaining,'message':'任务间隔等待中'}
   circuit=_generation_circuit(jobs,browser,worker)
   if circuit['open']:
+   CLAIM_READINESS.pop(readiness_key,None)
    if circuit.get('probe_active'):
     return {'task':None,'wait_seconds':5,'circuit_open':True,'probe_active':True,'message':'GPT 熔断后的单个探测任务正在执行；探测成功后队列才会继续'}
    minutes=max(1,(circuit['wait_seconds']+59)//60)
@@ -692,15 +786,18 @@ def claim(data,body):
   multi_version_blocked=False
   source_edit_version_blocked=False
   queued_probe=next((j for j in jobs if j.get('runner')=='chrome_extension' and j.get('batch_phase')=='queued' and j.get('circuit_probe') and j.get('circuit_probe_browser')==browser and j.get('circuit_probe_worker',worker)==worker),None)
-  for job in sorted(jobs,key=lambda j:(0 if bool(j.get('chat_url'))==recover_first else 1,j.get('queued_at',''))):
+  for job in sorted(jobs,key=lambda j:(0 if _timestamp(j.get('priority_recovery_at'))>0 else 1,0 if bool(j.get('chat_url'))==recover_first else 1,j.get('queued_at',''))):
    if job.get('runner')!='chrome_extension' or job.get('batch_phase')!='queued':continue
+   if lifecycle_scope is not None and job.get('id') not in lifecycle_scope:continue
+   if version=='0.5.0' and job.get('workflow_mode')!='single_image_chat_v1':continue
    if job.get('workflow_input_mode')=='single_source_edit' and version not in SOURCE_EDIT_EXTENSION_VERSIONS:
     source_edit_version_blocked=True;continue
    if job.get('workflow_mode')=='single_image_chat_v1' and (Path(data)/'gpt-account-availability.json').exists() and version not in UNATTENDED_EXTENSION_VERSIONS:
     multi_version_blocked=True;continue
    if job.get('workflow_mode')=='single_image_chat_v1' and version not in WORKFLOW_EXTENSION_VERSIONS:continue
    if not _stable_job_chat_url(job) and _crossed_send_boundary(job):
-    _isolate_uncertain_send(data,job);continue
+    if version!='0.5.0':_isolate_uncertain_send(data,job)
+    continue
    if circuit.get('half_open') and queued_probe and job.get('id')!=queued_probe.get('id'):continue
    if len(_reference_paths(job))>1 and version not in COMPATIBLE_EXTENSION_VERSIONS:multi_version_blocked=True;continue
    if time.time()<float(job.get('retry_after',0) or 0):continue
@@ -712,8 +809,9 @@ def claim(data,body):
    # open a needless clean ChatGPT tab during ordinary conversations.
    # Already-owned active work was handled above and is deliberately allowed
    # through so its page can safely identify an extension-created draft.
+   owned_draft=False
+   if contradicted:return {'task':None,'draft_blocked':True,'message':'当前页面的草稿状态尚未一致，暂不领取新任务'}
    if body.get('draft_present'):
-    owned_draft=False
     if job.get('workflow_mode')=='single_image_chat_v1' and job.get('assigned_browser')==browser and job.get('assigned_worker')==worker:
      import image_workflows
      step=image_workflows.current(job)
@@ -721,6 +819,16 @@ def claim(data,body):
      signature=hashlib.sha256(''.join(prompt.split()).encode('utf-8')).hexdigest()
      owned_draft=step['phase']=='ready' and body.get('draft_workflow_marker')==marker and body.get('draft_signature')==signature
     if not owned_draft:return {'task':None,'draft_blocked':True,'message':'当前页面有未发送草稿，暂不领取新任务'}
+   # This is a launch-window guard, not permission to clear a draft. Existing
+   # active work above and proven sent collection recoveries remain immediate.
+   collecting=bool(_stable_job_chat_url(job))
+   if job.get('workflow_mode')=='single_image_chat_v1':
+    import image_workflows
+    collecting=collecting and image_workflows.current(job).get('phase')=='sent'
+   if precheck and (owned_draft or collecting):CLAIM_READINESS.pop(readiness_key,None)
+   if precheck and not owned_draft and not collecting:
+    waiting=_claim_page_wait(readiness_key)
+    if waiting:return waiting
    phase=job.get('batch_phase','queued')
    if phase!='queued' and job.get('claim_session') and job.get('claim_session')!=session:return {'task':None}
    if phase=='queued':
@@ -742,9 +850,11 @@ def claim(data,body):
      reasons={'preferred_busy':'仍在执行','preferred_cooling':'处于任务间隔','preferred_quota':'额度耗尽','preferred_circuit':'账号熔断中','reservation_expired':'未在 60 秒保留期内领取','offline_timeout':'已离线 3 分钟','safe_recovery':'发送前页面失联并已安全释放'}
      reason_text=reasons.get(fallback_reason,'当前不可用')
      job.update(fallback_from=preferred,fallback_at=now(),fallback_reason=fallback_reason);_trace(job,'fallback_claim',_browser_label(preferred)+reason_text+'，'+_browser_label(browser)+' 自动接管',from_browser=preferred,to_browser=browser,reason=fallback_reason)
-    job.pop('recovered_presend',None);_trace(job,'claimed',_worker_label(browser,worker)+' 已领取任务',browser=browser,worker_id=worker);_write(data,job)
+    priority_recovery_at=job.pop('priority_recovery_at',None)
+    job.pop('recovered_presend',None);_trace(job,'claimed',_worker_label(browser,worker)+' 已领取任务',browser=browser,worker_id=worker,extension_version=version,tab_id=_claim_tab_id(session,worker),**({'priority_recovery_at':priority_recovery_at} if priority_recovery_at else {}));_write(data,job)
    elif not job.get('claim_session'):job.update(assigned_browser=browser,assigned_worker=worker,claim_session=session,claimed_at=now(),owner_seen=time.time());_trace(job,'resumed',_browser_label(browser)+' 已续接任务');_write(data,job)
    return _payload(job)
+  CLAIM_READINESS.pop(readiness_key,None)
   if source_edit_version_blocked:return {'task':None,'message':'一对一原图修复需要生图助手0.4.8，请重新打开专用Chrome'}
   if multi_version_blocked:return {'task':None,'message':'无人值守接力需要生图助手 '+EXTENSION_VERSION+'，请重新加载扩展并刷新 GPT 执行页'}
   return {'task':None}

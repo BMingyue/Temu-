@@ -195,13 +195,51 @@ def maintenance(data, jobs):
                     'presend_page_lost' if page_lost else 'task_stalled')
 
 
-def recover_selected(data, ids, browsers):
+def _initial_priority_candidate(job):
+    """Priority is opt-in only for a complete, provably never-sent workflow."""
+    fields = ('send_started_at', 'sent_at', 'user_message_id')
+    send_events = {'sending', 'sent', 'send_pending', 'attachment_repair_sending',
+                   'workflow_sending', 'workflow_sent', 'workflow_send_pending',
+                   'workflow_attachment_repair_sending', 'downloaded', 'downloaded_bytes',
+                   'workflow_downloaded', 'workflow_downloaded_bytes', 'completed',
+                   'workflow_completed', 'saved', 'workflow_saved'}
+    steps, logs = job.get('steps'), job.get('logs')
+    return bool(job.get('workflow_mode') == 'single_image_chat_v1'
+                and type(job.get('current_step')) is int and job['current_step'] == 1
+                and ('chat_url' not in job or job['chat_url'] == '')
+                and ('chat_history' not in job or type(job['chat_history']) is list and not job['chat_history'])
+                and not any(job.get(key) for key in fields)
+                and isinstance(steps, list) and steps
+                and type(job.get('expected_count')) is int and job['expected_count'] == len(steps)
+                and all(isinstance(step, dict) and type(step.get('number')) is int
+                        and step['number'] == number and step.get('phase') == 'ready'
+                        and isinstance(step.get('step_token'), str) and step['step_token']
+                        and not any(step.get(key) for key in fields)
+                        and not step.get('output') and not step.get('sha256')
+                        for number, step in enumerate(steps, 1))
+                and isinstance(logs, list)
+                and all(isinstance(entry, dict) and isinstance(entry.get('event'), str)
+                        and entry['event'] not in send_events for entry in logs))
+
+
+def recover_selected(data, ids, browsers, prioritize=False):
     """Explicit operator recovery of ready steps; unknown sends stay parked."""
+    import gpt_extension_bridge as b
+    if type(prioritize) is not bool:
+        raise ValueError('优先恢复设置必须为布尔值')
+    with b.LOCK:
+        return _recover_selected_locked(data, ids, browsers, prioritize)
+
+
+def _recover_selected_locked(data, ids, browsers, prioritize):
     import gpt_extension_bridge as b
     import image_workflows as f
     queued, protected = [], []
     for ident in b.normalize_job_ids(ids):
         job = b._read(data, ident)
+        if prioritize and not _initial_priority_candidate(job):
+            protected.append(ident)
+            continue
         if not f.is_workflow(job) or job.get('batch_phase') not in ('needs_review', 'paused') or f.current(job)['phase'] != 'ready':
             protected.append(ident)
             continue
@@ -240,6 +278,9 @@ def recover_selected(data, ids, browsers):
                 job.pop(key, None)
             step.pop('ready_started_at', None)
             b._trace(job, 'safe_ready_recovery', '仅恢复尚未发送的步骤，已保存图片和原聊天保留')
+            if prioritize:
+                job['priority_recovery_at'] = b.now()
+                b._trace(job, 'recovery_prioritized', '显式选择的未发送初始任务优先领取；现有任务保持运行')
             b._write(data, job)
         queued.append(ident)
     return dict(ok=True, queued=queued, protected=protected)

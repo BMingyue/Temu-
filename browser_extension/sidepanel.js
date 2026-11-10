@@ -239,7 +239,7 @@ function normalizedErrorText(error) { return String(error?.message||error||"").t
 function friendlyErrorMessage(error, fallback="操作失败，请稍后重试") {
   const raw=normalizedErrorText(error);
   if(!raw)return fallback;
-  if(/extension context invalidated|receiving end does not exist|message port closed/i.test(raw))return "插件刚刚更新，请刷新当前 Temu 页面后重试";
+  if(/extension context invalidated|receiving end does not exist|message (?:channel|port) closed|could not establish connection/i.test(raw))return "Temu 页面正在刷新，采集脚本正在重新连接；请稍候继续任务";
   if(/invalid login state|not logged|login.*expired|登录.*(失效|异常|过期|无效)/i.test(raw))return "Temu 账号未登录或登录已失效，请重新登录";
   if(/no permission|permission denied|forbidden|无权限|没有权限/i.test(raw)||/^403\b/.test(raw))return "当前账号没有权限访问这项数据，请确认登录账号";
   if(/too many visitors|^429\b/i.test(raw))return "Temu 当前访问人数过多，请稍后继续任务";

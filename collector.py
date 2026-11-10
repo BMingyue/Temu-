@@ -106,12 +106,19 @@ def bootstrap_current_snapshots(db):
  paths={'products':('/api/client/products/upload','rows','skcId','collected_skc_count'),'activities':('/api/client/products/activities/upload','rows','enrollId','enrollment_count')}
  for kind,(path,array,identity,count_key) in paths.items():
   existing={row[0] for row in db.execute('SELECT mall_id FROM collector_snapshots WHERE dataset=?',(kind,))}
-  for archived in db.execute('SELECT id,observed_at,body FROM collector_payloads WHERE source_path=? ORDER BY observed_at DESC',(path,)):
-   try:body=json.loads(archived['body']);rows=body.get(array,[]);meta=body.get('crawl_result',{});total=int(meta.get('total'));identities={str(row.get(identity,'')).strip() for row in rows if isinstance(row,dict) and str(row.get(identity,'')).strip()}
+  # Sort only the small archive keys: including body makes SQLite copy all
+  # historical JSON into its temporary sort, delaying cold startup for large DBs.
+  for archived in db.execute('SELECT id,observed_at FROM collector_payloads WHERE source_path=? ORDER BY observed_at DESC',(path,)):
+   payload=db.execute('SELECT body FROM collector_payloads WHERE id=? AND observed_at=?',(archived['id'],archived['observed_at'])).fetchone()
+   if payload is None:continue
+   try:body=json.loads(payload['body'])
    except (TypeError,ValueError,json.JSONDecodeError):continue
-   if meta.get('source')!='browser_extension' or total<0 or len(identities)!=total:continue
+   if not isinstance(body,dict):continue
    mall=str(body.get('mall_id','')).strip()
    if mall in existing or not re.fullmatch(r'\d{1,40}',mall):continue
+   try:rows=body.get(array,[]);meta=body.get('crawl_result',{});total=int(meta.get('total'));identities={str(row.get(identity,'')).strip() for row in rows if isinstance(row,dict) and str(row.get(identity,'')).strip()}
+   except (TypeError,ValueError,json.JSONDecodeError):continue
+   if meta.get('source')!='browser_extension' or total<0 or len(identities)!=total:continue
    if str(meta.get('source_mall_id') or '')!=mall or meta.get('complete') is False:continue
    keys=[]
    try:

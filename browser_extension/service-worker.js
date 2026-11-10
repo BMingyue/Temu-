@@ -50,6 +50,27 @@ const clearTabCaptures = tabId => {
     for (const key of cache.keys()) if (key.startsWith(tabId + ":")) cache.delete(key);
   }
 };
+const wbTransientTabMessageError = error => /message (?:channel|port) closed|receiving end does not exist|could not establish connection|no tab with id/i.test(String(error?.message || error || ''));
+const wbTabMessageSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function wbSendTabMessage(tabId, message) {
+  let lastError;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab) throw Error(`No tab with id: ${tabId}.`);
+      if (tab.status === 'loading') {
+        await wbTabMessageSleep(250 * (attempt + 1));
+        continue;
+      }
+      return await chrome.tabs.sendMessage(tabId, message);
+    } catch (error) {
+      lastError = error;
+      if (!wbTransientTabMessageError(error) || attempt === 2) throw error;
+      await wbTabMessageSleep(250 * (attempt + 1));
+    }
+  }
+  throw lastError || Error('页面未返回有效响应');
+}
 const captureRequestPart = (details,kind,part) => {
   pruneCaptures();
   // Requests for the same endpoint can overlap while React changes filters.
@@ -159,7 +180,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
   if (message?.type === "TAB_MESSAGE") {
-    chrome.tabs.sendMessage(message.tabId, message.message).then(sendResponse).catch((error) => sendResponse({success:false,error:String(error)}));
+    wbSendTabMessage(message.tabId, message.message).then(sendResponse).catch((error) => sendResponse({success:false,error:String(error?.message || error)}));
     return true;
   }
   if (message?.type === "TAB_UPDATE") {

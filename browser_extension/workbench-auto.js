@@ -10,12 +10,36 @@ const wbManualTaskBusy=task=>!!task&&task.status!=='done'&&task.status!=='failed
 const wbAutoDay=()=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date());
 async function wbAutoRead(){const {leaseUntil,...state}=(await chrome.storage.local.get(WB_AUTO_KEY))[WB_AUTO_KEY]||{enabled:true,scopes:{}};return state}
 async function wbAutoWrite(patch){const state=await wbAutoRead();await chrome.storage.local.set({[WB_AUTO_KEY]:{...state,...patch}})}
+const wbTransientTabMessageError=error=>/message (?:channel|port) closed|receiving end does not exist|could not establish connection|no tab with id/i.test(String(error?.message||error||''));
+const wbTabMessageSleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function wbWaitForTabReady(tabId,timeout=10000){
+ const deadline=Date.now()+timeout;
+ while(Date.now()<deadline){
+  const tab=await chrome.tabs.get(tabId).catch(()=>null);
+  if(!tab)throw Error(`No tab with id: ${tabId}.`);
+  if(tab.status!=='loading')return tab;
+  await wbTabMessageSleep(250);
+ }
+ return chrome.tabs.get(tabId);
+}
 async function wbAutoCall(tabId,command,payload={}){
  const timeout=['PRODUCTS','ACTIVITIES'].includes(command)?600000:command==='VERIFY_SELLER_SHOP'?15000:180000;
- let timer;
- const response=chrome.tabs.sendMessage(tabId,{type:'TEMU_COLLECT',tabId,command,payload,timeout});
- const r=await Promise.race([response,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('页面读取超时（'+command+'），请刷新对应商家页面后重试')),timeout+5000)})]).finally(()=>clearTimeout(timer));
- if(r?.success!==true){const error=Error(r?.error||r?.errorMsg||'页面未返回有效数据');if(r?.errorCode==='FLOW_EMPTY_SUMMARY')error.errorCode='FLOW_EMPTY_SUMMARY';throw error}return r;
+ let lastError;
+ for(let attempt=0;attempt<3;attempt+=1){
+  let timer;
+  try{
+   await wbWaitForTabReady(tabId);
+   const response=chrome.tabs.sendMessage(tabId,{type:'TEMU_COLLECT',tabId,command,payload,timeout});
+   const r=await Promise.race([response,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('页面读取超时（'+command+'），请刷新对应商家页面后重试')),timeout+5000)})]);
+   if(r?.success!==true){const error=Error(r?.error||r?.errorMsg||'页面未返回有效数据');if(r?.errorCode==='FLOW_EMPTY_SUMMARY')error.errorCode='FLOW_EMPTY_SUMMARY';throw error}
+   return r;
+  }catch(error){
+   lastError=error;
+   if(!wbTransientTabMessageError(error)||attempt===2)throw error;
+   await wbTabMessageSleep(250*(attempt+1));
+  }finally{clearTimeout(timer)}
+ }
+ throw lastError||Error('页面未返回有效数据');
 }
 function wbUsFlowCandidate(tab){
  try{const url=new URL(tab?.url||'');return !!tab?.id&&tab.status==='complete'&&!wbProductHelper(tab)&&url.origin==='https://agentseller-us.temu.com'&&url.pathname==='/main/flux-analysis'}catch{return false}

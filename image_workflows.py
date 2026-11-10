@@ -485,8 +485,34 @@ def _input_paths(job, step):
     return [step['template'], reference]
 
 
+def validate_source_edit_basename(value):
+    """Validate a literal Windows filename stem without turning it into a glob."""
+    if (not isinstance(value, str) or not value or len(value) > 180
+            or value != value.strip() or value.endswith('.')
+            or value in ('.', '..') or re.search(r'[<>:"/\\|?*\x00-\x1f\x7f]', value)
+            or re.fullmatch(r'(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])', value.split('.')[0], re.I)):
+        raise ValueError('一对一转换输出名称无效，请使用合法的单段文件名')
+    return value
+
+
+def _has_output(folder, basename):
+    """Match an existing literal stem, including bracketed and mixed-case names."""
+    root = Path(folder)
+    name = basename.casefold()
+    return root.is_dir() and any(path.stem.casefold() == name for path in root.iterdir())
+
+
 def _output_basename(job, step):
     value = step.get('output_basename') if job.get('workflow_input_mode') == 'single_source_edit' else None
+    if (job.get('workflow_input_mode') == 'single_source_edit'
+            and job.get('workflow_id') == 'goose-polyester-convert-v1'):
+        validate_source_edit_basename(value)
+        source_name = job.get('source_name')
+        if (not isinstance(source_name, str) or '/' in source_name or '\\' in source_name
+                or Path(source_name).suffix.lower() not in ('.png', '.jpg', '.jpeg', '.webp')
+                or Path(source_name).stem != value):
+            raise ValueError('一对一转换输出名称与原图不匹配')
+        return value
     if value is not None:
         if value not in ('01-main', '02-back'):
             raise ValueError('一对一修复输出名称无效')
@@ -514,7 +540,7 @@ def payload(job):
     marker, prompt = step_prompt(job, step)
     return {'task': dict(job_id=job['id'], workflow_mode=MODE, workflow_id=job['workflow_id'],
                          workflow_input_mode=job.get('workflow_input_mode', ''),
-                         expected_count=1, total_steps=job.get('execution_end_step', len(job['steps'])), step_number=step['number'],
+                         expected_count=1, total_steps=job.get('execution_end_step', len(job['steps'])), stored_total_steps=len(job['steps']), step_number=step['number'],
                          step_label=step['label'], step_token=step['step_token'], step_phase=step['phase'],
                          prompt=prompt, prompt_marker=marker, prompt_excerpt=step['prompt'][:100], attachments=attachments, saved=[],
                          chat_url=bridge._stable_job_chat_url(job), resume=step['phase'] != 'ready',
@@ -639,7 +665,7 @@ def update(job, body, data):
         failure = ' '.join(str(body.get('failure_text','')).split())[:2000]
         if not retryable_generation_failure(failure):
             raise ValueError('不是已授权的一次性技术失败重发情形')
-        if bridge._saved(step) or any(Path(job['result_folder']).glob(_output_basename(job, step) + '.*')):
+        if bridge._saved(step) or _has_output(job['result_folder'], _output_basename(job, step)):
             raise ValueError('本步骤已经存在保存文件，禁止重发')
         hashes = [hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in _input_paths(job, step)]
         step.setdefault('failed_attempts',[]).append(dict(
@@ -727,7 +753,7 @@ def update(job, body, data):
         if any(s.get('phase') == 'saved' and not bridge._saved(s) for s in job['steps']):
             raise ValueError('此前保存的图片校验失败，已停止保存后续图片')
         target = Path(job['result_folder']) / (_output_basename(job, step) + ext)
-        if job.get('workflow_input_mode') == 'single_source_edit' and any(Path(job['result_folder']).glob(_output_basename(job, step) + '.*')):
+        if job.get('workflow_input_mode') == 'single_source_edit' and _has_output(job['result_folder'], _output_basename(job, step)):
             raise ValueError('修复目标已有同名结果，保留文件并停止覆盖')
         if target.exists():
             raise ValueError('目标文件已存在且未登记，保留文件并停止覆盖')

@@ -10,6 +10,10 @@ type Preset = {
   description?: string;
   prompt: string;
   source_names: string[];
+  scan_mode?: string;
+  scan_description?: string;
+  default_source_folder?: string;
+  default_output_folder?: string;
 };
 type Source = {
   path: string;
@@ -44,13 +48,21 @@ type Batch = {
 type Props = { onBusy: (value: boolean) => void; onStarted: () => void };
 const defaultSource = 'D:\\Desktop\\毛衣1027-半高领修复';
 const defaultOutput = 'D:\\Desktop\\毛衣1027-正背面修复';
+const sweaterPresetId = 'sweater-front-back-fix-v1';
+const goosePresetId = 'goose-polyester-convert-v1';
+type PresetDraft = { source: string; output: string; prompt: string };
+const defaultDraft = (preset: Preset): PresetDraft => ({
+  source: preset.default_source_folder ?? (preset.id === sweaterPresetId ? defaultSource : ''),
+  output: preset.default_output_folder ?? (preset.id === sweaterPresetId ? defaultOutput : ''),
+  prompt: preset.prompt,
+});
 const reason = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 
 export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
   const { professional, setMode } = useWorkbenchMode();
   const [presets, setPresets] = useState<Preset[]>([]);
-  const [presetId, setPresetId] = useState('sweater-front-back-fix-v1');
+  const [presetId, setPresetId] = useState(sweaterPresetId);
   const [prompt, setPrompt] = useState('');
   const [source, setSource] = useState(defaultSource);
   const [output, setOutput] = useState(defaultOutput);
@@ -62,7 +74,9 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
   const [message, setMessage] = useState('');
   const [batch, setBatch] = useState<Batch | null>(null);
   const inFlight = useRef(false);
+  const presetDrafts = useRef<Record<string, PresetDraft>>({});
   const currentPreset = presets.find((preset) => preset.id === presetId);
+  const isGoose = currentPreset?.scan_mode === 'images' || presetId === goosePresetId;
   const selectedItems = (scan?.items || []).filter((item) =>
     selected.includes(item.path),
   );
@@ -81,11 +95,14 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
         const values = value.presets as Preset[];
         setPresets(values || []);
         const first =
-          values?.find((preset) => preset.id === 'sweater-front-back-fix-v1') ||
+          values?.find((preset) => preset.id === sweaterPresetId) ||
           values?.[0];
         if (first) {
+          const draft = defaultDraft(first);
           setPresetId(first.id);
-          setPrompt(first.prompt);
+          setPrompt(draft.prompt);
+          setSource(draft.source);
+          setOutput(draft.output);
         }
       })
       .catch((failure: unknown) => {
@@ -121,6 +138,18 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
     setBatch(null);
     setMessage('');
   }
+  function changePreset(ident: string) {
+    const preset = presets.find((value) => value.id === ident);
+    if (!preset) return;
+    presetDrafts.current[presetId] = { source, output, prompt };
+    const draft = presetDrafts.current[ident] || defaultDraft(preset);
+    setPresetId(ident);
+    setPrompt(draft.prompt);
+    setSource(draft.source);
+    setOutput(draft.output);
+    setError('');
+    invalidateScan();
+  }
   async function scanSources() {
     if (inFlight.current) return;
     setWorking(true);
@@ -135,7 +164,7 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
       setSelected([]);
       setMessage(
         value.message ||
-          `已找到 ${value.items.length} 张待修原图，请检查后开始。`,
+          `已找到 ${value.items.length} 张${isGoose ? '待转换' : '待修'}原图，请检查后开始。`,
       );
     } catch (failure: unknown) {
       setError(reason(failure));
@@ -161,7 +190,7 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
       })) as Batch;
       setBatch(value);
       setMessage(
-        value.message || `已排队 ${value.queued_count || 0} 张一对一修复任务。`,
+        value.message || `已排队 ${value.queued_count || 0} 张一对一${isGoose ? '转换' : '修复'}任务。`,
       );
       const done = new Set(
         (value.jobs || []).map((job) => job.source_relative_path),
@@ -183,7 +212,8 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
   }
   function selectFirstProduct() {
     const first = scan?.items[0];
-    if (first)
+    if (first && isGoose) setSelected([first.path]);
+    else if (first)
       setSelected(
         scan.items
           .filter((item) => item.product_folder === first.product_folder)
@@ -195,8 +225,10 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
     <section className="panel" aria-label="原图一对一修复">
       <div className="sectionhead">
         <div>
-          <h2>原图一对一局部修复</h2>
-          <p>每张原图独立开一个聊天，只生成一张修改图；正面与背面分别处理。</p>
+          <h2>{isGoose ? '门廊鹅转涤纶 · 一图一输出' : '原图一对一局部修复'}</h2>
+          <p>{isGoose
+            ? '每张原图独立开一个聊天，生成一张涤纶材质成品；完整拼版也按一张处理。'
+            : '每张原图独立开一个聊天，只生成一张修改图；正面与背面分别处理。'}</p>
         </div>
         <span className="tag">一图一任务</span>
       </div>
@@ -207,14 +239,7 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
           aria-label="修改任务模板"
           disabled={busy}
           value={presetId}
-          onChange={(event) => {
-            const preset = presets.find(
-              (value) => value.id === event.target.value,
-            );
-            setPresetId(event.target.value);
-            setPrompt(preset?.prompt || '');
-            invalidateScan();
-          }}
+          onChange={(event) => changePreset(event.target.value)}
         >
           {presets.length ? (
             presets.map((preset) => (
@@ -227,16 +252,17 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
           )}
         </select>
       </label>
-      {professional && <p className="panelnote">
+      {(professional || isGoose) && <p className="panelnote">
         {currentPreset?.description ||
           '把主画面圆领改成半高领，减弱右下火焰圆环内放大细节的绒毛感。印花、人物、排版及右侧五个小圆窗保持原样。'}
       </p>}
       <div className="formstack">
         <label className="field" htmlFor="source-edit-folder">
-          <span>待修图片所在目录</span>
+          <span>{isGoose ? '原图所在目录' : '待修图片所在目录'}</span>
           <Input
             id="source-edit-folder"
-            aria-label="待修图片所在目录"
+            aria-label={isGoose ? '原图所在目录' : '待修图片所在目录'}
+            placeholder={isGoose ? '填写绗缝款或 PVC 款原图目录' : undefined}
             value={source}
             disabled={busy}
             onChange={(event) => {
@@ -246,30 +272,36 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
           />
         </label>
         <label className="field" htmlFor="source-edit-output">
-          <span>修复成品保存目录</span>
+          <span>{isGoose ? '涤纶成品保存目录' : '修复成品保存目录'}</span>
           <Input
             id="source-edit-output"
-            aria-label="修复成品保存目录"
+            aria-label={isGoose ? '涤纶成品保存目录' : '修复成品保存目录'}
+            placeholder={isGoose ? '填写与原图分开的新目录' : undefined}
             value={output}
             disabled={busy}
             onChange={(event) => setOutput(event.target.value)}
           />
         </label>
       </div>
-      {professional ? <p className="panelnote">
+      {isGoose ? <p className="panelnote">
+        {currentPreset?.scan_description || '扫描当前目录及一级子目录中的 PNG、JPG、JPEG、WebP 原图，支持任意文件名和完整拼版；每张单独转换。'}
+        新成品按原文件名保存到独立目录，原图保留，已有成品不覆盖。
+      </p> : professional ? <p className="panelnote">
         扫描每款文件夹中的 01-main.png、02-back.png。含 ChatGPT / GPT
         前缀图片的文件夹视为手工处理过，会整款排除；衣架、穿搭、平铺图不发送。新成品保存到独立目录，原图保留。
         已登记的人工修复目录会继续排除，即使之后图片改名或移走。
       </p> : <p className="panelnote">扫描后选择需要修复的图片；新成品保存到独立目录，原图保留。</p>}
       {professional && <details style={{ margin: '16px 0' }}>
         <summary style={{ cursor: 'pointer' }}>
-          查看／编辑本次修复提示词
+          {isGoose ? '查看／编辑本次材质转换提示词' : '查看／编辑本次修复提示词'}
         </summary>
         <p className="panelnote">
-          每个任务只上传该张原图。以下提示词作为任务快照，正背面都应用相同的两个局部修改。
+          {isGoose
+            ? '每个任务只上传该张原图。提示词随任务保存，衣裙与帽饰转换为涤纶平面印花，鹅本体、原款图案、场景及版式保留。'
+            : '每个任务只上传该张原图。以下提示词作为任务快照，正背面都应用相同的两个局部修改。'}
         </p>
         <textarea
-          aria-label="原图局部修复提示词"
+          aria-label={isGoose ? '门廊鹅材质转换提示词' : '原图局部修复提示词'}
           rows={14}
           value={prompt}
           disabled={busy}
@@ -281,11 +313,11 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
           disabled={busy || !currentPreset}
           onClick={() => setPrompt(currentPreset?.prompt || '')}
         >
-          恢复修复模板提示词
+          {isGoose ? '恢复材质转换提示词' : '恢复修复模板提示词'}
         </Button>
       </details>}
       {professional && <fieldset className="formstack">
-        <legend>参与本批修复的浏览器</legend>
+        <legend>{isGoose ? '参与本批转换的浏览器' : '参与本批修复的浏览器'}</legend>
         <div className="buttons">
           {[
             ['chrome', 'Chrome'],
@@ -295,7 +327,7 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
             <label key={key}>
               <input
                 type="checkbox"
-                aria-label={'原图修复使用 ' + label}
+                aria-label={(isGoose ? '材质转换使用 ' : '原图修复使用 ') + label}
                 checked={browsers.includes(key)}
                 disabled={busy}
                 onChange={(event) =>
@@ -326,7 +358,7 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
             void scanSources();
           }}
         >
-          {busy ? '正在处理…' : '扫描待修正背图'}
+          {busy ? '正在处理…' : isGoose ? '扫描待转换图片' : '扫描待修正背图'}
         </Button>
         <Button
           disabled={
@@ -341,7 +373,7 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
             void startSelected();
           }}
         >
-          开始选中的 {selectedItems.length} 张修复
+          开始选中的 {selectedItems.length} 张{isGoose ? '转换' : '修复'}
         </Button>
       </div>
       {error && (
@@ -357,11 +389,11 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
       {scan && (
         <div style={{ marginTop: 20 }}>
           <h3>
-            待修 {scan.items.length} 张 · 已选 {selectedItems.length} 张
+            {isGoose ? '待转换' : '待修'} {scan.items.length} 张 · 已选 {selectedItems.length} 张
           </h3>
           <p className="panelnote">
             已排除 {scan.skipped.length}{' '}
-            个文件夹。先选一款的两张图试跑，审核后可继续处理剩余图片。
+            {isGoose ? '项。可先选第一张试跑，再继续处理剩余图片。' : '个文件夹。先选一款的两张图试跑，审核后可继续处理剩余图片。'}
           </p>
           <div className="buttons">
             <Button
@@ -369,14 +401,14 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
               disabled={busy || !scan.items.length}
               onClick={selectFirstProduct}
             >
-              仅选第一款（最多两张）
+              {isGoose ? '仅选第一张试跑' : '仅选第一款（最多两张）'}
             </Button>
             <Button
               variant="outline"
               disabled={busy || !scan.items.length}
               onClick={() => setSelected(scan.items.map((item) => item.path))}
             >
-              选择全部待修图
+              {isGoose ? '选择全部待转换图' : '选择全部待修图'}
             </Button>
             <Button
               variant="ghost"
@@ -393,7 +425,7 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
                   <tr>
                     <th>选择</th>
                     <th>产品与原图</th>
-                    <th>部位</th>
+                    <th>{isGoose ? '转换内容' : '部位'}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -402,7 +434,7 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
                       <td>
                         <input
                           type="checkbox"
-                          aria-label={'选择修复 ' + item.relative_path}
+                          aria-label={(isGoose ? '选择转换 ' : '选择修复 ') + item.relative_path}
                           checked={selected.includes(item.path)}
                           disabled={busy}
                           onChange={(event) =>
@@ -420,7 +452,7 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
                         {item.relative_path}
                       </td>
                       <td>
-                        {item.source_name === '01-main.png' ? '正面' : '背面'}
+                        {isGoose ? '涤纶材质' : item.source_name === '01-main.png' ? '正面' : '背面'}
                       </td>
                     </tr>
                   ))}
@@ -431,7 +463,7 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
           {professional && !!scan.skipped.length && (
             <details style={{ marginTop: 16 }}>
               <summary style={{ cursor: 'pointer' }}>
-                查看排除的文件夹（{scan.skipped.length}）
+                {isGoose ? '查看排除项' : '查看排除的文件夹'}（{scan.skipped.length}）
               </summary>
               <ul style={{ maxHeight: 240, overflow: 'auto', fontSize: 13 }}>
                 {scan.skipped.map((item, index) => (
@@ -468,7 +500,7 @@ export default function ImageSourceEdit({ onBusy, onStarted }: Props) {
           )}
           {professional && !!batch.skipped?.length && (
             <details>
-              <summary>已存在的修复任务（{batch.skipped.length}）</summary>
+              <summary>已存在的{isGoose ? '转换' : '修复'}任务（{batch.skipped.length}）</summary>
               {batch.skipped.map((item, index) => (
                 <p
                   key={item.path + index}
