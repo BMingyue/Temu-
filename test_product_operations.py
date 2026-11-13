@@ -137,6 +137,72 @@ class ProductOperationsTests(unittest.TestCase):
         self.assertEqual(row["activityStatus"], "unknown")
         self.assertEqual(row["activityStatusLabel"], "活动状态待确认")
 
+    def test_complete_current_set_keeps_scheduled_active_and_exit_review(self):
+        self.upload([self.product()])
+        rows = [self.activity(), self.activity(enrollId="400002", sessionStatus=1, statusKey="scheduled"),
+                self.activity(enrollId="400003", cancelReviewStatus=1, statusKey="exit_review")]
+        self.upload(rows, kind="activities", meta={"enrollment_scope": "current", "session_status_filter": 10})
+        row = self.state()["products"][0]
+        self.assertEqual(row["activityStatus"], "enrolled")
+        self.assertTrue(row["activityCoverage"]["complete"])
+        self.assertEqual(row["activityCoverage"]["scope"], "current")
+        self.assertEqual({item["status"] for item in row["skus"][0]["activities"]},
+                         {"active", "scheduled", "exit_review"})
+
+    def test_empty_current_set_replaces_membership_but_preserves_history(self):
+        self.upload([self.product()])
+        self.upload([self.activity()], kind="activities")
+        receipt = self.upload([], kind="activities", meta={"enrollment_scope": "current", "session_status_filter": 10})
+        self.assertTrue(receipt["current_snapshot"])
+        row = self.state()["products"][0]
+        self.assertEqual(row["activityStatus"], "none")
+        self.assertEqual(row["skus"][0]["activities"], [])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM collector_records WHERE dataset='activities'").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM collector_payloads WHERE source_path LIKE '%activities/upload'").fetchone()[0], 2)
+
+    def test_incomplete_or_invalid_current_set_cannot_overwrite_saved_records(self):
+        self.upload([self.product()])
+        self.upload([self.activity()], kind="activities")
+        valid = {"enrollment_scope": "current", "session_status_filter": 10}
+        cases = [([], {"enrollment_scope": "current"}, True),
+                 ([], {**valid, "session_status_filter": 2}, True),
+                 ([], {**valid, "session_status_filter": True}, True),
+                 ([], {**valid, "total": 1}, True),
+                 ([], valid, False),
+                 ([self.activity(sessionStatus=3)], valid, True)]
+        for rows, meta, complete in cases:
+            with self.subTest(meta=meta, complete=complete, rows=rows):
+                with self.assertRaisesRegex(ValueError, "当前活动筛选或分页"):
+                    self.upload(rows, kind="activities", complete=complete, meta=meta)
+                self.assertEqual(self.state()["products"][0]["activityStatus"], "enrolled")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM collector_payloads WHERE source_path LIKE '%activities/upload'").fetchone()[0], 1)
+
+    def test_current_scope_is_not_trusted_without_exact_membership(self):
+        self.upload([self.product()])
+        self.upload([], kind="activities", meta={"enrollment_scope": "current", "session_status_filter": 10})
+        self.db.execute("UPDATE collector_snapshots SET payload=json_set(payload,'$.total',1) WHERE dataset='activities'")
+        row = self.state()["products"][0]
+        self.assertEqual(row["activityStatus"], "unknown")
+        self.assertFalse(row["activityCoverage"]["complete"])
+
+    def test_current_scope_survives_archive_bootstrap_with_scheduled_status(self):
+        self.upload([self.product()])
+        self.upload([self.activity(sessionStatus=1, statusKey="scheduled")], kind="activities",
+                    meta={"enrollment_scope": "current", "session_status_filter": 10})
+        self.db.execute("DELETE FROM collector_snapshots WHERE dataset='activities'")
+        self.db.execute("DELETE FROM collector_current_items WHERE dataset='activities'")
+        collector.bootstrap_current_snapshots(self.db)
+        row = self.state()["products"][0]
+        self.assertEqual(row["activityStatus"], "enrolled")
+        self.assertTrue(row["activityCoverage"]["complete"])
+
+    def test_stale_current_set_does_not_prove_no_enrollment(self):
+        self.upload([self.product()])
+        old = (datetime.now(timezone.utc)-timedelta(hours=13)).isoformat()
+        self.upload([], kind="activities", captured=old,
+                    meta={"enrollment_scope": "current", "session_status_filter": 10})
+        self.assertEqual(self.state()["products"][0]["activityStatus"], "unknown")
+
     def save_category(self, name, sizes, mall="123"):
         self.db.execute("INSERT OR REPLACE INTO activity_settings VALUES(?,?,?)",
                         ("preset:" + mall + ":" + name, self.captured,

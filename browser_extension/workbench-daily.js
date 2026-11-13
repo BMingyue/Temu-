@@ -23,5 +23,7 @@ async function wbDailyMount(){
  setTimeout(tick,12000);
  setInterval(tick,60000);
  setInterval(autoCheck,5000);
+ const badgeTick=()=>chrome.runtime.sendMessage({type:'WORKBENCH_SIDEBAR_TICK'}).catch(()=>{});
+ setTimeout(()=>{badgeTick();setInterval(badgeTick,60000)},8000);
  await autoCheck();
 }

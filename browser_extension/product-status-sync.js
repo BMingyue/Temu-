@@ -59,7 +59,7 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
     const failures = [], summaries = [];
     for (const [command,path,dataset,label] of [
       ["PRODUCTS","/goods/list","products","在售商品"],
-      ["ACTIVITIES","/activity/marketing-activity/log","activities","报名记录"]
+      ["ACTIVITIES","/activity/marketing-activity/log","activities","当前活动报名"]
     ]) {
       try {
         await report("正在采集"+label+"，请保持商家后台登录");
@@ -67,17 +67,25 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
         await wbProductWait(ownTabId,urlFor(path));
         await wbProductGuard(sourceTab.id,mall,identity.store_name || "");
         await wbProductGuard(ownTabId,mall,identity.store_name || "");
-        const result = await wbAutoCall(ownTabId,command,{mallId:mall,requestHeaders:{mallid:mall}});
+        const result = await wbAutoCall(ownTabId,command,{mallId:mall,requestHeaders:{mallid:mall},
+          ...(dataset === "activities" ? {enrollmentScope:"current"} : {})});
         await wbProductGuard(sourceTab.id,mall,identity.store_name || "");
         await wbProductGuard(ownTabId,mall,identity.store_name || "");
         if (String(result.sourceMallId || "") !== mall) throw Error("采集请求 mallid 不匹配，本批未保存");
-        if (result.complete !== true) throw Error("分页未完整返回，保留上次完整状态");
+        if (result.complete !== true) {
+          const reasons={page_limit:"达到分页安全上限",time_limit:"达到本轮采集时限",empty_page_before_total:"平台提前返回空页"};
+          const count=dataset === "products" ? result.collectedSkcs : result.enrollmentCount;
+          const detail=Number.isSafeInteger(count)&&Number.isSafeInteger(result.total)?`；已读取 ${count}/${result.total} 条，共 ${result.pages||0} 页`:"";
+          throw Error("分页未完整返回，保留上次完整状态"+detail+"；"+(reasons[result.completionReason]||"平台返回未满足完整性校验"));
+        }
         const meta = {source:"browser_extension",source_mall_id:mall,pages:result.pages,total:result.total,
           page_size:result.pageSize,complete:true,completion_reason:result.completionReason,source_url:origin+path,
           ...(dataset === "products" ? {sale_scope:"on_sale",collected_skc_count:result.collectedSkcs,
             category_coverage:result.categoryCoverage || null,
             category_diagnostics:result.categoryDiagnostics || null,
-            category_taxonomies:Array.isArray(result.categoryTaxonomies) ? result.categoryTaxonomies : []} : {enrollment_scope:"all",enrollment_count:result.enrollmentCount})};
+            category_taxonomies:Array.isArray(result.categoryTaxonomies) ? result.categoryTaxonomies : []} : {
+            enrollment_scope:result.enrollmentScope || "all",session_status_filter:result.sessionStatusFilter ?? null,
+            enrollment_count:result.enrollmentCount})};
         await wbEnqueue({method:"POST",path:dataset === "products" ? "/api/client/products/upload" : "/api/client/products/activities/upload",
           body:{mall_id:mall,source_mall_id:mall,store_name:identity.store_name || "",rows:result.rows || [],crawl_result:meta}});
         const sync = await wbFlush();

@@ -2,6 +2,16 @@
 
 巡店、维护、上新三个板块的本地 Windows 工作台。本仓库保存源码、扩展和模板；运行数据、账号登录、依赖和安装包留在各自电脑。
 
+## 2026-11-13 源码更新
+
+统一助手版本为 **0.20.25**。本次更新包括当前有效活动报名记录采集、页面消息中断重试、活动候选过期提示与毛毯类目匹配，以及消费者咨询、取消订单、退货退款的侧栏提醒采集。菜单折叠时，助手会临时展开、读取并恢复，支持两列客服菜单和侧栏滚动。无法识别或数据过期时显示待核对。
+
+菜单回放、后端回归和前端构建已通过。折叠菜单已有一轮实机自动展开读取记录，连续多轮及实机恢复状态仍待完成核验。
+
+同事使用 Gitee 源码目录时，在工作区干净的情况下执行 `git pull --ff-only origin main`。首次可用 `git clone https://gitee.com/bao_mingyue/temu-workbench.git`。前端按下文构建步骤更新，扩展管理页重新加载本目录的 `browser_extension`，再刷新 Temu 商家后台。拉取后端源码后需通过本机原启动入口重新启动工作台，才会加载新版后端。
+
+菜单测试样本位于 `test_fixtures/sidebar-menus`。在具备 Node 的开发环境中可用 `npm install --no-save --package-lock=false playwright` 和 `npx playwright install chromium` 准备浏览器测试依赖，再运行 `node --test test_sidebar_alerts.cjs test_sidebar_auto_expand.cjs test_sidebar_merchant_dom.cjs test_sidebar_consult_layout.cjs`。可通过 `WB_TEST_CHROMIUM` 指定已有测试浏览器路径。
+
 ## 同事首次安装和更新
 
 Windows 10/11 Intel/AMD 64位电脑，推荐使用[最新正式安装包](https://github.com/BMingyue/Temu-/releases/latest)。完整包带 Python 和专用 Chrome，无需系统 Python、Node 或编程环境。下载完整安装 ZIP 后全部解压，再双击其中的安装入口；自己的 Temu、ChatGPT、店小秘账号需本人登录。

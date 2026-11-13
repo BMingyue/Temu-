@@ -2,12 +2,16 @@
 import hashlib
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import product_operations
+import collector
 
 SHANGHAI = ZoneInfo('Asia/Shanghai')
+SHOP_BADGE_LABELS = {'customer_service':'客服中心 / 消费者咨询', 'cancellations':'取消订单',
+                     'refunds':'退货 / 退款', 'order_center':'订单管理'}
+SHOP_BADGE_FRESH_MINUTES = 5
 
 
 def init(db):
@@ -142,18 +146,66 @@ def traffic_attention(connect, mall_id, data=None):
                          'unknown': unknown, 'stale': stale}}
 
 
+def shop_attention(connect, mall_id, now=None):
+    mall = _mall(mall_id)
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=SHANGHAI)
+    with connect() as db:
+        exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='collector_records'").fetchone()
+        rows = list(db.execute("SELECT payload,captured FROM collector_records WHERE dataset='shop_alerts' AND mall_id=?", (mall,))) if exists else []
+        cleared = {r[0] for r in db.execute("SELECT alert_key FROM patrol_alert_clears WHERE mall_id=? AND kind='shop_attention'", (mall,))}
+    observations = {json.loads(r[0])['kind']:(json.loads(r[0]),r[1]) for r in rows}
+    items = []
+    for kind, label in SHOP_BADGE_LABELS.items():
+        row, captured = observations.get(kind, ({}, ''))
+        parsed = product_operations._time(captured)
+        age = (now-parsed).total_seconds()/60 if parsed else None
+        valid = bool(row and row.get('source')=='temu_sidebar_badge_v1' and age is not None and 0<=age<=SHOP_BADGE_FRESH_MINUTES)
+        status = row.get('status','unknown') if valid else 'unknown'
+        # Only a visible parent dot not explained by the requested leaf menus
+        # needs a fourth, explicitly unclassified order warning.
+        if kind=='order_center' and row.get('status')!='attention':
+            continue
+        episode = row.get('episodeStartedAt') or captured
+        key = 'shop_attention:' + hashlib.sha256(json.dumps([kind,episode]).encode()).hexdigest()
+        if status=='attention':
+            message = ('客服中心显示红点，请核对消费者咨询或客服待办' if kind=='customer_service' and row.get('evidence')=='group_badge'
+                       else '订单管理显示红点，具体待办需进入后台核对' if kind=='order_center'
+                       else '消费者咨询显示待回复提醒' if kind=='customer_service'
+                       else label+'显示待处理提醒')
+        elif status=='clear':
+            message = '已核对菜单，未发现待处理红点'
+        else:
+            message = ('上次检测到红点；当前数据已过期，请重新核对' if row.get('status')=='attention' and not valid
+                       else '采集已过期，请保持后台页面打开以重新核对' if captured and not valid
+                       else '尚未收到采集结果，请检查助手版本并保持商家后台页面打开' if not captured
+                       else '菜单自动核对尚未取得明确结果；请保持后台登录，助手会继续核对')
+        items.append({'alertKey':key,'kind':'shop_attention','badgeKind':kind,'spuId':'','label':label,
+                      'status':status,'lastStatus':row.get('status'),'count':row.get('count') if status!='unknown' else None,
+                      'countLowerBound':row.get('countLowerBound',False) if status=='attention' else False,
+                      'indicatorOnly':status=='attention' and row.get('count') is None,
+                      'cleared':status=='attention' and key in cleared,'message':message,
+                      'sourceUrl':row.get('sourceUrl') or '', 'targetUrl':row.get('targetUrl') or '',
+                      'captured':captured,'stale':not valid,'ageMinutes':round(age,1) if age is not None else None})
+    return {'items':items,'unclearedCount':sum(i['status']=='attention' and not i['cleared'] for i in items),
+            'unknownCount':sum(i['status']=='unknown' for i in items),'freshnessMinutes':SHOP_BADGE_FRESH_MINUTES}
+
+
 def snapshot(connect, mall_id, now=None):
     mall = _mall(mall_id)
     ops = product_operations.state(connect, mall)
     health = health_anomalies(connect, mall, data=ops)
     traffic = traffic_attention(connect, mall, data=ops)
+    shop = shop_attention(connect, mall, now)
     window = windows_for(now)
     pending = sum(not item['cleared'] for item in health)
     pending += sum(not item.get('cleared', False) for item in traffic['items']) if traffic['available'] else 0
+    pending += shop['unclearedCount']
     return {'success': True, 'mallId': mall, 'generatedAt': ops.get('generatedAt') or window['now'],
             'sources': ops.get('sources') or {},
             'health': {'items': health, 'unclearedCount': sum(not i['cleared'] for i in health)},
-            'trafficAttention': traffic, 'window': window,
+            'trafficAttention': traffic, 'shopAttention':shop, 'window': window,
             # warnModal: any uncleared alerts (dismissible UI). forceModal kept as alias for older clients.
             'warnModal': pending > 0, 'forceModal': pending > 0}
 
@@ -167,9 +219,10 @@ def _record(db, mall, action, note, payload):
 def clear_alert(body, connect):
     mall = _mall(body.get('mall_id'))
     kind = body.get('kind')
-    if kind not in {'health', 'traffic_attention'}:
+    if kind not in {'health', 'traffic_attention', 'shop_attention'}:
         raise ValueError('无效预警类型')
-    items = health_anomalies(connect, mall) if kind == 'health' else traffic_attention(connect, mall)['items']
+    items = (health_anomalies(connect, mall) if kind == 'health' else traffic_attention(connect, mall)['items']
+             if kind == 'traffic_attention' else [i for i in shop_attention(connect,mall)['items'] if i['status']=='attention'])
     item = next((i for i in items if i['alertKey'] == body.get('alert_key') and i['spuId'] == str(body.get('spu_id', ''))), None)
     if not item:
         raise ValueError('预警已变化，请刷新后核对')

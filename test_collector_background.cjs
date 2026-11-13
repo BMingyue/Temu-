@@ -1,6 +1,11 @@
 const assert=require('node:assert/strict'),{test}=require('node:test');
 const fs=require('node:fs'),vm=require('node:vm');
 const sw=fs.readFileSync('./browser_extension/service-worker.js','utf8');
+test('all imported background scripts share a valid global lexical scope',()=>{
+ const files=['traffic-background.js','workbench-config.js','workbench-sync.js','workbench-auto.js','product-status-sync.js','workbench-daily-audit.js','sidebar-alerts.js','extension-features.js','service-worker.js'];
+ const source=files.map(file=>fs.readFileSync('./browser_extension/'+file,'utf8')).join('\n');
+ assert.doesNotThrow(()=>new vm.Script(source));
+});
 function captureHarness(){
  const listeners={};
  let now=1000;

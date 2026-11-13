@@ -499,6 +499,11 @@ def _collector_products(db, mall):
     return result, duplicates
 
 
+# Exact official names observed in the blanket catalog. Only unmapped platform
+# categories use these aliases; explicit shop mappings and manual choices win.
+PLATFORM_PRESET_ALIASES = {'毛毯': {'毯子、盖毯', '小盖毯、午休毯'}}
+
+
 def _category_precheck(product, config):
     """A size match cannot override an observed platform product category."""
     category = (product or {}).get('_productCategory', {})
@@ -521,6 +526,10 @@ def _category_precheck(product, config):
     if category.get('categorySource') == 'platform_category':
         names += category.get('platformCategoryPath') or []
     matched = selected.casefold() in {str(name).strip().casefold() for name in names}
+    alias = next((str(name).strip() for name in names
+                  if str(name).strip() in PLATFORM_PRESET_ALIASES.get(selected, set())), '') if category.get('categorySource') == 'platform_category' else ''
+    if not matched and alias:
+        return True, '', {**evidence, 'categoryMatchSource': 'platform_category_alias', 'matchedCategoryAlias': alias}
     reason = '' if matched else f'商品类目 {category.get("categoryName") or "待确认"} 不属于当前{selected}预设'
     return matched, reason, {**evidence, 'categoryMatchSource': 'local_maintenance' if maintained else 'platform_category'}
 

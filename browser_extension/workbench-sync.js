@@ -1,7 +1,7 @@
 /* Store completed collector payloads in the user's local workbench.
  * No collector data or account identifier is sent to an external service.
  */
-const WB_PATHS = new Set(['/api/client/products/accelerators/upload','/api/client/flow-overviews','/api/client/products/upload','/api/client/products/activities/upload','/api/client/orders/upload','/api/client/returns/upload','/api/client/shipping/upload','/api/client/ads/save','/api/client/daily-audits']);
+const WB_PATHS = new Set(['/api/client/shop-alerts','/api/client/products/accelerators/upload','/api/client/flow-overviews','/api/client/products/upload','/api/client/products/activities/upload','/api/client/orders/upload','/api/client/returns/upload','/api/client/shipping/upload','/api/client/ads/save','/api/client/daily-audits']);
 const WB_PREFIX='workbench.outbox.v1.';
 const WB_CLIENT_KEY='workbench.browser.identity.v1';
 let wbQueueLock=Promise.resolve(),wbFlushLock=null;

@@ -66,6 +66,16 @@ class CollectorControlIsolationTests(unittest.TestCase):
         self.assertEqual(saved['auto_state']['product_error'],'页面未就绪')
         self.assertEqual(saved['auto_state']['product_retry_at'],12345)
 
+    def test_sidebar_diagnostics_are_retained_without_adding_arbitrary_fields(self):
+        client={**self.client('chromeclient1','10001','Chrome'),'claim':False,
+                'auto_state':{'sidebar_checked_at':123,'sidebar_error':'menu timeout',
+                              'sidebar_probe':'{}','unexpected':'do not retain'}}
+        collector_control.bridge(self.data,client)
+        saved=collector_control.read(self.data)['clients']['chromeclient1']['auto_state']
+        self.assertEqual(saved['sidebar_checked_at'],123)
+        self.assertEqual(saved['sidebar_error'],'menu timeout')
+        self.assertNotIn('unexpected',saved)
+
     def test_accelerator_requires_02010_and_only_matching_shop_claims(self):
         old={**self.client('chromeclient1','10001','Chrome'),'version':'0.20.8'}
         collector_control.bridge(self.data,old)

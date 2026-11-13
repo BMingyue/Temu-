@@ -525,14 +525,16 @@
   const compactActivityRows = (enrollments) => enrollments.flatMap((enrollment) => {
     const cancelReviewStatus = enrollment?.cancelApplyInfo?.reviewStatus ?? null;
     // Preserve exited records so the complete enrollment count remains auditable.
-    const session = (Array.isArray(enrollment?.assignSessionList) ? enrollment.assignSessionList : []).find((item) => Number(item?.sessionStatus) === 2) || enrollment?.assignSessionList?.[0] || {};
+    const sessions = Array.isArray(enrollment?.assignSessionList) ? enrollment.assignSessionList : [];
+    const session = sessions.find(item => Number(item?.sessionStatus) === 2) ||
+      sessions.find(item => Number(item?.sessionStatus) === 1) || sessions[0] || {};
     const shared = {
       enrollId:String(enrollment?.enrollId || ""),
       spuId:String(enrollment?.productId || ""),
       activityType:String(enrollment?.activityType || ""),
       activityTypeName:String(enrollment?.activityTypeName || ""),
       activityName:String(enrollment?.activityThematicName || ""),
-      statusKey:Number(cancelReviewStatus) === 3 ? "cancelled" : Number(cancelReviewStatus) === 1 ? "exit_review" : Number(enrollment?.sessionStatus) === 2 ? "active" : "unknown",
+      statusKey:Number(cancelReviewStatus) === 3 ? "cancelled" : Number(cancelReviewStatus) === 1 ? "exit_review" : Number(enrollment?.sessionStatus) === 2 ? "active" : Number(enrollment?.sessionStatus) === 1 ? "scheduled" : "unknown",
       sessionStatus:enrollment?.sessionStatus ?? null,
       sessionStatusTag:enrollment?.sessionStatusTag ?? null,
       cancelReviewStatus,
@@ -570,19 +572,33 @@
       })
     );
   });
-  async function activities({requestHeaders = {}, capturedMallId = "", pageSize = 50} = {}) {
+  async function activities({requestHeaders = {}, capturedMallId = "", pageSize = 50, enrollmentScope = "current"} = {}) {
+    if (!["current", "all"].includes(enrollmentScope)) throw new Error("活动采集范围无效");
+    // Official log filter 10 = 未开始+进行中 (module 26575, enum mb).
+    // Query that complete set rather than guessing ordering of historical pages.
+    const sessionStatusFilter = enrollmentScope === "current" ? 10 : null;
     const rows = [];
     let pageNo = 1;
+    let pages = 0;
+    // Large enrollment histories (e.g. 13092 / 262 pages) legitimately take
+    // over eight minutes. Keep this below both callers' 17-minute timeout.
+    const deadline = Date.now() + 900000;
     const limit = Math.max(1, Math.min(50, Number(pageSize) || 50));
     const seen = new Set();
     let total = 0;
     let enrollmentCount = 0;
     let complete = false;
     let completionReason = "page_limit";
-    while (pageNo <= 100) {
-      const data = await post("/api/kiana/gamblers/marketing/enroll/list", {pageNo, pageSize:limit}, requestHeaders, {label:`活动报名第 ${pageNo} 页`});
+    // The API can cap a response below the requested size. Only the exact
+    // unique enrollment total proves completion, never a short page.
+    while (pageNo <= 1000) {
+      if (Date.now() >= deadline) { completionReason = "time_limit"; break; }
+      const data = await post("/api/kiana/gamblers/marketing/enroll/list", {pageNo, pageSize:limit,
+        ...(sessionStatusFilter == null ? {} : {sessionStatus:sessionStatusFilter})}, requestHeaders, {label:`活动报名第 ${pageNo} 页`});
+      pages = pageNo;
       if (data?.success !== true || !Array.isArray(data?.result?.list) || data.result.total == null || !Number.isFinite(Number(data.result.total))) throw new Error(data?.errorMsg || "活动接口未返回完整列表结构，保留上次状态");
       const list = data.result.list;
+      if (sessionStatusFilter != null && list.some(entry => ![1,2].includes(entry?.sessionStatus))) throw new Error("活动接口未遵守未开始＋进行中筛选，保留上次完整状态");
       const reported = Number(data.result.total);
       if (reported < 0 || !Number.isInteger(reported) || (pageNo > 1 && reported !== total)) throw new Error("报名记录总数变化，本批未确认为完整");
       total = reported;
@@ -592,16 +608,13 @@
         seen.add(id);
       }
       enrollmentCount += list.length;
+      if (enrollmentCount > total) throw new Error("报名记录条数超过平台总数，保留上次完整状态");
       rows.push(...compactActivityRows(list));
-      progress({stage:"activities", message:`活动报名：已采集 ${enrollmentCount}${total ? ` / ${total}` : ""} 条，展开 ${rows.length} 个 SKU 价格`, current:pageNo, total:total ? Math.ceil(total / limit) : pageNo, rows:rows.length});
+      if (rows.length > 100000) throw new Error("报名 SKU 明细超过单批 100000 行，保留上次完整状态");
+      progress({stage:"activities", message:`${sessionStatusFilter == null ? "活动报名" : "未开始＋进行中活动"}：已采集 ${enrollmentCount}${total ? ` / ${total}` : ""} 条，展开 ${rows.length} 个 SKU 价格`, current:pageNo, total:total ? Math.ceil(total / limit) : pageNo, rows:rows.length});
       if (!list.length) {
-        complete = !total || enrollmentCount >= total;
-        completionReason = total ? "empty_page_after_total" : "empty_catalog";
-        break;
-      }
-      if (list.length < limit) {
-        complete = !total || enrollmentCount >= total;
-        completionReason = "short_final_page";
+        complete = enrollmentCount === total;
+        completionReason = complete ? "empty_catalog" : "empty_page_before_total";
         break;
       }
       if (total && enrollmentCount >= total) {
@@ -615,7 +628,8 @@
     const represented = new Set(rows.filter(row=>row.skuId).map(row=>row.enrollId));
     if (represented.size !== seen.size) throw new Error("部分报名记录未返回 SKU 明细，保留上次完整状态");
     if (enrollmentCount !== total) complete = false;
-    return {success:true, rows, pages:pageNo, total, enrollmentCount, pageSize:limit, complete, completionReason, sourceMallId:String(capturedMallId || "")};
+    return {success:true, rows, pages, total, enrollmentCount, pageSize:limit, complete, completionReason,
+      enrollmentScope, sessionStatusFilter, sourceMallId:String(capturedMallId || "")};
   }
   const cleanShopName = (value) => String(value || "").replace(/\s+/g, " ").replace(/(?:\s*当前店铺\s*)+$/g, "").replace(/(?:\s*半托管店铺\s*)+$/g, "").trim();
   const sameShopName = (left, right) => cleanShopName(left).toLocaleLowerCase() === cleanShopName(right).toLocaleLowerCase();

@@ -5,6 +5,50 @@ const vm = require('node:vm');
 
 const autoSource = fs.readFileSync('./browser_extension/workbench-auto.js', 'utf8');
 const workerSource = fs.readFileSync('./browser_extension/service-worker.js', 'utf8');
+test('automatic activity response and watchdog budgets allow the full large-history read',async()=>{
+  const timers=[],messages=[];
+  const context={Date,Error,clearTimeout(){},setTimeout(_fn,ms){timers.push(ms);return 1},
+    chrome:{tabs:{get:async id=>({id,status:'complete'}),sendMessage:async(_id,message)=>{
+      messages.push(message);return {success:true};
+    }}}};
+  vm.createContext(context);
+  vm.runInContext(autoSource.slice(0,autoSource.indexOf('function wbUsFlowCandidate'))+';globalThis.call=wbAutoCall;',context);
+  await context.call(7,'ACTIVITIES');
+  assert.ok(messages[0].timeout>900000);assert.ok(messages[0].timeout<1800000);
+  assert.ok(timers[0]>messages[0].timeout);
+  await context.call(7,'PRODUCTS');assert.equal(messages[1].timeout,600000);
+});
+test('manual activity collection allows the full history and avoids 20 whole-history retries',async()=>{
+  const panel=fs.readFileSync('./browser_extension/sidepanel.js','utf8');
+  const source=panel.slice(panel.indexOf('async function runProductActivities('),panel.indexOf('function currentSellerOrigin('));
+  let argumentsSeen;
+  const context={state:{},location:{pathname:'/activity/marketing-activity/log'},runGeneration:1,
+    save:async()=>{},sellerRequestHeaders:()=>({mallid:'123'}),collect:async(...args)=>{
+      argumentsSeen=args;throw Error('captured-test-call');
+    }};
+  vm.createContext(context);vm.runInContext(source+';globalThis.run=runProductActivities;',context);
+  await assert.rejects(context.run(7,{name:'shop',mall_id:'123'}),/captured-test-call/);
+  assert.ok(argumentsSeen[3]>900000);assert.ok(argumentsSeen[3]<1800000);
+  assert.equal(argumentsSeen[5],1);
+  assert.equal(argumentsSeen[2].enrollmentScope,'current');
+});
+
+test('manual current activity upload carries the complete filtered scope without relabeling it as history',async()=>{
+  const panel=fs.readFileSync('./browser_extension/sidepanel.js','utf8');
+  const source=panel.slice(panel.indexOf('async function runProductActivities('),panel.indexOf('function currentSellerOrigin('));
+  const uploads=[];
+  const context={state:{shops:[{}],shopIndex:0},location:{pathname:'/activity/marketing-activity/log'},runGeneration:1,
+    save:async()=>{},sellerRequestHeaders:()=>({mallid:'123'}),databaseMallId:()=> '123',
+    collect:async()=>({sourceMallId:'123',rows:[],pages:1,pageSize:50,total:0,enrollmentCount:0,
+      enrollmentScope:'current',sessionStatusFilter:10,complete:true,completionReason:'empty_catalog'}),
+    api:async(path,options)=>{uploads.push({path,body:options.body});return {activities:0}}};
+  vm.createContext(context);vm.runInContext(source+';globalThis.run=runProductActivities;',context);
+  await context.run(7,{name:'shop',mall_id:'123'});
+  const meta=uploads[0].body.crawl_result;
+  assert.equal(meta.enrollment_scope,'current');assert.equal(meta.session_status_filter,10);
+  assert.equal(meta.complete,true);assert.equal(meta.total,0);assert.equal(meta.enrollment_count,0);
+  assert.equal(context.state.status,'done');
+});
 
 test('automatic collector retries a transient closed tab message channel', async () => {
   let attempts = 0;

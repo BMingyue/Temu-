@@ -570,7 +570,7 @@ function WorkbenchContent() {
             </Button>
           </div>
         )}
-        <Patrol key={scopeMall} preferredMall={scopeMall} active={tab === 'patrol'} onOpen={()=>setTab('patrol')} />
+        <Patrol key={scopeMall} preferredMall={scopeMall} collectorVersion={scopeMall === browserContext.mall_id ? browserContext.version || '' : ''} active={tab === 'patrol'} onOpen={()=>setTab('patrol')} />
         {tab === 'analysis' && (
           <TrafficDashboard
             open={setTab}

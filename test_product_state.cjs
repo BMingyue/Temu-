@@ -91,7 +91,8 @@ function harness(options={}) {
       return {success:true,sourceMallId:options.wrongHeader?'999':'123',
         complete:!options.partial,total:1,collectedSkcs:1,enrollmentCount:1,pageSize:100,pages:1,
         ...(command==='PRODUCTS' ? {categoryCoverage:options.categoryCoverage,categoryDiagnostics:options.categoryDiagnostics,categoryTaxonomies:options.categoryTaxonomies} : {}),
-        rows:command==='PRODUCTS'?[{spuId:'100001',skcId:'200001',skuId:'300001',onSale:true}]:[{enrollId:'400001',spuId:'100001',skcId:'200001',skuId:'300001'}]};
+        rows:command==='PRODUCTS'?[{spuId:'100001',skcId:'200001',skuId:'300001',onSale:true}]:[{enrollId:'400001',spuId:'100001',skcId:'200001',skuId:'300001'}],
+        ...(command==='ACTIVITIES'?options.activityResult:{})};
     },
     chrome:{
       storage:{local:{get:async()=>({'temuCollectorState.v2':options.manual||{status:'done'}})}},
@@ -149,6 +150,14 @@ test('incomplete pagination never publishes an absence snapshot',async()=>{
   const h=harness({partial:true});await h.context.runTick(h.sourceTab);
   assert.equal(h.saved.length,0);assert.match(h.read().productError,/分页/);
 });
+test('incomplete activities expose reason and counts while keeping successful products',async()=>{
+ const h=harness({activityResult:{complete:false,enrollmentCount:5000,total:5001,pages:100,completionReason:'page_limit'}});
+ await h.context.runTick(h.sourceTab,true,'123');
+ assert.equal(h.saved.length,1);assert.equal(h.saved[0].path,'/api/client/products/upload');
+ assert.match(h.read().productError,/5000\/5001 条，共 100 页/);
+ assert.match(h.read().productError,/达到分页安全上限/);
+ assert.equal(h.read().productFinishedAt,undefined);
+});
 test('automatic collection respects pause and existing manual task',async()=>{
   for(const status of ['running','paused']){
     const h=harness({manual:{status}});await h.context.runTick(h.sourceTab);
@@ -175,7 +184,7 @@ test('product failure still collects registration log with explicit partial resu
   assert.match(h.saved[0].body.crawl_result.source_url,/\/activity\/marketing-activity\/log$/);
   assert.equal(h.saved[0].body.crawl_result.enrollment_scope,'all');
   assert.match(h.read().productError,/商品接口暂不可用/);
-  assert.match(h.read().productError,/报名记录 1 条/);
+  assert.match(h.read().productError,/当前活动报名 1 条/);
   assert.equal(h.read().productFinishedAt,undefined);
 });
 test('pending outbox does not report fresh synchronized product snapshots',async()=>{
@@ -188,19 +197,81 @@ const enrollment=(id,patch={})=>({
   skcList:[{skcId:'200001',skuList:[{skuId:'300001',dailyPrice:8000,activityPrice:6000}]}],
   ...patch
 });
-test('registration log reads all pages without active-only filter and preserves exited records',async()=>{
+test('explicit history collection still reads all pages and preserves exited records',async()=>{
   const p=pageBridge([
     {success:true,result:{list:[enrollment(1),enrollment(2,{cancelApplyInfo:{reviewStatus:3}})],total:3}},
     {success:true,result:{list:[enrollment(3,{sessionStatus:1})],total:3}}
   ]);
-  const result=await p.activities({capturedMallId:'123',pageSize:2});
+  const result=await p.activities({capturedMallId:'123',pageSize:2,enrollmentScope:'all'});
   assert.equal(result.complete,true);assert.equal(result.enrollmentCount,3);assert.equal(result.rows.length,3);
   assert.equal(result.rows.find(row=>row.enrollId==='2').statusKey,'cancelled');
-  assert.equal(result.rows.find(row=>row.enrollId==='3').statusKey,'unknown');
+  assert.equal(result.rows.find(row=>row.enrollId==='3').statusKey,'scheduled');
   assert.equal(result.rows[0].dailyPrice,80);assert.equal(result.rows[0].activityPrice,60);
   assert.equal(p.requests.length,2);
   assert.ok(p.requests.every(req=>req.url==='/api/kiana/gamblers/marketing/enroll/list'&&!('sessionStatus' in req.body)));
   assert.equal(p.requests[1].body.pageNo,2);
+});
+
+test('default collection queries the official current filter and skips 13089 historical enrollments',async()=>{
+  const p=pageBridge([]);
+  p.post=async(url,body)=>{
+    p.requests.push({url,body});
+    assert.equal(body.sessionStatus,10);
+    // The platform reports the FILTERED total, not its 13092-row history.
+    return {success:true,result:{list:[enrollment(1),enrollment(2,{sessionStatus:1}),
+      enrollment(3,{cancelApplyInfo:{reviewStatus:1}})],total:3}};
+  };
+  const result=await p.activities({capturedMallId:'123'});
+  assert.equal(p.requests.length,1);assert.equal(result.complete,true);
+  assert.equal(result.total,3);assert.equal(result.enrollmentScope,'current');
+  assert.equal(result.sessionStatusFilter,10);
+  assert.deepEqual(Array.from(result.rows,row=>row.statusKey),['active','scheduled','exit_review']);
+});
+
+test('current filter is sent on every page and retains scheduled records after active records',async()=>{
+  const p=pageBridge([
+    {success:true,result:{list:[enrollment(1)],total:2}},
+    {success:true,result:{list:[enrollment(2,{sessionStatus:1})],total:2}}
+  ]);
+  const result=await p.activities({pageSize:1});
+  assert.equal(result.complete,true);assert.equal(result.pages,2);
+  assert.ok(p.requests.every(request=>request.body.sessionStatus===10));
+  assert.equal(result.rows[1].statusKey,'scheduled');
+});
+
+test('an ended assigned session cannot hide a later scheduled session',async()=>{
+  const future=Date.now()+86400000;
+  const p=pageBridge([{success:true,result:{total:1,list:[enrollment(1,{sessionStatus:1,
+    assignSessionList:[{sessionStatus:3,startTime:1,endTime:2},
+      {sessionStatus:1,startTime:future,endTime:future+86400000}]})]}}]);
+  const result=await p.activities({});
+  assert.equal(result.rows[0].statusKey,'scheduled');
+  assert.equal(result.rows[0].sessionStartTime,future);
+  assert.equal(result.rows[0].sessionEndTime,future+86400000);
+});
+
+test('ignored or malformed current-state filtering fails rather than publishing absence',async()=>{
+  for(const sessionStatus of [3,4,10,99,null,undefined,'2',true]){
+    await assert.rejects(pageBridge([{success:true,result:{list:[enrollment(1,{sessionStatus})],total:1}}])
+      .activities({}),/筛选/);
+  }
+  await assert.rejects(pageBridge([]).activities({enrollmentScope:'active_only'}),/范围/);
+});
+
+test('verified empty current set does not require reading historical enrollments',async()=>{
+  const p=pageBridge([{success:true,result:{list:[],total:0}}]);
+  const result=await p.activities({});
+  assert.equal(result.complete,true);assert.equal(result.enrollmentCount,0);
+  assert.equal(result.enrollmentScope,'current');assert.equal(p.requests.length,1);
+  assert.equal(p.requests[0].body.sessionStatus,10);
+});
+
+test('automatic upload preserves the filtered current scope and exact total',async()=>{
+  const h=harness({activityResult:{enrollmentScope:'current',sessionStatusFilter:10}});
+  await h.context.runTick(h.sourceTab,true,'123');
+  const meta=h.saved[1].body.crawl_result;
+  assert.equal(meta.enrollment_scope,'current');assert.equal(meta.session_status_filter,10);
+  assert.equal(meta.enrollment_count,1);assert.equal(meta.total,1);assert.equal(meta.complete,true);
 });
 test('duplicate pages, missing SKU details and null totals do not replace complete enrollment snapshot',async()=>{
   for(const payload of [
@@ -213,6 +284,67 @@ test('missing registration prices remain null rather than zero',async()=>{
   const item=enrollment(1,{skcList:[{skcId:'200001',skuList:[{skuId:'300001',dailyPrice:null,activityPrice:null}]}]});
   const result=await pageBridge([{success:true,result:{list:[item],total:1}}]).activities({capturedMallId:'123'});
   assert.equal(result.rows[0].dailyPrice,null);assert.equal(result.rows[0].activityPrice,null);
+});
+test('registration pagination continues past short pages while reported total has not been reached',async()=>{
+  const p=pageBridge([
+    {success:true,result:{list:[enrollment(1),enrollment(2)],total:3}},
+    {success:true,result:{list:[enrollment(3)],total:3}}
+  ]);
+  const result=await p.activities({capturedMallId:'123'});
+  assert.equal(result.complete,true);assert.equal(result.enrollmentCount,3);
+  assert.equal(result.pages,2);assert.equal(p.requests[1].body.pageSize,50);
+});
+test('registration history beyond 100 pages can reach its exact total',async()=>{
+  const p=pageBridge(Array.from({length:101},(_,i)=>({success:true,result:{list:[enrollment(i+1)],total:101}})));
+  const result=await p.activities({capturedMallId:'123',pageSize:1});
+  assert.equal(result.complete,true);assert.equal(result.enrollmentCount,101);
+  assert.equal(result.pages,101);
+});
+test('premature empty enrollment page stays incomplete and retains precise counts',async()=>{
+  const p=pageBridge([
+    {success:true,result:{list:[enrollment(1)],total:3}},
+    {success:true,result:{list:[],total:3}}
+  ]);
+  const result=await p.activities({capturedMallId:'123',pageSize:1});
+  assert.equal(result.complete,false);assert.equal(result.enrollmentCount,1);
+  assert.equal(result.completionReason,'empty_page_before_total');
+  assert.equal(result.pages,2);
+});
+test('registration page safety limit never publishes a truncated history',async()=>{
+  const p=pageBridge(Array.from({length:1000},(_,i)=>({success:true,result:{list:[enrollment(i+1)],total:1001}})));
+  const result=await p.activities({capturedMallId:'123',pageSize:1});
+  assert.equal(result.complete,false);assert.equal(result.pages,1000);
+  assert.equal(result.enrollmentCount,1000);assert.equal(result.completionReason,'page_limit');
+});
+test('registration time budget stops before another page and remains incomplete',async()=>{
+  const p=pageBridge([
+    {success:true,result:{list:[enrollment(1)],total:2}},
+    {success:true,result:{list:[enrollment(2)],total:2}}
+  ]);
+  let clock=0;p.Date={now:()=>clock};p.sleep=async()=>{clock+=900001};
+  const result=await p.activities({capturedMallId:'123',pageSize:1});
+  assert.equal(result.complete,false);assert.equal(result.pages,1);
+  assert.equal(result.completionReason,'time_limit');assert.equal(p.requests.length,1);
+});
+test('HomeLumina 13092 enrollments finish all 262 pages beyond eight minutes',async()=>{
+  const total=13092,pageSize=50;
+  const responses=Array.from({length:Math.ceil(total/pageSize)},(_,page)=>({success:true,result:{
+    total,list:Array.from({length:Math.min(pageSize,total-page*pageSize)},(_,i)=>enrollment(page*pageSize+i+1))
+  }}));
+  const p=pageBridge(responses);let clock=0;
+  p.Date={now:()=>clock};p.sleep=async()=>{clock+=2150};
+  const result=await p.activities({capturedMallId:'123'});
+  assert.equal(result.complete,true);assert.equal(result.enrollmentCount,total);
+  assert.equal(result.rows.length,total);assert.equal(result.pages,262);
+  assert.ok(clock>480000);assert.ok(clock<900000);
+});
+test('inconsistent enrollment total and changing total never report success',async()=>{
+  await assert.rejects(pageBridge([{success:true,result:{list:[enrollment(1)],total:0}}]).activities({}),/超过平台总数/);
+  const p=pageBridge([
+    {success:true,result:{list:[enrollment(1)],total:3}},
+    {success:true,result:{list:[enrollment(2)],total:2}}
+  ]);
+  await assert.rejects(p.activities({pageSize:1}),/总数变化/);
 });
 test('recurring product collection waits two hours while manual refresh bypasses the interval',async()=>{
   const key='agentseller-us.temu.com:123';
