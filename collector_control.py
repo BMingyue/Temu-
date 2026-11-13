@@ -58,7 +58,7 @@ def bridge(data,body):
    task=body.get('task_state') if isinstance(body.get('task_state'),dict) else previous.get('task_state',{})
    safe_task={key:task.get(key) for key in ['status','taskMode','phase','message','progress','eta','startedAt','endedAt','stats'] if key in task}
    auto=body.get('auto_state') if isinstance(body.get('auto_state'),dict) else previous.get('auto_state',{})
-   safe_auto={key:auto.get(key) for key in ['enabled','product_error','flow_error','product_finished_at','product_retry_at','accelerator_error','accelerator_finished_at','accelerator_retry_at'] if key in auto}
+   safe_auto={key:auto.get(key) for key in ['enabled','product_error','flow_error','product_finished_at','product_retry_at','accelerator_error','accelerator_finished_at','accelerator_retry_at','sidebar_checked_at','sidebar_error','sidebar_probe'] if key in auto}
    s['clients'][client]={'client_id':client,'browser':browser,'mall_id':mall if re.fullmatch(r'\d+',mall) else '',
                          'store_name':store,'version':str(body.get('version','')),'message':str(body.get('message',''))[:500],'at':now(),'task_state':safe_task,'auto_state':safe_auto}
    if safe_task.get('status') and safe_task.get('startedAt'):

@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 from datetime import datetime,timezone,date
 
 PATHS={
+ '/api/client/shop-alerts':('shop_alerts','rows'),
  '/api/client/products/upload':('products','rows'),
  '/api/client/products/activities/upload':('activities','rows'),
  '/api/client/orders/upload':('orders','rows'),
@@ -16,8 +17,9 @@ PATHS={
  '/api/client/daily-audits':('daily','rows'),
  '/api/client/products/accelerators/upload':('accelerators','rows'),
 }
-LABELS={'products':'商品目录','activities':'活动价格','orders':'订单明细','returns':'退货退款','shipping':'精准物流费用','ads':'广告日报','flow':'店铺流量','daily':'每日必做巡检','accelerators':'商品加速器状态'}
+LABELS={'products':'商品目录','activities':'活动价格','orders':'订单明细','returns':'退货退款','shipping':'精准物流费用','ads':'广告日报','flow':'店铺流量','daily':'每日必做巡检','accelerators':'商品加速器状态','shop_alerts':'店铺菜单提醒'}
 FIELDS={
+ 'shop_alerts':['kind','status','count','countLowerBound','evidence','source','sourceUrl','targetUrl'],
  'products':['spuId','skcId','skuId','skuCode','imageUrl','declaredPrice','skuCategory','properties','specification','lifecycleStatus','priceAdjustable','onSale','saleStatusSource','currency','categoryId','categoryName','categoryPath','categoryIds','categorySource'],
  'activities':['enrollId','spuId','skcId','skuId','skuCode','siteId','siteName','activityType','activityTypeName','activityName','statusKey','sessionStatus','sessionStatusTag','cancelReviewStatus','sessionStartTime','sessionEndTime','enrollTime','activityStock','remainingStock','currency','dailyPrice','activityPrice','discountRate','properties'],
  'orders':['fulfillmentMode','queryType','parentOrderSn','orderSn','skuId','temuSkuId','productSkcId','productSpuId','extCodeList','originQuantity','parentConfirmTimeStr','money','recoveredFromReturnRefund'],
@@ -43,7 +45,7 @@ def timestamp(value):
  except ValueError:raise ValueError('采集时间需要包含时区')
 
 def key_for(kind,row):
- needed={'products':['spuId','skcId'],'activities':['enrollId','skuId'],'orders':['parentOrderSn','orderSn','skuId'],'returns':['afterSalesSn','productSkuId'],'shipping':['parent_order_sn'],'ads':['date'],'flow':['time_dimension'],'daily':['date'],'accelerators':['spuId','siteName']}[kind]
+ needed={'products':['spuId','skcId'],'activities':['enrollId','skuId'],'orders':['parentOrderSn','orderSn','skuId'],'returns':['afterSalesSn','productSkuId'],'shipping':['parent_order_sn'],'ads':['date'],'flow':['time_dimension'],'daily':['date'],'accelerators':['spuId','siteName'],'shop_alerts':['kind']}[kind]
  for key in needed:
   if row.get(key) is None or str(row[key]).strip()=='':raise ValueError(f'{LABELS[kind]}缺少标识：{key}')
  if kind=='products' and 'onSale' in row and not isinstance(row['onSale'],bool):raise ValueError('在售状态必须为布尔值')
@@ -78,10 +80,24 @@ def key_for(kind,row):
   if row.get('status') not in ('finished','partial','failed'):raise ValueError('每日巡检状态无效')
   for section in ('traffic','consultations','orders'):
    if not isinstance(row.get(section),dict):raise ValueError('每日巡检缺少结果：'+section)
+ if kind=='shop_alerts':
+  if row.get('kind') not in ('customer_service','cancellations','refunds','order_center'):raise ValueError('无效店铺提醒类型')
+  status=row.get('status');count=row.get('count')
+  if status not in ('attention','clear','unknown'):raise ValueError('无效店铺提醒状态')
+  if count is not None and (type(count) is not int or not 0<=count<=9999999):raise ValueError('店铺提醒数量无效')
+  if (status=='clear' and count!=0) or (status=='unknown' and count is not None) or (status=='attention' and count==0):raise ValueError('店铺提醒状态与数量矛盾')
+  if type(row.get('countLowerBound',False)) is not bool:raise ValueError('店铺提醒数量范围无效')
+  if row.get('countLowerBound') and (status!='attention' or count is None):raise ValueError('店铺提醒下限数量无效')
+  if row.get('source')!='temu_sidebar_badge_v1' or row.get('evidence') not in ('leaf','group_badge','not_visible','unstable','loading'):raise ValueError('店铺提醒证据无效')
+  if status=='attention' and row.get('evidence') not in ('leaf','group_badge'):raise ValueError('红点缺少菜单证据')
+  if status=='clear' and row.get('evidence') not in ('leaf','group_badge'):raise ValueError('未确认菜单不能判定无提醒')
+  for field in ('sourceUrl','targetUrl'):
+   page=urlparse(str(row.get(field) or ''))
+   if page.scheme!='https' or page.netloc not in ('agentseller.temu.com','agentseller-us.temu.com') or not page.path.startswith('/') or page.query or page.fragment:raise ValueError('店铺提醒来源无效')
  for key in ['declaredPrice','dailyPrice','activityPrice','money','originQuantity','applyReturnGoodsNumber','returnGoodsNumber','online_shipping_amount_usd','price']:
   val=row.get(key)
   if val is not None and (isinstance(val,bool) or not isinstance(val,(int,float)) or val<0):raise ValueError('商品/订单数值无效：'+key)
- identifiers={'products':['spuId','skcId','skuId'],'activities':['enrollId','skuId','siteId'],'orders':['parentOrderSn','orderSn','skuId'],'returns':['afterSalesSn','productSkuId'],'shipping':['parent_order_sn','package_sn','tracking_no'],'ads':['date'],'flow':['time_dimension'],'daily':['date'],'accelerators':['spuId','siteName','skuId']}[kind]
+ identifiers={'products':['spuId','skcId','skuId'],'activities':['enrollId','skuId','siteId'],'orders':['parentOrderSn','orderSn','skuId'],'returns':['afterSalesSn','productSkuId'],'shipping':['parent_order_sn','package_sn','tracking_no'],'ads':['date'],'flow':['time_dimension'],'daily':['date'],'accelerators':['spuId','siteName','skuId'],'shop_alerts':['kind']}[kind]
  return json.dumps([str(row.get(k,'')) for k in identifiers],ensure_ascii=False)
 
 def init(db):
@@ -93,8 +109,17 @@ def init(db):
  CREATE TABLE IF NOT EXISTS collector_current_items(dataset TEXT,mall_id TEXT,item_key TEXT,batch_id TEXT,captured TEXT,PRIMARY KEY(dataset,mall_id,item_key));''')
  bootstrap_current_snapshots(db)
 
+def current_activity_scope(rows,source_meta):
+ # Official enrollment filter 10 includes both scheduled (1) and active (2).
+ # Active-only or unchecked filters cannot prove absence of current campaigns.
+ return (source_meta.get('enrollment_scope')=='current'
+         and type(source_meta.get('session_status_filter')) is int
+         and source_meta['session_status_filter']==10
+         and all(type(row.get('sessionStatus')) is int and row['sessionStatus'] in (1,2) for row in rows))
+
 def complete_snapshot(kind,rows,source_meta):
  if kind not in ('products','activities') or not isinstance(source_meta,dict) or source_meta.get('complete') is not True:return False
+ if kind=='activities' and source_meta.get('enrollment_scope')=='current' and not current_activity_scope(rows,source_meta):return False
  identity='skcId' if kind=='products' else 'enrollId'
  count_key='collected_skc_count' if kind=='products' else 'enrollment_count'
  identities={str(row.get(identity,'')).strip() for row in rows if str(row.get(identity,'')).strip()}
@@ -106,13 +131,21 @@ def bootstrap_current_snapshots(db):
  paths={'products':('/api/client/products/upload','rows','skcId','collected_skc_count'),'activities':('/api/client/products/activities/upload','rows','enrollId','enrollment_count')}
  for kind,(path,array,identity,count_key) in paths.items():
   existing={row[0] for row in db.execute('SELECT mall_id FROM collector_snapshots WHERE dataset=?',(kind,))}
-  for archived in db.execute('SELECT id,observed_at,body FROM collector_payloads WHERE source_path=? ORDER BY observed_at DESC',(path,)):
-   try:body=json.loads(archived['body']);rows=body.get(array,[]);meta=body.get('crawl_result',{});total=int(meta.get('total'));identities={str(row.get(identity,'')).strip() for row in rows if isinstance(row,dict) and str(row.get(identity,'')).strip()}
+  # Sort only the small archive keys: including body makes SQLite copy all
+  # historical JSON into its temporary sort, delaying cold startup for large DBs.
+  for archived in db.execute('SELECT id,observed_at FROM collector_payloads WHERE source_path=? ORDER BY observed_at DESC',(path,)):
+   payload=db.execute('SELECT body FROM collector_payloads WHERE id=? AND observed_at=?',(archived['id'],archived['observed_at'])).fetchone()
+   if payload is None:continue
+   try:body=json.loads(payload['body'])
    except (TypeError,ValueError,json.JSONDecodeError):continue
-   if meta.get('source')!='browser_extension' or total<0 or len(identities)!=total:continue
+   if not isinstance(body,dict):continue
    mall=str(body.get('mall_id','')).strip()
    if mall in existing or not re.fullmatch(r'\d{1,40}',mall):continue
+   try:rows=body.get(array,[]);meta=body.get('crawl_result',{});total=int(meta.get('total'));identities={str(row.get(identity,'')).strip() for row in rows if isinstance(row,dict) and str(row.get(identity,'')).strip()}
+   except (TypeError,ValueError,json.JSONDecodeError):continue
+   if meta.get('source')!='browser_extension' or total<0 or len(identities)!=total:continue
    if str(meta.get('source_mall_id') or '')!=mall or meta.get('complete') is False:continue
+   if kind=='activities' and meta.get('enrollment_scope')=='current' and not complete_snapshot(kind,rows,meta):continue
    keys=[]
    try:
     for row in rows:keys.append(key_for(kind,{k:v for k,v in row.items() if k in FIELDS[kind]}))
@@ -144,10 +177,13 @@ def ingest(envelope,connect):
  observed=timestamp(envelope.get('observed_at'))
  body=sanitize(envelope.get('body'))
  if not isinstance(body,dict):raise ValueError('采集载荷为空')
+ kind,array=PATHS[envelope['path']]
+ if kind=='shop_alerts':
+  body={k:v for k,v in body.items() if k in ('mall_id','source_mall_id','store_name','collector_browser','collector_client_id','rows')}
+  if isinstance(body.get('rows'),list):body['rows']=[{k:v for k,v in row.items() if k in FIELDS[kind]} if isinstance(row,dict) else row for row in body['rows']]
  fingerprint=hashlib.sha256(json.dumps([envelope['path'],body],sort_keys=True,ensure_ascii=False,allow_nan=False).encode()).hexdigest()
  mall=str(body.get('mall_id','')).strip()
  if not re.fullmatch(r'\d{1,40}',mall):raise ValueError('店铺 ID 无效')
- kind,array=PATHS[envelope['path']]
  rows=body.get(array)
  if not isinstance(rows,list) or len(rows)>100000:raise ValueError('记录列表格式或大小无效')
  normalized={}
@@ -158,9 +194,11 @@ def ingest(envelope,connect):
   if key in normalized and normalized[key]!=row:raise ValueError('同批记录有冲突的重复标识')
   normalized[key]=row
  source_meta=body.get('crawl_result',{}) if isinstance(body.get('crawl_result'),dict) else {}
+ if kind=='shop_alerts' and str(body.get('source_mall_id') or '')!=mall:raise ValueError('店铺提醒来源店铺未确认')
  for source_mall in (body.get('source_mall_id'),source_meta.get('source_mall_id')):
   if source_mall is not None and str(source_mall)!=mall:raise ValueError('采集来源店铺与目标店铺不一致')
  is_complete=complete_snapshot(kind,list(normalized.values()),source_meta)
+ if kind=='activities' and source_meta.get('enrollment_scope')=='current' and not is_complete:raise ValueError('当前活动筛选或分页未确认完整，保留上次状态')
  receipt={'id':cid,'fingerprint':fingerprint,'dataset':kind,'label':LABELS[kind],'mall_id':mall,'shop':str(body.get('store_name',''))[:200], 'browser':str(body.get('collector_browser',''))[:40],'client_id':str(body.get('collector_client_id',''))[:80],'observed_at':observed,'rows':len(normalized),'source_path':envelope['path'],'start_date':body.get('start_date'),'end_date':body.get('end_date'),'coverage':'完整当前快照' if is_complete else '采集器本批结果，未确认全量','source_meta':source_meta,'source_total':body.get('total_count')}
  with connect() as db:
   old=db.execute('SELECT observed_at,payload FROM collector_receipts WHERE id=?',(cid,)).fetchone()
@@ -169,9 +207,25 @@ def ingest(envelope,connect):
   # Keep each sanitized source batch for future date/unit verification and history.
   db.execute('INSERT OR IGNORE INTO collector_payloads VALUES(?,?,?,?)',(cid,observed,envelope['path'],json.dumps(body,ensure_ascii=False,allow_nan=False)))
   stale=0
+  unrecognized_page_skipped=0
+  unrecognized_sidebar=(kind=='shop_alerts' and bool(normalized) and
+   all(row.get('status')=='unknown' and row.get('evidence') in ('not_visible','group_badge') for row in normalized.values()))
   for key,row in normalized.items():
-   current=db.execute('SELECT captured FROM collector_records WHERE dataset=? AND mall_id=? AND item_key=?',(kind,mall,key)).fetchone()
+   current=db.execute('SELECT captured,payload FROM collector_records WHERE dataset=? AND mall_id=? AND item_key=?',(kind,mall,key)).fetchone()
    if current and current['captured']>observed:stale+=1;continue
+   if kind=='shop_alerts':
+    previous=json.loads(current['payload']) if current else {}
+    # A separate page without a recognized navigation cannot contradict the
+    # observed menu on another page. Preserve its original capture timestamp
+    # so normal freshness expiry still applies, including to old red dots.
+    if (unrecognized_sidebar and previous.get('status') in ('clear','attention') and
+        previous.get('sourceUrl') and previous['sourceUrl']!=row.get('sourceUrl')):
+     unrecognized_page_skipped+=1
+     continue
+    # A clear/unknown -> attention transition is a new incident. Repeated
+    # observations of the same dot preserve a local acknowledgement.
+    increased=(type(row.get('count')) is int and type(previous.get('count')) is int and row['count']>previous['count'])
+    row['episodeStartedAt']=(previous.get('episodeStartedAt') or observed) if row['status']=='attention' and previous.get('status')=='attention' and not increased else observed if row['status']=='attention' else ''
    db.execute('INSERT OR REPLACE INTO collector_records VALUES(?,?,?,?,?)',(kind,mall,key,json.dumps(row,ensure_ascii=False),observed))
   promoted=False
   if is_complete:
@@ -185,6 +239,7 @@ def ingest(envelope,connect):
   if name:db.execute('INSERT INTO collector_shops VALUES(?,?,?) ON CONFLICT(mall_id) DO UPDATE SET name=excluded.name,captured=excluded.captured WHERE excluded.captured>=collector_shops.captured',(mall,name,observed))
   receipt['empty_flow_rows']=sum(empty_flow(r) for r in normalized.values()) if kind=='flow' else 0
   receipt['stale_rows_skipped']=stale
+  if kind=='shop_alerts':receipt['unrecognized_page_rows_skipped']=unrecognized_page_skipped
   receipt['current_snapshot']=promoted
   receipt['message']=f'已接收 {len(normalized)} 条{LABELS[kind]}，旧版本跳过 {stale} 条'+('；已设为当前完整快照' if promoted else '')
   db.execute('INSERT OR REPLACE INTO collector_receipts VALUES(?,?,?)',(cid,observed,json.dumps(receipt,ensure_ascii=False)))

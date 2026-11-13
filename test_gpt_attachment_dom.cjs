@@ -114,7 +114,9 @@ const result={mode:'isolated headless DOM fixtures; no real ChatGPT or backend r
    await page.locator('[data-testid="composer-attachment"] img').last().evaluate((element,src)=>element.src=src,picture('red'));await page.waitForFunction(()=>[...document.images].every(image=>image.complete));assert.equal((await state()).ready,false);
    await page.locator('[data-testid="composer-attachment"] img').last().evaluate((element,src)=>element.src=src,picture('blue'));await page.waitForFunction(()=>[...document.images].every(image=>image.complete));assert.equal((await state()).ready,true);
    await page.locator('[data-testid="composer-attachment"]').last().evaluate(element=>element.setAttribute('title','foreign.svg'));assert.equal((await state()).ready,false);
-   posts=await page.evaluate(()=>window.__posts);assert(posts.length>0);assert(posts.every(message=>message.body.event==='progress'));
+   posts=await page.evaluate(()=>window.__posts);assert(posts.length>0);
+   const apiPosts=posts.filter(message=>message.type==='api');assert(apiPosts.length>0);assert(apiPosts.every(message=>message.body.event==='progress'));
+   for(const message of posts.filter(message=>message.type!=='api'))assert.deepEqual(message,{type:'attachment-observation-tick'});
   });
   await check('failed file-input acceptance never grants an upload receipt',async()=>{
    await load('<input type="file" multiple>');

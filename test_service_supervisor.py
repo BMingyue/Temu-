@@ -104,5 +104,54 @@ class FrontendScopeTests(unittest.TestCase):
             self.assertFalse(heartbeat.with_suffix('.json.tmp').exists())
 
 
+class BackendStartupTests(unittest.TestCase):
+    def process(self, age=0, script=None):
+        process = Mock()
+        process.exe.return_value = 'C:/Python/pythonw.exe'
+        process.cmdline.return_value = [
+            process.exe.return_value, str(script or supervisor.ROOT / 'backend.py')
+        ]
+        process.create_time.return_value = 1000 - age
+        process.is_running.return_value = True
+        return process
+
+    def run_failed_probes(self, processes, probes=3):
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch.object(supervisor, 'DATA', Path(temporary)), \
+             patch.object(supervisor, 'check_ports'), \
+             patch.object(supervisor, 'write_heartbeat'), \
+             patch.object(supervisor, 'append_supervisor_log'), \
+             patch.object(supervisor, 'backend_healthy', return_value=False), \
+             patch.object(supervisor, 'frontend_healthy', return_value=True), \
+             patch.object(supervisor, 'our_frontend_processes', return_value=[]), \
+             patch.object(supervisor.psutil, 'process_iter', return_value=processes), \
+             patch.object(supervisor.time, 'time', return_value=1000), \
+             patch.object(supervisor.time, 'sleep', side_effect=[None] * (probes - 1) + [StopIteration]), \
+             patch.object(supervisor, 'restart_backend') as restart:
+            with self.assertRaises(StopIteration):
+                supervisor.main()
+            return restart.call_count
+
+    def test_cold_backend_survives_repeated_failed_probes(self):
+        self.assertEqual(self.run_failed_probes([self.process(age=90)], probes=5), 0)
+
+    def test_unresponsive_backend_restarts_at_grace_boundary_after_three_probes(self):
+        self.assertEqual(self.run_failed_probes([self.process(age=180)], probes=2), 0)
+        self.assertEqual(self.run_failed_probes([self.process(age=180)]), 1)
+
+    def test_missing_backend_recovers_on_first_probe(self):
+        self.assertEqual(self.run_failed_probes([], probes=1), 1)
+
+    def test_other_workspace_does_not_receive_or_block_startup_grace(self):
+        foreign = self.process(age=5, script=Path('C:/another-workspace/backend.py'))
+        self.assertEqual(self.run_failed_probes([foreign], probes=1), 1)
+
+    @patch.object(supervisor.time, 'time', return_value=1000)
+    def test_exited_backend_does_not_receive_grace(self, _time):
+        process = self.process(age=5)
+        process.is_running.return_value = False
+        self.assertFalse(supervisor.backend_starting([process]))
+
+
 if __name__ == '__main__':
     unittest.main()

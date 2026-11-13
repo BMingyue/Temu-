@@ -12,7 +12,14 @@
     return leaf === e && !/[.…]/.test(leaf);
   }
   function spec(value) {
-    return normalize(value).toLowerCase().replace(/[×x✕＊]/g, '*').replace(/(?:英寸|inches|inch|[″"])/g, 'in').replace(/[—–－]/g, '-');
+    const result = normalize(value).toLowerCase().replace(/[×x✕＊]/g, '*').replace(/(?:英寸|inches|inch|[″"])/g, 'in').replace(/[—–－]/g, '-');
+    // Temu may render the same inch dimensions as `40*50in` or `40in*50in`.
+    // Canonicalize the dimension prefix without changing non-dimensional SKU text.
+    const dimensions = result.match(/^(\d+(?:\.\d+)?)(in)?\*(\d+(?:\.\d+)?)(in)?/);
+    if (dimensions && (dimensions[2] || dimensions[4])) {
+      return `${dimensions[1]}*${dimensions[3]}in${result.slice(dimensions[0].length)}`;
+    }
+    return result;
   }
   function cents(value) {
     const s = String(value ?? '').trim();

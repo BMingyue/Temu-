@@ -75,6 +75,8 @@ def activity_state(row, now=None):
     start = _time(row.get("sessionStartTime"))
     if start and start > now:
         return "scheduled"
+    if str(row.get("sessionStatus")) == "1" or row.get("statusKey") == "scheduled":
+        return "scheduled"
     if str(row.get("sessionStatus")) == "2" or row.get("statusKey") == "active":
         return "active"
     return "unknown"
@@ -302,6 +304,14 @@ def state(connect, mall_id):
         for spu in known - set(grouped):
             grouped[spu] = {"spuId": spu, "saleStatus": "not_on_sale", "skus": [], "images": []}
 
+    # Check this shared activity set once, rather than once per on-sale SPU.
+    activity_meta = activity_scope["meta"] if activity_scope else {}
+    activity_complete = bool(activity_scope and activity_meta.get("complete") is True
+                             and activity_meta.get("source") == "browser_extension"
+                             and str(activity_meta.get("source_mall_id") or "") == mall
+                             and (activity_meta.get("enrollment_scope", "all") == "all"
+                                  or (collector.current_activity_scope(activities, activity_meta)
+                                      and collector.complete_snapshot("activities", activities, activity_meta))))
     active, trash, pending = [], [], []
     for item in grouped.values():
         sale = item["saleStatus"]
@@ -320,11 +330,6 @@ def state(connect, mall_id):
         current_activities = [a for a in linked if a["status"] in {"active", "scheduled", "exit_review"}]
         item["activityNames"] = sorted({a.get("activityName") or a.get("activityTypeName") or a["enrollId"] for a in current_activities})
         item["activityFreshness"] = freshness(activity_scope["captured"] if activity_scope else "", now)
-        activity_meta = activity_scope["meta"] if activity_scope else {}
-        activity_complete = bool(activity_scope and activity_meta.get("complete") is True
-                                 and activity_meta.get("source") == "browser_extension"
-                                 and str(activity_meta.get("source_mall_id") or "") == mall
-                                 and activity_meta.get("enrollment_scope", "all") == "all")
         item["activityCoverage"] = {"complete": activity_complete,
                                     "fresh": not item["activityFreshness"]["stale"],
                                     "scope": activity_meta.get("enrollment_scope", "all") if activity_scope else "",

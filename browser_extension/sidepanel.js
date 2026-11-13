@@ -239,7 +239,7 @@ function normalizedErrorText(error) { return String(error?.message||error||"").t
 function friendlyErrorMessage(error, fallback="操作失败，请稍后重试") {
   const raw=normalizedErrorText(error);
   if(!raw)return fallback;
-  if(/extension context invalidated|receiving end does not exist|message port closed/i.test(raw))return "插件刚刚更新，请刷新当前 Temu 页面后重试";
+  if(/extension context invalidated|receiving end does not exist|message (?:channel|port) closed|could not establish connection/i.test(raw))return "Temu 页面正在刷新，采集脚本正在重新连接；请稍候继续任务";
   if(/invalid login state|not logged|login.*expired|登录.*(失效|异常|过期|无效)/i.test(raw))return "Temu 账号未登录或登录已失效，请重新登录";
   if(/no permission|permission denied|forbidden|无权限|没有权限/i.test(raw)||/^403\b/.test(raw))return "当前账号没有权限访问这项数据，请确认登录账号";
   if(/too many visitors|^429\b/i.test(raw))return "Temu 当前访问人数过多，请稍后继续任务";
@@ -413,10 +413,10 @@ async function runProducts(tabId,shop){
 async function runProductActivities(tabId,shop){
   const target="/activity/marketing-activity/log";
   if(!location.pathname.includes(target)){state.resumeAfterNavigation=true;state.message=`正在进入活动报名页，准备采集 ${shop.name} 的有效活动`;await save();await tabUpdate(tabId,{url:`https://agentseller.temu.com${target}`,active:true});return "navigating";}
-  delete state.resumeAfterNavigation;state.message=`正在采集 ${shop.name} 的全部报名记录、活动价格与退出状态`;shop.status="正在采集活动报名";await save();
-  const result=await collect(tabId,"ACTIVITIES",{requestHeaders:sellerRequestHeaders(shop),mallId:String(shop.mall_id||"")},600000);
+  delete state.resumeAfterNavigation;state.message=`正在采集 ${shop.name} 未开始和进行中的活动及价格`;shop.status="正在采集当前活动报名";await save();
+  const result=await collect(tabId,"ACTIVITIES",{requestHeaders:sellerRequestHeaders(shop),mallId:String(shop.mall_id||""),enrollmentScope:"current"},1020000,runGeneration,1);
   if(!result.sourceMallId||String(result.sourceMallId)!==String(shop.mall_id||""))throw new Error(`活动请求店铺校验失败：目标 ${shop.name}，请求 mallId 为 ${result.sourceMallId||"空"}；本次数据未保存`);
-  const upload=await api("/api/client/products/activities/upload",{method:"POST",body:{phone:state.phone,store_name:shop.database_name||shop.name,mall_id:databaseMallId(shop),source_mall_id:String(result.sourceMallId),source_store_name:shop.name,rows:result.rows||[],crawl_result:{source:"browser_extension",source_mall_id:String(result.sourceMallId),pages:result.pages||0,page_size:result.pageSize||50,total:result.total||0,enrollment_scope:"all",source_url:"https://agentseller.temu.com/activity/marketing-activity/log",enrollment_count:result.enrollmentCount||0,complete:result.complete===true,completion_reason:result.completionReason||"unknown"}}});
+  const upload=await api("/api/client/products/activities/upload",{method:"POST",body:{phone:state.phone,store_name:shop.database_name||shop.name,mall_id:databaseMallId(shop),source_mall_id:String(result.sourceMallId),source_store_name:shop.name,rows:result.rows||[],crawl_result:{source:"browser_extension",source_mall_id:String(result.sourceMallId),pages:result.pages||0,page_size:result.pageSize||50,total:result.total||0,enrollment_scope:result.enrollmentScope||"all",session_status_filter:result.sessionStatusFilter??null,source_url:"https://agentseller.temu.com/activity/marketing-activity/log",enrollment_count:result.enrollmentCount||0,complete:result.complete===true,completion_reason:result.completionReason||"unknown"}}});
   shop.status=`商品与活动完成（${upload.activities||0} 个活动）`;state.shopIndex+=1;
   if(state.shopIndex>=state.shops.length){state.phase="done";state.status="done";state.message="当前店铺的商品与活动数据已保存到本机";}else state.phase="products";await save();return "complete";
 }

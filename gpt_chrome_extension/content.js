@@ -13,7 +13,7 @@
   const nodes=[...root.querySelectorAll(selector)].filter(el=>includeUnrendered||!el.getClientRects||visible(el));
   return nodes.filter(el=>!nodes.some(other=>other!==el&&el.contains?.(other)));
  }
- let busy=false,activeSession='',activeWorkflowTask=null,isolatedRunner=false;
+ let busy=false,activeSession='',activeWorkflowTask=null,isolatedRunner=false,draftRecoveryHold=false;
  const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
  async function post(path,body){if(path==='/update'&&activeWorkflowTask&&body.job_id===activeWorkflowTask.job_id)body={step:activeWorkflowTask.step_number,step_token:activeWorkflowTask.step_token,...body};const result=await extensionApi.runtime.sendMessage({type:'api',path,body});if(!result?.ok)throw Error(result?.error||'扩展后台未响应');return result.value}
  async function session(){let value=sessionStorage.getItem('workbenchRunnerSession');if(value)return value;value=crypto.randomUUID();sessionStorage.setItem('workbenchRunnerSession',value);return value}
@@ -74,7 +74,7 @@
  }
  async function captureOwnedMenuInput(control,beforeVisible,createdDuringClick,task,triggerPhase='click',verifyContext=null){
   let interrupted=false;
-  const events=['pointerdown','pointerup','mousedown','mouseup','touchstart','keydown','keyup','click','input','paste','drop','wheel'];
+  const events=['pointerdown','pointerup','mousedown','mouseup','touchstart','keydown','keyup','click','beforeinput','input','change','paste','drop','wheel'];
   const cancel=event=>{if(event.isTrusted)interrupted=true};
   const verify=()=>{if(interrupted)throw workflowFailure('用户正在操作当前页面，已取消本次附件选择；请确认草稿和菜单后再继续','workflow_upload_interrupted');if(verifyContext)verifyContext()};
   // The listener that grants file-input authority never crosses an await.
@@ -138,11 +138,11 @@
   if(observed.length!==1||!uploadInputEligible(observed[0],task))throw attachmentFailure(task,'上传控件触发了多个或不适用的文件输入框，已停止选择文件');
   return observed[0];
  }
- async function activateUploadControl(control,task){
-  const box=composer(),key=attachmentKey(task);
+ async function activateUploadControl(control,task,expected=null){
+  const box=expected?.box||composer(),key=attachmentKey(task);
   const beforeVisible=new Set([...document.querySelectorAll('[role="menuitem"],button')].filter(visible)),createdDuringClick=new Set();
   let interrupted=false,pointerDefaultPrevented=false,lastPhase='existing-menu';
-  const events=['pointerdown','pointerup','mousedown','mouseup','touchstart','keydown','keyup','click','input','paste','drop','wheel'];
+  const events=['pointerdown','pointerup','mousedown','mouseup','touchstart','keydown','keyup','click','beforeinput','input','change','paste','drop','wheel'];
   const cancel=event=>{if(event.isTrusted)interrupted=true};
   const verify=(allowInitialDisabled=false)=>{
    if(interrupted)throw workflowFailure('用户正在操作当前页面，已取消本次附件选择；请确认草稿和菜单后再继续','workflow_upload_interrupted');
@@ -154,6 +154,7 @@
    if(uploadControl()!==control)throw attachmentFailure(task,'打开附件菜单期间添加文件入口已变化或不唯一，已停止上传');
    if(attachmentKey(task)!==key)throw attachmentFailure(task,'打开附件菜单期间本步骤身份已变化，已停止上传');
    if(composerText(box).trim())throw attachmentFailure(task,'打开附件菜单期间输入框出现其他草稿，已停止上传');
+   if(expected)expected.verify();
   };
   const opened=()=>Boolean(uploadMenu(control,beforeVisible,createdDuringClick))||control.getAttribute('aria-expanded')==='true'||control.getAttribute('data-state')==='open';
   for(const type of events)document.addEventListener(type,cancel,true);
@@ -336,7 +337,7 @@
    url.searchParams.sort();return url.href;
   }catch{return source}
  }
- function composerAttachmentSnapshot(scope=attachmentScope()){
+ function composerAttachmentSnapshot(scope=attachmentScope(),includeCompactCandidates=true){
   if(!scope)return {cards:[],rawImages:0,rawMarkers:0,imageCount:0};
   const local=element=>visible(element)&&!element.closest?.(ATTACHMENT_EVIDENCE_EXCLUDED);
   const rawMarked=[...scope.querySelectorAll(ATTACHMENT_SELECTOR)].filter(element=>visible(element)&&!element.closest(COMPOSER_OVERLAY)),marked=rawMarked.filter(local);
@@ -356,22 +357,40 @@
    if(!visible(img)||img.closest(COMPOSER_OVERLAY))return false;
    const r=img.getBoundingClientRect();return r.width>=32&&r.height>=32&&r.width<=220&&r.height<=220;
   });
-  const images=rawImages.filter(img=>local(img)&&!isAvatar(img));
+  const previewButton=img=>{
+   const parent=img.closest('button,[role="button"]');
+   return parent&&parent!==scope&&scope.contains(parent)&&parent.getAttribute('aria-haspopup')==='dialog'&&!parent.closest(ATTACHMENT_EVIDENCE_EXCLUDED)&&parent.querySelectorAll('img').length===1?parent:null;
+  };
+  const buttonMetadata=img=>{const parent=previewButton(img);return parent?['aria-label','title','data-file-name','data-filename'].map(name=>parent.getAttribute(name)||'').filter(Boolean):[]};
+  // Compact file buttons are conservative presence candidates. They cannot
+  // provide positive workflow evidence without this step's exact receipt.
+  const compactImages=includeCompactCandidates?[...scope.querySelectorAll('img')].filter(img=>{
+   if(!local(img)||rawImages.includes(img)||!previewButton(img))return false;
+   const r=img.getBoundingClientRect();return r.width>0&&r.height>0&&r.width<=220&&r.height<=220;
+  }):[];
+  const images=[...rawImages.filter(img=>local(img)&&!isAvatar(img)),...compactImages];
   // Without a file-card relationship identical URLs could also be duplicate
   // uploaded files, so unmarked images must not be silently collapsed.
   const extras=images.filter(img=>!roots.some(root=>root.contains(img)));
   const cards=[...roots,...extras].map(node=>{
    const previews=images.filter(img=>node===img||node.contains(img));
-   return {node,text:attachmentText(node),primaryNames:primaryAttachmentNames(node),images:previews.length,previewReady:previews.every(img=>img.complete!==false&&img.naturalWidth!==0),sources:[...new Set(previews.map(img=>img.currentSrc||img.src||''))].sort()};
+   // Unmarked previews can expose their filename on the immediate file button.
+   // Read only that single-image button's attributes; it is not another card.
+   const metadata=extras.includes(node)?buttonMetadata(node):[],compact=previews.length>0&&previews.every(img=>compactImages.includes(img));
+   return {node,text:[attachmentText(node),...metadata].join('\n'),primaryNames:[...primaryAttachmentNames(node),...metadata.filter(value=>/\.[a-z][a-z0-9]{0,11}(?:\b|$)/i.test(value))],images:previews.length,previewReady:previews.every(img=>img.complete!==false&&img.naturalWidth!==0),sources:[...new Set(previews.map(img=>img.currentSrc||img.src||''))].sort(),compact,compactMetadata:compact?previews.flatMap(buttonMetadata):[]};
   });
-  return {cards,rawImages:rawImages.length,rawMarkers:rawMarked.length,imageCount:cards.filter(card=>card.images&&card.previewReady).length};
+  return {cards,rawImages:rawImages.length,rawMarkers:rawMarked.length,imageCount:cards.filter(card=>!card.compact&&card.images&&card.previewReady).length};
+ }
+ function workflowSelectionReceiptValid(task,scope=attachmentScope()){
+  const references=referenceItems(task),expectedImages=references.length;
+  const receipt=selectedAttachments;
+  const box=composer(),sameComposer=Boolean(receipt&&(receipt.scope===scope||receipt.form&&receipt.form===box?.closest('form')&&scope?.contains(receipt.form)));
+  return Boolean(receipt&&receipt.key===attachmentKey(task)&&sameComposer&&receipt.emptyBeforeSelection&&receipt.names.length===expectedImages&&receipt.names.every((name,index)=>name===uploadName(task,references[index]))&&Date.now()-receipt.at<600000);
  }
  function workflowAttachmentEvidence(task,state){
   const references=referenceItems(task),expectedImages=references.length,requiredImages=task.workflow_input_mode==='single_source_edit'?1:2;
-  const receipt=selectedAttachments,scope=attachmentScope();
-  const box=composer(),sameComposer=Boolean(receipt&&(receipt.scope===scope||receipt.form&&receipt.form===box?.closest('form')&&scope?.contains(receipt.form)));
-  const receiptValid=Boolean(receipt&&receipt.key===attachmentKey(task)&&sameComposer&&receipt.emptyBeforeSelection&&receipt.names.length===expectedImages&&receipt.names.every((name,index)=>name===uploadName(task,references[index]))&&Date.now()-receipt.at<600000);
-  const assigned=new Set(),reasons=[],unnamed=[],identities=[];let namedImages=0,confirmedImages=0;
+  const receiptValid=workflowSelectionReceiptValid(task);
+  const assigned=new Set(),reasons=[],unnamed=[],identities=[];let namedImages=0,exactNamedImages=0,confirmedImages=0;
   for(const card of state.cards){
    // A full filename on the file card wins over a generic/bare preview alt.
    // Otherwise a foreign job/step can masquerade as this file's basename.
@@ -379,7 +398,12 @@
    const exact=references.map((item,index)=>exactAttachmentName(card.text,uploadName(task,item))?index:-1).filter(index=>index>=0);
    const matches=foreignName?[]:exact.length?exact:references.map((item,index)=>exactAttachmentName(card.text,item.name)?index:-1).filter(index=>index>=0);
    const hasFilename=/\.[a-z][a-z0-9]{0,11}(?:\b|$)/i.test(card.text);
-   if(matches.length===1&&!assigned.has(matches[0])){assigned.add(matches[0]);namedImages++;confirmedImages++;identities.push(JSON.stringify(['name',uploadName(task,references[matches[0]]),card.sources.map(attachmentSourceIdentity).sort()]))}
+   if(card.compact){
+    const parentMatches=references.map((item,index)=>card.compactMetadata.some(value=>exactAttachmentName(value,uploadName(task,item)))?index:-1).filter(index=>index>=0);
+    const foreignMetadata=card.compactMetadata.some(value=>/\.[a-z][a-z0-9]{0,11}(?:\b|$)/i.test(value)&&!references.some(item=>exactAttachmentName(value,uploadName(task,item))));
+    if(!receiptValid||Date.now()<selectedAttachments.at||selectedAttachments?.box!==composer()||selectedAttachments?.scope!==attachmentScope()||parentMatches.length!==1||exact.length!==1||parentMatches[0]!==exact[0]||foreignName||foreignMetadata)reasons.push('紧凑附件尚未由本步骤选择凭据与完整文件名共同确认');
+   }
+   if(matches.length===1&&!assigned.has(matches[0])){assigned.add(matches[0]);namedImages++;if(exact.length===1)exactNamedImages++;confirmedImages++;identities.push(JSON.stringify(['name',uploadName(task,references[matches[0]]),card.sources.map(attachmentSourceIdentity).sort()]))}
    else if(matches.length>1||matches.length===1){reasons.push('附件身份重复或混合')}
    else if(hasFilename){reasons.push('存在其他文件名或其他步骤的附件')}
    else if(receiptValid&&card.images){confirmedImages++;unnamed.push(card);identities.push('preview:'+JSON.stringify(card.sources))}
@@ -396,7 +420,7 @@
   // verified file identities; unnamed receipt-backed cards still require the
   // same preview sources and cannot silently exchange files.
   const fingerprint=identities.sort().join('|');
-  return {ready:reasons.length===0,count:confirmedImages,namedImages,reference:confirmedImages===requiredImages,references:confirmedImages,expectedImages,archive:false,uploading:Boolean(state.uploading),images:state.imageCount,rawImages:state.rawImages,rawThumbnails:state.rawMarkers,uniqueAttachments:state.cards.length,reasons:[...new Set(reasons)],fingerprint};
+  return {ready:reasons.length===0,count:confirmedImages,namedImages,exactNamedImages,reference:confirmedImages===requiredImages,references:confirmedImages,expectedImages,archive:false,uploading:Boolean(state.uploading),images:state.imageCount,rawImages:state.rawImages,rawThumbnails:state.rawMarkers,uniqueAttachments:state.cards.length,reasons:[...new Set(reasons)],fingerprint};
  }
  function attachmentEvidence(task,{searchable,imageCount,thumbnailCount,uploading,cards,rawImages,rawMarkers}){
   if(workflowTask(task)&&Array.isArray(cards))return workflowAttachmentEvidence(task,{cards,imageCount,uploading,rawImages,rawMarkers});
@@ -434,11 +458,18 @@
   const scope=attachmentScope();if(!scope)return false;
   return composerAttachmentSnapshot(scope).cards.length>0||/\.zip(?:\b|$)/i.test(attachmentLocalText(scope));
  }
+ async function draftStructureSignature(){
+  const scope=attachmentScope(),snapshot=composerAttachmentSnapshot(scope);
+  // Only fixed structural numbers/booleans enter the hash; no DOM, filenames,
+  // source URLs or draft contents are sent to the recovery controller.
+  return draftSignature(JSON.stringify({version:1,scope:Boolean(scope),cards:snapshot.cards.slice(0,256).map(card=>[card.images,Boolean(card.previewReady),Boolean(card.compact)]),raw_images:snapshot.rawImages,raw_markers:snapshot.rawMarkers}));
+ }
  function attachmentState(task){
-  const scope=attachmentScope();if(!scope)return {ready:false,count:0};
+  const box=composer(),scope=box?attachmentScope():null;
+  if(!box||!scope)return {ready:false,count:0,namedImages:0,exactNamedImages:0,reference:false,references:0,expectedImages:referenceItems(task).length,archive:false,uploading:false,images:0,rawImages:0,rawThumbnails:0,uniqueAttachments:0,context_state:box?'missing_scope':'missing_composer',reasons:[box?'GPT 输入区暂不可用':'未找到 GPT 输入框'],fingerprint:''};
   const elements=[scope,...scope.querySelectorAll('[aria-label],[title]')].filter(el=>visible(el)&&!el.closest(ATTACHMENT_EVIDENCE_EXCLUDED));
   const searchable=[attachmentLocalText(scope),...elements.map(el=>[el.getAttribute?.('aria-label'),el.getAttribute?.('title')].filter(Boolean).join(' '))].join('\n');
-  const snapshot=composerAttachmentSnapshot(scope);
+  const snapshot=composerAttachmentSnapshot(scope,workflowTask(task));
   const uploading=[...scope.querySelectorAll('[role="progressbar"],[data-testid*="uploading"],[aria-label*="上传中"],[aria-label*="Uploading"],[aria-busy="true"]')].some(el=>visible(el)&&!el.closest(ATTACHMENT_EVIDENCE_EXCLUDED));
   return attachmentEvidence(task,{searchable,imageCount:snapshot.imageCount,thumbnailCount:snapshot.cards.length,uploading,...snapshot});
  }
@@ -463,13 +494,50 @@
   }
   return !composerText(box).trim()&&!attachmentPresence();
  }
+ async function attachmentObservationTick(){
+  let timer;
+  try{
+   if(typeof extensionApi?.runtime?.sendMessage==='function'){
+    const started=Date.now(),watchdog=new Promise(resolve=>{timer=setTimeout(()=>resolve(null),1000)});
+    const reply=await Promise.race([extensionApi.runtime.sendMessage({type:'attachment-observation-tick'}),watchdog]);
+    if(reply?.ok===true&&reply.type==='attachment-observation-tick'&&reply.tick_ms===500&&Date.now()-started>=500)return;
+   }
+  }catch{/* A missing worker reply cannot become positive attachment evidence. */}
+  finally{clearTimeout(timer)}
+  await sleep(500);
+ }
  async function waitAttachments(task,timeout=120000){
   // ChatGPT can briefly replace attachment chips while rendering. Require
   // two positive observations at least two seconds apart, with both files
   // still visible and no upload indicator on the final observation.
-  const expected=attachmentItems(task).length;
-  let stable={firstReadyAt:null,positiveCount:0,fingerprint:''},last={};try{return await waitFor(()=>{last=attachmentState(task);stable=attachmentStability(stable,last,Date.now());return stable.ready?last:null},timeout,expected+' 个附件未在发送框中稳定挂载，已停止发送')}
-  catch{throw attachmentFailure(task,`${expected} 个附件未在发送框中稳定挂载，已停止发送（图片 ${last.references||0}/${last.expectedImages||referenceItems(task).length}${workflowTask(task)?'、唯一附件 '+(last.uniqueAttachments??'未知')+'、原始图片 '+(last.rawImages??'未知')+'、原始标记 '+(last.rawThumbnails??'未知')+'、原因 '+(last.reasons?.join('；')||'连续稳定时间不足'):'、ZIP 确认 '+Boolean(last.archive)}、上传中 ${Boolean(last.uploading)}；${uploadDiagnostic()}）`)}
+  const expected=attachmentItems(task).length,started=Date.now(),end=started+timeout;
+  const stats={poll:0,ready:0,not_ready:0,composer_missing:0,scope_missing:0,identity_change:0,uploading:0,background:0,max_gap_ms:0,elapsed_ms:0,overshoot_ms:0,operation_error:0};
+  let stable={firstReadyAt:null,positiveCount:0,fingerprint:''},last={},previousAt=null;
+  const sampling=()=>{const at=Date.now();stats.elapsed_ms=Math.max(0,Math.min(1000000000,Math.floor(at-started)));stats.overshoot_ms=Math.max(0,Math.min(1000000000,Math.floor(at-end)));return '采样 '+JSON.stringify(stats)};
+  while(Date.now()<end){
+   try{
+    const at=Date.now();if(previousAt!==null)stats.max_gap_ms=Math.min(1000000000,Math.max(stats.max_gap_ms,at-previousAt));previousAt=at;
+    stats.poll=Math.min(1000000,stats.poll+1);last=attachmentState(task);
+    stats[last.ready?'ready':'not_ready']=Math.min(1000000,stats[last.ready?'ready':'not_ready']+1);
+    if(last.context_state==='missing_composer')stats.composer_missing=Math.min(1000000,stats.composer_missing+1);
+    if(last.context_state==='missing_scope')stats.scope_missing=Math.min(1000000,stats.scope_missing+1);
+    if(last.uploading)stats.uploading=Math.min(1000000,stats.uploading+1);
+    if(document.visibilityState==='hidden')stats.background=Math.min(1000000,stats.background+1);
+    if(last.ready&&stable.firstReadyAt!==null&&stable.fingerprint!==(last.fingerprint||JSON.stringify([last.references,last.archive,last.uniqueAttachments])))stats.identity_change=Math.min(1000000,stats.identity_change+1);
+    stable=attachmentStability(stable,last,at);
+    if(stable.ready&&Date.now()<end)return last;
+   }catch{
+    stats.operation_error=1;
+    throw attachmentFailure(task,'附件状态检查异常，已停止发送（'+sampling()+'）');
+   }
+   if(Date.now()>=end)break;
+   await attachmentObservationTick();
+  }
+  const pending=stats.ready===0&&stats.uploading>0&&!last.context_state&&last.uniqueAttachments===0&&last.rawImages===0&&last.rawThumbnails===0;
+  const failure=attachmentFailure(task,`${expected} 个附件未在发送框中稳定挂载，已停止发送（图片 ${last.references||0}/${last.expectedImages||referenceItems(task).length}${workflowTask(task)?'、唯一附件 '+(last.uniqueAttachments??'未知')+'、原始图片 '+(last.rawImages??'未知')+'、原始标记 '+(last.rawThumbnails??'未知')+'、原因 '+(pending?'本次上传未形成可验证预览':last.reasons?.join('；')||(stats.ready?'连续稳定时间不足':'附件始终未就绪')):'、ZIP 确认 '+Boolean(last.archive)}、上传中 ${Boolean(last.uploading)}；${sampling()}）`);
+  // Internal cause only; a generic attachment error must never authorize cleanup.
+  failure.uploadWaitTimedOut=true;failure.uploadPendingWithoutPreview=pending;
+  throw failure;
  }
  function attachmentStability(previous,state,at){
   if(!state.ready)return {firstReadyAt:null,positiveCount:0,fingerprint:'',ready:false};
@@ -526,25 +594,136 @@
   }
   return error;
  }
- async function attach(task){
+ async function prepareUpload(task){
+  // Hydration may replace the editor before any upload action. Wait for one
+  // stable context, then share that exact context with every action guard.
+  const key=attachmentKey(task),route=location.origin+location.pathname,deadline=Date.now()+30000;
+  let stable=null,interrupted=false;
+  const events=['pointerdown','pointerup','mousedown','mouseup','touchstart','keydown','keyup','click','input','paste','drop','wheel'];
+  const cancel=event=>{if(event.isTrusted)interrupted=true};
+  const verifyTask=()=>{
+   if(interrupted)throw workflowFailure('用户正在操作当前页面，已取消本次附件准备','workflow_upload_interrupted');
+   if(attachmentKey(task)!==key)throw attachmentFailure(task,'准备上传期间本步骤身份已变化，已停止上传');
+   if(location.origin+location.pathname!==route)throw attachmentFailure(task,'准备上传期间聊天页面已变化，已停止上传');
+  };
+  const empty=(box,scope)=>{
+   if(composerText(box).trim())throw attachmentFailure(task,'准备上传时输入框已有其他草稿，已停止上传');
+   const removable=scope&&[...scope.querySelectorAll('button,[role="button"]')].some(node=>visible(node)&&!node.closest(ATTACHMENT_EVIDENCE_EXCLUDED)&&node.matches('[aria-label^="移除"],[aria-label^="删除"],[aria-label^="remove" i],[aria-label^="delete" i],[title^="移除"],[title^="删除"],[title^="remove" i],[title^="delete" i]'));
+   if(scope&&(removable||composerAttachmentSnapshot(scope).cards.length||[...scope.querySelectorAll(ATTACHMENT_SELECTOR)].some(node=>!node.closest(ATTACHMENT_EVIDENCE_EXCLUDED))))throw attachmentFailure(task,'准备上传时输入框已有附件，已停止上传');
+  };
+  for(const type of events)document.addEventListener(type,cancel,true);
+  try{
+   while(true){
+    verifyTask();
+    const box=composer(),scope=box?attachmentScope():null;
+    const editors=[...document.querySelectorAll('#prompt-textarea,[contenteditable="true"],textarea,[data-testid="textbox"]')].filter(node=>visible(node)&&!node.closest(ATTACHMENT_EVIDENCE_EXCLUDED));
+    const distinct=editors.filter(node=>!editors.some(other=>other!==node&&other.contains(node)));
+    if(distinct.length>1)throw attachmentFailure(task,'准备上传时发现多个输入框，已停止上传');
+    if(box)empty(box,scope);
+    const control=box&&scope?uploadControl():null,input=box&&scope?uploadInput(true,task):null;
+    const marked=scope?[...scope.querySelectorAll(ADD_CONTEXT)].filter(node=>visible(node)&&!node.closest(ATTACHMENT_EVIDENCE_EXCLUDED)):[];
+    if(marked.length>1)throw attachmentFailure(task,'准备上传时添加文件入口不唯一，已停止上传');
+    const now=Date.now(),remaining=deadline-now;
+    const ready=box&&box.isConnected!==false&&scope&&distinct.length===1&&(distinct[0]===box||distinct[0].contains(box)||box.contains(distinct[0]))&&(input||control)&&(!control||!uploadActionDisabled(control));
+    if(ready){
+     const same=stable&&stable.box===box&&stable.scope===scope&&stable.control===control&&stable.input===input;
+     if(!same)stable={box,scope,control,input,since:now};
+     if(now-stable.since>=1000&&remaining>=0){
+      const context={box,scope,control,input,key,route};
+      context.verify=()=>{
+       verifyTask();
+       if(box.isConnected===false)throw attachmentFailure(task,'准备完成后原 GPT 输入框已移除，已停止上传');
+       if(composer()!==box)throw attachmentFailure(task,'准备完成后 GPT 输入框节点已变化，已停止上传');
+       if(attachmentScope()!==scope)throw attachmentFailure(task,'准备完成后输入区范围已变化，已停止上传');
+       if(control&&(control.isConnected===false||uploadControl()!==control))throw attachmentFailure(task,'准备完成后添加文件入口已变化，已停止上传');
+       if(control&&uploadActionDisabled(control))throw attachmentFailure(task,'准备完成后添加文件控件已禁用，已停止上传');
+       if(input&&(!uploadInputEligible(input,task)||uploadInput(true,task)!==input))throw attachmentFailure(task,'准备完成后文件输入框已变化，已停止上传');
+       empty(box,scope);
+      };
+      context.verify();return context;
+     }
+    }else stable=null;
+    if(remaining<=0)throw attachmentFailure(task,'等待 30 秒后上传输入区仍未稳定就绪，已停止上传');
+    await sleep(Math.min(200,remaining));
+   }
+  }finally{for(const type of events)document.removeEventListener(type,cancel,true)}
+ }
+ async function retryOwnedUpload(task,receipt){
+  const expected=referenceItems(task).map(item=>uploadName(task,item)),remaining=new Set(expected);
+  if(expected.length!==(task.workflow_input_mode==='single_source_edit'?1:2)||typeof task.prompt_marker!=='string'||!task.prompt_marker)return false;
+  const blocked=()=>{
+   const scope=receipt.scope,text=attachmentLocalText(scope);
+   return loginPromptVisible()||[...scope.querySelectorAll('[role="alert"],[data-testid*="error"]')].some(node=>visible(node)&&!node.closest(ATTACHMENT_EVIDENCE_EXCLUDED)&&String(node.textContent||'').trim())||imageQuotaText(text)||/验证码|验证身份|人机验证|权限不足|限流|稍后重试|captcha|verification|permission denied|rate limit|quota|policy/i.test(text);
+  };
+  const context=()=>Boolean(workflowTask(task)&&task.step_phase==='ready'&&receipt===selectedAttachments&&receipt.guardVersion===1&&!receipt.interrupted()&&receipt.key===attachmentKey(task)&&receipt.route===location.origin+location.pathname&&receipt.box?.isConnected!==false&&composer()===receipt.box&&attachmentScope()===receipt.scope&&workflowSelectionReceiptValid(task,receipt.scope)&&Date.now()>=receipt.at&&!composerText(receipt.box).trim()&&!workflowUserTurn(task)&&!blocked());
+  const controls=()=>{
+   if(!context())return null;
+   const scope=receipt.scope,state=attachmentState(task);
+   if(state.uploading||state.ready)return null;
+   // This repair is solely for remove-only placeholders. Images, hidden file
+   // markers or any extra local remove control make ownership uncertain.
+   if([...scope.querySelectorAll('img,'+ATTACHMENT_SELECTOR)].some(node=>!node.closest(ATTACHMENT_EVIDENCE_EXCLUDED)))return null;
+   const rows=[];
+   for(const node of scope.querySelectorAll('button,[role="button"]')){
+    if(node.closest(ATTACHMENT_EVIDENCE_EXCLUDED))continue;
+    const labels=['aria-label','title'].map(key=>node.getAttribute(key)||'');
+    if(!labels.some(value=>/^(?:移除|删除|remove|delete)(?:\s|[:：“‘"']|$)/i.test(value)))continue;
+    if(!visible(node))return null;
+    const names=labels.filter(Boolean).map(value=>value.replace(/^(?:移除|删除|remove|delete)\s*[:：]?\s*/i,'').replace(/^[“‘"']|[”’"']$/g,''));
+    const match=expected.filter(name=>names.length&&names.every(value=>exactAttachmentName(value,name)));
+    if(match.length!==1||!remaining.has(match[0])||rows.some(row=>row.name===match[0])||uploadActionDisabled(node))return null;
+    rows.push({name:match[0],node});
+   }
+   return rows.length===remaining.size?rows:null;
+  };
+  const initial=controls();if(!initial||initial.length!==expected.length)return false;
+  const frozen=new Map(initial.map(row=>[row.name,row.node]));
+  const permission=await workflowPost(task,'progress',{message:'本次上传尚无可验证预览，正在核对原有附件后进行唯一一次重选'});
+  if(permission?.ok!==true||permission.duplicate)return false;
+  while(remaining.size){
+   const rows=controls();if(!rows?.length||rows.some(row=>frozen.get(row.name)!==row.node))return false;
+   const row=rows[0];if(!row.node.isConnected||!receipt.scope.contains(row.node))return false;
+   row.node.click();remaining.delete(row.name);
+   await sleep(300);
+  }
+  let blankSince=null;const deadline=Date.now()+5000;
+  while(Date.now()<deadline){
+   const rows=controls();if(!rows||rows.length||attachmentPresence())return false;
+   if(blankSince===null)blankSince=Date.now();
+   if(Date.now()-blankSince>=1000){selectedAttachments=null;return true}
+   await sleep(200);
+  }
+  return false;
+ }
+ async function attach(task,retried=false){
   // ChatGPT has used several labels for the same composer upload control.
   // Keep exact-label matching, but cover the current Chinese UI as well as
   // the English variants so a UI copy change cannot strand unsent jobs.
-  const originalBox=composer(),originalKey=attachmentKey(task);
-  if(!originalBox||composerText(originalBox).trim())throw attachmentFailure(task,'GPT 输入框尚未就绪或已有其他草稿，已停止选择文件');
-  let input=uploadInput(true,task),captured=false;
+  let interrupted=false;
+  const interaction=event=>{if(event.isTrusted)interrupted=true};
+  const events=['pointerdown','pointerup','mousedown','mouseup','touchstart','keydown','keyup','click','input','paste','drop','wheel'];
+  for(const type of events)document.addEventListener(type,interaction,true);
+  try{
+  const prepared=await prepareUpload(task),originalBox=prepared.box,originalKey=prepared.key;
+  prepared.verify();
+  let input=prepared.input,captured=false;
   if(!input){
-   const control=await waitFor(uploadControl,20000,'找不到添加文件按钮').catch(()=>{throw attachmentFailure(task,'找不到添加文件按钮（'+uploadDiagnostic()+'）')});
-   input=await activateUploadControl(control,task);
+   input=await activateUploadControl(prepared.control,task,prepared);
    if(!input)throw attachmentFailure(task,'当前上传控件未同步触发可确认的文件输入框，已停止选择文件（'+uploadDiagnostic()+'）');
    captured=true;
   }
   const items=attachmentItems(task),files=items.map(item=>file(item,uploadName(task,item)));
-  if(composer()!==originalBox||originalBox.isConnected===false||attachmentKey(task)!==originalKey||composerText(originalBox).trim())throw attachmentFailure(task,'选择文件前输入框、本步骤或草稿已变化，已停止上传');
+  if(originalBox.isConnected===false)throw attachmentFailure(task,'选择文件前原 GPT 输入框已移除，已停止上传');
+  if(composer()!==originalBox)throw attachmentFailure(task,'选择文件前 GPT 输入框节点已变化，已停止上传');
+  if(attachmentKey(task)!==originalKey)throw attachmentFailure(task,'选择文件前本步骤身份已变化，已停止上传');
+  if(composerText(originalBox).trim())throw attachmentFailure(task,'选择文件前原输入框出现其他草稿，已停止上传');
+  if(location.origin+location.pathname!==prepared.route)throw attachmentFailure(task,'选择文件前聊天页面已变化，已停止上传');
+  prepared.verify();
+  if(!uploadInputEligible(input,task))throw attachmentFailure(task,'选择文件前文件输入框已不可用，已停止上传');
   const scope=attachmentScope(),before=composerAttachmentSnapshot(scope);
   const hiddenOrVisibleMarkers=scope?[...scope.querySelectorAll(ATTACHMENT_SELECTOR)].filter(node=>!node.closest?.(ATTACHMENT_EVIDENCE_EXCLUDED)):[];
   if(before.cards.length||hiddenOrVisibleMarkers.length)throw attachmentFailure(task,'当前输入框已有附件，已停止重新选择文件');
-  const selection={key:attachmentKey(task),scope,form:composer()?.closest('form'),names:files.map(item=>item.name),emptyBeforeSelection:before.cards.length===0&&hiddenOrVisibleMarkers.length===0,at:Date.now()};
+  const selection={key:attachmentKey(task),scope,box:originalBox,form:composer()?.closest('form'),names:files.map(item=>item.name),emptyBeforeSelection:before.cards.length===0&&hiddenOrVisibleMarkers.length===0,at:Date.now(),guardVersion:1,route:prepared.route,interrupted:()=>interrupted};
   selectedAttachments=null;
   if(input.multiple){
    try{selectFiles(input,files)}catch(error){throw attachmentFailure(task,error.message)}
@@ -559,8 +738,14 @@
   }
   selectedAttachments=selection;
   await post('/update',{job_id:task.job_id,event:'progress',message:'已选择 '+files.length+'/'+files.length+' 个附件，等待 GPT 完成上传'});
-  await waitAttachments(task);
+  try{await waitAttachments(task)}catch(error){
+   if(!retried&&error.uploadWaitTimedOut===true&&error.uploadPendingWithoutPreview===true&&await retryOwnedUpload(task,selection)){
+    return attach(task,true);
+   }
+   throw error;
+  }
   await post('/update',{job_id:task.job_id,event:'progress',message:workflowTask(task)?(task.workflow_input_mode==='single_source_edit'?'本张待修原图已就绪，正在填写局部修改提示词':'模板与本款印花依据两张图片已就绪，正在填写本步骤提示词'):referenceItems(task).length+' 张参考图和模板 ZIP 已就绪，正在填写提示词'});
+  }finally{for(const type of events)document.removeEventListener(type,interaction,true)}
  }
  async function enterPrompt(text){
   const box=await waitFor(composer,20000,'找不到 GPT 输入框');
@@ -959,11 +1144,41 @@
   // Clear only a provably extension-owned unsent draft. Other drafts stay in
   // their original tab, which is excluded from future claims by the worker.
   const text=composerText().trim(),state=attachmentState(task);
-  const owned=task.step_phase==='ready'&&((text&&text.replace(/\s+/g,'')===task.prompt.replace(/\s+/g,'')&&text.includes(task.prompt_marker))||(!text&&state.namedImages===2));
-  if((text||attachmentPresence())&&owned){
-   const box=composer();if(text&&box)clearComposerText(box);
+  const scope=attachmentScope(),box=composer(),required=referenceItems(task).length;
+  const matchesOwnText=value=>typeof task.prompt_marker==='string'&&task.prompt_marker.length>0&&value.replace(/\s+/g,'')===String(task.prompt||'').replace(/\s+/g,'')&&value.includes(task.prompt_marker);
+  const ownText=task.step_phase==='ready'&&text&&matchesOwnText(text);
+  const cleanupRows=()=>{
+   if(task.step_phase!=='ready'||!workflowSelectionReceiptValid(task,scope)||Date.now()<selectedAttachments.at||selectedAttachments?.box!==box||composer()!==box||box?.isConnected===false||attachmentScope()!==scope)return null;
+   const currentText=composerText().trim();
+   if(currentText&&!matchesOwnText(currentText))return null;
+   const current=attachmentState(task);if(current.uploading)return null;
+   const snapshot=composerAttachmentSnapshot(scope),seen=new Set(),rows=[];
+   for(const card of snapshot.cards){
+    const matches=referenceItems(task).map((item,index)=>exactAttachmentName(card.text,uploadName(task,item))?index:-1).filter(index=>index>=0);
+    if(matches.length!==1||seen.has(matches[0])||!card.previewReady||!card.images||card.primaryNames.some(value=>!referenceItems(task).some(item=>exactAttachmentName(value,uploadName(task,item)))))return null;
+    seen.add(matches[0]);rows.push({name:uploadName(task,referenceItems(task)[matches[0]]),identity:JSON.stringify(card.sources.map(attachmentSourceIdentity).sort()),node:card.node});
+   }
+   return rows;
+  };
+  const initial=state.ready&&state.uniqueAttachments===required&&state.namedImages===required&&state.exactNamedImages===required?cleanupRows():null;
+  const owned=new Map(initial?.map(row=>[row.name,row.identity])||[]);
+  const removalControls=(container,name)=>[...container.querySelectorAll('button,[role="button"]')].filter(el=>visible(el)&&!el.closest(ATTACHMENT_EVIDENCE_EXCLUDED)&&['aria-label','title'].some(key=>{
+   const value=el.getAttribute(key)||'';
+   return /^(?:移除|删除|remove|delete)/i.test(value)&&exactAttachmentName(value.replace(/^(?:移除|删除|remove|delete)\s*[:：]?\s*/i,'').replace(/^[“‘"']|[”’"']$/g,''),name);
+  }));
+  const containers=new Map();
+  for(const row of initial||[])for(let container=row.node,depth=0;container&&container!==scope&&depth<4;container=container.parentElement,depth++){
+   if(initial.some(other=>other!==row&&container.contains(other.node)))break;
+   if(removalControls(container,row.name).length===1){containers.set(row.name,container);break}
+  }
+  if(ownText&&box)clearComposerText(box);
+  if(initial?.length===required){
    for(let count=0;count<8&&attachmentPresence();count++){
-    const remove=[...attachmentScope().querySelectorAll('button,[role="button"]')].find(el=>visible(el)&&!el.closest(ATTACHMENT_EVIDENCE_EXCLUDED)&&/^(?:移除|删除|remove|delete)/i.test([label(el),el.getAttribute('title'),el.getAttribute('data-testid')].filter(Boolean).join(' ')));
+    const remaining=cleanupRows();
+    if(!remaining?.length||remaining.some(row=>owned.get(row.name)!==row.identity))break;
+    const row=remaining[0],container=containers.get(row.name);
+    if(!container?.isConnected||!scope.contains(container)||!container.contains(row.node)||remaining.some(other=>other!==row&&container.contains(other.node)))break;
+    const controls=removalControls(container,row.name),remove=controls.length===1?controls[0]:null;
     if(!remove)break;remove.click();await sleep(300);
    }
   }
@@ -1183,7 +1398,10 @@
     await post('/heartbeat',{version:VERSION,page:location.href,status:'等待登录',message:BUILD+' 当前 GPT 页面显示登录入口，请先登录'});
     return;
    }
-   const box=composer(),hasDraft=Boolean(composerText(box).trim()||attachmentPresence());await post('/heartbeat',{version:VERSION,page:location.href,status:box?'已连接':'页面未识别',message:box?BUILD+' GPT 输入页面已就绪':'当前 GPT 页面已打开，但未识别输入框；请刷新 GPT 页面'});
+   const box=composer(),hasDraft=Boolean(composerText(box).trim()||attachmentPresence());
+   if(draftRecoveryHold&&hasDraft){await post('/heartbeat',{version:VERSION,page:location.href,status:'需要清理草稿或附件',message:'遗留草稿或附件无法确认归属，自动恢复已停止；保留原内容，清空本页后可继续'});return}
+   if(!hasDraft)draftRecoveryHold=false;
+   await post('/heartbeat',{version:VERSION,page:location.href,status:box?'已连接':'页面未识别',message:box?BUILD+' GPT 输入页面已就绪':'当前 GPT 页面已打开，但未识别输入框；请刷新 GPT 页面'});
    if(!box)return;
     const draftMarker=composerText(box).match(/WBSTEP-[a-f0-9]{12}-[a-zA-Z0-9-]+/)?.[0]||'';
     const claimed=await post('/claim',{version:VERSION,session:activeSession,draft_present:location.pathname==='/'&&hasDraft,draft_workflow_marker:draftMarker,draft_signature:draftMarker?await draftSignature(composerText(box)):''});task=claimed.task;
@@ -1201,13 +1419,17 @@
     if(claimed.draft_blocked&&!another){
      const signature=await draftSignature(composerText(box));
      const recovery=await extensionApi.runtime.sendMessage({type:'recovery-context'}).catch(()=>null);
+     if(recovery?.manual_cleanup_required){draftRecoveryHold=true;await post('/heartbeat',{version:VERSION,page:location.href,status:'需要清理草稿或附件',message:'遗留草稿或附件无法确认归属，自动恢复已停止；保留原内容，清空本页后可继续'});return}
      if(recovery?.ok&&recovery.is_recovery&&recovery.signature===signature&&!attachmentPresence()&&clearComposerText(box)){
       await post('/heartbeat',{version:VERSION,page:location.href,status:'自动修复',message:'新标签继承了旧草稿；已核对指纹并清空副本，原标签保留'});
       await sleep(3500);
       if(!composerText(box).trim()&&!attachmentPresence())location.reload();
       return;
      }
-     if(!recovery?.is_recovery)await extensionApi.runtime.sendMessage({type:'open-clean-tab',signature}).catch(()=>{});
+     await post('/heartbeat',{version:VERSION,page:location.href,status:'需要清理草稿或附件',message:'当前页面有遗留内容，正在核对一次受控恢复'});
+     const replacement=await extensionApi.runtime.sendMessage({type:'open-clean-tab',signature,structure_signature:await draftStructureSignature()}).catch(()=>null);
+     if(replacement?.manual_cleanup_required){draftRecoveryHold=true;await post('/heartbeat',{version:VERSION,page:location.href,status:'需要清理草稿或附件',message:'遗留草稿或附件无法确认归属，自动恢复已停止；保留原内容，清空本页后可继续'});return}
+     if(replacement?.isolated){isolatedRunner=true;await post('/heartbeat',{version:VERSION,page:location.href,status:'需要清理草稿或附件',message:'原草稿和附件已保留在本页，另一个执行页正在检查队列'});return}
     }
     await post('/heartbeat',{version:VERSION,page:location.href,status:another?'执行中':'需要清理草稿或附件',message:another?'另一个 GPT 页面正在执行；本页旧内容已隔离，不会领取任务':'0.3.18：旧草稿已隔离，正在核对恢复标签并继续队列。'});return;
    }

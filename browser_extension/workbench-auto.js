@@ -10,12 +10,36 @@ const wbManualTaskBusy=task=>!!task&&task.status!=='done'&&task.status!=='failed
 const wbAutoDay=()=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date());
 async function wbAutoRead(){const {leaseUntil,...state}=(await chrome.storage.local.get(WB_AUTO_KEY))[WB_AUTO_KEY]||{enabled:true,scopes:{}};return state}
 async function wbAutoWrite(patch){const state=await wbAutoRead();await chrome.storage.local.set({[WB_AUTO_KEY]:{...state,...patch}})}
+const wbTransientTabMessageError=error=>/message (?:channel|port) closed|receiving end does not exist|could not establish connection|no tab with id/i.test(String(error?.message||error||''));
+const wbTabMessageSleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function wbWaitForTabReady(tabId,timeout=10000){
+ const deadline=Date.now()+timeout;
+ while(Date.now()<deadline){
+  const tab=await chrome.tabs.get(tabId).catch(()=>null);
+  if(!tab)throw Error(`No tab with id: ${tabId}.`);
+  if(tab.status!=='loading')return tab;
+  await wbTabMessageSleep(250);
+ }
+ return chrome.tabs.get(tabId);
+}
 async function wbAutoCall(tabId,command,payload={}){
- const timeout=['PRODUCTS','ACTIVITIES'].includes(command)?600000:command==='VERIFY_SELLER_SHOP'?15000:180000;
- let timer;
- const response=chrome.tabs.sendMessage(tabId,{type:'TEMU_COLLECT',tabId,command,payload,timeout});
- const r=await Promise.race([response,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('页面读取超时（'+command+'），请刷新对应商家页面后重试')),timeout+5000)})]).finally(()=>clearTimeout(timer));
- if(r?.success!==true){const error=Error(r?.error||r?.errorMsg||'页面未返回有效数据');if(r?.errorCode==='FLOW_EMPTY_SUMMARY')error.errorCode='FLOW_EMPTY_SUMMARY';throw error}return r;
+ const timeout=command==='ACTIVITIES'?1020000:command==='PRODUCTS'?600000:command==='VERIFY_SELLER_SHOP'?15000:180000;
+ let lastError;
+ for(let attempt=0;attempt<3;attempt+=1){
+  let timer;
+  try{
+   await wbWaitForTabReady(tabId);
+   const response=chrome.tabs.sendMessage(tabId,{type:'TEMU_COLLECT',tabId,command,payload,timeout});
+   const r=await Promise.race([response,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('页面读取超时（'+command+'），请刷新对应商家页面后重试')),timeout+5000)})]);
+   if(r?.success!==true){const error=Error(r?.error||r?.errorMsg||'页面未返回有效数据');if(r?.errorCode==='FLOW_EMPTY_SUMMARY')error.errorCode='FLOW_EMPTY_SUMMARY';throw error}
+   return r;
+  }catch(error){
+   lastError=error;
+   if(!wbTransientTabMessageError(error)||attempt===2)throw error;
+   await wbTabMessageSleep(250*(attempt+1));
+  }finally{clearTimeout(timer)}
+ }
+ throw lastError||Error('页面未返回有效数据');
 }
 function wbUsFlowCandidate(tab){
  try{const url=new URL(tab?.url||'');return !!tab?.id&&tab.status==='complete'&&!wbProductHelper(tab)&&url.origin==='https://agentseller-us.temu.com'&&url.pathname==='/main/flux-analysis'}catch{return false}
@@ -191,6 +215,7 @@ async function wbControlPoll(tab){
   let command=null,context=null;
  try{
   const status=await wbAutoRead();
+  const sidebar=(await chrome.storage.local.get('workbench.sidebar.status.v1'))['workbench.sidebar.status.v1']||{};
   const manual=(await chrome.storage.local.get('temuCollectorState.v2'))['temuCollectorState.v2'];
   const blocked=globalThis.wbTrafficActive?'流量加速器正在运行，请先暂停或停止加速任务':wbManualTaskBusy(manual)?'手动采集仍在运行，请先在采集面板停止任务':wbAutoRunning?'采集正在执行：'+(status.message||'正在读取当前店铺')+'；本次刷新已排队，当前阶段结束后优先领取':'';
   const identity=await wbSellerIdentity(tab);
@@ -203,7 +228,9 @@ async function wbControlPoll(tab){
      product_retry_at:status.productMallId===mall?Number(status.productRetryAt||0):0,
       accelerator_error:status.acceleratorMallId===mall?status.acceleratorError||'':'',
       accelerator_finished_at:status.acceleratorMallId===mall?Number(status.acceleratorFinishedAt||0):0,
-      accelerator_retry_at:status.acceleratorMallId===mall?Number(status.acceleratorRetryAt||0):0}};
+      accelerator_retry_at:status.acceleratorMallId===mall?Number(status.acceleratorRetryAt||0):0,
+      sidebar_checked_at:sidebar.mall_id===mall?Number(sidebar.checked_at||0):0,
+      sidebar_error:String(sidebar.error||''),sidebar_probe:sidebar.mall_id===mall?JSON.stringify(sidebar.probe||{}):''}};
   const response=await wbControlPost({...context,claim:!blocked&&/^\d+$/.test(mall),blocked_reason:blocked,message:blocked||productError||status.error||status.message||'自动采集插件已连接'});
    command=response.command;
   if(command){

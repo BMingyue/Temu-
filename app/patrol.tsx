@@ -15,12 +15,18 @@ type Alert = {
   acceleratorStatus?: string; acceleratorResolved?: string; acceleratorStatusLabel?: string;
   acceleratorFromStale?: boolean; saleStatusLabel?: string;
 };
+type ShopAlert = {
+  alertKey: string; kind: string; badgeKind: string; spuId: string; label: string;
+  status: 'attention' | 'clear' | 'unknown'; count?: number | null; countLowerBound?: boolean;
+  cleared: boolean; message: string; captured?: string; targetUrl?: string; stale?: boolean;
+};
 type State = {
   mallId: string;
   generatedAt?: string;
   sources?: {products?: Freshness; activities?: Freshness; accelerators?: Freshness};
   health: {items: Alert[]; unclearedCount: number};
   trafficAttention: {items: Alert[]; available: boolean; gap?: string; unclearedCount?: number; coverage?: TrafficCoverage};
+  shopAttention?: {items: ShopAlert[]; unclearedCount: number; unknownCount: number; freshnessMinutes: number};
   window: {active: boolean; slot: string; date: string};
   forceModal: boolean;
   warnModal?: boolean;
@@ -63,7 +69,7 @@ function Pager({page, total, onChange}: {page: number; total: number; onChange: 
   );
 }
 
-export default function Patrol({preferredMall = '', active, onOpen}: {preferredMall?: string; active: boolean; onOpen: () => void}) {
+export default function Patrol({preferredMall = '', collectorVersion = '', active, onOpen}: {preferredMall?: string; collectorVersion?: string; active: boolean; onOpen: () => void}) {
   const {professional} = useWorkbenchMode();
   const [data, setData] = useState<State | null>(null);
   const [error, setError] = useState('');
@@ -96,6 +102,7 @@ export default function Patrol({preferredMall = '', active, onOpen}: {preferredM
           gap: value.trafficAttention?.gap,
         },
         sources: value.sources,
+        shopAttention: value.shopAttention,
       });
       setData(value);
       setError('');
@@ -107,6 +114,7 @@ export default function Patrol({preferredMall = '', active, onOpen}: {preferredM
           (changed ? '已重新读取本地库，清单有变化。' : '已重新读取本地库，清单与上次相同。')
           + ' 健康预警待处理 ' + (value.health?.unclearedCount ?? 0) + ' 条，流量待关注待处理 '
           + (value.trafficAttention?.unclearedCount ?? value.trafficAttention?.items.filter((item) => !item.cleared).length ?? 0) + ' 条'
+          + '；客服与订单提醒 ' + (value.shopAttention?.unclearedCount ?? 0) + ' 项'
           + (staleBoost ? '；其中 ' + staleBoost + ' 条仍用较旧加速器快照（需在商品状态页点「更新加速器状态」）' : '')
           + ' · ' + stamp(value.generatedAt)
         );
@@ -144,12 +152,14 @@ export default function Patrol({preferredMall = '', active, onOpen}: {preferredM
   const signature = current
     ? [preferredMall, current.window.date, current.window.slot,
       ...current.health.items.filter((i) => !i.cleared).map((i) => i.alertKey),
-      ...current.trafficAttention.items.filter((i) => !i.cleared).map((i) => i.alertKey)].join('|')
+      ...current.trafficAttention.items.filter((i) => !i.cleared).map((i) => i.alertKey),
+      ...(current.shopAttention?.items || []).filter(i => i.status === 'attention' && !i.cleared).map(i => i.alertKey)].join('|')
     : '';
   // Non-blocking warn: any uncleared alerts. Dismiss lasts until remount/refresh or alert set changes.
   const healthUncleared = current?.health.unclearedCount ?? 0;
   const trafficUncleared = current?.trafficAttention.unclearedCount ?? current?.trafficAttention.items.filter((item) => !item.cleared).length ?? 0;
-  const shouldWarn = !!current && (current.warnModal ?? current.forceModal) && healthUncleared + trafficUncleared > 0;
+  const shopUncleared = current?.shopAttention?.unclearedCount ?? 0;
+  const shouldWarn = !!current && (current.warnModal ?? current.forceModal) && healthUncleared + trafficUncleared + shopUncleared > 0;
   const showWarn = shouldWarn && handled !== signature;
 
   const healthItems = current?.health.items || [];
@@ -192,7 +202,7 @@ export default function Patrol({preferredMall = '', active, onOpen}: {preferredM
     }
   }
 
-  async function clear(item: Alert) {
+  async function clear(item: Pick<Alert, 'alertKey' | 'spuId' | 'kind'>) {
     setBusy(true);
     try {
       await api('/api/patrol/clear', {
@@ -237,7 +247,15 @@ export default function Patrol({preferredMall = '', active, onOpen}: {preferredM
     ));
   }
 
-  const pendingText = `健康预警 ${healthUncleared} 条、流量待关注 ${trafficUncleared} 条未消警`;
+  const pendingText = `健康预警 ${healthUncleared} 条、流量待关注 ${trafficUncleared} 条、客服与订单提醒 ${shopUncleared} 项未处理`;
+  const shopItems: ShopAlert[] = current?.shopAttention?.items || [
+    ['customer_service', '客服中心 / 消费者咨询'], ['cancellations', '取消订单'], ['refunds', '退货 / 退款'],
+  ].map(([badgeKind, label]) => ({alertKey:badgeKind, badgeKind, label, kind:'shop_attention', spuId:'',
+    status:'unknown', cleared:false, message:'尚未采集，请加载最新版助手并保持商家后台登录、页面打开'}));
+  const shopUnknown = shopItems.filter(item => item.status === 'unknown').length;
+  const shopCounts = [shopUncleared || !shopUnknown ? `待处理 ${shopUncleared}` : '', shopUnknown ? `待核对 ${shopUnknown}` : ''].filter(Boolean).join(' · ');
+  const versionParts = collectorVersion.split('.').map(Number);
+  const sidebarVersionOld = /^\d+\.\d+\.\d+$/.test(collectorVersion) && (versionParts[0] === 0 && (versionParts[1] < 20 || versionParts[1] === 20 && versionParts[2] < 25));
   const slotLabel = current?.window.slot === 'morning' ? '上午 09:00–12:00' : current?.window.slot === 'afternoon' ? '下午 14:00–18:00' : '';
   const warnText = current?.window.active
     ? `当前是北京时间${slotLabel}巡店时段，还有${pendingText}。可先去巡店处理；关闭后仍可使用其他工具。`
@@ -287,6 +305,29 @@ export default function Patrol({preferredMall = '', active, onOpen}: {preferredM
           </p>
         )}
       </section>
+      {current && <section className="panel" aria-label="客服与订单红点预警">
+        <div className="sectionhead"><div><h2>客服与订单提醒 · {shopCounts}</h2>
+          <p>根据当前店铺左侧菜单的红点或数字提醒预警。保持商家后台登录并打开，助手约每分钟自动核对一次；需要时临时展开菜单并恢复，无需手动保持展开。</p>
+          <p className="panelnote">页面操作时自动让行。未能识别或超过 {current.shopAttention?.freshnessMinutes ?? 5} 分钟未更新时显示“待核对”。确认处理只记录本次提醒，新出现的红点会再次预警。</p>
+        </div></div>
+        {sidebarVersionOld && <p className="banner danger" role="status">当前浏览器助手为 {collectorVersion}，折叠菜单自动核对需要 0.20.25 或以上版本。请在浏览器扩展管理中重新加载「统一助手」，再刷新 Temu 页面。仅刷新网页不会加载新版扩展。</p>}
+        <div className="shop-alert-cards">
+          {shopItems.map(item => <article className="shop-alert-card" key={item.badgeKind} aria-label={item.label + '预警'}>
+            <div className="sectionhead" style={{gap:8}}><h3 style={{margin:0}}>{item.label}</h3>
+              <span className={'tag ' + (item.status === 'attention' ? item.cleared ? 'green' : 'red' : item.status === 'clear' ? 'green' : 'amber')}>
+                {item.status === 'attention' ? item.cleared ? '已确认处理' : '待处理' : item.status === 'clear' ? '无红点' : '待核对'}
+              </span></div>
+            <strong style={{fontSize:26}}>{item.status === 'attention' ? item.count == null ? '有红点' : item.count + (item.countLowerBound ? '+' : '') : item.status === 'clear' ? '0' : '待核对'}</strong>
+            <p className="panelnote">{item.message}</p>
+            <small>采集：{stamp(item.captured)}</small>
+            {item.targetUrl && <a className="external" href={item.targetUrl} target="_blank" rel="noreferrer">打开后台 ↗</a>}
+            {item.status === 'attention' && !item.cleared && <div style={{display:'grid',gap:8,marginTop:8}}>
+              <input aria-label={'店铺预警处理备注 ' + item.label} placeholder="处理备注（选填）" value={notes[item.alertKey] || ''} onChange={e => setNotes({...notes,[item.alertKey]:e.target.value})}/>
+              <Button disabled={busy || refreshing} onClick={() => clear(item)}>确认已处理</Button>
+            </div>}
+          </article>)}
+        </div>
+      </section>}
       {current && <div className="daily-audit-grid">
         <section className="panel">
           <h2>健康预警 · 待处理 {current.health.unclearedCount}</h2>

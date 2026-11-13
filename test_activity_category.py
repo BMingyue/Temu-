@@ -109,6 +109,46 @@ class ActivityCategoryTests(unittest.TestCase):
         self.assertFalse(result['eligible'])
         self.assertFalse(result['priceActionAllowed'])
 
+    def blanket_check(self, category, captured=None):
+        config = activity_jobs.config_from({'category':'毛毯', 'two_price_mode':True,
+            'size_prices':{'60×80in':{'floor':'30','target_daily':'40'}}})
+        candidate = {**self.candidate, 'specification':'60×80in'}
+        product = {**self.product(), '_productCategory':category}
+        return activity_jobs.enrollment_precheck(candidate, product, False, config, captured or self.captured)
+
+    def test_blanket_official_leaf_and_parent_alias_match_without_size_guess(self):
+        for name, path in [('小盖毯、午休毯', []), ('其他盖毯', ['家居、厨房用品','毯子、盖毯'])]:
+            result = self.blanket_check({'categoryName':name, 'categorySource':'platform_category',
+                'platformCategoryId':'11901', 'platformCategoryName':name, 'platformCategoryPath':path})
+            self.assertTrue(result['categoryMatched'])
+            self.assertTrue(result['eligible'])
+            self.assertEqual(result['categoryEvidence']['categoryMatchSource'], 'platform_category_alias')
+
+    def test_blanket_alias_never_overrides_mapping_manual_choice_or_conflict(self):
+        for source in ['local_maintenance', 'platform_category_rule', 'platform_category']:
+            category = {'categoryName':'地垫', 'categorySource':source,
+                'platformCategoryId':'11901', 'platformCategoryName':'小盖毯、午休毯',
+                'platformCategoryPath':['毯子、盖毯']}
+            if source == 'platform_category':
+                category['platformCategoryConflict'] = True
+            result = self.blanket_check(category)
+            self.assertFalse(result['eligible'])
+            self.assertNotEqual(result['categoryEvidence']['categoryMatchSource'], 'platform_category_alias')
+
+    def test_similar_text_and_same_size_do_not_match_blankets(self):
+        for name in ['地垫', '毛毯图案T恤', '小盖毯、午休毯配件']:
+            result = self.blanket_check({'categoryName':name, 'categorySource':'platform_category',
+                'platformCategoryId':'99', 'platformCategoryName':name})
+            self.assertFalse(result['categoryMatched'])
+            self.assertFalse(result['eligible'])
+
+    def test_blanket_alias_keeps_expired_candidates_pending(self):
+        result = self.blanket_check({'categoryName':'小盖毯、午休毯', 'categorySource':'platform_category',
+            'platformCategoryId':'11901', 'platformCategoryName':'小盖毯、午休毯'}, '2020-01-01T00:00:00Z')
+        self.assertTrue(result['categoryMatched'])
+        self.assertFalse(result['eligible'])
+        self.assertIn('已过期', ';'.join(result['pendingReasons']))
+
 
 if __name__ == '__main__':
     unittest.main()
