@@ -31,12 +31,10 @@ def main():
         components=json.loads(bundle.read(prefix+'workbench-components.json'))
         if info['uploader']!=components['uploader']['version'] or uploader['version']!=info['uploader'] or manifest['version']!=info['unified_extension']:
             raise RuntimeError('Unexpected version')
-        for folder in ('browser_extension','gpt_chrome_extension'):
+        for folder in ('browser_extension',):
             value=json.loads(bundle.read(prefix+folder+'/manifest.json'))
             if set(value['background'])!={'service_worker'} or 'browser_specific_settings' in value:
                 raise RuntimeError('Invalid Chrome MV3 manifest: '+folder)
-        if json.loads(bundle.read(prefix+'gpt_chrome_extension/manifest.json'))['version']!=info['gpt_extension']:
-            raise RuntimeError('GPT extension version differs')
         html=bundle.read(prefix+'web-dist/index.html').decode('utf-8')
         assets=re.findall(r'(?:src|href)="/([^"]+)"',html)
         if not assets or any(prefix+'web-dist/'+asset not in names for asset in assets): raise RuntimeError('Frontend assets missing')
@@ -48,8 +46,6 @@ def main():
             if prefix+required not in names: raise RuntimeError('Missing upgrade entry '+required)
         forbidden={'data','state','logs','__pycache__','.migration','.openai'}
         if any(forbidden.intersection(Path(name[len(prefix):]).parts) for name in names): raise RuntimeError('User/cache directory included')
-        if bundle.read(prefix+'gpt_chrome_extension/config.js').strip()!=b'globalThis.WORKBENCH_TOKEN="";':
-            raise RuntimeError('GPT token embedded')
         config=bundle.read(prefix+'browser_extension/workbench-config.js').decode('utf-8')
         if 'wbPairLocalService' not in config or 'WORKBENCH_CONFIG.token' in config: raise RuntimeError('Invalid pairing configuration')
     with args.archive.open('rb') as stream: digest=hashlib.file_digest(stream,'sha256').hexdigest()

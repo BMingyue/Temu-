@@ -28,8 +28,6 @@ class CleanInstallTests(unittest.TestCase):
             'workbench-release.json':json.dumps({'product':'temu-workbench','version':'2026.10.24.2'}),
             '版本信息.json':json.dumps({'release':'2026.10.24.2','contains_user_data':False}),
             'browser_extension/manifest.json':json.dumps({'background':{'service_worker':'service-worker.js'}}),
-            'gpt_chrome_extension/manifest.json':json.dumps({'background':{'service_worker':'service-worker.js'}}),
-            'gpt_chrome_extension/config.js':'empty-token',
             'local_tools/qualification/assets/说明.txt':'configure your own',
         }
         for name, value in contents.items(): self.write(self.source,name,value)

@@ -1,7 +1,29 @@
 (() => {
   if (window.__TEMU_DASHBOARD_BRIDGE__) return;
   window.__TEMU_DASHBOARD_BRIDGE__ = true;
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const sleep = (ms) => {
+    const duration = Math.max(0, Number(ms) || 0);
+    if (typeof document !== "undefined" && document.hidden && duration >= 50 && duration <= 15000 && typeof window.postMessage === "function") {
+      return new Promise((resolve) => {
+        const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(fallback);
+          window.removeEventListener("message", onReply);
+          resolve();
+        };
+        const onReply = (event) => {
+          if (event.source === window && event.data?.source === "temu-dashboard-extension-sleep" && event.data?.id === id) done();
+        };
+        const fallback = setTimeout(done, duration + 1500);
+        window.addEventListener("message", onReply);
+        window.postMessage({source: "temu-dashboard-page-sleep", id, ms: duration}, "*");
+      });
+    }
+    return new Promise((resolve) => setTimeout(resolve, duration));
+  };
   let activeRequestId = "";
 
   // Activity candidate lists are virtualized: older rows disappear from the

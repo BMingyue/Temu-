@@ -1094,8 +1094,13 @@ function verifyEnvironment() {
   if (!chrome) errors.push('未找到工作台专用浏览器，请重新安装完整工作台。');
   if (!fs.existsSync(STORE_CONFIRM_SCRIPT)) errors.push(`缺少店铺确认窗口：${STORE_CONFIRM_SCRIPT}`);
   const resolvedFiles = {};
+  const bundledFolder = path.join(__dirname, 'bundled-assets');
+  const hasLocalMaterials = Object.values(CONFIG.files)
+    .some(fileName => fs.existsSync(path.join(CONFIG.materialFolder, fileName)));
+  const materialFolder = hasLocalMaterials || !fs.existsSync(bundledFolder)
+    ? CONFIG.materialFolder : bundledFolder;
   for (const [key, fileName] of Object.entries(CONFIG.files)) {
-    const fullPath = path.join(CONFIG.materialFolder, fileName);
+    const fullPath = path.join(materialFolder, fileName);
     resolvedFiles[key] = fullPath;
     if (!fs.existsSync(fullPath)) {
       errors.push(`缺少素材：${fullPath}`);
@@ -1110,7 +1115,7 @@ function verifyEnvironment() {
     }
   }
   if (errors.length) throw new Error(errors.join('\n'));
-  return { chrome, files: resolvedFiles };
+  return { chrome, files: resolvedFiles, materialFolder };
 }
 
 function verifyComplianceEnvironment() {
@@ -1944,7 +1949,7 @@ async function main() {
   console.log(` Temu 小地毯实拍图 + GCC资质自动上传 v${CONFIG.version}`);
   console.log('==============================================');
   const environment = verifyEnvironment();
-  if (!IS_DIAGNOSTIC) writeStatus('environment-ok', { materialFolder: CONFIG.materialFolder });
+  if (!IS_DIAGNOSTIC) writeStatus('environment-ok', { materialFolder: environment.materialFolder });
   log('四张实拍图、GCC PDF 及 Chrome 检查通过。');
   for (const fileName of Object.values(CONFIG.files)) log(`素材：${fileName}`);
 

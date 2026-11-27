@@ -3,6 +3,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { Button } from '@/components/ui/button';
 import SyncAudit from './sync-audit';
 import FlowDetail from './flow-detail';
+import SilentCollectorBar from './silent-collector-bar';
 import {BatchSelectionTools,useBatchSelection} from './batch-selection';
 import { useWorkbenchMode } from './workbench-mode';
 type Row = Record<string, any>;
@@ -122,11 +123,15 @@ export default function Collector({
   }, [shop]);
   useEffect(() => {
     load().catch((e) => setError(e.message));
-    const t = setInterval(
-      () => load().catch((e) => setError(e.message)),
-      15000,
-    );
-    return () => clearInterval(t);
+    const tick = () => {
+      if (!document.hidden) load().catch((e) => setError(e.message));
+    };
+    const t = setInterval(tick, 15000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener('visibilitychange', tick);
+    };
   }, [load]);
   const records: Row[] = (data?.records?.[kind] || []).filter((row:Row)=>!shop||String(row._mall_id)===shop),
     receipts: Row[] = data?.receipts || [];
@@ -212,6 +217,7 @@ export default function Collector({
         </p>
       </section>}
       {error && <div className="banner danger">{error}</div>}
+      <SilentCollectorBar mallId={shop || preferredMall} compact />
       <section className="panel collector-tasks">
         <div className="sectionhead">
           <div>
@@ -298,7 +304,7 @@ export default function Collector({
             style={{
               textAlign: 'left',
               cursor: 'pointer',
-              borderColor: kind === key ? '#df6b36' : undefined,
+              borderColor: kind === key ? '#4662d6' : undefined,
             }}
             onClick={() => setKind(key)}
             key={key}

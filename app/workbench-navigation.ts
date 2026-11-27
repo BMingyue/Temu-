@@ -2,7 +2,7 @@ export type SectionId = 'patrol' | 'maintenance' | 'launch';
 export const sections = [
   {id: 'patrol', title: '巡店', detail: '查预警 · 看数据 · 做巡检', first: 'patrol'},
   {id: 'maintenance', title: '维护', detail: '管商品 · 报活动 · 处理异常', first: 'product-status'},
-  {id: 'launch', title: '上新', detail: '选品采图 · 生图 · 店小秘上架', first: 'home'},
+  {id: 'launch', title: '上新', detail: '上新工作台 · 生图画布', first: 'images'},
 ] as const;
 export const tools = [
   {id:'patrol', title:'巡店预警', section:'patrol'},
@@ -17,10 +17,7 @@ export const tools = [
   {id:'collector', title:'采集任务中心', section:'maintenance'},
   {id:'filetools', title:'长文件名迁移', section:'maintenance'},
   {id:'more', title:'辅助与设置', section:'maintenance'},
-  {id:'home', title:'上新总览', section:'launch'},
-  {id:'selection', title:'选品与采图', section:'launch'},
-  {id:'images', title:'GPT 批量生图', section:'launch'},
-  {id:'listing', title:'店小秘上架', section:'launch'},
+  {id:'images', title:'上新工作台', section:'launch'},
   {id:'traffic', title:'历史页面快照', section:'maintenance', extra:true},
   {id:'overview', title:'CSV 经营复盘', section:'maintenance', extra:true},
   {id:'catalog', title:'历史商品目录', section:'maintenance', extra:true},

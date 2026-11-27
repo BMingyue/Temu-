@@ -8,7 +8,7 @@ import subprocess
 import threading
 import time
 
-import gpt_browser_profiles as browsers
+import browser_runtime as browsers
 from workbench_processes import WEB_PORT
 
 ROOT = Path(__file__).resolve().parent
@@ -20,13 +20,17 @@ LAST_OPENED = {}
 
 
 def _row(data, executable):
-    return dict(executable=str(executable), profile_path=str(Path(data).resolve() / 'collector-browser/user-data'))
+    return dict(id='collector-browser', label='采集浏览器', browser='chrome', managed=True,
+                executable=str(executable), profile_path=str(Path(data).resolve() / 'collector-browser/user-data'))
 
 
 def status(data):
     executable = browsers._testing_runtime()
     available = bool(executable and (EXTENSION / 'manifest.json').is_file())
-    running = bool(executable and browsers._chrome_process(_row(data, executable)))
+    try:
+        running = bool(executable and browsers._chrome_process(_row(data, executable)))
+    except ValueError:
+        running = None
     try:
         version = json.loads((EXTENSION / 'manifest.json').read_text(encoding='utf-8'))['version']
     except (OSError, ValueError, KeyError):
@@ -71,6 +75,12 @@ def open_browser(data, target='store'):
         manifest['background'] = {'service_worker': manifest['background']['service_worker']}
         manifest.pop('browser_specific_settings', None)
         (extension / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+        if Path(data).resolve().parent == ROOT.resolve():
+            try:
+                from register_native_host import ensure_registered
+                ensure_registered(ROOT, extra_paths=[extension])
+            except Exception:
+                pass
         Path(row['profile_path']).mkdir(parents=True, exist_ok=True)
         process = subprocess.Popen(
             [str(executable), '--user-data-dir=' + row['profile_path'], '--profile-directory=Default',

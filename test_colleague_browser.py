@@ -59,6 +59,14 @@ class ColleagueBrowserTests(unittest.TestCase):
         self.assertEqual(result['extension_version'],'0.20.11')
         self.assertFalse(self.data.exists())
 
+    def test_status_uses_the_real_managed_chrome_process_contract(self):
+        self.patches[-1].stop()
+        with patch.object(browser.browsers.psutil, 'process_iter', return_value=[]):
+            result = browser.status(self.data)
+        self.assertTrue(result['available'])
+        self.assertFalse(result['running'])
+        self.assertFalse(self.data.exists())
+
     def test_failed_browser_exit_is_explained(self):
         process=Mock(); process.wait.return_value=12
         with patch.object(browser.subprocess,'Popen',return_value=process):

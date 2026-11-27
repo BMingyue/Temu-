@@ -14,13 +14,23 @@ async function wbReconnectLocalWebBridges() {
   const results = await Promise.allSettled(targets.map(tab => chrome.scripting.executeScript({target:{tabId:tab.id,frameIds:[0]},files:["workbench-web-bridge.js"]})));
   return {attempted:targets.length,connected:results.filter(result => result.status === "fulfilled").length};
 }
+async function wbCleanOrphanHelperTabs() {
+  if (typeof chrome.tabs?.query !== "function") return;
+  try {
+    const tabs = await chrome.tabs.query({url:["https://agentseller-us.temu.com/*","https://agentseller.temu.com/*"]});
+    for (const tab of tabs) {
+      if (tab?.id && typeof wbProductHelper === "function" && wbProductHelper(tab)) {
+        await chrome.tabs.remove(tab.id).catch(() => null);
+      }
+    }
+  } catch {}
+}
 wbReconnectLocalWebBridges().catch(() => {});
-chrome.runtime.onStartup?.addListener(() => { wbReconnectLocalWebBridges().catch(() => {}); });
+chrome.runtime.onStartup?.addListener(() => { wbReconnectLocalWebBridges().catch(() => {}); wbCleanOrphanHelperTabs().catch(() => {}); });
 
 chrome.runtime.onInstalled.addListener(async () => {
   await wbReconnectLocalWebBridges().catch(() => {});
-  const tabs = await chrome.tabs.query({url:["https://agentseller-us.temu.com/*","https://agentseller.temu.com/*","https://ads.temu.com/*"]});
-  await Promise.all(tabs.filter((tab) => tab.id).map((tab) => chrome.tabs.reload(tab.id).catch(() => null)));
+  await wbCleanOrphanHelperTabs().catch(() => {});
 });
 
 const capturedRequests = new Map();
@@ -163,6 +173,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (_sender.id !== chrome.runtime.id) throw new Error("本地采集接口来源无效");
       sendResponse(await wbLocalDatabaseApi(message));
     })().catch((error) => sendResponse({ok:false,status:0,error:String(error)}));
+    return true;
+  }
+  if (message?.type === "WB_SLEEP") {
+    if (_sender.id !== chrome.runtime.id) return false;
+    const ms = Math.max(0, Math.min(15000, Math.round(Number(message.ms) || 0)));
+    setTimeout(() => sendResponse({ok: true}), ms);
     return true;
   }
   if (message?.type === "CURRENT_TAB") {

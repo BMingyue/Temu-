@@ -21,7 +21,9 @@
 !/workbench-components.json
 !/pnpm-lock.yaml
 !/pnpm-workspace.yaml
+!/requirements.txt
 !/requirements-rpa.txt
+!/启动明月工作台.cmd
 !/app/
 !/components/
 !/hooks/

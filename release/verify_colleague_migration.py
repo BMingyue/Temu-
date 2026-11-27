@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import uuid
 import urllib.request
 
@@ -15,7 +16,7 @@ def main():
     args=parser.parse_args()
     bundle=args.bundle.resolve()
     expected_uploader=json.loads((bundle/'workbench-components.json').read_text(encoding='utf-8'))['uploader']['version']
-    fixture=Path('D:/Chatgpt_harness/_packagecheck')/('colleague-'+uuid.uuid4().hex[:6])
+    fixture=Path(tempfile.gettempdir())/'mingyue-packagecheck'/('colleague-'+uuid.uuid4().hex[:6])
     fixture.mkdir(parents=True)
     target=fixture/'同事 工作台'
     appdata=fixture/'appdata'

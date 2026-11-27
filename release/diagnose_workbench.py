@@ -27,9 +27,9 @@ def diagnose():
         add('北京时间支持', True)
     except Exception:
         add('北京时间支持', False, '时区组件缺失，请重新完整安装。')
-    import gpt_browser_profiles
-    add('专用浏览器', bool(gpt_browser_profiles._testing_runtime()), 'Chrome for Testing')
-    for folder, label in (('browser_extension','采集助手'),('gpt_chrome_extension','生图助手'),('local_tools/dxm-uploader','店小秘上架')):
+    import browser_runtime
+    add('专用浏览器', bool(browser_runtime._testing_runtime()), 'Chrome for Testing')
+    for folder, label in (('browser_extension','采集助手'),('local_tools/dxm-uploader','店小秘组件')):
         try:
             filename = '版本信息.json' if folder.startswith('local_tools') else 'manifest.json'
             version = json.loads((ROOT/folder/filename).read_text(encoding='utf-8'))['version']

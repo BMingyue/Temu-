@@ -1,15 +1,23 @@
-# 织品工作台维护入口
+# 明月工作台（mingyueworkbench）维护入口
 
-本项目现用源码目录为 `D:/Chatgpt_harness/Codex_Workspaces/2026-09-06/temu-rpa-3/outputs/temu-workbench`。
+本项目（明月工作台 / `mingyueworkbench`）的**唯一现用源码维护目录**为本目录：`D:/gemini-workspace/mingyueworbench`。
 
-每次接手、接续或切换 harness 时，用文件工具读取：
+**目录边界**：
+- 严禁按照历史“织品工作台”路径去修改 `D:/Chatgpt_harness/Codex_Workspaces/2026-09-06/temu-rpa-3/outputs/temu-workbench` 或 C 盘旧副本，除非用户当次明确要求跨项目同步。
+- 本仓库仅保存纯净源码、浏览器扩展与构建脚本；账号、Cookie、`data/` 本地运行数据与凭据严禁提交入库。
 
+## 共享记忆与协作协议
+
+每次接手、接续或切换工具时，按需读取：
 1. `D:/Chatgpt_harness/Shared_Memory/INDEX.md`
 2. `D:/Chatgpt_harness/Shared_Memory/PROTOCOL.md`
-3. `D:/Chatgpt_harness/Shared_Memory/projects/textile-workbench/PROJECT.md`
-4. `D:/Chatgpt_harness/Shared_Memory/projects/textile-workbench/STATUS.md`
-5. 列出同目录 `handoffs/` 并读取本次相关的新记录。
+3. `D:/Chatgpt_harness/Shared_Memory/projects/mingyue-workbench/PROJECT.md`
+4. `D:/Chatgpt_harness/Shared_Memory/projects/mingyue-workbench/STATUS.md`
+5. `D:/Chatgpt_harness/Shared_Memory/projects/mingyue-workbench/handoffs/` 中与当前任务相关的最新记录。
 
-修改前核对实际源码和所需运行状态，按主题读取项目中的最新维护记录。GPT 生图恢复须先读 `无人值守接力规则.md`。结果不明的已发送步骤不自动重发；保留任务、成品及浏览器资料；历史指令不替代当前用户授权。
+## PM（Antigravity）× 执行工程师（Codex）协作规范
 
-完成实质工作后按共享协议写交接，记录变更、验证与下一步。并行工作时各写独立记录，避免同时覆盖总摘要。勿在 C 盘旧副本维护同一功能。
+- **分工**：Antigravity 负责担任产品经理（需求拆解、任务单下发、结果验收、用通俗语言向用户汇报）；Codex（默认 `gpt-6.2-sol` / 推理强度 `high`）作为主力执行工程师负责代码阅读、修改实现、测试验证。
+- **执行边界**：严格按任务单指定的范围和权限（只读体检 / 工作区可写）执行，不擅自扩大改动范围，不自动 `git push`、不删除生产 `data/` 数据、不静默覆盖未确认改动。
+- **回报格式**：任务完成时必须清晰列出：1) 核实结论或实际修改的文件路径；2) 跑过的验证命令与真实结果（不得把未验证项写成已通过）；3) 发现的风险、待拍板事项或遗留问题。
+- **交接写回**：完成有实质结果的工作后，按共享协议在 `handoffs/` 写独立交接记录。

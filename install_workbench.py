@@ -244,7 +244,7 @@ def install_clean(source, target, old_roots=(), reset_uploader=True, notify=prin
                 if digest(destination) != expected:
                     raise RuntimeError('文件复制校验失败：'+name)
             # This also checks the Chromium-only manifest in the actual copied package.
-            for folder in ('browser_extension', 'gpt_chrome_extension'):
+            for folder in ('browser_extension',):
                 manifest = json.loads((staging/folder/'manifest.json').read_text(encoding='utf-8'))
                 if 'scripts' in manifest.get('background', {}) or 'browser_specific_settings' in manifest:
                     raise RuntimeError('Chrome 插件配置不正确，请重新下载本次全新安装包。')
@@ -341,11 +341,11 @@ def create_shortcut(target):
 $ErrorActionPreference='Stop'
 $folder=$env:TEMU_INSTALL_TARGET
 $desktop=[Environment]::GetFolderPath('Desktop')
-$link=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $desktop '织品工作台.lnk'))
+$link=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $desktop '明月工作台.lnk'))
 $link.TargetPath=Join-Path $folder 'runtime\python\pythonw.exe'
 $link.Arguments='-E -B "'+(Join-Path $folder 'launcher.py')+'"'
 $link.WorkingDirectory=$folder
-$link.Description='织品工作台'
+$link.Description='明月工作台'
 $link.Save()
 """
     subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',code],
@@ -353,6 +353,11 @@ $link.Save()
 
 
 def launch(target):
+    try:
+        from register_native_host import ensure_registered
+        ensure_registered(target)
+    except Exception:
+        pass
     env = os.environ.copy()
     for name in ('PYTHONHOME','PYTHONPATH','TCL_LIBRARY','TK_LIBRARY','TEMU_WORKBENCH_DATA'):
         env.pop(name, None)
@@ -364,11 +369,11 @@ def wizard(source=ROOT, initial=None):
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
     app = tk.Tk()
-    app.title('织品工作台 · 安装')
+    app.title('明月工作台 · 安装')
     app.geometry('780x640')
     source = Path(source).resolve()
     old = discover_old(source)
-    default = old[0] if len(old)==1 else Path('D:/TemuWorkbench') if Path('D:/').is_dir() else Path.home()/'TemuWB'
+    default = old[0] if len(old)==1 else Path('D:/MingyueWorkbench') if Path('D:/').is_dir() else Path.home()/'MingyueWB'
     if initial:
         default = Path(initial)
     target = tk.StringVar(value=str(default))
@@ -376,8 +381,8 @@ def wizard(source=ROOT, initial=None):
     removed = tk.BooleanVar(value=False)
     status = tk.StringVar(value='首次使用保持推荐位置，点击“安装并打开”即可。' if not old else '请完成或停止旧工作台任务，再确认下面的旧目录。')
     box = ttk.Frame(app,padding=20); box.pack(fill='both',expand=True)
-    ttk.Label(box,text='装好后，双击桌面入口即可使用',font=('Microsoft YaHei UI',17,'bold')).pack(anchor='w')
-    ttk.Label(box,text='已包含运行环境、专用浏览器、采集助手、生图助手和店小秘 1.7.1。首次使用无需另外安装软件。',
+    ttk.Label(box,text='装好后，双击桌面“明月工作台”即可使用',font=('Microsoft YaHei UI',17,'bold')).pack(anchor='w')
+    ttk.Label(box,text='已包含运行环境、专用采集浏览器、统一助手与护眼/强制重启通道。首次使用无需另外安装软件。',
               wraplength=720).pack(anchor='w',pady=8)
     row=ttk.Frame(box); row.pack(fill='x')
     ttk.Label(row,text='安装到：').pack(side='left')
@@ -461,8 +466,8 @@ def wizard(source=ROOT, initial=None):
                     installed=Path(value['target'])
                     status.set('安装完成：'+str(installed))
                     messagebox.showinfo('安装完成',
-                        value.get('shortcut_warning','桌面已创建“织品工作台”快捷方式。')+
-                        '\n\n接下来会自动打开工作台，按首页首次使用提示登录自己的账号。\n专用浏览器会自动加载助手，无需手动安装插件。')
+                        value.get('shortcut_warning','桌面已创建“明月工作台”快捷方式。')+
+                        '\n\n接下来会自动打开明月工作台，专用浏览器会自动加载统一助手，无需手动安装插件。')
                     launch(installed)
                     app.destroy(); return
         except queue.Empty: pass

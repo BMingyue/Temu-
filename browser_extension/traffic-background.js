@@ -4,13 +4,16 @@
   const TARGET = 'https://agentseller-us.temu.com/main/flux-analysis';
   const VISIBILITY = 'workbench.panel.visibility.v1';
   const allowed = url => { try { const u = new URL(url); return u.origin === 'https://agentseller-us.temu.com' && /^\/main\/flux-analysis\/?$/.test(u.pathname) && !u.searchParams.has('wb_accelerator_status') && !u.searchParams.has('wb_auto_flow'); } catch { return false; } };
+  const WORKBENCH_ORIGINS = new Set(['http://127.0.0.1:5173']);
   let queue = Promise.resolve(), opening = null;
-  globalThis.wbTrafficActive = true;
+  globalThis.wbTrafficActive = false;
   const initialized = chrome.storage.session.get('trafficLease').then(async ({trafficLease}) => {
     if (!trafficLease) return;
-    const tab = await chrome.tabs.get(trafficLease.tabId).catch(() => null);
+    const stale = Number(trafficLease.updated) > 0 && Date.now() - Number(trafficLease.updated) > 300000;
+    const tab = stale ? null : await chrome.tabs.get(trafficLease.tabId).catch(() => null);
     if (!tab || !allowed(tab.url)) await chrome.storage.session.remove('trafficLease');
   }).finally(async () => { globalThis.wbTrafficActive = Boolean((await chrome.storage.session.get('trafficLease')).trafficLease); });
+  globalThis.wbTrafficReady = initialized;
   async function releaseTab(tabId) {
     queue = queue.catch(() => {}).then(async () => {
       await initialized;
@@ -62,7 +65,7 @@
     if (sender.id !== chrome.runtime.id) return false;
     const source = sender.tab?.url || sender.url || '';
     let trusted = false;
-    try { const origin = new URL(source).origin; trusted = origin === 'http://127.0.0.1:5173' || /^https:\/\/agentseller(?:-us)?\.temu\.com$/.test(origin) || source.startsWith(chrome.runtime.getURL('')); } catch {}
+    try { const origin = new URL(source).origin; trusted = WORKBENCH_ORIGINS.has(origin) || /^https:\/\/agentseller(?:-us)?\.temu\.com$/.test(origin) || source.startsWith(chrome.runtime.getURL('')); } catch {}
     if (['WORKBENCH_PING','WORKBENCH_OPEN_TRAFFIC_ACCELERATOR'].includes(message?.type) && !trusted) return false;
     if (['WORKBENCH_COLLECTOR_STATUS','WORKBENCH_COLLECTOR_RESERVE','WORKBENCH_COLLECTOR_COMMIT'].includes(message?.type)) {
       const statusOnly=message.type==='WORKBENCH_COLLECTOR_STATUS';
@@ -85,7 +88,7 @@
     }
     if (message?.type === 'WORKBENCH_PING') { respond({ok:true,version:chrome.runtime.getManifest().version,capabilities:['traffic-accelerator']}); return false; }
     if (message?.type === 'WORKBENCH_OPEN_TRAFFIC_ACCELERATOR') {
-      const fromWorkbench = (() => { try { return new URL(source).origin === 'http://127.0.0.1:5173'; } catch { return false; } })();
+      const fromWorkbench = (() => { try { return WORKBENCH_ORIGINS.has(new URL(source).origin); } catch { return false; } })();
       const expectedMallId = typeof message.expectedMallId === 'string' ? message.expectedMallId : '';
       if ((fromWorkbench || message.expectedMallId != null) && !/^[1-9]\d{0,39}$/.test(expectedMallId)) {
         respond({ok:false,error:'请先在工作台选择当前店铺，再打开流量加速器面板'});return false;

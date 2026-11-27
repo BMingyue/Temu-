@@ -92,9 +92,9 @@ class ExtensionBootstrapTests(unittest.TestCase):
                 with self.request(server, '/api/bridge/gpt/bootstrap', origin=origin) as response:
                     value = json.loads(response.read().decode('utf-8'))
                     self.assertEqual(value['token'], token)
-                    self.assertEqual(value['extension_version'], backend.gpt_extension_bridge.EXTENSION_VERSION)
+                    self.assertEqual(value['service'], 'temu-workbench')
                     self.assertEqual(response.headers['Access-Control-Allow-Origin'], origin)
-                with self.request(server, '/api/bridge/gpt/watchdog', origin=origin, token=value['token']) as response:
+                with self.request(server, '/api/bridge/collector-control', origin=origin, token=value['token']) as response:
                     self.assertEqual(response.status, 200)
                     self.assertIn('pending', json.loads(response.read().decode('utf-8')))
             finally:

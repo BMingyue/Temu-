@@ -1,7 +1,8 @@
 // Read merchant navigation badges. A collapsed, explicitly identified parent
 // disclosure may be temporarily opened and restored. Never follow leaf links,
 // open conversations, acknowledge badges, or retain customer/order content.
-async function wbReadSidebarBadges() {
+async function wbReadSidebarBadges(options = {}) {
+  const passiveOnly = options?.passiveOnly === true;
   const allowed = /^https:\/\/agentseller(?:-us)?\.temu\.com$/;
   if (!allowed.test(location.origin)) throw Error('非商家后台页面');
   const mall = () => (document.cookie.match(/(?:^|;\s*)mallid=(\d+)(?:;|$)/) || [])[1] || '';
@@ -246,7 +247,7 @@ async function wbReadSidebarBadges() {
   try {
     rows=await stable();
     const editing=document.activeElement?.matches('input,textarea,select,[contenteditable="true"]');
-    if(!editing)for(const group of ['客服中心','订单管理']) {
+    if(!editing&&!passiveOnly)for(const group of ['客服中心','订单管理']) {
       const kinds=definitions.filter(def=>def.group===group).map(def=>def.kind);
       if(!rows.some(row=>kinds.includes(row.kind)&&(row.status==='unknown'||row.evidence==='group_badge')))continue;
       const control=disclosure(group);
@@ -316,15 +317,24 @@ async function wbCollectSidebarAlerts(tab,identity) {
   // Bound this runtime cache when many shops/tabs have been visited.
   for(const [old,at] of wbSidebarAttempts)if(now-at>3600000)wbSidebarAttempts.delete(old);
   try {
-    await chrome.storage?.local?.set({'workbench.sidebar.status.v1':{mall_id:mall,started_at:Date.now(),checked_at:0,error:'',probe:{stage:'scanning'}}});
-    const result=(await chrome.scripting.executeScript({target:{tabId:tab.id,frameIds:[0]},func:wbReadSidebarBadges}))[0]?.result;
+    const autoState=(await chrome.storage?.local?.get?.('workbench.auto.v1'))?.['workbench.auto.v1']||{};
+    const prevSidebar=(await chrome.storage?.local?.get?.('workbench.sidebar.status.v1'))?.['workbench.sidebar.status.v1']||{};
+    const recentFull=prevSidebar.mall_id===mall&&Date.now()-Number(prevSidebar.full_checked_at||0)<15*60000;
+    const passiveOnly=Boolean(tab.active&&autoState.silentMode!==false&&recentFull);
+    await chrome.storage?.local?.set({'workbench.sidebar.status.v1':{...prevSidebar,mall_id:mall,started_at:Date.now(),error:'',probe:{stage:passiveOnly?'passive':'scanning'}}});
+    const result=(await chrome.scripting.executeScript({target:{tabId:tab.id,frameIds:[0]},func:wbReadSidebarBadges,args:[{passiveOnly}]}))[0]?.result;
     if(!result||result.sourceMallId!==mall)return;
     const after=await wbSellerIdentity(await chrome.tabs.get(tab.id));
     if(String(after.current_mall_id||'')!==mall)return;
+    // In passive foreground mode, keep previously verified clear/attention leaf state rather than overwriting with 'unknown'.
+    if(passiveOnly&&!result.rows.some(r=>r.status==='attention')&&result.rows.some(r=>r.status==='unknown')&&recentFull){
+      await chrome.storage?.local?.set({...prevSidebar,mall_id:mall,checked_at:Date.now(),error:'',probe:{...result.probe,passive:true}});
+      return;
+    }
     await wbEnqueue({method:'POST',path:'/api/client/shop-alerts',body:{mall_id:mall,source_mall_id:mall,
       store_name:identity.store_name||'',rows:result.rows}});
     await wbFlush();
-    await chrome.storage?.local?.set({'workbench.sidebar.status.v1':{mall_id:mall,checked_at:Date.now(),error:'',probe:result.probe||{}}});
+    await chrome.storage?.local?.set({'workbench.sidebar.status.v1':{mall_id:mall,checked_at:Date.now(),full_checked_at:passiveOnly?Number(prevSidebar.full_checked_at||0):Date.now(),error:'',probe:result.probe||{}}});
   } finally {wbSidebarCollecting=false;}
 }
 globalThis.wbCollectSidebarAlerts=wbCollectSidebarAlerts;

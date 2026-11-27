@@ -1,5 +1,5 @@
 """Double-click launcher; reuse a healthy local instance, hide helper consoles."""
-import os, subprocess, sys, time, urllib.request, webbrowser, json, ctypes, msvcrt, psutil
+import os, shutil, subprocess, sys, time, urllib.request, webbrowser, json, ctypes, msvcrt, psutil
 from pathlib import Path
 from workbench_version import VERSION, identity
 from workbench_processes import check_ports, BACKEND_PORT, WEB_PORT
@@ -7,6 +7,10 @@ ROOT=Path(__file__).resolve().parent
 NODE=ROOT/'runtime/node.exe'
 SUPERVISOR=ROOT/'service_supervisor.py'
 SUPERVISOR_TASK='Temu Workbench Supervisor'
+def _node_exe():
+ if NODE.is_file():return NODE
+ found=shutil.which('node')
+ return Path(found).resolve() if found else NODE
 def healthy(url,needle=None,timeout=8):
  try:
   with urllib.request.urlopen(url,timeout=timeout) as r:
@@ -56,6 +60,12 @@ def request_scheduled_supervisor():
  if (ROOT/'web-dist/index.html').is_file():return False
  flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
  try:
+  query=subprocess.run(['schtasks.exe','/Query','/TN',SUPERVISOR_TASK,'/XML'],
+                       stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                       timeout=6,creationflags=flags)
+  if query.returncode!=0:return False
+  xml_text=query.stdout.decode('utf-8',errors='ignore').lower()
+  if str(SUPERVISOR.resolve()).lower() not in xml_text:return False
   result=subprocess.run(['schtasks.exe','/Run','/TN',SUPERVISOR_TASK],
                         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                         timeout=10,creationflags=flags)
@@ -88,6 +98,10 @@ def main():
   from workbench_processes import stop_services
   stop_services(ROOT)
  logs=ROOT/'data';logs.mkdir(exist_ok=True)
+ try:
+  from register_native_host import ensure_registered
+  ensure_registered(ROOT)
+ except Exception:pass
  startup_lock=open(logs/'startup.lock','a+b')
  startup_lock.seek(0);startup_lock.write(b'0');startup_lock.flush();startup_lock.seek(0)
  try:msvcrt.locking(startup_lock.fileno(),msvcrt.LK_NBLCK,1)
@@ -112,4 +126,4 @@ if __name__=='__main__':
  try:main()
  except Exception as exc:
   import ctypes
-  ctypes.windll.user32.MessageBoxW(0,str(exc),'织品工作台启动提示',0x10)
+  ctypes.windll.user32.MessageBoxW(0,str(exc),'明月工作台启动提示',0x10)

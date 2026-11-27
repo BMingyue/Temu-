@@ -216,13 +216,13 @@ def _record(db, mall, action, note, payload):
                (mall, window['date'], window['slot'], action, window['now'], note, json.dumps(payload, ensure_ascii=False)))
 
 
-def clear_alert(body, connect):
+def clear_alert(body, connect, now=None):
     mall = _mall(body.get('mall_id'))
     kind = body.get('kind')
     if kind not in {'health', 'traffic_attention', 'shop_attention'}:
         raise ValueError('无效预警类型')
     items = (health_anomalies(connect, mall) if kind == 'health' else traffic_attention(connect, mall)['items']
-             if kind == 'traffic_attention' else [i for i in shop_attention(connect,mall)['items'] if i['status']=='attention'])
+             if kind == 'traffic_attention' else [i for i in shop_attention(connect,mall,now=now)['items'] if i['status']=='attention'])
     item = next((i for i in items if i['alertKey'] == body.get('alert_key') and i['spuId'] == str(body.get('spu_id', ''))), None)
     if not item:
         raise ValueError('预警已变化，请刷新后核对')

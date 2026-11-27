@@ -1,5 +1,5 @@
 'use client';
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import {
   PackageCheck,
   Settings2,
@@ -9,6 +9,9 @@ import {
   AlertCircle,
   Layers,
   ListChecks,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Sparkles,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -18,9 +21,8 @@ import Traffic from './traffic';
 import Collector from './collector';
 import Daily from './daily';
 import Patrol from './patrol';
-import ImageQueue from './image-queue';
+import ImageStudio from './image-studio';
 import FileTools from './file-tools';
-import FocusHome from './focus-home';
 import MoreTools from './more-tools';
 import Qualification from './qualification';
 import TrafficDashboard from './traffic-dashboard';
@@ -29,12 +31,12 @@ import Delisting from './delisting';
 import FeatureCenter from './feature-center';
 import ProductStatus from './product-status';
 import TrafficAccelerator from './traffic-accelerator';
-import Onboarding from './onboarding';
+import SilentCollectorBar from './silent-collector-bar';
 import { WorkbenchModeProvider, WorkbenchModeSwitch, useWorkbenchMode } from './workbench-mode';
 import {BatchSelectionTools, useBatchSelection} from './batch-selection';
 import { sections, tools as nav, sectionForTab } from './workbench-navigation';
+import { applyMingyueTheme, loadSavedMingyueTheme } from './mingyue-theme-sync';
 import workbenchRelease from '../workbench-release.json';
-import workbenchComponents from '../workbench-components.json';
 type Row = Record<string, any>;
 const sectionIcons = { patrol: ListChecks, maintenance: Settings2, launch: PackageCheck };
 const fields: Record<string, string> = {
@@ -133,23 +135,105 @@ function WorkbenchContent() {
     [busy, setBusy] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [serverVersion, setServerVersion] = useState('');
-  const [guideOpen, setGuideOpen] = useState(false);
-  const setTab = useCallback((next: string) => { updateTab(next); setMessage(''); }, []);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [studioOnline, setStudioOnline] = useState<boolean | null>(null);
+  const [clockText, setClockText] = useState('');
+  const [shopAlertCount, setShopAlertCount] = useState(0);
+  const sectionNavRef = useRef<HTMLElement>(null);
+  const toolNavRef = useRef<HTMLElement>(null);
+  const [sectionPill, setSectionPill] = useState({ top: 0, height: 0 });
+  const [toolPill, setToolPill] = useState({ top: 0, height: 0 });
+  const setTab = useCallback((next: string) => {
+    updateTab(next);
+    setMessage('');
+    try { window.scrollTo(0, 0); } catch {}
+  }, []);
   const sectionId = sectionForTab(tab);
   const currentSection = sections.find(section => section.id === sectionId)!;
   const currentTool = nav.find(tool => tool.id === tab);
+  const isStudioPage = tab === 'images';
+  useEffect(() => {
+    applyMingyueTheme(loadSavedMingyueTheme());
+    const onThemeMessage = (event: MessageEvent) => {
+      if (event.source !== window || event.origin !== window.location.origin) return;
+      const data = event.data;
+      if (data?.source === 'temu-workbench-extension' && data?.event === 'MINGYUE_THEME_SYNC' && data.theme) {
+        applyMingyueTheme(data.theme);
+      }
+    };
+    window.addEventListener('message', onThemeMessage);
+    return () => window.removeEventListener('message', onThemeMessage);
+  }, []);
   useEffect(() => {
     try {
-      const key = 'workbench.quickstart.v20261029';
-      if (!localStorage.getItem(key)) {
-        setGuideOpen(true);
-        localStorage.setItem(key, 'seen');
+      const qTab = new URLSearchParams(window.location.search).get('tab');
+      if (qTab && nav.some((item) => item.id === qTab)) {
+        updateTab(qTab);
       }
     } catch {}
+  }, []);
+  useLayoutEffect(() => {
+    const syncSection = () => {
+      const box = sectionNavRef.current;
+      const activeBtn = box?.querySelector<HTMLButtonElement>('button.active');
+      if (activeBtn) {
+        setSectionPill({ top: activeBtn.offsetTop, height: activeBtn.offsetHeight });
+      }
+    };
+    const syncTool = () => {
+      const box = toolNavRef.current;
+      const activeBtn = box?.querySelector<HTMLButtonElement>('button.active');
+      if (activeBtn) {
+        setToolPill({ top: activeBtn.offsetTop, height: activeBtn.offsetHeight });
+      } else {
+        setToolPill({ top: 0, height: 0 });
+      }
+    };
+    syncSection();
+    syncTool();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => { syncSection(); syncTool(); }) : null;
+    if (ro && sectionNavRef.current) ro.observe(sectionNavRef.current);
+    if (ro && toolNavRef.current) ro.observe(toolNavRef.current);
+    return () => ro?.disconnect();
+  }, [sectionId, tab, shopAlertCount]);
+  useEffect(() => {
+    const updateClock = () => {
+      try {
+        setClockText(
+          new Date().toLocaleTimeString('zh-CN', {
+            timeZone: 'Asia/Shanghai',
+            hour12: false,
+            hour: '2-digit',
+            minute: '2-digit',
+          }),
+        );
+      } catch {}
+    };
+    updateClock();
+    const timer = window.setInterval(updateClock, 15000);
+    return () => window.clearInterval(timer);
+  }, []);
+  useEffect(() => {
+    let active = true;
+    const probeStudio = async () => {
+      if (document.hidden) return;
+      try {
+        const res = await fetch('/api/image-studio/status', { cache: 'no-store', signal: AbortSignal.timeout(4000) });
+        if (active && res.ok) {
+          const val = (await res.json()) as Row;
+          setStudioOnline(Boolean(val.online));
+        }
+      } catch {}
+    };
+    void probeStudio();
+    const timer = window.setInterval(probeStudio, 20000);
+    document.addEventListener('visibilitychange', probeStudio);
+    return () => { active = false; window.clearInterval(timer); document.removeEventListener('visibilitychange', probeStudio); };
   }, []);
   useEffect(() => {
     let active = true;
     const check = async () => {
+      if (document.hidden) return;
       try {
         const response = await fetch('/api/health', { cache: 'no-store' });
         const health = await response.json() as Row;
@@ -158,7 +242,8 @@ function WorkbenchContent() {
     };
     void check();
     const timer = window.setInterval(check, 30000);
-    return () => { active = false; window.clearInterval(timer); };
+    document.addEventListener('visibilitychange', check);
+    return () => { active = false; window.clearInterval(timer); document.removeEventListener('visibilitychange', check); };
   }, []);
   const [browserContext, setBrowserContext] = useState<Row>({}),
     [scopeMall, setScopeMall] = useState(''),
@@ -244,18 +329,6 @@ function WorkbenchContent() {
     level: 'SKU',
     date: '',
   });
-  const [draft, setDraft] = useState<Row>({
-    title: '',
-    category: '毛毯',
-    route: '印花创新',
-    url: '',
-    sales: '',
-    price: '',
-    currency: '',
-    theme: '',
-    notes: '',
-    status: '待判断',
-  });
   const [review, setReview] = useState<Row>({
     title: '',
     product_id: '',
@@ -265,15 +338,6 @@ function WorkbenchContent() {
     action: '主图测试',
     notes: '',
     followup: '',
-  });
-  const [imageTask, setImageTask] = useState<Row>({
-    title: '',
-    category: '毛毯',
-    theme: '',
-    reference: '',
-    template: '',
-    notes: '',
-    status: '待生成',
   });
   const [ruleDraft, setRuleDraft] = useState<Row>({
     min_impressions: 1000,
@@ -288,11 +352,17 @@ function WorkbenchContent() {
   }, [filters]);
   useEffect(() => {
     load().catch((e) => setError('本地数据服务未连接：' + e.message));
-    const timer = setInterval(
-      () => load().catch((e) => setError('本地数据服务未连接：' + e.message)),
-      15000,
-    );
-    return () => clearInterval(timer);
+    const tick = () => {
+      if (!document.hidden) {
+        load().catch((e) => setError('本地数据服务未连接：' + e.message));
+      }
+    };
+    const timer = setInterval(tick, 15000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
   }, [load]);
   useEffect(() => {
     const browser = /Edg\//.test(navigator.userAgent) ? 'Edge' : /Chrome\//.test(navigator.userAgent) ? 'Chrome' : '';
@@ -337,8 +407,13 @@ function WorkbenchContent() {
         })
         .catch(() => {});
     update();
-    const timer = setInterval(update, 15000);
-    return () => clearInterval(timer);
+    const tick = () => { if (!document.hidden) update(); };
+    const timer = setInterval(tick, 15000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
   }, []);
   useEffect(() => {
     setFilters((value) => ({
@@ -443,7 +518,6 @@ function WorkbenchContent() {
       '收入减已填成本，非财务净利润',
     ],
   ];
-  const prompt = `请根据套图模板中的图片数量，为${imageTask.category}生成对应数量的独立商品套图。\n参考印花：${imageTask.reference || '【附上参考印花】'}\n套图模板：${imageTask.template || '【附上模板】'}\n主题：${imageTask.theme || '遵循参考印花'}。保持图案元素、颜色与排布一致，将印花适配到${imageTask.category}表面，场景摆件匹配主题氛围。保持模板中的产品形状、比例、材质和镜头构图，避免图案变形、元素遗漏或文字乱码。\n每张模板对应调用一次生图工具，每次输出一张完整独立图片，禁止拼图，并按模板顺序输出。不得凭空添加尺寸、认证或功能宣称，不出现儿童相关描述。${imageTask.notes ? '\n补充要求：' + imageTask.notes : ''}`;
   const formInput = (
     obj: Row,
     set: (v: Row) => void,
@@ -474,103 +548,204 @@ function WorkbenchContent() {
     });
   }
   return (
-    <div className={'shell ' + (professional ? 'workbench-professional' : 'workbench-simple')}>
-      <aside className="sidebar">
-        <div className="brand">
-          <span className="brandmark">T</span>
-          <div>
-            <strong>织品工作台</strong>
-            <small>TEMU · 半托管</small>
+    <>
+      <div className="mingyue-eyecare-lift" aria-hidden="true" />
+      <div className="mingyue-eyecare-veil" aria-hidden="true" />
+      <div className="mingyue-eyecare-warm" aria-hidden="true" />
+      <div className="ambient-backdrop" aria-hidden="true">
+        <div className="ambient-custom-bg" />
+        <div className="ambient-orb" />
+        <img
+          src="/assets/mingyue/ornament-moon-branch.png"
+          alt=""
+          className="ambient-ornament-moon"
+          decoding="async"
+        />
+        <img
+          src="/assets/mingyue/ornament-mist-hills.png"
+          alt=""
+          className="ambient-ornament-hills"
+          decoding="async"
+        />
+      </div>
+      <div
+        className={
+          'shell ' +
+          (professional ? 'workbench-professional' : 'workbench-simple') +
+          (sidebarCollapsed ? ' sidebar-collapsed' : '')
+        }
+      >
+        <aside className="sidebar">
+          <div className="brand">
+            <span className="brandmark cinnabar-seal" aria-hidden="true">月</span>
+            <strong>明月工作台</strong>
           </div>
-        </div>
-        <div className="navcaption">工作板块</div>
-        <nav className="section-navigation" aria-label="工作板块">
-          {sections.map(section => {
-            const Icon = sectionIcons[section.id];
-            return <button key={section.id} aria-label={section.title} aria-current={sectionId === section.id ? 'page' : undefined} className={sectionId === section.id ? 'active' : ''} onClick={() => setTab(section.first)}>
-              <Icon size={21}/><span><strong>{section.title}</strong><small>{section.detail}</small></span>
-            </button>;
-          })}
-        </nav>
-        <div className="navcaption tool-caption">{currentSection.title}工具</div>
-        <nav className="tool-navigation" aria-label="板块工具">
-          {nav.filter(tool=>tool.section===sectionId && !('extra' in tool)).map(({id, title}) => (
+          <div className="navcaption">工作板块</div>
+          <nav className="section-navigation" aria-label="工作板块" ref={sectionNavRef}>
+            <span
+              className="nav-glide-pill"
+              aria-hidden="true"
+              style={{
+                transform: `translateY(${sectionPill.top}px)`,
+                height: sectionPill.height || undefined,
+                opacity: sectionPill.height ? 1 : 0,
+              }}
+            />
+            {sections.map(section => {
+              const Icon = sectionIcons[section.id];
+              return <button key={section.id} aria-label={section.title} aria-current={sectionId === section.id ? 'page' : undefined} className={sectionId === section.id ? 'active' : ''} onClick={() => setTab(section.first)}>
+                <Icon size={20}/>
+                <span style={{flex: 1, minWidth: 0}}><strong>{section.title}</strong><small>{section.detail}</small></span>
+                {section.id === 'patrol' && shopAlertCount > 0 && (
+                  <span className="sidebar-badge-dot" aria-hidden="true">{shopAlertCount}</span>
+                )}
+              </button>;
+            })}
+          </nav>
+          <div className="navcaption tool-caption">{currentSection.title}工具</div>
+          <nav className="tool-navigation" aria-label="板块工具" ref={toolNavRef}>
+            <span
+              className="tool-glide-pill"
+              aria-hidden="true"
+              style={{
+                transform: `translateY(${toolPill.top}px)`,
+                height: toolPill.height || undefined,
+                opacity: toolPill.height ? 1 : 0,
+              }}
+            />
+            {nav.filter(tool=>tool.section===sectionId && !('extra' in tool)).map(({id, title}) => (
+              <button
+                key={`${sectionId}:${id}`}
+                className={tab === id || (id==='more' && currentTool && 'extra' in currentTool) ? 'active' : ''}
+                aria-current={tab === id ? 'page' : undefined}
+                onClick={() => setTab(id)}
+              >
+                {title}
+              </button>
+            ))}
+          </nav>
+          <div className="sidebar-ornament" aria-hidden="true">
+            <img
+              src="/assets/mingyue/ornament-jade-rabbit.png"
+              alt=""
+              decoding="async"
+            />
+            <span className="sidebar-ornament-shelf" />
+          </div>
+          <div className="sidebottom">
+            <div className="sidebottom-row">
+              <span className="sidebottom-status">
+                <span className={'connection ' + (state ? 'connected' : '')} />
+                {state ? '本地服务已连接' : '等待本地数据服务'}
+              </span>
+              {clockText && <span className="sidebottom-clock">{clockText}</span>}
+            </div>
             <button
-              key={id}
-              className={tab === id || (id==='more' && currentTool && 'extra' in currentTool) ? 'active' : ''}
-              aria-current={tab === id ? 'page' : undefined}
-              onClick={() => setTab(id)}
+              type="button"
+              className="sidebottom-studio"
+              onClick={() => setTab('images')}
+              title="点击直达上新工作台画布"
             >
-              {title}
+              <span>
+                <span className={'mini-dot ' + (studioOnline ? 'online' : '')} />
+                上新工作台 · 18030
+              </span>
+              <strong>{studioOnline ? '在线' : studioOnline === false ? '离线' : '…'}</strong>
             </button>
-          ))}
-        </nav>
-        <div className="sidebottom">
-          <span className={'connection ' + (state ? 'connected' : '')} />
-          {state ? '本地服务已连接' : '等待本地数据服务'}
-          <small>毛毯 / 服装 / 地垫 · 数据留在本机</small>
-          <button className="guide-link" onClick={()=>setGuideOpen(value=>!value)}>新同事使用指南</button>
-        </div>
-      </aside>
-      <main>
-        <header>
-          <div>
-            <span className="eyebrow">
-              {currentSection.title} / {currentTool?.title || '辅助与设置'}
-            </span>
-            <h1>{currentTool?.title || '辅助与设置'}</h1>
           </div>
-          <div className="headtools">
-            <WorkbenchModeSwitch />
-            {professional && <span className="tag" title={`页面 ${workbenchRelease.version} / 服务 ${serverVersion || '连接中'}`}>工作台 {workbenchRelease.version}</span>}
-            <Button variant="outline" onClick={()=>setGuideOpen(value=>!value)} aria-expanded={guideOpen}>使用指南</Button>
-            <Button
-              variant="outline"
-              onClick={() => act(load)}
-              disabled={busy || restarting}
-            >
-              <RefreshCw size={15} />
-              刷新
-            </Button>
-            {professional && <Button
-              variant="outline"
-              onClick={restartWorkbench}
-              disabled={busy || restarting}
-            >
-              {restarting ? '正在重启…' : '重启工作台'}
-            </Button>}
-          </div>
-        </header>
-        {serverVersion && serverVersion !== workbenchRelease.version && (
-          <div className="banner warning" role="alert">
-            页面版本 {workbenchRelease.version}，后台服务版本 {serverVersion}。请先结束正在运行的任务，再点击“重启工作台”加载更新。
-          </div>
-        )}
-        {guideOpen && <Onboarding open={setTab} onClose={()=>setGuideOpen(false)} />}
-        {browserContext.client_id && (professional || tab !== 'images') && (
-          <div className="banner">
-            <span>
-              <strong>
-                {browserContext.browser || '浏览器'} ·{' '}
-                {browserContext.store_name ||
-                  browserContext.mall_id ||
-                  '等待识别店铺'}
-              </strong>
-              <br />
-              {scopeMall
-                ? '当前默认只看并操作这个浏览器登录的店铺；可以切换到汇总视图查看所有店铺。'
-                : '当前为全部店铺汇总视图；真实调价、报名、下架仍只会由匹配店铺的浏览器领取。'}
-            </span>
-            <Button
-              variant="outline"
-              onClick={toggleScope}
-              disabled={!browserContext.mall_id}
-            >
-              {scopeMode === 'browser' ? '查看全部店铺' : '回到当前浏览器店铺'}
-            </Button>
-          </div>
-        )}
-        <Patrol key={scopeMall} preferredMall={scopeMall} collectorVersion={scopeMall === browserContext.mall_id ? browserContext.version || '' : ''} active={tab === 'patrol'} onOpen={()=>setTab('patrol')} />
+        </aside>
+        <main className={isStudioPage ? 'is-studio-page' : ''}>
+          <header>
+            <div className="header-left">
+              <button
+                type="button"
+                className="sidebar-toggle-btn"
+                onClick={() => setSidebarCollapsed((v) => !v)}
+                aria-label={sidebarCollapsed ? '展开左侧导航栏' : '收起左侧导航栏'}
+                title={sidebarCollapsed ? '展开左侧导航栏' : '收起左侧导航栏'}
+              >
+                {sidebarCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+              </button>
+              <div>
+                <span className="eyebrow">
+                  {currentSection.title} › {currentTool?.title || '辅助与设置'}
+                </span>
+                <h1>{currentTool?.title || '辅助与设置'}</h1>
+              </div>
+            </div>
+            <div className="headtools">
+              {!isStudioPage && studioOnline !== null && (
+                <button
+                  type="button"
+                  className={'header-studio-pill ' + (studioOnline ? 'online' : '')}
+                  onClick={() => setTab('images')}
+                  title="点击直达上新工作台画布"
+                >
+                  <Sparkles size={13} />
+                  <span>上新画布 {studioOnline ? '在线' : '待启动'}</span>
+                </button>
+              )}
+              <WorkbenchModeSwitch />
+              {professional && <span className="tag" title={`页面 ${workbenchRelease.version} / 服务 ${serverVersion || '连接中'}`}>工作台 {workbenchRelease.version}</span>}
+              <Button
+                variant="outline"
+                onClick={() => act(load)}
+                disabled={busy || restarting}
+              >
+                <RefreshCw size={15} className={busy ? 'spin-slow' : ''} />
+                刷新
+              </Button>
+              {professional && <Button
+                variant="outline"
+                onClick={restartWorkbench}
+                disabled={busy || restarting}
+              >
+                {restarting ? '正在重启…' : '重启工作台'}
+              </Button>}
+            </div>
+          </header>
+          {serverVersion && serverVersion !== workbenchRelease.version && (
+            <div className="banner warning" role="alert">
+              页面版本 {workbenchRelease.version}，后台服务版本 {serverVersion}。请先结束正在运行的任务，再点击“重启工作台”加载更新。
+            </div>
+          )}
+          {browserContext.client_id && !isStudioPage && (
+            <section className="workspace-context-card" aria-label="当前店铺与静默采集">
+              <div className="workspace-store-row">
+                <div className="workspace-store-title">
+                  <span className="store-monogram" aria-hidden="true">
+                    {String(browserContext.store_name || browserContext.browser || 'T').slice(0, 1)}
+                  </span>
+                  <span className="tag green">{browserContext.browser || '浏览器'}</span>
+                  <strong>
+                    {browserContext.store_name ||
+                      browserContext.mall_id ||
+                      '等待识别店铺'}
+                  </strong>
+                  <span>
+                    {scopeMall
+                      ? '当前默认只看并操作此浏览器登录店铺；可随时切换全店汇总。'
+                      : '当前为全部店铺汇总视图；真实调价、报名、下架仍只由匹配店铺浏览器领取。'}
+                  </span>
+                </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={toggleScope}
+                  disabled={!browserContext.mall_id}
+                >
+                  {scopeMode === 'browser' ? '查看全部店铺' : '回到当前浏览器店铺'}
+                </Button>
+              </div>
+              <SilentCollectorBar
+                mallId={scopeMall || browserContext.mall_id || ''}
+                storeName={browserContext.store_name || ''}
+                clientId={browserContext.client_id || ''}
+              />
+            </section>
+          )}
+          <Patrol key={scopeMall} preferredMall={scopeMall} collectorVersion={scopeMall === browserContext.mall_id ? browserContext.version || '' : ''} active={tab === 'patrol'} onOpen={()=>setTab('patrol')} onShopAlertCount={setShopAlertCount} />
+          <div key={tab} className="view-stage">
         {tab === 'analysis' && (
           <TrafficDashboard
             open={setTab}
@@ -580,7 +755,6 @@ function WorkbenchContent() {
           />
         )}
         {tab === 'qualification' && <Qualification />}
-        {tab === 'home' && <FocusHome open={setTab} />}
         {tab === 'activity' && <ActivityJobs preferredMall={scopeMall} />}
         {tab === 'traffic-accelerator' && <TrafficAccelerator preferredMall={scopeMall} preferredStore={scopeMall ? browserContext.store_name || '' : ''} />}
         {tab === 'product-status' && <ProductStatus preferredMall={scopeMall} clientId={browserContext?.client_id || ''} />}
@@ -849,15 +1023,14 @@ function WorkbenchContent() {
                   <h2>一款商品的工作流</h2>
                 </div>
                 {[
-                  ['selection', '01', '选品判断', '销量、价格、印花与来源'],
+                  ['patrol', '01', '巡店预警', '实时红点 Windows 通知与健康异常核对'],
                   [
                     'images',
                     '02',
-                    'GPT 套图',
-                    '按模板数量生成独立图片，审核后交付',
+                    '上新工作台',
+                    '直达 18030 生图画布，完成洗图、生图与创意裂变',
                   ],
-                  ['listing', '03', '店小秘上架', '复用现有批量工具'],
-                  ['reviews', '04', '数据复盘', '记录动作，再看后续变化'],
+                  ['reviews', '03', '数据复盘', '记录动作，再看后续变化'],
                 ].map(([id, n, title, detail]) => (
                   <button
                     className="flowrow"
@@ -879,19 +1052,13 @@ function WorkbenchContent() {
                 </div>
                 {[
                   [
-                    '商家后台直接采集',
-                    '正确扩展已适配 · 在数据接入查看回执',
-                    'amber',
+                    '商家后台静默采集',
+                    '已升级无感巡航 · 在任务中心查看回执',
+                    'green',
                   ],
+                  ['Windows 红点实时通知', '未处理每 10 分钟自动重推', 'green'],
                   ['本地报表导入', '可使用', 'green'],
-                  ['GPT 自动生图', '提示词可用 · RPA 待接', 'amber'],
-                  [
-                    '店小秘批量上架',
-                    state?.tools?.uploader?.available
-                      ? '已找到本地工具'
-                      : '未检测到',
-                    '',
-                  ],
+                  ['18030 上新工作台画布', '点击上新即可直达', 'green'],
                 ].map(([label, status, color]) => (
                   <div className="statusrow" key={label}>
                     <span>{label}</span>
@@ -1140,206 +1307,13 @@ function WorkbenchContent() {
             </section>
           </>
         )}
-        {tab === 'selection' && (
-          <>
-            <section className="panel">
-              <div className="sectionhead">
-                <div>
-                  <h2>小狮子选品与轮播图采集</h2>
-                  <p>
-                    使用带有图片采集助手的专用浏览器，打开 Temu 前台，按条件筛选商品并收集轮播图。
-                  </p>
-                </div>
-                <span
-                  className={
-                    'tag ' +
-                    (state?.tools?.lion_scraper_chrome?.available
-                      ? 'green'
-                      : 'amber')
-                  }
-                >
-                  {state?.tools?.lion_scraper_chrome?.available
-                    ? '已并入主扩展'
-                    : '安装文件缺失'}
-                </span>
-              </div>
-              <div className="buttons">
-                <Button
-                  disabled={busy || !state?.tools?.lion_scraper_chrome?.available}
-                  onClick={() =>
-                    act(async () => {
-                      setMessage(
-                        (
-                          await api('colleague-browser/open', {
-                            target: 'selection',
-                          })
-                        ).message,
-                      );
-                    })
-                  }
-                >
-                  打开选品采图浏览器
-                </Button>
-              </div>
-              <div className="listingsteps">
-                {[
-                  '点击“打开选品采图浏览器”，助手随专用浏览器自动加载',
-                  '在打开的 Temu 前台搜索商品，进入需要采集的商品列表',
-                  '点击页面金色悬浮球，设置筛选、翻页次数和“同时获取轮播图”',
-                  '先预览采集结果，再按需要导出图片和编号，记录参考来源',
-                ].map((text, index) => (
-                  <div key={text}>
-                    <b>0{index + 1}</b>
-                    <p>{text}</p>
-                  </div>
-                ))}
-              </div>
-              <p className="panelnote">
-                小狮子与店铺采集、活动报名和批量下架共用一个主扩展；采集结果仍保存在当前浏览器扩展本地，并从悬浮面板预览或导出 TXT。工作台不保存 Temu 密码，也不会访问原授权服务器。
-              </p>
-            </section>
-            <div className="twocol">
-            <section className="panel">
-              <div className="sectionhead">
-                <div>
-                  <h2>保存一个选品判断</h2>
-                  <p>记录潜力和来源，后续对照实际表现。</p>
-                </div>
-              </div>
-              <div className="formstack">
-                {formInput(draft, setDraft, 'title', '款式名称')}
-                <div className="formgrid">
-                  <Field name="目标品类">
-                    <Select
-                      value={draft.category}
-                      onChange={(v: string) =>
-                        setDraft({ ...draft, category: v })
-                      }
-                    >
-                      <option>毛毯</option>
-                      <option>地垫</option>
-                    </Select>
-                  </Field>
-                  <Field name="开发方式">
-                    <Select
-                      value={draft.route}
-                      onChange={(v: string) => setDraft({ ...draft, route: v })}
-                    >
-                      <option>印花创新</option>
-                      <option>截流参考</option>
-                    </Select>
-                  </Field>
-                </div>
-                {formInput(draft, setDraft, 'url', '参考商品链接')}
-                <div className="formgrid">
-                  {formInput(
-                    draft,
-                    setDraft,
-                    'sales',
-                    '云启日销量（观察值）',
-                    'number',
-                  )}
-                  {formInput(draft, setDraft, 'price', '参考售价', 'number')}
-                  {formInput(draft, setDraft, 'currency', '币种')}
-                </div>
-                {formInput(draft, setDraft, 'theme', '印花主题')}
-                <Field name="判断理由与素材来源">
-                  <Textarea
-                    value={draft.notes}
-                    onChange={(e) =>
-                      setDraft({ ...draft, notes: e.target.value })
-                    }
-                    placeholder="为什么想做？参考图是否可用？差异在哪？"
-                  />
-                </Field>
-                <Button
-                  disabled={busy || !draft.title.trim()}
-                  onClick={() =>
-                    act(async () => {
-                      await save('opportunity', {
-                        ...draft,
-                        observed_at: today(),
-                      });
-                      setDraft({ ...draft, title: '', notes: '' });
-                    })
-                  }
-                >
-                  加入选品池
-                </Button>
-              </div>
-            </section>
-            <section className="panel">
-              <div className="sectionhead">
-                <h2>待判断与已选款</h2>
-                <span>{entries('opportunity').length} 款</span>
-              </div>
-              {entries('opportunity').length ? (
-                entries('opportunity').map((e: Row) => (
-                  <article className="entry" key={e.id}>
-                    <div className="entryhead">
-                      <strong>{e.payload.title}</strong>
-                      <span className="tag">{e.payload.status}</span>
-                    </div>
-                    <p>
-                      {e.payload.category} · {e.payload.route} ·{' '}
-                      {e.payload.theme || '未填主题'}
-                    </p>
-                    <p>
-                      日销量 {e.payload.sales || '—'} · 参考价{' '}
-                      {e.payload.price || '—'} {e.payload.currency} ·{' '}
-                      {e.payload.observed_at}
-                    </p>
-                    <p>{e.payload.notes}</p>
-                    <div className="buttons">
-                      <Button
-                        variant="outline"
-                        onClick={() => {
-                          setImageTask({
-                            ...imageTask,
-                            title: e.payload.title,
-                            category: e.payload.category,
-                            theme: e.payload.theme,
-                            reference: e.payload.url,
-                          });
-                          setTab('images');
-                        }}
-                      >
-                        准备套图
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        onClick={() =>
-                          act(() =>
-                            save(
-                              e.kind,
-                              {
-                                ...e.payload,
-                                status:
-                                  e.payload.status === '暂缓'
-                                    ? '待判断'
-                                    : '暂缓',
-                              },
-                              e.id,
-                            ),
-                          )
-                        }
-                      >
-                        {e.payload.status === '暂缓' ? '恢复观察' : '暂缓'}
-                      </Button>
-                    </div>
-                  </article>
-                ))
-              ) : (
-                <Empty
-                  title="保留你的选品判断"
-                  detail="销量和参考价只是线索。记录主题与来源，复盘哪类印花更适合你的店。"
-                />
-              )}
-            </section>
-            </div>
-          </>
+        {tab === 'images' && (
+          <ImageStudio
+            initialStudioOnline={studioOnline}
+            sidebarCollapsed={sidebarCollapsed}
+            onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+          />
         )}
-        {tab === 'images' && <ImageQueue draft={imageTask} />}
         {tab === 'filetools' && (
           <FileTools
             available={!!state?.tools?.long_path_mover?.available}
@@ -1352,85 +1326,6 @@ function WorkbenchContent() {
               )
             }
           />
-        )}
-        {tab === 'listing' && (
-          <>
-            <section className="panel">
-              <div className="sectionhead">
-                <div>
-                  <h2>店小秘批量上架</h2>
-                  <p>
-                    已接入店小秘独立版，支持毛毯、普通 T 恤与黑白 T 恤。打开后核对店铺、模板、细节图和图片处理方式，再开始当前批次。
-                  </p>
-                </div>
-                <span className="tag">
-                  {state?.tools?.uploader?.available
-                    ? `独立版 v${state?.tools?.uploader?.version || workbenchComponents.uploader.version}`
-                    : '工具未找到'}
-                </span>
-              </div>
-              <div className="listingsteps">
-                {[
-                  '选择毛毯、普通 T 恤或黑白 T 恤脚本，并使用对应店铺模板',
-                  '黑白 T 恤分别配置白色、黑色细节图，运行前逐款核对顺序',
-                  '图片可保留原图、按比例缩小或填充到指定尺寸；默认填充 1200×1200',
-                  '扫描并核对预计上传尺寸后开始；记录保存在当前电脑的独立版数据目录',
-                ].map((s, i) => (
-                  <div key={s}>
-                    <b>0{i + 1}</b>
-                    <p>{s}</p>
-                  </div>
-                ))}
-              </div>
-              <Button
-                disabled={busy || !state?.tools?.uploader?.available}
-                onClick={() =>
-                  act(async () =>
-                    setMessage(
-                      (await api('launch', { tool: 'uploader' })).message,
-                    ),
-                  )
-                }
-              >
-                打开店小秘上架 {state?.tools?.uploader?.version || workbenchComponents.uploader.version}
-                <ArrowUpRight size={16} />
-              </Button>
-              <p className="panelnote">
-                此按钮只启动工具窗口。工作台尚未接收上架回执，请以店小秘和商家后台为准。
-              </p>
-            </section>
-            <section className="panel">
-              <div className="sectionhead">
-                <h2>后台入口</h2>
-              </div>
-              <div className="buttons">
-                <a
-                  className="external"
-                  href="https://www.dianxiaomi.com/web/popTemu/pageList/offline"
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  店小秘商品管理 ↗
-                </a>
-                <a
-                  className="external"
-                  href="https://agentseller-us.temu.com/main/flux-analysis"
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  美国站商品流量 ↗
-                </a>
-                <a
-                  className="external"
-                  href="https://agentseller.temu.com/newon/product-select"
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  上新生命周期 ↗
-                </a>
-              </div>
-            </section>
-          </>
         )}
         {tab === 'reviews' && (
           <div className="twocol">
@@ -1598,10 +1493,12 @@ function WorkbenchContent() {
             </p>
           </section>
         )}
+          </div>
         <footer>
-          巡店 · 维护 · 上新 ｜ 数据保存在当前电脑
+          明月工作台 · 巡店 · 维护 · 上新 ｜ 数据留存本机
         </footer>
       </main>
-    </div>
+      </div>
+    </>
   );
 }

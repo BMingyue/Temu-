@@ -1,6 +1,7 @@
 """Keep this workspace's data service alive independently of browser tabs."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -19,6 +20,13 @@ NODE = ROOT / 'runtime' / 'node.exe'
 VINEXT = ROOT / 'node_modules' / 'vinext' / 'dist' / 'cli.js'
 PORTABLE = (ROOT / 'web-dist/index.html').is_file()
 WEB_SERVER = ROOT / 'portable_web.py'
+
+
+def _node_exe() -> Path | None:
+    if NODE.is_file():
+        return NODE
+    found = shutil.which('node')
+    return Path(found).resolve() if found else None
 FRONTEND_STARTUP_GRACE = 180
 BACKEND_STARTUP_GRACE = 180
 HEARTBEAT_INTERVAL = 30
@@ -93,7 +101,8 @@ def is_our_frontend(process):
             if not script.is_absolute():
                 script = Path(process.cwd()) / script
             return script.resolve() == WEB_SERVER.resolve()
-        if len(args) < 3 or Path(process.exe()).resolve() != NODE.resolve():
+        node = _node_exe()
+        if len(args) < 3 or node is None or Path(process.exe()).resolve() != node.resolve():
             return False
         cli = Path(args[1])
         if not cli.is_absolute():
@@ -186,11 +195,14 @@ def restart_frontend(recycle=False):
                 raise RuntimeError('便携页面服务缺失')
             command = [sys.executable, str(WEB_SERVER)]
         else:
-            if not NODE.is_file() or not VINEXT.is_file():
+            node = _node_exe()
+            if node is None or not VINEXT.is_file():
                 raise RuntimeError('前端运行环境缺失')
-            command = [str(NODE), str(VINEXT), 'dev']
+            command = [str(node), str(VINEXT), 'dev']
         env = os.environ.copy()
-        env['PATH'] = str(NODE.parent) + os.pathsep + env.get('PATH', '')
+        node_for_path = _node_exe()
+        if node_for_path is not None:
+            env['PATH'] = str(node_for_path.parent) + os.pathsep + env.get('PATH', '')
         with (DATA / 'frontend.log').open('ab') as output:
             subprocess.Popen(command, cwd=ROOT,
                              stdout=output, stderr=output, env=env,

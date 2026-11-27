@@ -33,7 +33,7 @@ export default function Qualification(){
   const [a,b]=await Promise.all([fetch('/api/qualification-status'),fetch('/api/compliance-confirmation-status')]);
   if(!a.ok||!b.ok)throw Error('无法读取工具状态');setUpload(await a.json());setConfirm(await b.json());
  }
- useEffect(()=>{load().catch(e=>setMessage(e.message));const t=setInterval(()=>load().catch(()=>{}),3000);return()=>clearInterval(t)},[]);
+ useEffect(()=>{load().catch(e=>setMessage(e.message));const tick=()=>{if(!document.hidden)load().catch(()=>{})};const t=setInterval(tick,3000);document.addEventListener('visibilitychange',tick);return()=>{clearInterval(t);document.removeEventListener('visibilitychange',tick)}},[]);
  async function start(tool:'qualification'|'compliance_confirmation'){
   setBusy(tool);setMessage('');
   try{
@@ -55,7 +55,7 @@ export default function Qualification(){
     ].map(([n,title,detail])=><div key={n}><b>{n}</b><p><strong>{title}</strong><br/><small>{detail}</small></p></div>)}
    </div>
    <div className="buttons"><Button onClick={()=>start('qualification')} disabled={!!busy||!upload.available}>{busy==='qualification'?'正在打开…':'开始上传实拍图和 GCC'}</Button></div>
-   <p className="panelnote">四张图片和 GCC 检测报告已内置在工作台，无需再依赖 D 盘素材目录。</p>
+   <p className="panelnote">工作台内置四张图片和 GCC 检测报告。使用前请核对材料与商品一致。</p>
   </section>
   <RunStatus state={upload} kind="upload"/>
   <section className="panel">

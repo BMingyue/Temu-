@@ -4,7 +4,7 @@
 )
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$Fixture = Join-Path 'D:\Chatgpt_harness\_packagecheck' ('setup-' + [Guid]::NewGuid().ToString('N').Substring(0,8))
+$Fixture = Join-Path ([System.IO.Path]::GetTempPath()) ('mingyue-setup-' + [Guid]::NewGuid().ToString('N').Substring(0,8))
 New-Item -ItemType Directory -Path $Fixture | Out-Null
 # Intentionally long source directory with spaces and non-ASCII characters.
 $Unpacked = Join-Path $Fixture (('同事下载目录 with spaces-' * 4) + '安装包')

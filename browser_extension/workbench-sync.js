@@ -14,13 +14,26 @@ async function wbBrowserIdentity(){
  const value={client_id:crypto.randomUUID().replace(/-/g,''),browser:wbBrowserName(),created_at:new Date().toISOString()};
  await chrome.storage.local.set({[WB_CLIENT_KEY]:value});return value;
 }
+const wbIdentityCache=new Map();
 async function wbSellerIdentity(tab){
- let info={},mall='',store='';
+ let info={},mall='',store='',cookieMall='';
  if(tab?.id&&wbSellerUrl(tab.url)){
+  try{const cookie=await chrome.cookies?.get?.({url:new URL(tab.url).origin+'/',name:'mallid'});cookieMall=String(cookie?.value||'')}catch{cookieMall=''}
+  const cacheKey=`${tab.id}|${tab.url}|${cookieMall}`;
+  const cached=wbIdentityCache.get(cacheKey);
+  if(cached&&Date.now()-cached.at<12000)return cached.value;
   try{info=await chrome.tabs.sendMessage(tab.id,{type:'TEMU_COLLECT',tabId:tab.id,command:'USER_INFO',payload:{},timeout:15000})||{}}catch{}
   mall=String(info.current_mall_id||'');
-  if(!/^\d+$/.test(mall)){try{const cookie=await chrome.cookies.get({url:new URL(tab.url).origin+'/',name:'mallid'});mall=String(cookie?.value||'')}catch{mall=''}}
+  if(!/^\d+$/.test(mall))mall=cookieMall;
   store=String((info.shops||[]).find(s=>String(s.mall_id)===mall)?.name||'');
+  const saved=(await chrome.storage.local.get('temuCollectorState.v2'))['temuCollectorState.v2']||{};
+  if(!store&&mall)store=String((saved.shops||[]).find(s=>String(s.database_mall_id||s.mall_id)===mall)?.database_name||(saved.shops||[]).find(s=>String(s.mall_id)===mall)?.name||'');
+  const resolved={success:Boolean(/^\d+$/.test(mall)),current_mall_id:/^\d+$/.test(mall)?mall:'',store_name:store,shops:Array.isArray(info.shops)?info.shops:[]};
+  if(resolved.success){
+   for(const [k,v] of wbIdentityCache)if(Date.now()-v.at>60000)wbIdentityCache.delete(k);
+   wbIdentityCache.set(cacheKey,{at:Date.now(),value:resolved});
+  }
+  return resolved;
  }
  const saved=(await chrome.storage.local.get('temuCollectorState.v2'))['temuCollectorState.v2']||{};
  if(!store&&mall)store=String((saved.shops||[]).find(s=>String(s.database_mall_id||s.mall_id)===mall)?.database_name||(saved.shops||[]).find(s=>String(s.mall_id)===mall)?.name||'');

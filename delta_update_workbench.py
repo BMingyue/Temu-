@@ -23,8 +23,7 @@ PRIVATE_NAMES = {'cookies','login data','bridge-token','token','token.json','cre
                  'config.json','state.json','protected.json','cleanup.jsonl'}
 ROOT_FILES = {
  'backend.py','merchant.py','collector.py','operations.py','sync_audit.py','collector_control.py',
- 'image_jobs.py','image_workflows.py','image_source_edits.py','image_job_retry.py','gpt_browser_profiles.py',
- 'gpt_runner.py','gpt_extension_bridge.py','gpt_unattended.py','activity_jobs.py','activity_enrollment.py',
+ 'browser_runtime.py','image_studio_bridge.py','activity_jobs.py','activity_enrollment.py',
  'price_window.py','feature_tools.py','patrol_health.py','patrol_traffic.py','colleague_browser.py',
  'product_operations.py','product_rules.py','launcher.py','service_supervisor.py','restart_workbench.py',
  'portable_web.py','启动工作台.vbs','workbench_version.py','workbench_processes.py','workbench-release.json',
@@ -33,8 +32,10 @@ ROOT_FILES = {
  '检查运行环境.cmd','diagnose_workbench.py','版本信息.json','SHA256SUMS.txt',
  'git-update.json','workbench-components.json','一键更新.cmd','一键更新.vbs',
 }
-ROOT_DIRS = {'runtime','web-dist','browser_extension','gpt_chrome_extension','source','local_tools','image_presets'}
+ROOT_DIRS = {'runtime','web-dist','browser_extension','source','local_tools'}
+ROOT_FILES.update({'重启工作台.vbs','设置开机自启动.vbs'})
 ROOT_FILES.update({'从GitHub安装更新.cmd','maintenance/github_workbench_update.ps1'})
+ROOT_FILES.update({'windows_notifier.py','native_host.py','register_native_host.py'})
 COMMIT_FILES = ('版本信息.json','SHA256SUMS.txt','workbench-release.json')
 ACTIVE_JOB_PHASES = {'queued','claimed','sending','sent','waiting','downloading','running'}
 
@@ -151,9 +152,6 @@ def validate_target(package,target,value):
 def assert_business_quiet(target):
  data=safe_path(target,'data')
  if data.exists():
-  for path in (data/'image-jobs').glob('*/job.json'):
-   if is_link_path(path) or is_link_path(path.parent): raise RuntimeError('任务记录含链接，请人工核对')
-   if read_json(path).get('batch_phase') in ACTIVE_JOB_PHASES: raise RuntimeError('还有生图任务排队或执行中，请先正常结束任务再更新')
   control=data/'collector-control.json'
   if control.exists():
    state=read_json(control)

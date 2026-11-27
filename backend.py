@@ -1,18 +1,12 @@
 """Local-only Temu operations data service. No credentials or merchant writes."""
 from __future__ import annotations
-import lifecycle_claim_fence
 import csv, io, json, math, os, re, sqlite3, subprocess, sys, threading, uuid, secrets
 import merchant
 import collector
 import operations
 import sync_audit
 import collector_control
-import image_jobs
-import image_workflows
-import image_source_edits
-import gpt_runner
-import gpt_extension_bridge
-import gpt_browser_profiles
+import image_studio_bridge
 import activity_jobs
 import activity_enrollment
 import price_window
@@ -21,6 +15,7 @@ import product_operations
 import patrol_health
 import patrol_traffic
 import product_rules
+import windows_notifier
 from workbench_version import health_identity
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -61,7 +56,6 @@ TOOLS = {
  'qualification': (ROOT / 'local_tools/qualification', 'launch.py', Path(sys.executable)),
  'compliance_confirmation': (ROOT / 'local_tools/compliance-confirmation', 'launch.py', Path(sys.executable)),
  'long_path_mover': (ROOT / 'local_tools/long-path-mover', 'launch.py', Path(sys.executable)),
- 'gpt_extension_folder': (ROOT / 'local_tools/gpt-extension-folder', 'launch.py', Path(sys.executable)),
  'lion_scraper_chrome': (ROOT / 'local_tools/lion-scraper-extension', 'launch_chrome.py', Path(sys.executable)),
  'lion_scraper_edge': (ROOT / 'local_tools/lion-scraper-extension', 'launch_edge.py', Path(sys.executable)),
  'collector': (ROOT / 'local_tools/image-collector', 'app.py', Path(sys.executable)),
@@ -173,15 +167,12 @@ def init():
   ''')
   collector.init(db)
   patrol_health.init(db)
+  windows_notifier.init(db)
   operations.init(db)
   activity_jobs.init(db)
   activity_enrollment.init(db)
  token_file=DATA/'bridge-token'
  if not token_file.exists(): token_file.write_text(secrets.token_urlsafe(32),encoding='utf-8')
- extension=ROOT/'gpt_chrome_extension';extension.mkdir(exist_ok=True)
- # Extension 0.3.35+ pairs with the local service on first use.  Never write a
- # machine-specific bearer token into the distributable extension source.
- if DATA.resolve()==(ROOT/'data').resolve(): (extension/'config.js').write_text('globalThis.WORKBENCH_TOKEN="";\n',encoding='utf-8')
 
 def clean(value):
  return str(value if value is not None else '').strip()
@@ -409,7 +400,7 @@ class Handler(BaseHTTPRequestHandler):
   if self.path=='/api/bridge/price-window' and self.bridge_origin():
    self.send_header('Access-Control-Allow-Origin',self.headers['Origin'])
    self.send_header('Vary','Origin')
-  if self.path in ['/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/gpt/bootstrap','/api/bridge/gpt/heartbeat','/api/bridge/gpt/claim','/api/bridge/gpt/update','/api/bridge/gpt/watchdog','/api/bridge/gpt/profile-snapshot','/api/bridge/gpt/canary-admission-snapshot','/api/bridge/gpt/send-admission-snapshot','/api/bridge/gpt/completion-snapshot','/api/bridge/gpt/active-snapshot','/api/bridge/collector-control','/api/bridge/activity-enrollment'] and self.bridge_origin():
+  if self.path in ['/api/health','/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/gpt/bootstrap','/api/bridge/collector-control','/api/bridge/activity-enrollment','/api/bridge/force-restart'] and self.bridge_origin():
    self.send_header('Access-Control-Allow-Origin',self.headers['Origin'])
    self.send_header('Vary','Origin')
   super().end_headers()
@@ -419,9 +410,9 @@ class Handler(BaseHTTPRequestHandler):
    self.send_header('Access-Control-Allow-Methods','POST')
    self.send_header('Access-Control-Allow-Headers','Authorization, Content-Type')
    return self.end_headers()
-  if self.path not in ['/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/gpt/bootstrap','/api/bridge/gpt/heartbeat','/api/bridge/gpt/claim','/api/bridge/gpt/update','/api/bridge/gpt/watchdog','/api/bridge/gpt/profile-snapshot','/api/bridge/gpt/canary-admission-snapshot','/api/bridge/gpt/send-admission-snapshot','/api/bridge/gpt/completion-snapshot','/api/bridge/gpt/active-snapshot','/api/bridge/collector-control','/api/bridge/activity-enrollment'] or not self.bridge_origin() or self.headers.get('Host','').split(':')[0] not in ['127.0.0.1','localhost']: return self.reply({'error':'来源不受支持'},403)
+  if self.path not in ['/api/health','/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/gpt/bootstrap','/api/bridge/collector-control','/api/bridge/activity-enrollment','/api/bridge/force-restart'] or not self.bridge_origin() or self.headers.get('Host','').split(':')[0] not in ['127.0.0.1','localhost']: return self.reply({'error':'来源不受支持'},403)
   self.send_response(204)
-  self.send_header('Access-Control-Allow-Methods','POST')
+  self.send_header('Access-Control-Allow-Methods','GET, POST')
   self.send_header('Access-Control-Allow-Headers','Authorization, Content-Type')
   self.end_headers()
  def log_message(self,*args): pass
@@ -437,7 +428,7 @@ class Handler(BaseHTTPRequestHandler):
   host=self.headers.get('Host','').split(':')[0]
   if host not in ['127.0.0.1','localhost']: return False
   origin=self.headers.get('Origin')
-  return not origin or origin in ['http://127.0.0.1:5173','http://localhost:5173',f'http://127.0.0.1:{PORT}']
+  return not origin or origin in ['http://127.0.0.1:5173','http://localhost:5173',f'http://127.0.0.1:{PORT}'] or (self.path=='/api/health' and self.bridge_origin())
  def do_GET(self):
   try:return self._do_GET()
   except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):
@@ -467,29 +458,7 @@ class Handler(BaseHTTPRequestHandler):
   if url.path=='/api/colleague-browser':
    import colleague_browser
    return self.reply(colleague_browser.status(DATA))
-  if url.path=='/api/image-jobs':
-   jobs=image_jobs.list_jobs(DATA)
-   compact=parse_qs(url.query).get('compact',['0'])[0]=='1'
-   return self.reply({'jobs':image_jobs.list_job_summaries(DATA,jobs) if compact else jobs,'summary':image_jobs.summary(DATA,jobs)})
-  match=re.fullmatch(r'/api/image-jobs/([a-f0-9]{32})',url.path)
-  if match:return self.reply({'job':image_jobs.get_job(DATA,match.group(1))})
-  match=re.fullmatch(r'/api/image-jobs/([a-f0-9]{32})/outputs/([1-9][0-9]{0,2})',url.path)
-  if match:
-   try:raw,mime=image_jobs.output_image(DATA,match.group(1),int(match.group(2)),parse_qs(url.query).get('thumbnail',['0'])[0]=='1')
-   except (ValueError,OSError):return self.reply({'error':'成图不存在、已搬迁或校验失败'},404)
-   self.send_response(200);self.send_header('Content-Type',mime);self.send_header('X-Content-Type-Options','nosniff');self.send_header('Cache-Control','private, max-age=3600');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
-   return
-  if url.path=='/api/image-jobs/summary': return self.reply(image_jobs.summary(DATA))
-  if url.path=='/api/image-jobs/config': return self.reply(image_jobs.config(DATA))
-  if url.path=='/api/image-jobs/workflow-presets': return self.reply(image_workflows.catalog(DATA))
-  if url.path=='/api/image-jobs/source-edit-presets': return self.reply(image_source_edits.catalog())
-  if url.path=='/api/image-jobs/prompt': return self.reply(image_jobs.prompt_settings(DATA))
-  if url.path=='/api/image-runner': return self.reply(gpt_runner.get_runner(DATA).snapshot())
-  if url.path=='/api/gpt-extension':
-   state=gpt_extension_bridge.snapshot(DATA)
-   state['browser_profiles']=gpt_browser_profiles.catalog(DATA)
-   state['browser_creation']=gpt_browser_profiles.creation_status()
-   return self.reply(state)
+  if url.path=='/api/image-studio/status': return self.reply(image_studio_bridge.status())
   if url.path=='/api/state': return self.reply(snapshot({k:v[0] for k,v in parse_qs(url.query).items()}))
   if url.path=='/api/collector/control': return self.reply(collector_control.read(DATA))
   if url.path=='/api/patrol/traffic-compare':
@@ -507,6 +476,8 @@ class Handler(BaseHTTPRequestHandler):
   if url.path in ['/api/patrol/health','/api/patrol/state']:
    try:return self.reply(patrol_health.snapshot(connect,parse_qs(url.query).get('mall_id',[''])[0]))
    except ValueError as e:return self.reply({'error':str(e)},400)
+  if url.path=='/api/patrol/notifications':
+   return self.reply(windows_notifier.status_for_mall(connect,parse_qs(url.query).get('mall_id',[''])[0]))
   if url.path=='/api/features/product-status':
    try:return self.reply(product_operations.state(connect,parse_qs(url.query).get('mall_id',[''])[0]))
    except ValueError as e:return self.reply({'error':str(e)},400)
@@ -534,23 +505,31 @@ class Handler(BaseHTTPRequestHandler):
   if url.path=='/api/sync-audit': return self.reply({'items':sync_audit.snapshot(connect,parse_qs(url.query).get('mall_id',[''])[0])})
   return self.reply({'error':'未知入口'},404)
  def do_POST(self):
-  bootstrap=self.path=='/api/bridge/gpt/bootstrap'
-  bridge=self.path in ['/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/gpt/heartbeat','/api/bridge/gpt/claim','/api/bridge/gpt/update','/api/bridge/gpt/watchdog','/api/bridge/gpt/profile-snapshot','/api/bridge/gpt/canary-admission-snapshot','/api/bridge/gpt/send-admission-snapshot','/api/bridge/gpt/completion-snapshot','/api/bridge/gpt/active-snapshot','/api/bridge/collector-control','/api/bridge/activity-enrollment']
+  bootstrap=self.path in ['/api/bridge/gpt/bootstrap','/api/bridge/force-restart']
+  bridge=self.path in ['/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/collector-control','/api/bridge/activity-enrollment']
   if bootstrap:
-   if not self.bridge_bootstrap_allowed(): return self.reply({'error':'仅允许本机浏览器扩展完成首次配对'},403)
+   if not self.bridge_bootstrap_allowed(): return self.reply({'error':'仅允许本机浏览器扩展完成操作'},403)
   elif bridge or self.path=='/api/bridge/price-window':
    if not self.bridge_allowed(): return self.reply({'error':'扩展连接凭据或来源不匹配'},403)
   elif not self.allowed() or self.headers.get('X-Workbench')!='local': return self.reply({'error':'仅允许本机工作台操作'},403)
   try:
    size=int(self.headers.get('Content-Length','0'))
    if size>16_000_000: raise ValueError('请求过大')
-   body=json.loads(self.rfile.read(size))
-   if bootstrap:
-    return self.reply({'ok':True,'token':(DATA/'bridge-token').read_text(encoding='utf-8'),'service':'temu-workbench','extension_version':gpt_extension_bridge.EXTENSION_VERSION})
+   body=json.loads(self.rfile.read(size)) if size>0 else {}
+   if self.path=='/api/bridge/force-restart':
+    flags=getattr(subprocess,'CREATE_NO_WINDOW',0)|getattr(subprocess,'DETACHED_PROCESS',0)
+    subprocess.Popen([sys.executable,str(ROOT/'native_host.py'),'--force-restart'],cwd=ROOT,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True,creationflags=flags)
+    return self.reply({'ok':True,'instance_id':INSTANCE_ID,'message':'已触发明月工作台强制重启'})
+   if self.path=='/api/bridge/gpt/bootstrap':
+    ext_ver=''
+    try: ext_ver=json.loads((ROOT/'browser_extension/manifest.json').read_text(encoding='utf-8')).get('version','')
+    except (OSError,ValueError): pass
+    return self.reply({'ok':True,'token':(DATA/'bridge-token').read_text(encoding='utf-8'),'service':'temu-workbench','extension_version':ext_ver})
    if self.path=='/api/bridge/activity-enrollment': return self.reply(activity_enrollment.bridge(body,connect))
    if self.path=='/api/colleague-browser/open':
     import colleague_browser
     return self.reply(colleague_browser.open_browser(DATA,body.get('target','store')))
+   if self.path=='/api/image-studio/start': return self.reply(image_studio_bridge.start(DATA))
    if self.path=='/api/workbench/restart':
     global RESTART_PENDING
     if body.get('confirm') != 'restart-workbench': raise ValueError('请先确认重启工作台')
@@ -564,6 +543,7 @@ class Handler(BaseHTTPRequestHandler):
    if self.path=='/api/bridge/price-window': return self.reply(price_window.settings(body,connect))
    if self.path=='/api/features/product-rules': return self.reply(product_rules.save(body,connect))
    if self.path=='/api/collector/collect-now': return self.reply(collector_control.request(DATA,body))
+   if self.path=='/api/collector/auto-settings': return self.reply(collector_control.set_auto_policy(DATA,body))
    if self.path=='/api/bridge/collector-control': return self.reply(collector_control.bridge(DATA,body))
    if self.path=='/api/bridge/coverage': return self.reply(sync_audit.ads_coverage(connect,body))
    if self.path=='/api/bridge/capture': return self.reply(merchant.ingest(body,connect))
@@ -571,18 +551,26 @@ class Handler(BaseHTTPRequestHandler):
    if self.path=='/api/bridge/collector':
     receipt=collector.ingest(body,connect)
     collector.record_attempt(connect,'accepted',receipt['message'])
+    if receipt.get('dataset')=='shop_alerts':
+     windows_notifier.trigger_check_async(connect,receipt.get('mall_id'))
     return self.reply(receipt)
-   if self.path in {'/api/bridge/gpt/profile-snapshot': 'profile-snapshot', '/api/bridge/gpt/send-admission-snapshot': 'send-admission-snapshot', '/api/bridge/gpt/completion-snapshot': 'completion-snapshot', '/api/bridge/gpt/active-snapshot': 'active-snapshot'}:
-    import gpt_lifecycle_snapshot
-    return self.reply(gpt_lifecycle_snapshot.snapshot(DATA,body,gpt_extension_bridge,self.path.rsplit('/',1)[-1]))
-   if self.path=='/api/bridge/gpt/watchdog': return self.reply(gpt_extension_bridge.watchdog(DATA,body))
-   if self.path=='/api/bridge/gpt/heartbeat': return self.reply(gpt_extension_bridge.heartbeat(body,DATA))
-   if self.path=='/api/bridge/gpt/canary-admission-snapshot': return self.reply(lifecycle_claim_fence.snapshot(DATA,body,origin=self.headers.get('Origin')))
-   if self.path=='/api/bridge/gpt/claim': return self.reply(lifecycle_claim_fence.claim(DATA,body,gpt_extension_bridge.claim,origin=self.headers.get('Origin')))
-   if self.path=='/api/bridge/gpt/update': return self.reply(gpt_extension_bridge.update(DATA,body))
    if self.path=='/api/patrol/clear':
-    try:return self.reply(patrol_health.clear_alert(body,connect))
+    try:
+     result=patrol_health.clear_alert(body,connect)
+     if body.get('kind')=='shop_attention':
+      windows_notifier.on_alert_cleared(connect,body.get('mall_id'),body.get('alert_key'))
+     return self.reply(result)
     except ValueError as e:return self.reply({'error':str(e)},400)
+   if self.path=='/api/patrol/notifications/settings':
+    try:
+     cfg=windows_notifier.save_config(connect,body)
+     if cfg.get('enabled'):
+      windows_notifier.trigger_check_async(connect,body.get('mall_id'))
+     return self.reply({'success':True,**windows_notifier.status_for_mall(connect,body.get('mall_id',''))})
+    except ValueError as e:return self.reply({'error':str(e)},400)
+   if self.path=='/api/patrol/notifications/test':
+    try:return self.reply(windows_notifier.send_test_notification(connect,str(body.get('mall_id') or '')))
+    except Exception as e:return self.reply({'error':str(e)},500)
    if self.path=='/api/patrol/action':
     try:return self.reply(patrol_health.record_patrol(body,connect))
     except ValueError as e:return self.reply({'error':str(e)},400)
@@ -594,37 +582,6 @@ class Handler(BaseHTTPRequestHandler):
    if self.path=='/api/activity-jobs/transition': return self.reply(activity_jobs.record_transition(body,connect))
    if self.path=='/api/activity-enrollment/prepare': return self.reply(activity_enrollment.prepare(body,connect))
    if self.path=='/api/activity-enrollment/enqueue': return self.reply(activity_enrollment.enqueue(body,connect))
-   if self.path=='/api/image-jobs/scan-batch': return self.reply(image_jobs.scan_batch(body,DATA))
-   if self.path=='/api/image-jobs/source-edit-scan': return self.reply(image_source_edits.scan(body,DATA))
-   if self.path=='/api/image-jobs/source-edit-prepare': return self.reply(image_source_edits.prepare(body,DATA))
-   if self.path=='/api/image-jobs/workflow-settings': return self.reply(image_workflows.save_settings(body,DATA))
-   if self.path=='/api/image-jobs/repair-preview': return self.reply(image_workflows.repair_preview(body,DATA))
-   if self.path=='/api/image-jobs/repair-prepare': return self.reply(image_workflows.prepare_repairs(body,DATA))
-   if self.path=='/api/image-jobs/retry': return self.reply(image_workflows.retry_job(body,DATA))
-   if self.path=='/api/image-jobs/prepare-batch': return self.reply(image_jobs.prepare_batch(body,DATA))
-   if self.path=='/api/image-jobs/prepare': return self.reply(image_jobs.prepare(body,DATA))
-   if self.path=='/api/image-jobs/upload-fixed': return self.reply(image_jobs.upload({**body,'fixed':True},DATA))
-   if self.path=='/api/image-jobs/upload-reference': return self.reply(image_jobs.upload({**body,'extra_reference':True},DATA))
-   if self.path=='/api/image-jobs/upload': return self.reply(image_jobs.upload(body,DATA))
-   if self.path=='/api/image-jobs/prompt': return self.reply(image_jobs.save_prompt(body,DATA))
-   if self.path=='/api/image-jobs/clear-records': return self.reply(image_jobs.clear_records(DATA,body.get('ids')))
-   if self.path=='/api/image-jobs/delete-selected': return self.reply(image_jobs.delete_selected(DATA,body.get('ids')))
-   if self.path=='/api/image-jobs/reset-all': return self.reply(image_jobs.reset_all(DATA))
-   if self.path=='/api/image-jobs/retry-failed': return self.reply(gpt_extension_bridge.retry_failed(DATA,body.get('ids')))
-   if self.path=='/api/image-jobs/reassign-batch': return self.reply(image_jobs.reassign_batch(body,DATA))
-   if self.path=='/api/image-jobs/pause-selected': return self.reply(gpt_extension_bridge.pause_many(DATA,body.get('ids'),queued_only=body.get('queued_only',False)))
-   if self.path=='/api/image-jobs/reassign-selected': return self.reply(gpt_extension_bridge.reassign_many(DATA,body.get('ids'),body.get('browsers')))
-   if self.path=='/api/gpt-browser-profiles/open': return self.reply(gpt_browser_profiles.open_profile(DATA,body.get('profile_id')))
-   if self.path=='/api/gpt-browser-profiles/close': return self.reply(gpt_browser_profiles.close_profile(DATA,body.get('profile_id')))
-   if self.path=='/api/gpt-browser-profiles/create': return self.reply(gpt_browser_profiles.create_profiles(DATA,body))
-   if self.path=='/api/image-runner': return self.reply(gpt_runner.get_runner(DATA).submit(body.get('action'),body.get('id')))
-   if self.path in ('/api/image-jobs/preserved-output/prepare','/api/image-jobs/preserved-output/commit','/api/image-jobs/preserved-output/status'):
-    import preserved_output_adoption
-    handler={'prepare':preserved_output_adoption.prepare,'commit':preserved_output_adoption.commit,'status':preserved_output_adoption.status}[self.path.rsplit('/',1)[-1]]
-    return self.reply(handler(DATA,body))
-   if self.path=='/api/gpt-extension':
-    if body.get('action') in ('account-quota','recover-skipped'):return self.reply(gpt_extension_bridge.unattended_action(DATA,body))
-    return self.reply(gpt_extension_bridge.pause(DATA,body.get('id')) if body.get('action') in ('pause','park') else gpt_extension_bridge.enqueue(DATA,body.get('id'),bool(body.get('single')),body.get('browsers'),bool(body.get('collect_only'))))
    if self.path=='/api/preview':
     h,rows=parse_csv(body.get('text',''))
     if 'mapping' not in body: return self.reply({'headers':h,'mapping':guess(h),'sample':rows[:5],'count':len(rows),'fields':FIELDS})
@@ -647,6 +604,6 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__=='__main__':
  init()
- gpt_extension_bridge.start_maintenance(DATA)
- print(f'Temu local data service http://127.0.0.1:{PORT}',flush=True)
+ windows_notifier.start_background_monitor(connect)
+ print(f'Mingyue local data service http://127.0.0.1:{PORT}',flush=True)
  BoundedThreadingHTTPServer(('127.0.0.1',PORT),Handler).serve_forever()

@@ -18,12 +18,12 @@ const metrics = [
   ['orderPayOrderNum', '支付订单数'],
 ] as const;
 const colors = [
-  '#2563eb',
-  '#dc2626',
-  '#059669',
-  '#9333ea',
+  '#3b5bdb',
+  '#0d9488',
+  '#7c3aed',
   '#d97706',
-  '#0891b2',
+  '#e11d48',
+  '#0284c7',
   '#475569',
 ];
 const today = () =>
@@ -123,12 +123,9 @@ export default function PatrolTraffic({
           </p>
         </div>
       </div>
-      <div
-        className="buttons"
-        style={{ alignItems: 'center', flexWrap: 'wrap' }}
-      >
-        <label>
-          店铺{' '}
+      <div className="filterbar">
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+          店铺
           <select
             aria-label="流量对比店铺"
             value={mall}
@@ -148,8 +145,8 @@ export default function PatrolTraffic({
             ))}
           </select>
         </label>
-        <label>
-          日期{' '}
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+          日期
           <input
             aria-label="添加对比日期"
             type="date"
@@ -157,11 +154,11 @@ export default function PatrolTraffic({
             onChange={(e) => setCandidate(e.target.value)}
           />
         </label>
-        <button type="button" onClick={addDate}>
+        <button type="button" className="patrol-chip-btn" onClick={addDate}>
           添加日期
         </button>
-        <label>
-          对齐时刻{' '}
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+          对齐时刻
           <input
             aria-label="对齐时刻"
             type="time"
@@ -170,10 +167,11 @@ export default function PatrolTraffic({
           />
         </label>
       </div>
-      <div className="buttons">
+      <div className="buttons" style={{ marginTop: 0, marginBottom: 14 }}>
         {dates.map((d) => (
           <button
             type="button"
+            className="patrol-chip-btn"
             key={d}
             disabled={dates.length === 1}
             onClick={() => setDates(dates.filter((day) => day !== d))}

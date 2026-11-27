@@ -1,5 +1,6 @@
 'use client';
 import {useCallback,useEffect,useMemo,useRef,useState} from 'react';
+import {Bell,BellOff,BellRing,Volume2,VolumeX} from 'lucide-react';
 import {Button} from '@/components/ui/button';
 import {useWorkbenchMode} from './workbench-mode';
 
@@ -20,6 +21,23 @@ type ShopAlert = {
   status: 'attention' | 'clear' | 'unknown'; count?: number | null; countLowerBound?: boolean;
   cleared: boolean; message: string; captured?: string; targetUrl?: string; stale?: boolean;
 };
+type NotifyItemState = {
+  badgeKind: string;
+  firstNotifiedAt: string;
+  lastNotifiedAt: string;
+  notifyCount: number;
+  nextRemindAt: string;
+  secondsUntilNext: number;
+};
+type NotifyState = {
+  enabled?: boolean;
+  repeatMinutes?: number;
+  sound?: boolean;
+  supported?: boolean;
+  lastDispatchAt?: string;
+  lastDispatchError?: string;
+  items?: Record<string, NotifyItemState>;
+};
 type State = {
   mallId: string;
   generatedAt?: string;
@@ -32,13 +50,13 @@ type State = {
   warnModal?: boolean;
 };
 
-async function api(path: string, body?: Record<string, unknown>, signal?: AbortSignal) {
+async function api<T = State>(path: string, body?: Record<string, unknown>, signal?: AbortSignal) {
   const response = await fetch(path, {
     cache: 'no-store',
     signal: signal || AbortSignal.timeout(20000),
     ...(body ? {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Workbench': 'local'}, body: JSON.stringify(body)} : {}),
   });
-  const value = await response.json() as State & {error?: string};
+  const value = await response.json() as T & {error?: string};
   if (!response.ok) throw Error(value.error || '读取失败');
   return value;
 }
@@ -69,9 +87,24 @@ function Pager({page, total, onChange}: {page: number; total: number; onChange: 
   );
 }
 
-export default function Patrol({preferredMall = '', collectorVersion = '', active, onOpen}: {preferredMall?: string; collectorVersion?: string; active: boolean; onOpen: () => void}) {
+export default function Patrol({
+  preferredMall = '',
+  collectorVersion = '',
+  active,
+  onOpen,
+  onShopAlertCount,
+}: {
+  preferredMall?: string;
+  collectorVersion?: string;
+  active: boolean;
+  onOpen: () => void;
+  onShopAlertCount?: (count: number) => void;
+}) {
   const {professional} = useWorkbenchMode();
   const [data, setData] = useState<State | null>(null);
+  const [notifyState, setNotifyState] = useState<NotifyState | null>(null);
+  const [notifyBusy, setNotifyBusy] = useState(false);
+  const [notifyNotice, setNotifyNotice] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -84,11 +117,23 @@ export default function Patrol({preferredMall = '', collectorVersion = '', activ
   const lists = useRef<HTMLDivElement>(null);
   const lastFingerprint = useRef('');
 
+  const loadNotify = useCallback(async (signal?: AbortSignal) => {
+    if (!preferredMall) return;
+    try {
+      const info = await api<NotifyState>('/api/patrol/notifications?mall_id=' + encodeURIComponent(preferredMall), undefined, signal);
+      if (scope.current === preferredMall && !signal?.aborted && typeof info?.enabled === 'boolean') {
+        setNotifyState(info);
+      }
+    } catch {
+      // Optional endpoint: older mocks/servers gracefully skip
+    }
+  }, [preferredMall]);
+
   const load = useCallback(async (signal?: AbortSignal, manual = false) => {
     if (!preferredMall) return;
     if (manual) setRefreshing(true);
     try {
-      const value = await api('/api/patrol/state?mall_id=' + encodeURIComponent(preferredMall), undefined, signal);
+      const value = await api<State>('/api/patrol/state?mall_id=' + encodeURIComponent(preferredMall), undefined, signal);
       if (scope.current !== preferredMall || signal?.aborted) return;
       const fingerprint = JSON.stringify({
         generatedAt: value.generatedAt,
@@ -106,6 +151,7 @@ export default function Patrol({preferredMall = '', collectorVersion = '', activ
       });
       setData(value);
       setError('');
+      void loadNotify(signal);
       if (manual) {
         const changed = fingerprint !== lastFingerprint.current;
         lastFingerprint.current = fingerprint;
@@ -129,22 +175,26 @@ export default function Patrol({preferredMall = '', collectorVersion = '', activ
     } finally {
       if (manual) setRefreshing(false);
     }
-  }, [preferredMall]);
+  }, [preferredMall, loadNotify]);
 
   useEffect(() => {
     scope.current = preferredMall;
     setHealthPage(1);
     setTrafficPage(1);
     setStatus('');
+    setNotifyNotice('');
     lastFingerprint.current = '';
     const controller = new AbortController();
     const initial = setTimeout(() => { void load(controller.signal); }, 0);
-    const timer = setInterval(() => { void load(controller.signal); }, 15000);
+    const tick = () => { if (!document.hidden) void load(controller.signal); };
+    const timer = setInterval(tick, 15000);
+    document.addEventListener('visibilitychange', tick);
     return () => {
       scope.current = '';
       controller.abort();
       clearTimeout(initial);
       clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
     };
   }, [load, preferredMall]);
 
@@ -161,6 +211,10 @@ export default function Patrol({preferredMall = '', collectorVersion = '', activ
   const shopUncleared = current?.shopAttention?.unclearedCount ?? 0;
   const shouldWarn = !!current && (current.warnModal ?? current.forceModal) && healthUncleared + trafficUncleared + shopUncleared > 0;
   const showWarn = shouldWarn && handled !== signature;
+
+  useEffect(() => {
+    onShopAlertCount?.(shopUncleared);
+  }, [shopUncleared, onShopAlertCount]);
 
   const healthItems = current?.health.items || [];
   const trafficItems = current?.trafficAttention.items || [];
@@ -185,6 +239,43 @@ export default function Patrol({preferredMall = '', collectorVersion = '', activ
 
   useEffect(()=>setHealthPage(1),[healthBatch.onlySelected]);
   useEffect(()=>setTrafficPage(1),[trafficBatch.onlySelected]);
+
+  async function updateNotifySettings(patch: Record<string, unknown>) {
+    setNotifyBusy(true);
+    setNotifyNotice('');
+    try {
+      const next = await api<NotifyState>('/api/patrol/notifications/settings', {
+        mall_id: preferredMall,
+        ...patch,
+      });
+      setNotifyState(next);
+      setNotifyNotice(
+        next.enabled === false
+          ? '已暂停 Windows 桌面推送'
+          : `Windows 桌面推送已生效（未处理每 ${next.repeatMinutes ?? 10} 分钟自动重推）`,
+      );
+    } catch (reason: unknown) {
+      setNotifyNotice(reason instanceof Error ? '设置未生效：' + reason.message : '设置未生效');
+    } finally {
+      setNotifyBusy(false);
+    }
+  }
+
+  async function sendTestNotify() {
+    setNotifyBusy(true);
+    setNotifyNotice('');
+    try {
+      const res = await api<{success?: boolean; message?: string}>('/api/patrol/notifications/test', {
+        mall_id: preferredMall,
+      });
+      setNotifyNotice(res.message || '测试通知已发送，请查看 Windows 屏幕右下角');
+      void loadNotify();
+    } catch (reason: unknown) {
+      setNotifyNotice(reason instanceof Error ? '测试发送失败：' + reason.message : '测试发送失败');
+    } finally {
+      setNotifyBusy(false);
+    }
+  }
 
   async function handle() {
     setBusy(true);
@@ -220,16 +311,19 @@ export default function Patrol({preferredMall = '', collectorVersion = '', activ
   function batchTools(batch:typeof healthBatch,total:number,label:string){return <BatchSelectionTools selection={batch} total={total} label={label} copyFields={[{label:'SPU',value:item=>item.spuId}]} columns={[{label:'SPU',value:item=>item.spuId},{label:'原因',value:item=>item.reasons.join('；')},{label:'状态',value:item=>item.cleared?'已消警':'待处理'},{label:'活动',value:item=>(item.activityNames||[]).join('；')},{label:'加速器',value:item=>item.acceleratorStatusLabel}]}/>;}
   function alerts(items: Alert[],batch:typeof healthBatch,label:string) {
     return items.map((item) => (
-      <article key={item.alertKey} className="panel" style={{display: 'grid', gridTemplateColumns: '72px 1fr', gap: 12, alignItems: 'start'}}>
-        <div style={{width: 72, height: 72, borderRadius: 8, overflow: 'hidden', background: '#f3f4f6', display: 'flex', alignItems: 'center', justifyContent: 'center'}}>
+      <article key={item.alertKey} className="patrol-alert-item">
+        <div className="patrol-alert-thumb">
           {item.imageUrl
-            ? <img src={item.imageUrl} alt={'SPU ' + item.spuId} width={72} height={72} style={{width: '100%', height: '100%', objectFit: 'cover'}} loading="lazy" referrerPolicy="no-referrer" />
-            : <span className="panelnote">无图</span>}
+            ? <img src={item.imageUrl} alt={'SPU ' + item.spuId} width={74} height={74} style={{width: '100%', height: '100%', objectFit: 'cover'}} loading="lazy" referrerPolicy="no-referrer" />
+            : <span className="panelnote" style={{margin:0}}>无图</span>}
         </div>
         <div>
-          <label className="batch-row-check"><input type="checkbox" aria-label={'选择'+label+' SPU '+item.spuId} checked={batch.isSelected(item)} onChange={e=>batch.toggle(item,e.target.checked)}/>选择</label><br/><strong>SPU {item.spuId}</strong>
-          <div>{item.reasons.map((reason) => <span key={reason} className="tag red">{reason}</span>)}</div>
-          <p className="panelnote">
+          <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,flexWrap:'wrap'}}>
+            <strong>SPU {item.spuId}</strong>
+            <label className="batch-row-check" style={{marginBottom:0}}><input type="checkbox" aria-label={'选择'+label+' SPU '+item.spuId} checked={batch.isSelected(item)} onChange={e=>batch.toggle(item,e.target.checked)}/>选择</label>
+          </div>
+          <div style={{display:'flex',gap:6,flexWrap:'wrap',marginTop:6}}>{item.reasons.map((reason) => <span key={reason} className="tag red">{reason}</span>)}</div>
+          <p className="panelnote" style={{marginTop:8}}>
             {[item.saleStatusLabel || '在售',
               item.activityStatusLabel || '',
               item.activityNames?.length ? item.activityNames.join(' / ') : '',
@@ -237,10 +331,10 @@ export default function Patrol({preferredMall = '', collectorVersion = '', activ
             ].filter(Boolean).join(' · ')}
           </p>
           {item.cleared
-            ? <span className="tag green">已消警</span>
-            : <div className="buttons">
-                <input aria-label={'消警备注 ' + item.spuId} placeholder="处理备注（选填）" value={notes[item.alertKey] || ''} onChange={(event) => setNotes({...notes, [item.alertKey]: event.target.value})} />
-                <Button disabled={busy || refreshing} onClick={() => clear(item)}>确认已处理并消警</Button>
+            ? <span className="tag green" style={{marginTop:8}}>已消警</span>
+            : <div className="buttons" style={{marginTop:10}}>
+                <input style={{flex:1,minWidth:160}} aria-label={'消警备注 ' + item.spuId} placeholder="处理备注（选填）" value={notes[item.alertKey] || ''} onChange={(event) => setNotes({...notes, [item.alertKey]: event.target.value})} />
+                <Button size="sm" disabled={busy || refreshing} onClick={() => clear(item)}>确认已处理并消警</Button>
               </div>}
         </div>
       </article>
@@ -261,24 +355,24 @@ export default function Patrol({preferredMall = '', collectorVersion = '', activ
     ? `当前是北京时间${slotLabel}巡店时段，还有${pendingText}。可先去巡店处理；关闭后仍可使用其他工具。`
     : `还有${pendingText}。北京时间每天 09:00–12:00、14:00–18:00 建议巡店消警；关闭后仍可使用其他工具。`;
 
+  const notifyEnabled = notifyState?.enabled !== false;
+  const repeatMinutes = notifyState?.repeatMinutes ?? 10;
+  const notifySound = notifyState?.sound !== false;
+
   return <>
     {showWarn && (
       <div
         role="alertdialog"
         aria-modal="false"
         aria-labelledby="patrol-warn-title"
-        style={{
-          position: 'fixed', right: 20, bottom: 20, zIndex: 80, width: 'min(420px, calc(100vw - 40px))',
-          padding: 16, borderRadius: 12, background: '#fff7ed', border: '1px solid #fdba74',
-          boxShadow: '0 8px 28px rgba(0,0,0,.18)', color: '#7c2d12', pointerEvents: 'auto',
-        }}
+        className="patrol-toast-dialog"
       >
-        <strong id="patrol-warn-title" style={{display: 'block', marginBottom: 8, fontSize: 15}}>巡店预警未处理完</strong>
-        <p style={{margin: '0 0 12px', lineHeight: 1.5}}>{professional ? warnText : pendingText + '。可稍后去巡店处理。'}</p>
+        <strong id="patrol-warn-title" style={{display: 'block', marginBottom: 8, fontSize: 15.5, fontFamily: 'var(--font-serif)'}}>巡店预警未处理完</strong>
+        <p style={{margin: '0 0 12px', lineHeight: 1.65, fontSize: 13.5}}>{professional ? warnText : pendingText + '。可稍后去巡店处理。'}</p>
         {error && <p role="alert" style={{margin: '0 0 8px'}}>{error}</p>}
-        <div className="buttons" style={{display: 'flex', gap: 8, flexWrap: 'wrap'}}>
-          <Button disabled={busy} onClick={handle}>{busy ? '记录中…' : '去巡店'}</Button>
-          <Button variant="outline" disabled={busy} onClick={() => setHandled(signature)}>知道了</Button>
+        <div className="buttons" style={{display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10}}>
+          <Button size="sm" disabled={busy} onClick={handle}>{busy ? '记录中…' : '去巡店'}</Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => setHandled(signature)}>知道了</Button>
         </div>
       </div>
     )}
@@ -298,6 +392,74 @@ export default function Patrol({preferredMall = '', collectorVersion = '', activ
         {!preferredMall && <p>请切换到当前浏览器店铺后查看巡店预警。</p>}
         {error && <div className="banner danger" role="alert">{error}</div>}
         {status && <div className="banner" role="status">{status}</div>}
+        {current && (
+          <div className="patrol-pulse-deck" aria-label="巡店健康概览">
+            {[
+              {
+                label: '健康预警',
+                count: healthUncleared,
+                sub: healthUncleared ? '有活动未开加速器或需核对' : '当前快照状态健康',
+                color: healthUncleared ? '#b83b36' : '#25785c',
+                ratio: healthUncleared
+                  ? Math.max(0.32, Math.min(0.94, healthUncleared / Math.max(healthItems.length, 3)))
+                  : 1,
+              },
+              {
+                label: '流量待关注',
+                count: trafficUncleared,
+                sub: trafficCoverage ? `新鲜覆盖 ${trafficCoverage.fresh} / ${trafficCoverage.total} 款在售` : '按后台红标实时识别',
+                color: trafficUncleared ? '#b57b1f' : '#396978',
+                ratio: trafficCoverage?.total ? Math.max(0.16, Math.min(1, trafficCoverage.fresh / trafficCoverage.total)) : 0.85,
+                bar: trafficCoverage?.total ? Math.round((trafficCoverage.fresh / trafficCoverage.total) * 100) : null,
+              },
+              {
+                label: '客服与订单提醒',
+                count: shopUncleared,
+                sub: shopUnknown ? `待核对 ${shopUnknown} 项 · 后台自动巡检` : shopUncleared ? '已接入 Windows 实时桌面推送' : '客服与订单均无红点',
+                color: shopUncleared ? '#b83b36' : shopUnknown ? '#b57b1f' : '#25785c',
+                ratio: shopUncleared
+                  ? Math.max(0.36, Math.min(0.95, shopUncleared / Math.max(shopItems.length, 1)))
+                  : shopUnknown
+                    ? 0.65
+                    : 1,
+              },
+            ].map((card) => {
+              const r = 19;
+              const circ = 2 * Math.PI * r;
+              const offset = circ * (1 - card.ratio);
+              return (
+                <div className="patrol-pulse-card" key={card.label}>
+                  <div className="patrol-ring">
+                    <svg viewBox="0 0 48 48" width={48} height={48} aria-hidden="true">
+                      <circle cx={24} cy={24} r={r} fill="none" stroke="#e2e8e4" strokeWidth={3.5} />
+                      <circle
+                        cx={24}
+                        cy={24}
+                        r={r}
+                        fill="none"
+                        stroke={card.color}
+                        strokeWidth={3.5}
+                        strokeLinecap="round"
+                        strokeDasharray={circ}
+                        strokeDashoffset={offset}
+                      />
+                    </svg>
+                    <span>{card.count}</span>
+                  </div>
+                  <div className="patrol-pulse-info">
+                    <strong>{card.label}</strong>
+                    <small>{card.sub}</small>
+                    {card.bar != null && (
+                      <div className="patrol-mini-bar">
+                        <i style={{ width: `${card.bar}%` }} />
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
         {professional && current?.sources && (
           <p className="panelnote">
             本地采集：商品 {ageText(current.sources.products)} · 活动 {ageText(current.sources.activities)} · 加速器 {ageText(current.sources.accelerators)}
@@ -308,24 +470,101 @@ export default function Patrol({preferredMall = '', collectorVersion = '', activ
       {current && <section className="panel" aria-label="客服与订单红点预警">
         <div className="sectionhead"><div><h2>客服与订单提醒 · {shopCounts}</h2>
           <p>根据当前店铺左侧菜单的红点或数字提醒预警。保持商家后台登录并打开，助手约每分钟自动核对一次；需要时临时展开菜单并恢复，无需手动保持展开。</p>
-          <p className="panelnote">页面操作时自动让行。未能识别或超过 {current.shopAttention?.freshnessMinutes ?? 5} 分钟未更新时显示“待核对”。确认处理只记录本次提醒，新出现的红点会再次预警。</p>
+          <p className="panelnote">发现新红点会立即通过 Windows 系统通知推送到桌面；若超过 {repeatMinutes} 分钟仍未处理则自动再次推送，在下方点击「确认已处理」即可立即消除通知。</p>
         </div></div>
-        {sidebarVersionOld && <p className="banner danger" role="status">当前浏览器助手为 {collectorVersion}，折叠菜单自动核对需要 0.20.25 或以上版本。请在浏览器扩展管理中重新加载「统一助手」，再刷新 Temu 页面。仅刷新网页不会加载新版扩展。</p>}
+        <div className="win-notify-bar" aria-label="Windows 桌面实时通知设置">
+          <div className="win-notify-status">
+            <span className={'win-notify-dot ' + (notifyEnabled ? 'on' : '')} />
+            <span className="win-notify-title">
+              {notifyEnabled ? <BellRing size={15} /> : <BellOff size={15} />}
+              Windows 桌面实时推送
+            </span>
+            <span className={'tag ' + (notifyEnabled ? 'green' : '')}>
+              {notifyEnabled ? `实时推送 · 未处理每 ${repeatMinutes} 分钟重推` : '已暂停推送'}
+            </span>
+            {notifyState?.lastDispatchError && (
+              <span className="tag red" title={notifyState.lastDispatchError}>通知通道异常</span>
+            )}
+          </div>
+          <div className="win-notify-controls">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={notifyEnabled}
+              aria-label="Windows 桌面推送开关"
+              disabled={notifyBusy}
+              className={'scb-switch ' + (notifyEnabled ? 'on' : 'off')}
+              onClick={() => void updateNotifySettings({ enabled: !notifyEnabled })}
+            >
+              <span className="scb-track" aria-hidden="true">
+                <span className="scb-knob" />
+              </span>
+              <span>{notifyEnabled ? '已开启' : '已暂停'}</span>
+            </button>
+            <select
+              aria-label="Windows 重推间隔"
+              value={String(repeatMinutes)}
+              disabled={notifyBusy}
+              onChange={(e) => void updateNotifySettings({ enabled: true, repeat_minutes: Number(e.target.value) })}
+            >
+              <option value="5">每 5 分钟重推</option>
+              <option value="10">每 10 分钟重推</option>
+              <option value="15">每 15 分钟重推</option>
+              <option value="30">每 30 分钟重推</option>
+            </select>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={notifyBusy}
+              onClick={() => void updateNotifySettings({ sound: !notifySound })}
+              title={notifySound ? '点击切换为静音推送' : '点击开启通知提示音'}
+            >
+              {notifySound ? <Volume2 size={14} /> : <VolumeX size={14} />}
+              {notifySound ? '提示音开' : '静音'}
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={notifyBusy}
+              onClick={() => void sendTestNotify()}
+              title="立即发送一条 Windows 原生系统通知到屏幕右下角"
+            >
+              <Bell size={14} />
+              测试推送
+            </Button>
+          </div>
+        </div>
+        {notifyNotice && <div className="banner success" role="status" style={{marginTop: 12, marginBottom: 0}}>{notifyNotice}</div>}
+        {sidebarVersionOld && <p className="banner danger" role="status" style={{marginTop: 12}}>当前浏览器助手为 {collectorVersion}，折叠菜单自动核对需要 0.20.25 或以上版本。请在浏览器扩展管理中重新加载「统一助手」，再刷新 Temu 页面。仅刷新网页不会加载新版扩展。</p>}
         <div className="shop-alert-cards">
-          {shopItems.map(item => <article className="shop-alert-card" key={item.badgeKind} aria-label={item.label + '预警'}>
-            <div className="sectionhead" style={{gap:8}}><h3 style={{margin:0}}>{item.label}</h3>
-              <span className={'tag ' + (item.status === 'attention' ? item.cleared ? 'green' : 'red' : item.status === 'clear' ? 'green' : 'amber')}>
-                {item.status === 'attention' ? item.cleared ? '已确认处理' : '待处理' : item.status === 'clear' ? '无红点' : '待核对'}
-              </span></div>
-            <strong style={{fontSize:26}}>{item.status === 'attention' ? item.count == null ? '有红点' : item.count + (item.countLowerBound ? '+' : '') : item.status === 'clear' ? '0' : '待核对'}</strong>
-            <p className="panelnote">{item.message}</p>
-            <small>采集：{stamp(item.captured)}</small>
-            {item.targetUrl && <a className="external" href={item.targetUrl} target="_blank" rel="noreferrer">打开后台 ↗</a>}
-            {item.status === 'attention' && !item.cleared && <div style={{display:'grid',gap:8,marginTop:8}}>
-              <input aria-label={'店铺预警处理备注 ' + item.label} placeholder="处理备注（选填）" value={notes[item.alertKey] || ''} onChange={e => setNotes({...notes,[item.alertKey]:e.target.value})}/>
-              <Button disabled={busy || refreshing} onClick={() => clear(item)}>确认已处理</Button>
-            </div>}
-          </article>)}
+          {shopItems.map(item => {
+            const notifyMeta = notifyState?.items?.[item.alertKey];
+            const minsLeft = notifyMeta ? Math.ceil((notifyMeta.secondsUntilNext || 0) / 60) : null;
+            return <article className={'shop-alert-card' + (item.status === 'attention' && !item.cleared ? ' is-attention' : '')} key={item.badgeKind} aria-label={item.label + '预警'}>
+              <div className="sectionhead" style={{gap:8}}><h3 style={{margin:0}}>{item.label}</h3>
+                <span className={'tag ' + (item.status === 'attention' ? item.cleared ? 'green' : 'red' : item.status === 'clear' ? 'green' : 'amber')}>
+                  {item.status === 'attention' ? item.cleared ? '已确认处理' : '待处理' : item.status === 'clear' ? '无红点' : '待核对'}
+                </span></div>
+              <strong style={{fontSize:26}}>{item.status === 'attention' ? item.count == null ? '有红点' : item.count + (item.countLowerBound ? '+' : '') : item.status === 'clear' ? '0' : '待核对'}</strong>
+              <p className="panelnote">{item.message}</p>
+              <small>采集：{stamp(item.captured)}</small>
+              {item.status === 'attention' && !item.cleared && notifyEnabled && (
+                <div className="win-notify-meta">
+                  <BellRing size={13} />
+                  <span>
+                    {notifyMeta
+                      ? `已推 Windows ${notifyMeta.notifyCount} 次 · ${minsLeft && minsLeft > 0 ? `约 ${minsLeft} 分钟后重推` : '即将再次提醒'}`
+                      : `已进入实时桌面推送（未处理每 ${repeatMinutes} 分钟重推）`}
+                  </span>
+                </div>
+              )}
+              {item.targetUrl && <a className="external" href={item.targetUrl} target="_blank" rel="noreferrer">打开后台 ↗</a>}
+              {item.status === 'attention' && !item.cleared && <div style={{display:'grid',gap:8,marginTop:8}}>
+                <input aria-label={'店铺预警处理备注 ' + item.label} placeholder="处理备注（选填）" value={notes[item.alertKey] || ''} onChange={e => setNotes({...notes,[item.alertKey]:e.target.value})}/>
+                <Button disabled={busy || refreshing} onClick={() => clear(item)}>确认已处理</Button>
+              </div>}
+            </article>;
+          })}
         </div>
       </section>}
       {current && <div className="daily-audit-grid">

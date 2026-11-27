@@ -18,8 +18,7 @@ from workbench_processes import is_link_path, listener_roots, service_root, stop
 ROOT = Path(__file__).resolve().parent
 ROOT_FILES = {
     'backend.py','merchant.py','collector.py','operations.py','sync_audit.py',
-    'collector_control.py','image_jobs.py','image_workflows.py','image_source_edits.py','image_job_retry.py','gpt_browser_profiles.py','gpt_runner.py',
-    'gpt_extension_bridge.py','gpt_unattended.py','activity_jobs.py',
+    'collector_control.py','browser_runtime.py','image_studio_bridge.py','activity_jobs.py',
     'activity_enrollment.py','price_window.py','feature_tools.py','patrol_health.py','patrol_traffic.py','colleague_browser.py',
     'product_operations.py','product_rules.py','launcher.py','service_supervisor.py',
     'restart_workbench.py','portable_web.py','启动工作台.vbs',
@@ -28,8 +27,10 @@ ROOT_FILES = {
     '使用说明.md','同事使用指南.txt','检查运行环境.cmd','diagnose_workbench.py','版本信息.json','SHA256SUMS.txt',
 }
 ROOT_FILES.update({'workbench-components.json','delta_update_workbench.py'})
+ROOT_FILES.update({'重启工作台.vbs','设置开机自启动.vbs'})
 ROOT_FILES.update({'从GitHub安装更新.cmd','maintenance/github_workbench_update.ps1'})
-ROOT_DIRS = {'runtime','web-dist','browser_extension','gpt_chrome_extension','source','local_tools','image_presets'}
+ROOT_FILES.update({'windows_notifier.py','native_host.py','register_native_host.py'})
+ROOT_DIRS = {'runtime','web-dist','browser_extension','source','local_tools'}
 PRIVATE_PARTS = {'data','state','logs','__pycache__','.git','.migration','.openai'}
 
 def digest(path):

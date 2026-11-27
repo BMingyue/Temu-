@@ -1,4 +1,19 @@
-const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const wait = (ms) => {
+  const duration = Math.max(0, Number(ms) || 0);
+  if (typeof document !== "undefined" && document.hidden && typeof chrome !== "undefined" && chrome.runtime?.id && typeof chrome.runtime.sendMessage === "function" && duration <= 15000) {
+    return chrome.runtime.sendMessage({type: "WB_SLEEP", ms: duration}).then(() => undefined, () => new Promise((resolve) => setTimeout(resolve, duration)));
+  }
+  return new Promise((resolve) => setTimeout(resolve, duration));
+};
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("message", (event) => {
+    if (event.source !== window || event.data?.source !== "temu-dashboard-page-sleep" || !event.data?.id) return;
+    const id = event.data.id;
+    wait(event.data.ms).finally(() => {
+      window.postMessage({source: "temu-dashboard-extension-sleep", id}, "*");
+    });
+  });
+}
 
 function capturedHeader(captured, name) {
   const expected = String(name || "").toLowerCase();

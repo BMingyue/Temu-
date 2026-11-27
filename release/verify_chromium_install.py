@@ -23,7 +23,7 @@ import json,sys,time
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 bundle=Path(sys.argv[1])
-paths=','.join(str(bundle/name) for name in ('browser_extension','gpt_chrome_extension'))
+paths=','.join(str(bundle/name) for name in ('browser_extension',))
 with sync_playwright() as pw:
     context=pw.chromium.launch_persistent_context(sys.argv[2],
         executable_path=str(bundle/'runtime/gpt-chrome/chrome-win64/chrome.exe'),
@@ -35,9 +35,9 @@ with sync_playwright() as pw:
         workers=[]
         while time.monotonic()<deadline:
             workers=[w for w in context.service_workers if w.url.startswith('chrome-extension://')]
-            if len(workers)>=2: break
+            if len(workers)>=1: break
             context.pages[0].wait_for_timeout(200)
-        assert len(workers)==2,[w.url for w in workers]
+        assert len(workers)==1,[w.url for w in workers]
         results=[]
         for worker in workers:
             value=worker.evaluate('''async () => {

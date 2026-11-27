@@ -29,13 +29,6 @@ class FirefoxExtensionTests(unittest.TestCase):
         self.assertIn("normal_installed", installer)
         self.assertNotIn("xpinstall.signatures.required", installer)
 
-    def test_gpt_helper_uses_page_blob_download_fallback_for_firefox(self):
-        content = (ROOT / "gpt_chrome_extension" / "content.js").read_text(encoding="utf-8")
-        self.assertIn("async function downloadPageBlob", content)
-        self.assertIn("blob:https:\\/\\/chatgpt\\.com", content)
-        self.assertIn("link.download='workbench-'", content)
-        self.assertIn("if(await downloadPageBlob(task,index,source))return true", content)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -179,7 +179,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {clampWork
     menu.hidden = true;
     resetPosition();
   });
-  window.addEventListener('resize', () => {
+  window.addEventListener?.('resize', () => {
     if (!customPosition) return;
     const rect = fab.getBoundingClientRect();
     persistPosition(setPosition(rect.left, rect.top)).catch(() => {});

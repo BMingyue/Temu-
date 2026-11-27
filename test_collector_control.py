@@ -125,6 +125,44 @@ class CollectorControlIsolationTests(unittest.TestCase):
         state = collector_control.read(self.data)
         self.assertEqual(state['commands'][0]['status'], 'running')
 
+    def test_restart_recovers_null_filled_control_file_without_a_backup(self):
+        path = self.data / 'collector-control.json'
+        damaged = bytes(45030)
+        path.write_bytes(damaged)
+        self.assertEqual(collector_control.read(self.data)['commands'], [])
+        evidence, = self.data.glob('collector-control.corrupt-*.json')
+        self.assertEqual(evidence.read_bytes(), damaged)
+        request = collector_control.request(self.data, {'mall_id': '10001'})
+        self.assertEqual(collector_control.read(self.data)['commands'][0]['id'], request['command_id'])
+
+    def test_backup_cannot_reissue_previously_claimed_command(self):
+        request = collector_control.request(self.data, {'mall_id': '10001'})
+        client = self.client('chromeclient1', '10001', 'Chrome')
+        self.assertEqual(collector_control.bridge(self.data, client)['command']['id'], request['command_id'])
+        (self.data / 'collector-control.json').write_bytes(b'')
+        self.assertIsNone(collector_control.bridge(self.data, client)['command'])
+        command, = collector_control.read(self.data)['commands']
+        self.assertEqual((command['id'], command['status']), (request['command_id'], 'failed'))
+
+    def test_auto_policy_and_full_sync_command_lifecycle(self):
+        updated = collector_control.set_auto_policy(self.data, {
+            'client_id': 'chromeclient1',
+            'mall_id': '10001',
+            'enabled': True,
+            'interval_minutes': 30,
+            'silent_mode': True,
+        })
+        self.assertTrue(updated['ok'])
+        self.assertEqual(updated['policy']['interval_minutes'], 30)
+        client = {**self.client('chromeclient1', '10001', 'Chrome'), 'version': '0.21.0'}
+        bridged = collector_control.bridge(self.data, {**client, 'claim': False})
+        self.assertEqual(bridged['auto_policy']['interval_minutes'], 30)
+        self.assertTrue(bridged['auto_policy']['enabled'])
+        req = collector_control.request(self.data, {'mall_id': '10001', 'client_id': 'chromeclient1', 'task_type': 'full_sync'})
+        self.assertTrue(req['command_id'])
+        claimed = collector_control.bridge(self.data, client)['command']
+        self.assertEqual(claimed['kind'], 'full_sync')
+
 
 if __name__ == '__main__':
     unittest.main()

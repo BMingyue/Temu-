@@ -1,8 +1,12 @@
 {
   "manifest_version": 3,
-  "name": "织品工作台 · 统一助手",
-  "version": "0.20.25",
-  "description": "织品工作台统一插件：经营数据采集、运营工具、流量加速助手与本机数据同步。",
+  "name": "明月工作台",
+  "version": "0.22.0",
+  "description": "明月工作台助手：工作台版本与打开/强制重启、护眼色调实时调试、静默经营数据同步与红点巡检。",
+  "icons": {
+    "48": "icon-48.png",
+    "128": "icon-128.png"
+  },
   "permissions": [
     "storage",
     "unlimitedStorage",
@@ -11,7 +15,8 @@
     "webRequest",
     "alarms",
     "downloads",
-    "scripting"
+    "scripting",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "https://agentseller-us.temu.com/*",
@@ -46,7 +51,11 @@
     }
   },
   "action": {
-    "default_title": "打开织品工作台统一助手",
+    "default_icon": {
+      "48": "icon-48.png",
+      "128": "icon-128.png"
+    },
+    "default_title": "明月工作台",
     "default_popup": "popup.html"
   },
   "content_scripts": [

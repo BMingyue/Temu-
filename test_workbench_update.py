@@ -28,14 +28,12 @@ class UpgradeTests(unittest.TestCase):
             'workbench-release.json':json.dumps({'product':'temu-workbench','version':VERSION}),
             '版本信息.json':json.dumps({'release':VERSION,'contains_user_data':False}),
             'local_tools/qualification/assets/请先配置自己的资质材料.txt':'vendor placeholder',
-            'gpt_chrome_extension/config.js':'new default token',
         }
         for name,body in required.items(): self.write(self.source,name,body)
         self.manifest()
         self.write(self.target,'data/workbench.sqlite3','private database')
         self.write(self.target,'data/bridge-token','private token')
         self.write(self.target,'local_tools/qualification/assets/产品正面图.jpg','private material')
-        self.write(self.target,'gpt_chrome_extension/config.js','original local token')
         self.write(self.target,'browser_extension/custom-user-file.txt','custom')
         for name,value in [('listener_roots',{}),('stop_services',None),('assert_quiet',None)]:
             item=patch.object(update,name,return_value=value); item.start(); self.addCleanup(item.stop)
@@ -56,7 +54,6 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual((self.target/'backend.py').read_text(),'new backend')
         self.assertEqual((self.target/'data/workbench.sqlite3').read_text(),'private database')
         self.assertEqual((self.target/'data/bridge-token').read_text(),'private token')
-        self.assertEqual((self.target/'gpt_chrome_extension/config.js').read_text(),'original local token')
         self.assertEqual((self.target/'local_tools/qualification/assets/产品正面图.jpg').read_text(),'private material')
         self.assertFalse((self.target/'local_tools/qualification/assets/请先配置自己的资质材料.txt').exists())
         self.assertEqual((self.target/'browser_extension/custom-user-file.txt').read_text(),'custom')

@@ -1,5 +1,6 @@
 'use client';
 import {useCallback,useEffect,useMemo,useState} from 'react';
+import {AlertCircle,CheckCircle2,Clock3,Zap} from 'lucide-react';
 import {Button} from '@/components/ui/button';
 import ProductRuleEditor,{ProductMaintenance} from './product-rule-editor';
 import {useWorkbenchMode} from './workbench-mode';
@@ -7,6 +8,10 @@ import {useWorkbenchMode} from './workbench-mode';
 import {BatchSelectionTools,useBatchSelection} from './batch-selection';
 type Row=Record<string,any>;
 const stamp=(value:any)=>value?new Date(value).toLocaleString('zh-CN'):'尚未采集';
+const friendlySyncText=(value:any)=>String(value||'')
+ .replace(/Failed to fetch/gi,'本地连接短暂中断，待后台自动重试')
+ .replace(/本地同步未完成，数据保留待补传：\s*/g,'数据已安全暂存扩展中，待自动补传（')
+ .replace(/(数据已安全暂存扩展中，待自动补传（[^）]+)$/,'$1）');
 const money=(value:any,currency='CNY')=>value==null||value===''?'待采集':(currency==='CNY'?'¥':currency==='USD'?'$':currency+' ')+Number(value).toFixed(2);
 const fresh=(value:Row)=>value?.stale?'快照较旧':'有效期内快照';
 const platformPath=(row:Row):string[]=>Array.isArray(row.platformCategoryPath)?row.platformCategoryPath.map(String).filter(Boolean):[];
@@ -94,6 +99,8 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
   }catch(reason:any){setError(reason.message)}finally{setBusy(false)}
  },[mall,clientId]);
  const client=control?.clients?.[clientId];
+ const policyEnabled=control?.auto_policies?.[clientId]?.enabled ?? (mall?control?.auto_policies?.['mall:'+mall]?.enabled:undefined) ?? control?.auto_policies?.default?.enabled ?? client?.auto_state?.enabled;
+ const policyInterval=control?.auto_policies?.[clientId]?.interval_minutes ?? (mall?control?.auto_policies?.['mall:'+mall]?.interval_minutes:undefined) ?? control?.auto_policies?.default?.interval_minutes ?? client?.auto_state?.interval_minutes ?? 60;
  const otherBrowserShop=!!client?.mall_id&&client.mall_id!==mall;
  const pendingCommand=control?.commands?.find((row:Row)=>row.mall_id===mall&&['product_status','accelerator_status'].includes(row.kind)&&['queued','running'].includes(row.status));
  const lastCommand=control?.commands?.find((row:Row)=>row.mall_id===mall&&['product_status','accelerator_status'].includes(row.kind));
@@ -115,14 +122,74 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
      {professional&&<Button variant="outline" disabled={!data?.categoryConfig||data.mallId!==mall} onClick={()=>setEditingRules(value=>!value)}>维护类目与规格</Button>}
     {professional&&client&&<span className="tag">当前浏览器 {client.browser} · 扩展 {client.version}</span>}
    </div>
-   {error&&<div className="banner danger">{error}</div>}
-   {message&&<div className="banner" role="status">{message}</div>}
-   {client&&!catalogQueryReady(client.version)&&<div className="banner">按“流量加速中”标志核对全部在售商品，需要重新加载助手到 0.20.11，并刷新商家后台和工作台。</div>}
+   {error&&<div className="banner danger"><AlertCircle size={17}/><span>{friendlySyncText(error)}</span></div>}
+   {message&&<div className="banner success" role="status"><CheckCircle2 size={17}/><span>{message}</span></div>}
+   {client&&!catalogQueryReady(client.version)&&<div className="banner warning"><AlertCircle size={17}/><span>按“流量加速中”标志核对全部在售商品，需要重新加载助手到 0.20.11，并刷新商家后台和工作台。</span></div>}
    {otherBrowserShop&&<p className="panelnote">当前查看其他店铺的数据。同步前请先在此浏览器商家后台切换到所选店铺。</p>}
-   {typeof client?.auto_state?.enabled==='boolean'&&<p className={'banner '+(client.auto_state.product_error?'danger':'')} aria-label="自动采集状态">自动更新{client.auto_state.enabled?'已开启':'已暂停'} · {client.auto_state.product_error||'手动刷新优先；商家后台在线时每 2 小时更新商品与报名记录'}{client.auto_state.product_finished_at?' · 最近完整同步：'+stamp(client.auto_state.product_finished_at):''}{client.auto_state.product_error&&client.auto_state.product_retry_at?' · 下次尝试：'+stamp(client.auto_state.product_retry_at):''}</p>}
-    {typeof client?.auto_state?.enabled==='boolean'&&<p className={'banner '+(client.auto_state.accelerator_error?'danger':'')} aria-label="加速器采集状态">加速器：{client.auto_state.accelerator_error||'可随时手动刷新；自动更新开启时每 2 小时从美国站读取'}{client.auto_state.accelerator_finished_at?' · 最近完成：'+stamp(client.auto_state.accelerator_finished_at):''}</p>}
-    {lastCommand&&<div className={'banner '+(lastCommand.status==='failed'?'danger':'')} role="status">{({queued:'等待领取',running:'正在采集',finished:'同步完成',failed:'采集失败'} as Row)[lastCommand.status]||'同步状态'}：{lastCommand.message} · {stamp(lastCommand.updated_at||lastCommand.finished||lastCommand.started||lastCommand.created)}</div>}
-   {professional?<p className="panelnote">批量上品后可主动刷新，手动请求优先于下一阶段的自动采集；已有采集阶段会先完成并显示排队进度。自动更新开启且商家后台在线时，商品、报名记录、加速器与流量每 2 小时采集；自动失败后等下一周期，也可手动重试。页面每 3 秒查看请求进度、每 15 秒读取本地列表，不会触发平台抓取。加速器按商品信息的“流量加速中”标志判断：有标志为已开启，无标志为未开启。商品、活动、加速器及流量标记的数据有效期为 {(data?.freshnessWindowMinutes ?? 720) / 60} 小时；未采集或过期的状态标为待确认，始终保留采集时间。<a href="https://agentseller-us.temu.com/main/flux-analysis" target="_blank" rel="noreferrer">打开加速器来源页 ↗</a></p>:<p className="panelnote">按类目查商品，展开查看规格与报名。数据未采集或过期时显示“待确认”。</p>}
+   {(typeof policyEnabled==='boolean' || lastCommand) && (
+    <div className="status-notice-deck">
+     {typeof policyEnabled==='boolean'&&(() => {
+      const hasErr = Boolean(client?.auto_state?.product_error);
+      return (
+       <div className={'status-notice-card ' + (hasErr ? 'is-warn' : 'is-ok')} aria-label="自动采集状态">
+        <span className="status-notice-icon" aria-hidden="true">
+         {hasErr ? <AlertCircle size={16}/> : <CheckCircle2 size={16}/>}
+        </span>
+        <div className="status-notice-body">
+         <div className="status-notice-head">
+          <strong>静默自动采集{policyEnabled?'已开启':'已暂停'}</strong>
+          <span className={'tag ' + (hasErr ? 'amber' : 'green')}>{hasErr ? '待自动补传' : `每 ${policyInterval} 分钟无感巡航`}</span>
+          {client?.auto_state?.product_finished_at && <span className="status-notice-meta"><Clock3 size={12}/>最近完整同步：{stamp(client.auto_state.product_finished_at)}</span>}
+          {hasErr && client?.auto_state?.product_retry_at && <span className="status-notice-meta">下次自动重试：{stamp(client.auto_state.product_retry_at)}</span>}
+         </div>
+         <p className="status-notice-detail">
+          {hasErr ? friendlySyncText(client?.auto_state?.product_error) : `手动刷新优先；商家后台在线时每 ${policyInterval} 分钟后台无感更新商品与报名记录`}
+         </p>
+        </div>
+       </div>
+      );
+     })()}
+     {typeof policyEnabled==='boolean'&&(() => {
+      const hasErr = Boolean(client?.auto_state?.accelerator_error);
+      return (
+       <div className={'status-notice-card ' + (hasErr ? 'is-warn' : '')} aria-label="加速器采集状态">
+        <span className="status-notice-icon" aria-hidden="true">
+         {hasErr ? <AlertCircle size={16}/> : <Zap size={16}/>}
+        </span>
+        <div className="status-notice-body">
+         <div className="status-notice-head">
+          <strong>加速器状态同步</strong>
+          <span className={'tag ' + (hasErr ? 'amber' : 'green')}>{hasErr ? '暂存待补传' : '自动巡航中'}</span>
+          {client?.auto_state?.accelerator_finished_at && <span className="status-notice-meta"><Clock3 size={12}/>最近完成：{stamp(client.auto_state.accelerator_finished_at)}</span>}
+         </div>
+         <p className="status-notice-detail">
+          {hasErr ? friendlySyncText(client?.auto_state?.accelerator_error) : `可随时手动刷新；静默自动采集开启时每 ${policyInterval} 分钟从美国站无感读取`}
+         </p>
+        </div>
+       </div>
+      );
+     })()}
+     {lastCommand&&(() => {
+      const failed = lastCommand.status === 'failed';
+      const done = lastCommand.status === 'finished';
+      return (
+       <div className={'status-notice-card ' + (failed ? 'is-warn' : done ? 'is-ok' : '')} role="status">
+        <span className="status-notice-icon" aria-hidden="true">
+         {failed ? <AlertCircle size={16}/> : <CheckCircle2 size={16}/>}
+        </span>
+        <div className="status-notice-body">
+         <div className="status-notice-head">
+          <strong>{({queued:'等待领取',running:'正在采集',finished:'同步完成',failed:'采集未完成'} as Row)[lastCommand.status]||'同步状态'}</strong>
+          <span className="status-notice-meta"><Clock3 size={12}/>{stamp(lastCommand.updated_at||lastCommand.finished||lastCommand.started||lastCommand.created)}</span>
+         </div>
+         <p className="status-notice-detail">{friendlySyncText(lastCommand.message)}</p>
+        </div>
+       </div>
+      );
+     })()}
+    </div>
+   )}
+   {professional?<p className="panelnote">批量上品后可主动刷新，手动请求优先于下一阶段的自动采集；已有采集阶段会先完成并显示排队进度。静默自动采集开启且商家后台在线时，商品、报名记录、加速器与流量默认每 60 分钟在后台静音标签页完成巡航（不抢窗口焦点、防休眠节流），失败后按阶梯退避自动重试。页面每 3 秒查看请求进度、每 15 秒读取本地列表，不会触发平台抓取。加速器按商品信息的“流量加速中”标志判断：有标志为已开启，无标志为未开启。商品、活动、加速器及流量标记的数据有效期为 {(data?.freshnessWindowMinutes ?? 720) / 60} 小时；未采集或过期的状态标为待确认，始终保留采集时间。<a className="external" style={{marginLeft:6}} href="https://agentseller-us.temu.com/main/flux-analysis" target="_blank" rel="noreferrer">打开加速器来源页 ↗</a></p>:<p className="panelnote">按类目查商品，展开查看规格与报名。数据未采集或过期时显示“待确认”。</p>}
    {data&&<><div className="metricgrid">
     <div><strong>{data.counts.onSale}</strong><span>在售 SPU</span></div>{professional&&<div><strong>{data.counts.skus}</strong><span>在售规格</span></div>}
     <div><strong>{data.counts.enrolled}</strong><span>有报名记录</span></div>

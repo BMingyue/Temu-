@@ -5,7 +5,9 @@
   if (location.origin !== ORIGIN) return;
   const VERSION = 'local_web_bridge_v2';
   const ATTRIBUTE = 'data-temu-workbench-bridge-instance';
+  const THEME_KEY = 'mingyue.theme.v1';
   const runtime = chrome.runtime;
+  const storage = chrome.storage;
   const root = document.documentElement;
   const previous = window.__wbLocalWebBridge;
   // Worker wake-ups can reinject this file. Keep a live bridge; an orphan left
@@ -35,6 +37,16 @@
   };
   const reply = (id,result) => {
     if (active()) window.postMessage({source:'temu-workbench-extension',id,result:{...result,...metadata}},ORIGIN);
+  };
+  const pushTheme = theme => {
+    if (active() && theme && typeof theme === 'object') {
+      window.postMessage({source:'temu-workbench-extension',event:'MINGYUE_THEME_SYNC',theme},ORIGIN);
+    }
+  };
+  const onStorageChanged = (changes, area) => {
+    if (area === 'local' && changes?.[THEME_KEY]?.newValue) {
+      pushTheme(changes[THEME_KEY].newValue);
+    }
   };
   const commands = new Set(['WORKBENCH_PING','WORKBENCH_OPEN_TRAFFIC_ACCELERATOR']);
   const receive = async event => {
@@ -69,9 +81,19 @@
     dispose:() => {
       disposed = true;
       window.removeEventListener('message',receive);
+      try { storage?.onChanged?.removeListener?.(onStorageChanged); } catch {}
       if (root?.getAttribute(ATTRIBUTE) === instance) root.removeAttribute(ATTRIBUTE);
     },
   };
   window.addEventListener('message',receive);
   announce();
+  if (storage?.onChanged?.addListener) {
+    try { storage.onChanged.addListener(onStorageChanged); } catch {}
+  }
+  if (storage?.local?.get) {
+    try {
+      const saved = await storage.local.get(THEME_KEY);
+      if (saved?.[THEME_KEY]) pushTheme(saved[THEME_KEY]);
+    } catch {}
+  }
 })().catch(() => {});

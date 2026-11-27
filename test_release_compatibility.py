@@ -8,7 +8,6 @@ import unittest
 from unittest.mock import Mock, patch
 
 import delta_update_workbench
-import gpt_runner
 import update_workbench
 
 ROOT = Path(__file__).resolve().parent
@@ -58,32 +57,6 @@ class ReleaseCompatibilityTests(unittest.TestCase):
             self.assertFalse(module.managed('maintenance/unreviewed.ps1'))
             self.assertFalse(module.managed('maintenance/data/private.json'))
             self.assertFalse(module.managed('data/private.json'))
-
-    def test_legacy_runner_uses_bundled_browser_in_a_path_with_spaces(self):
-        with tempfile.TemporaryDirectory(prefix='工作台 同事 ') as temp:
-            runner = gpt_runner.Runner.__new__(gpt_runner.Runner)
-            runner.data = Path(temp)/'data'
-            runner.context = None
-            runner.pw = Mock()
-            executable = Path(temp)/'runtime/Chrome for Testing/chrome.exe'
-            with patch('gpt_browser_profiles._ensure_runtime', return_value=executable):
-                runner._open()
-            args, kwargs = runner.pw.chromium.launch_persistent_context.call_args
-            self.assertEqual(args[0], str(runner.data/'gpt-browser'))
-            self.assertEqual(kwargs['executable_path'], str(executable))
-            self.assertNotIn('channel', kwargs)
-            self.assertFalse(kwargs['headless'])
-            runner.context.set_default_timeout.assert_called_once_with(60000)
-
-    def test_existing_live_legacy_context_is_not_reopened(self):
-        runner = gpt_runner.Runner.__new__(gpt_runner.Runner)
-        runner.context = Mock()
-        runner.context.pages = [Mock()]
-        runner.pw = Mock()
-        with patch('gpt_browser_profiles._ensure_runtime') as ensure:
-            runner._open()
-        ensure.assert_not_called()
-        runner.pw.chromium.launch_persistent_context.assert_not_called()
 
 
 if __name__ == '__main__':

@@ -1,98 +1,275 @@
-const statusNode=document.getElementById("status");
-const views=[...document.querySelectorAll(".view")];
-function showView(id){for(const view of views)view.classList.toggle("active",view.id===id)}
-function friendlyPopupError(error){
- const message=String(error?.message||error||"");
- if(/context invalidated|receiving end does not exist|message port closed/i.test(message))return "插件刚刚更新，请刷新 Temu 页面后重试";
- if(/failed to fetch|networkerror|load failed|network timeout/i.test(message))return "网络连接异常，请检查网络后重试";
- if(/invalid login state|not logged|login.*expired/i.test(message))return "Temu 账号未登录或登录已失效，请重新登录";
- return message||"操作失败，请刷新页面后重试";
-}
-for(const button of document.querySelectorAll("button[data-mode]")){
- button.addEventListener("click",async()=>{
-  for(const item of document.querySelectorAll("button[data-mode]"))item.disabled=true;
-  statusNode.textContent="正在打开对应的 Temu 页面…";
-  try{
-   const result=await chrome.runtime.sendMessage({type:"OPEN_COLLECTOR",mode:button.dataset.mode});
-   if(!result?.success)throw new Error(result?.error||"打开失败");
-   window.close();
-  }catch(error){statusNode.textContent=friendlyPopupError(error);for(const item of document.querySelectorAll("button[data-mode]"))item.disabled=false}
- });
-}
-document.getElementById("delisting-open")?.addEventListener("click",async(event)=>{
- const button=event.currentTarget;button.disabled=true;statusNode.textContent="正在打开商品列表…";
- try{
-  const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
-  const target="https://agentseller.temu.com/goods/list";
-  if(tab?.id&&/^https:\/\/agentseller(?:-us)?\.temu\.com\//.test(tab.url||""))await chrome.tabs.update(tab.id,{url:target,active:true});
-  else await chrome.tabs.create({url:target,active:true});
-  window.close();
- }catch(error){statusNode.textContent="无法打开商品页："+friendlyPopupError(error);button.disabled=false}
-});
-for(const back of document.querySelectorAll("[data-back]"))back.addEventListener("click",()=>showView("home-view"));
+(() => {
+  'use strict';
 
-const morningEnabled=document.getElementById("morning-enabled");
-const morningTime=document.getElementById("morning-time");
-const nightEnabled=document.getElementById("night-enabled");
-const nightTime=document.getElementById("night-time");
-const scheduleStatus=document.getElementById("schedule-status");
-async function loadSchedule(){
- const result=await chrome.runtime.sendMessage({type:"GET_LOCAL_SCHEDULE"});
- if(!result?.success)throw new Error(result?.error||"读取失败");
- const schedule=result.schedule||{};
- morningEnabled.checked=schedule.morning?.enabled===true;morningTime.value=schedule.morning?.time||"09:00";
- nightEnabled.checked=schedule.night?.enabled===true;nightTime.value=schedule.night?.time||"21:00";
- for(const input of document.querySelectorAll('input[name="schedule-mode"]'))input.checked=(schedule.modes||["seller","products"]).includes(input.value);
- const run=result.run||{};
- scheduleStatus.textContent=run.status==="running"?"最近的定时任务正在执行":run.status==="failed"?`上次失败：${run.error||"未说明原因"}`:run.status==="finished"?"上次定时任务已完成":"";
-}
-document.getElementById("schedule-open")?.addEventListener("click",()=>{showView("schedule-view");loadSchedule().catch(error=>scheduleStatus.textContent=friendlyPopupError(error))});
-document.getElementById("schedule-save")?.addEventListener("click",async(event)=>{
- const button=event.currentTarget;button.disabled=true;scheduleStatus.textContent="正在保存…";
- try{
-  const modes=[...document.querySelectorAll('input[name="schedule-mode"]:checked')].map(input=>input.value);
-  if(!modes.length)throw new Error("请至少选择一项采集内容");
-  const schedule={morning:{enabled:morningEnabled.checked,time:morningTime.value},night:{enabled:nightEnabled.checked,time:nightTime.value},modes};
-  const result=await chrome.runtime.sendMessage({type:"SAVE_LOCAL_SCHEDULE",schedule});
-  if(!result?.success)throw new Error(result?.error||"保存失败");
-  scheduleStatus.textContent=schedule.morning.enabled||schedule.night.enabled?"已保存。到点时会使用已打开且已登录的页面。":"定时采集已关闭";
- }catch(error){scheduleStatus.textContent=friendlyPopupError(error)}finally{button.disabled=false}
-});
+  const API_BASE = 'http://127.0.0.1:18769';
+  const WEB_BASE = 'http://127.0.0.1:5173/';
+  const NATIVE_HOST = 'com.mingyue.workbench.control';
+  const THEME_KEY = 'mingyue.theme.v1';
+  const DEFAULT_THEME = {
+    preset: 'celadon-soft',
+    brightness: 98,
+    warmth: 10,
+    ornamentOpacity: 85,
+  };
 
-const IMAGE_KEY="temuImageHoverDownload.v1";
-const imageEnabled=document.getElementById("image-enabled");
-const imagePrefixes=document.getElementById("image-prefixes");
-const imageFolder=document.getElementById("image-folder");
-const imageStatus=document.getElementById("image-status");
-function parsedPrefixes(){
- return [...new Set(imagePrefixes.value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean).map(value=>{
-  const url=new URL(value);if(!["http:","https:"].includes(url.protocol))throw new Error("网址只能使用 http 或 https");return value;
- }))];
-}
-function origins(prefixes){return [...new Set(prefixes.map(value=>new URL(value).origin+"/*"))]}
-async function loadImageSettings(){
- const saved=(await chrome.storage.local.get(IMAGE_KEY))[IMAGE_KEY]||{};
- imageEnabled.checked=saved.enabled===true;
- imagePrefixes.value=(saved.urlPrefixes||["https://agentseller.temu.com/","https://agentseller-us.temu.com/"]).join("\n");
- imageFolder.value=saved.folder||"Temu图片";
-}
-document.getElementById("image-open")?.addEventListener("click",()=>{showView("image-view");loadImageSettings().catch(error=>imageStatus.textContent=friendlyPopupError(error))});
-document.getElementById("image-save")?.addEventListener("click",async(event)=>{
- const button=event.currentTarget;button.disabled=true;imageStatus.textContent="正在保存…";
- try{
-  const urlPrefixes=parsedPrefixes();if(imageEnabled.checked&&!urlPrefixes.length)throw new Error("开启时请填写至少一个适用网址");
-  if(imageEnabled.checked){
-   const granted=await chrome.permissions.request({origins:origins(urlPrefixes)});
-   if(!granted)throw new Error("未授予网站权限，设置没有生效");
+  const versionLine = document.getElementById('version-line');
+  const healthBadge = document.getElementById('health-badge');
+  const dotWeb = document.getElementById('dot-web');
+  const dotApi = document.getElementById('dot-api');
+  const textWeb = document.getElementById('text-web');
+  const textApi = document.getElementById('text-api');
+  const openBtn = document.getElementById('workbench-open');
+  const restartBtn = document.getElementById('workbench-restart');
+  const actionStatus = document.getElementById('action-status');
+
+  const presetBtns = [...document.querySelectorAll('.preset-btn')];
+  const rangeBrightness = document.getElementById('range-brightness');
+  const rangeWarmth = document.getElementById('range-warmth');
+  const rangeOrnament = document.getElementById('range-ornament');
+  const valBrightness = document.getElementById('val-brightness');
+  const valWarmth = document.getElementById('val-warmth');
+  const valOrnament = document.getElementById('val-ornament');
+  const resetThemeBtn = document.getElementById('theme-reset');
+
+  const extVersion = chrome.runtime.getManifest?.()?.version || '0.22.0';
+  let currentTheme = { ...DEFAULT_THEME };
+  let busyRestart = false;
+
+  function setStatus(text, tone = '') {
+    actionStatus.textContent = text;
+    actionStatus.className = 'status-line' + (tone ? ' ' + tone : '');
   }
-  const settings={enabled:imageEnabled.checked,urlPrefixes,folder:imageFolder.value.trim()||"Temu图片",updatedAt:Date.now()};
-  await chrome.storage.local.set({[IMAGE_KEY]:settings});
-  const result=await chrome.runtime.sendMessage({type:"IMAGE_HOVER_SETTINGS_UPDATED"});
-  if(!result?.success)throw new Error(result?.error||"动态脚本更新失败");
-  imageStatus.textContent=settings.enabled?"已开启。刷新适用网页后，把鼠标移到图片上即可下载。":"功能已关闭";
- }catch(error){imageStatus.textContent=friendlyPopupError(error)}finally{button.disabled=false}
-});
 
+  async function probePorts() {
+    let apiOk = false;
+    let webOk = false;
+    let wbVersion = '';
 
-// Opening the tool never starts scanning or submits an item.
-document.getElementById('traffic-open')?.addEventListener('click',async event=>{const button=event.currentTarget;button.disabled=true;statusNode.textContent='正在打开流量加速器面板…';try{const result=await chrome.runtime.sendMessage({type:'WORKBENCH_OPEN_TRAFFIC_ACCELERATOR'});if(!result?.ok)throw Error(result?.error||'无法打开流量加速器');window.close()}catch(error){statusNode.textContent=friendlyPopupError(error);button.disabled=false}});
+    await Promise.all([
+      fetch(`${API_BASE}/api/health`, { cache: 'no-store', signal: AbortSignal.timeout(2200) })
+        .then(async (r) => {
+          if (r.ok) {
+            const info = await r.json();
+            apiOk = Boolean(info?.ok);
+            wbVersion = info?.version || '';
+          }
+        })
+        .catch(() => {}),
+      fetch(`${WEB_BASE}api/health`, { cache: 'no-store', signal: AbortSignal.timeout(2500) })
+        .then((r) => {
+          webOk = r.ok;
+        })
+        .catch(() => {}),
+    ]);
+
+    dotWeb.className = 'dot ' + (webOk ? 'ok' : 'err');
+    textWeb.textContent = webOk ? '在线' : '未启动';
+    dotApi.className = 'dot ' + (apiOk ? 'ok' : 'err');
+    textApi.textContent = apiOk ? '在线' : '未启动';
+
+    if (apiOk && webOk) {
+      healthBadge.textContent = '运行正常';
+      healthBadge.className = 'health-badge online';
+    } else if (apiOk || webOk) {
+      healthBadge.textContent = '部分异常';
+      healthBadge.className = 'health-badge offline';
+    } else {
+      healthBadge.textContent = '端口未开';
+      healthBadge.className = 'health-badge offline';
+    }
+
+    versionLine.textContent = wbVersion
+      ? `工作台 v${wbVersion} · 扩展 v${extVersion}`
+      : `工作台离线 · 扩展 v${extVersion}`;
+
+    return { apiOk, webOk, wbVersion };
+  }
+
+  async function openWorkbench() {
+    openBtn.disabled = true;
+    try {
+      const context = await chrome.runtime.sendMessage({ type: 'WORKBENCH_CONTEXT' }).catch(() => ({}));
+      const existing = await chrome.tabs.query({ url: ['http://127.0.0.1:5173/*'] });
+      if (existing?.length && existing[0]?.id) {
+        await chrome.tabs.update(existing[0].id, { active: true });
+        if (existing[0].windowId) {
+          await chrome.windows.update(existing[0].windowId, { focused: true }).catch(() => {});
+        }
+        window.close();
+        return;
+      }
+      const url = new URL(WEB_BASE);
+      for (const key of ['client_id', 'browser', 'mall_id', 'store_name']) {
+        if (context?.[key]) url.searchParams.set(key, context[key]);
+      }
+      await chrome.tabs.create({ url: url.toString(), active: true });
+      window.close();
+    } catch (err) {
+      setStatus('打开失败：' + String(err?.message || err), 'err');
+    } finally {
+      openBtn.disabled = false;
+    }
+  }
+
+  function sendNative(payload) {
+    return new Promise((resolve, reject) => {
+      if (typeof chrome.runtime?.sendNativeMessage !== 'function') {
+        reject(new Error('当前浏览器不支持原生重启通道'));
+        return;
+      }
+      chrome.runtime.sendNativeMessage(NATIVE_HOST, payload, (response) => {
+        const lastErr = chrome.runtime.lastError;
+        if (lastErr) {
+          reject(new Error(lastErr.message || '原生重启通道未响应'));
+          return;
+        }
+        resolve(response || {});
+      });
+    });
+  }
+
+  async function waitForRecovery(timeoutMs = 30000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 1200));
+      const st = await probePorts();
+      if (st.apiOk && st.webOk) return true;
+    }
+    return false;
+  }
+
+  async function forceRestartWorkbench() {
+    if (busyRestart) return;
+    busyRestart = true;
+    restartBtn.disabled = true;
+    openBtn.disabled = true;
+    setStatus('正在强制重启本地 5173 与 18769 服务，请稍候…');
+
+    let restarted = false;
+    let nativeErr = '';
+    try {
+      const res = await sendNative({ action: 'force_restart' });
+      if (res?.ok) {
+        restarted = true;
+        await probePorts();
+        setStatus(res.message || '明月工作台已强制重启并恢复在线', 'ok');
+      } else if (res?.backend_online || res?.frontend_online) {
+        setStatus('正在等待端口就绪…');
+        restarted = await waitForRecovery(20000);
+        if (restarted) setStatus('明月工作台已强制重启并恢复在线', 'ok');
+      } else {
+        nativeErr = res?.error || '原生重启通道未返回成功状态';
+      }
+    } catch (err) {
+      nativeErr = String(err?.message || err);
+    }
+
+    if (!restarted) {
+      // Fallback: if 18769 backend is reachable, ask backend to spawn force-restart
+      try {
+        const resp = await fetch(`${API_BASE}/api/bridge/force-restart`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+          signal: AbortSignal.timeout(5000),
+        });
+        if (resp.ok) {
+          setStatus('已通过本地服务发起强制重启，正在等待端口恢复…');
+          restarted = await waitForRecovery(28000);
+          if (restarted) {
+            setStatus('明月工作台已强制重启并恢复在线', 'ok');
+          } else {
+            setStatus('重启已触发但等待超时，请稍候几秒再点击打开', 'err');
+          }
+        } else {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+      } catch {
+        setStatus(
+          nativeErr
+            ? `强制重启失败（${nativeErr}）。请重新加载扩展或双击目录内「重启工作台.vbs」。`
+            : '本地端口未响应且原生重启通道未连接，请双击工作台目录内「重启工作台.vbs」。',
+          'err',
+        );
+      }
+    }
+
+    // Refresh any already-open workbench tabs once recovered
+    if (restarted) {
+      try {
+        const tabs = await chrome.tabs.query({ url: ['http://127.0.0.1:5173/*'] });
+        for (const tab of tabs) {
+          if (tab?.id) chrome.tabs.reload(tab.id).catch(() => {});
+        }
+      } catch {}
+    }
+
+    busyRestart = false;
+    restartBtn.disabled = false;
+    openBtn.disabled = false;
+  }
+
+  function renderThemeUI(theme) {
+    currentTheme = { ...DEFAULT_THEME, ...theme };
+    for (const btn of presetBtns) {
+      btn.classList.toggle('active', btn.dataset.preset === currentTheme.preset);
+    }
+    rangeBrightness.value = String(currentTheme.brightness);
+    rangeWarmth.value = String(currentTheme.warmth);
+    rangeOrnament.value = String(currentTheme.ornamentOpacity);
+    valBrightness.textContent = `${currentTheme.brightness}%`;
+    valWarmth.textContent = `${currentTheme.warmth}%`;
+    valOrnament.textContent = `${currentTheme.ornamentOpacity}%`;
+  }
+
+  async function saveTheme(patch) {
+    const next = { ...currentTheme, ...patch };
+    renderThemeUI(next);
+    try {
+      await chrome.storage.local.set({ [THEME_KEY]: next });
+    } catch {}
+  }
+
+  async function loadTheme() {
+    try {
+      const saved = (await chrome.storage.local.get(THEME_KEY))[THEME_KEY];
+      renderThemeUI(saved || DEFAULT_THEME);
+    } catch {
+      renderThemeUI(DEFAULT_THEME);
+    }
+  }
+
+  openBtn.addEventListener('click', () => void openWorkbench());
+  restartBtn.addEventListener('click', () => void forceRestartWorkbench());
+
+  for (const btn of presetBtns) {
+    btn.addEventListener('click', () => {
+      const preset = btn.dataset.preset;
+      const defaultsForPreset =
+        preset === 'ink-night'
+          ? { preset, brightness: 100, warmth: 4 }
+          : preset === 'parchment-warm'
+            ? { preset, brightness: 96, warmth: 24 }
+            : preset === 'moon-ivory'
+              ? { preset, brightness: 100, warmth: 4 }
+              : { preset, brightness: 98, warmth: 10 };
+      void saveTheme(defaultsForPreset);
+    });
+  }
+
+  rangeBrightness.addEventListener('input', () => {
+    void saveTheme({ brightness: Number(rangeBrightness.value) });
+  });
+  rangeWarmth.addEventListener('input', () => {
+    void saveTheme({ warmth: Number(rangeWarmth.value) });
+  });
+  rangeOrnament.addEventListener('input', () => {
+    void saveTheme({ ornamentOpacity: Number(rangeOrnament.value) });
+  });
+  resetThemeBtn.addEventListener('click', () => {
+    void saveTheme(DEFAULT_THEME);
+  });
+
+  void loadTheme();
+  void probePorts();
+})();

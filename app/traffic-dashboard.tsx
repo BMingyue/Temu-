@@ -49,7 +49,7 @@ const time = (v: any) =>
         hour12: false,
       })
     : '未记录';
-const colors = ['#ff8200', '#526f88', '#ffd51a'];
+const colors = ['#3b5bdb', '#0d9488', '#7c3aed'];
 const taskStatuses: Record<string, string> = {
   queued: '等待插件', running: '采集中', paused: '已暂停',
   done: '任务结束', finished: '任务结束', failed: '未完成',
@@ -101,8 +101,13 @@ export default function TrafficDashboard({
   }, []);
   useEffect(() => {
     load();
-    const t = setInterval(load, 15000);
-    return () => clearInterval(t);
+    const tick = () => { if (!document.hidden) void load(); };
+    const t = setInterval(tick, 15000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener('visibilitychange', tick);
+    };
   }, [load]);
   const storedShops: Row[] = snapshot.shops || [];
   const shops: Row[] =
@@ -239,6 +244,11 @@ export default function TrafficDashboard({
     : matchingClients[0] || (selected && control.heartbeat?.mall_id === selected ? control.heartbeat : null);
   const differentClientShop = preferredClient && scopedClient && scopedClient.mall_id !== selected;
   const autoState = connection?.auto_state;
+  const effectiveAutoEnabled =
+    control.auto_policies?.[connection?.client_id]?.enabled ??
+    (selected ? control.auto_policies?.['mall:' + selected]?.enabled : undefined) ??
+    control.auto_policies?.default?.enabled ??
+    autoState?.enabled;
   const connected =
     timestamp(connection?.at) && Date.now() - timestamp(connection.at) < 90000;
   const recentTasks: Row[] = (control.task_runs || [])
@@ -378,7 +388,7 @@ export default function TrafficDashboard({
         插件最近消息：{connection?.message ||
           '请重新加载 Temu 数据采集助手，并保持当前浏览器已登录的店铺页面打开。'}
         <p>
-          自动更新：{autoState?.enabled === true ? '已开启' : autoState?.enabled === false ? '已暂停' : '未上报'}
+          静默自动更新：{effectiveAutoEnabled === true ? '已开启' : effectiveAutoEnabled === false ? '已暂停' : '未上报'}
         </p>
         {autoState?.flow_error && <p role="status">自动流量提示：{autoState.flow_error}</p>}
         {syncMessage && <p role="status">{syncMessage}</p>}
@@ -613,7 +623,7 @@ export default function TrafficDashboard({
         </div>
       </div>
       {professional&&<p className="tt-note">
-        实时为采集时累计值，每 15 秒读取本机最新同步；开启自动更新且商家后台在线时每 2 小时采集一次。汇总与趋势分次采集，可能存在时间差。图中保留平台原始值，缺失值不补零；暂无有效数据的范围保留上次结果并显示提示。
+        实时为采集时累计值，每 15 秒读取本机最新同步；开启静默自动采集且商家后台在线时默认每 60 分钟后台无感采集一次（可调 30–120 分钟）。汇总与趋势分次采集，可能存在时间差。图中保留平台原始值，缺失值不补零；暂无有效数据的范围保留上次结果并显示提示。
       </p>}
       {professional&&<details className="tt-audit">
         <summary>核对采集详情与原始数据</summary>

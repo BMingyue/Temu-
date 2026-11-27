@@ -17,14 +17,26 @@ async function wbfRestoreAlarms(){
  return {success:true,schedule:saved};
 }
 async function wbfLaunchMode(mode,runId){
+ await globalThis.wbTrafficReady?.catch?.(()=>{});
  if(globalThis.wbTrafficActive)throw Error('流量加速器正在运行，定时采集等待下次执行');
  const seller=mode!=='ads';
  const matches=seller?['https://agentseller-us.temu.com/*','https://agentseller.temu.com/*']:['https://ads.temu.com/*'];
  const url=mode==='products'?'https://agentseller.temu.com/goods/list':mode==='ads'?'https://ads.temu.com/ad-list.html':'https://agentseller-us.temu.com/main/flux-analysis';
- let tabs=await chrome.tabs.query({url:matches}),tab=tabs.find(item=>item.status==='complete')||tabs[0];
+ let tabs=await chrome.tabs.query({url:matches});
+ let tab=tabs.find(item=>!item.active&&item.status==='complete')||tabs.find(item=>item.status==='complete')||tabs[0];
  if(!tab)throw new Error(`${mode==='ads'?'广告':'商家后台'}页面未打开；定时任务没有自动登录账号`);
+ // When scheduled seller/products runs in silent mode, prefer silent background collection without hijacking or masking the user's active tab.
+ if(mode==='products'&&typeof wbProductStatusTick==='function'&&typeof wbAcceleratorStatusTick==='function'){
+  await wbProductStatusTick(tab,true);
+  await wbAcceleratorStatusTick(tab,true);
+  return {success:true,tabId:tab.id,silentImmediate:true};
+ }
  const launch={mode,at:Date.now(),scheduleAutoStart:true,scheduleRunId:runId};
  await chrome.storage.local.set({'temuCollectorLaunch.v1':launch});
+ if(tab.active&&typeof chrome.tabs?.create==='function'){
+  const created=typeof globalThis.wbCreateSilentTab==='function'?await globalThis.wbCreateSilentTab(url):await chrome.tabs.create({url,active:false});
+  return {success:true,tabId:created.id,silentHelper:true};
+ }
  await chrome.tabs.update(tab.id,{url,active:false});
  return {success:true,tabId:tab.id};
 }
