@@ -3,6 +3,7 @@ import hashlib
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from release import publish_github_release as pub
 
@@ -46,6 +47,54 @@ class ReleasePublishTests(unittest.TestCase):
         self.plan['assets'][1].update(size=0, sha256=hashlib.sha256(b'').hexdigest())
         with self.assertRaises(ValueError):
             pub.validate_plan(self.plan)
+
+    def source_git(self, urls, remote_refs=None):
+        commit = self.plan['commit']
+        main = 'refs/heads/main'
+        tag = 'refs/tags/' + self.plan['tag']
+        refs = {main: commit, tag: commit} if remote_refs is None else remote_refs
+        response = '\n'.join(f'{sha}\t{ref}' for ref, sha in refs.items())
+        replies = {
+            ('branch', '--show-current'): 'main',
+            ('status', '--porcelain'): '',
+            ('rev-parse', 'HEAD'): commit,
+            ('remote',): '\n'.join(urls),
+        }
+        for remote, url in urls.items():
+            replies['remote', 'get-url', remote] = url
+            replies['ls-remote', remote, main, tag] = response
+        return patch.object(pub, 'git', side_effect=lambda *args: replies[args])
+
+    def test_source_checks_refs_on_the_matching_github_remote(self):
+        expected_url = 'https://github.com/BMingyue/Temu-'
+        gitee_url = 'https://gitee.com/bao_mingyue/temu-workbench.git'
+        for urls, remote in (
+            ({'origin': gitee_url, 'github': expected_url + '.git'}, 'github'),
+            ({'github': expected_url}, 'github'),
+            ({'origin': expected_url + '.git/'}, 'origin'),
+            ({'origin': expected_url, 'github': expected_url}, 'origin'),
+        ):
+            with self.subTest(urls=urls), self.source_git(urls) as git:
+                pub.check_source(self.plan)
+                git.assert_called_with('ls-remote', remote, 'refs/heads/main', 'refs/tags/' + self.plan['tag'])
+
+    def test_source_rejects_missing_or_unexpected_github_remote(self):
+        for urls in ({}, {'origin': 'https://gitee.com/bao_mingyue/temu-workbench.git',
+                         'github': 'https://github.com/BMingyue/Temu-other.git'}):
+            with self.subTest(urls=urls), self.source_git(urls) as git:
+                with self.assertRaisesRegex(RuntimeError, '^Unexpected Git origin$'):
+                    pub.check_source(self.plan)
+                self.assertFalse(any(args[0] == 'ls-remote' for args, _ in git.call_args_list))
+
+    def test_source_rejects_wrong_main_or_missing_tag_on_github(self):
+        urls = {'github': 'https://github.com/BMingyue/Temu-.git'}
+        main = 'refs/heads/main'
+        tag = 'refs/tags/' + self.plan['tag']
+        commit = self.plan['commit']
+        for refs in ({main: 'b'*40, tag: commit}, {main: commit}):
+            with self.subTest(refs=refs), self.source_git(urls, refs):
+                with self.assertRaisesRegex(RuntimeError, 'reviewed main commit and matching lightweight tag'):
+                    pub.check_source(self.plan)
 
     def client(self, bad_hash=False, public=False, extra=False):
         plan = self.plan

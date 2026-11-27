@@ -11,9 +11,9 @@
 
 ## 同事快速启动（与自动生图同仓库）
 
-1. 克隆或拉取仓库并切换到本分支：
+1. 克隆或拉取仓库并切换到 `main` 分支：
    ```bash
-   git checkout feature/mingyue-workbench
+   git checkout main
    ```
 2. 双击本目录 **`启动明月工作台.cmd`**（会自动复用上级目录 `.venv` 或本机 Python，补齐 `requirements.txt` 依赖，首次源码启动时自动安装前端依赖，并自动注册扩展强制重启通道后打开 `http://127.0.0.1:5173/`）。
 3. **浏览器扩展加载**：

@@ -20,7 +20,7 @@ if not defined PY_EXE (
   exit /b 1
 )
 
-"%PY_EXE%" -c "import psutil, PIL" >nul 2>nul
+"%PY_EXE%" -c "import psutil, PIL; from zoneinfo import ZoneInfo; ZoneInfo('Asia/Shanghai')" >nul 2>nul
 if errorlevel 1 (
   echo [明月工作台] 正在安装缺少的 Python 依赖 (psutil / Pillow / tzdata)...
   "%PY_EXE%" -m pip install -r "%~dp0requirements.txt"

@@ -78,11 +78,16 @@ def check_source(plan):
         raise RuntimeError('Publish only from a clean reviewed main worktree')
     if git('rev-parse', 'HEAD') != plan['commit']:
         raise RuntimeError('Plan does not match the source commit')
-    origin = git('remote', 'get-url', 'origin')
-    if origin.rstrip('/').removesuffix('.git') != 'https://github.com/' + REPO:
+    remotes = set(git('remote').splitlines())
+    for remote in ('origin', 'github'):
+        if remote in remotes:
+            url = git('remote', 'get-url', remote)
+            if url.rstrip('/').removesuffix('.git') == 'https://github.com/' + REPO:
+                break
+    else:
         raise RuntimeError('Unexpected Git origin')
     refs = dict(line.split('\t', 1)[::-1] for line in git(
-        'ls-remote', 'origin', 'refs/heads/main', 'refs/tags/' + plan['tag']).splitlines())
+        'ls-remote', remote, 'refs/heads/main', 'refs/tags/' + plan['tag']).splitlines())
     if refs.get('refs/heads/main') != plan['commit'] or refs.get('refs/tags/' + plan['tag']) != plan['commit']:
         raise RuntimeError('Push the reviewed main commit and matching lightweight tag first')
 

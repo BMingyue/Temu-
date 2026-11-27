@@ -3,6 +3,9 @@ import importlib.util
 from contextlib import redirect_stdout
 import io
 from pathlib import Path
+import re
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -49,6 +52,38 @@ class ReleaseCompatibilityTests(unittest.TestCase):
 
     def test_current_python_production_allowlist_is_closed(self):
         builder.validate_production_sources(ROOT, tuple(name for name in builder.PRODUCTION if name.endswith('.py')))
+
+    def test_staged_maintenance_source_includes_public_theme_assets(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / 'source'
+            builder.stage_maintenance_source(target)
+            assets = ('mingyue-icon.png', 'ornament-jade-rabbit.png',
+                      'ornament-mist-hills.png', 'ornament-moon-branch.png')
+            for name in assets:
+                with self.subTest(asset=name):
+                    relative = Path('public/assets/mingyue') / name
+                    self.assertEqual((target / relative).read_bytes(), (ROOT / relative).read_bytes())
+
+    def test_source_launcher_dependency_probe_detects_missing_shanghai_timezone(self):
+        launcher = (ROOT / '启动明月工作台.cmd').read_text(encoding='utf-8')
+        check = re.search(r'^"%PY_EXE%" -c "([^"]+)" >nul 2>nul\nif errorlevel 1 \(', launcher, re.MULTILINE)
+        self.assertIsNotNone(check)
+        probe = check.group(1)
+        self.assertIn('"%PY_EXE%" -m pip install -r "%~dp0requirements.txt"', launcher)
+
+        # Remove both timezone sources while keeping the unrelated imports available.
+        no_timezone_data = (
+            "import sys, types, zoneinfo\n"
+            "sys.modules['psutil'] = types.ModuleType('psutil')\n"
+            "sys.modules['PIL'] = types.ModuleType('PIL')\n"
+            "sys.modules['tzdata'] = None\n"
+            "zoneinfo.reset_tzpath(())\n"
+        )
+        result = subprocess.run([sys.executable, '-B', '-c', no_timezone_data + probe],
+                                capture_output=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'ZoneInfoNotFoundError', result.stderr)
+        self.assertIn(b'Asia/Shanghai', result.stderr)
 
     def test_online_delivery_paths_are_explicitly_managed_without_directory_wildcard(self):
         for module in (update_workbench, delta_update_workbench):

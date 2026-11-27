@@ -131,6 +131,18 @@ def verify_uploader(folder):
         raise RuntimeError('Unexpected files in uploader: '+str(actual-expected))
     return len(expected)
 
+def stage_maintenance_source(target):
+    for folder in ('app','components','hooks','lib'):
+        copy_tree(ROOT / folder, target / folder)
+    if (ROOT / 'public').is_dir():
+        copy_tree(ROOT / 'public', target / 'public')
+    for name in ('package.json','pnpm-lock.yaml','tsconfig.json','vite.config.ts','next-env.d.ts',
+                 'workbench-release.json','workbench-components.json'):
+        shutil.copy2(ROOT / name, target / name)
+    copy_tree(ROOT / 'release/web', target / 'release/web')
+    shutil.copy2(ROOT / 'release/vite.portable.config.ts', target / 'release/vite.portable.config.ts')
+
+
 def stage(output, python_root, automation_root):
     if output.exists():
         raise RuntimeError('Output already exists; use a new output directory')
@@ -196,14 +208,7 @@ def stage(output, python_root, automation_root):
         for metadata in source.parent.glob(distribution+'-*.dist-info'):
             copy_tree(metadata, site / metadata.name)
     # Keep source-only entry points for future maintenance, never historical reports.
-    for folder in ('app','components','hooks','lib'):
-        copy_tree(ROOT / folder, output / 'source' / folder)
-    for name in ('package.json','pnpm-lock.yaml','tsconfig.json','vite.config.ts','next-env.d.ts'):
-        shutil.copy2(ROOT / name, output / 'source' / name)
-    shutil.copy2(ROOT / 'workbench-release.json', output / 'source/workbench-release.json')
-    shutil.copy2(ROOT / 'workbench-components.json', output / 'source/workbench-components.json')
-    copy_tree(ROOT / 'release/web', output / 'source/release/web')
-    shutil.copy2(ROOT / 'release/vite.portable.config.ts', output / 'source/release/vite.portable.config.ts')
+    stage_maintenance_source(output / 'source')
     bootstrap = '@echo off\r\nchcp 65001 >nul\r\ncd /d "%~dp0"\r\nset PYTHONUTF8=1\r\nset PYTHONDONTWRITEBYTECODE=1\r\nset PYTHONHOME=\r\nset PYTHONPATH=\r\nset TCL_LIBRARY=\r\nset TK_LIBRARY=\r\n'
     check = 'if not exist "%~dp0runtime\\python\\python.exe" (\r\n  echo Python runtime missing. Right-click the ZIP and choose Extract All first.\r\n  pause\r\n  exit /b 1\r\n)\r\n'
     write(output / 'INSTALL.cmd', bootstrap+check+'"runtime\\python\\python.exe" -E -X utf8 -B install_workbench.py %*\r\nif errorlevel 1 pause\r\n')

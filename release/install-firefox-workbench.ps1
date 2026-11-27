@@ -19,22 +19,17 @@ if (-not (Test-Path -LiteralPath $XpiPath -PathType Leaf)) {
   throw "找不到 Firefox 安装包：$XpiPath。请先运行 package_firefox_extension.py。"
 }
 
-$gptManifestPath = Join-Path $root "gpt_chrome_extension\manifest.json"
-$gptManifestText = [IO.File]::ReadAllText($gptManifestPath, [Text.Encoding]::UTF8)
-$gptManifest = $gptManifestText | ConvertFrom-Json
-$gptGeckoId = [string]$gptManifest.browser_specific_settings.gecko.id
-$gptVersion = [string]$gptManifest.version
-$gptXpiPath = Join-Path $PSScriptRoot "Temu-gpt-image-helper-firefox-latest.xpi"
-if (-not (Test-Path -LiteralPath $gptXpiPath -PathType Leaf)) {
-  $gptXpiPath = Join-Path $PSScriptRoot ("Temu-gpt-image-helper-firefox-{0}.xpi" -f $gptVersion)
-}
-if (-not (Test-Path -LiteralPath $gptXpiPath -PathType Leaf)) {
-  throw "找不到 GPT 生图助手 Firefox 安装包：$gptXpiPath。请先运行 package_firefox_gpt_extension.py。"
-}
-
 $installUrl = ([Uri]$XpiPath).AbsoluteUri
-$gptInstallUrl = ([Uri]$gptXpiPath).AbsoluteUri
-$json = '{"policies":{"ExtensionSettings":{"' + $geckoId + '":{"installation_mode":"normal_installed","install_url":"' + $installUrl + '"},"' + $gptGeckoId + '":{"installation_mode":"normal_installed","install_url":"' + $gptInstallUrl + '"}}}}'
+$json = @{
+  policies = @{
+    ExtensionSettings = @{
+      $geckoId = @{
+        installation_mode = "normal_installed"
+        install_url = $installUrl
+      }
+    }
+  }
+} | ConvertTo-Json -Depth 5 -Compress
 
 if ($UseInstallDirectoryPolicy) {
   if ([string]::IsNullOrWhiteSpace($FirefoxPath)) {
@@ -59,9 +54,6 @@ if ($UseInstallDirectoryPolicy) {
   $installedXpiPath = Join-Path $extensionsDirectory ($geckoId + ".xpi")
   Copy-Item -LiteralPath $XpiPath -Destination $installedXpiPath -Force
   Write-Output "已部署 Firefox 扩展：$installedXpiPath"
-  $gptInstalledXpiPath = Join-Path $extensionsDirectory ($gptGeckoId + ".xpi")
-  Copy-Item -LiteralPath $gptXpiPath -Destination $gptInstalledXpiPath -Force
-  Write-Output "已部署 Firefox 生图助手：$gptInstalledXpiPath"
 } else {
   # Firefox policies are read from the current-user policy hive as well as the
   # machine hive.  This avoids changing Firefox signature enforcement or asking
@@ -77,6 +69,4 @@ if ($UseInstallDirectoryPolicy) {
 }
 Write-Output "扩展：$geckoId v$version"
 Write-Output "安装源：$installUrl"
-Write-Output "生图助手：$gptGeckoId v$gptVersion"
-Write-Output "生图助手安装源：$gptInstallUrl"
 Write-Output "请完全退出并重新打开 Firefox 一次，策略会自动安装并在后续 XPI 版本变化时更新。"
