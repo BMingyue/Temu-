@@ -122,6 +122,7 @@ class TrafficAttentionTests(unittest.TestCase):
         self.assertEqual([i['spuId'] for i in traffic['items']], ['100001'])
         self.assertEqual(traffic['items'][0]['kind'], 'traffic_attention')
         self.assertEqual(traffic['items'][0]['flowLimitStatus'], 2)
+        self.assertIs(traffic['items'][0]['trafficAttentionFromStale'], False)
         self.assertEqual(traffic['coverage'], {'total': 2, 'observed': 2, 'fresh': 2,
                                               'attention': 1, 'clear': 1, 'unknown': 0, 'stale': 0})
 
@@ -179,14 +180,74 @@ class TrafficAttentionTests(unittest.TestCase):
 
     def test_missing_or_stale_never_means_no_badge(self):
         self.catalog()
+        self.activities()
         state = patrol_health.snapshot(self.connect, '123')
         self.assertFalse(state['trafficAttention']['available'])
         self.assertEqual(state['trafficAttention']['coverage']['unknown'], 1)
         self.upload('accelerators', [self.boost()], when=self.now-timedelta(minutes=721))
+        product = ops.state(self.connect, '123')['products'][0]
+        self.assertEqual(product['trafficAttentionStatus'], 'unknown')
         state = patrol_health.snapshot(self.connect, '123')
-        self.assertFalse(state['trafficAttention']['available'])
-        self.assertEqual(state['trafficAttention']['coverage']['stale'], 1)
+        traffic = state['trafficAttention']
+        self.assertFalse(traffic['available'])
+        self.assertEqual(traffic['coverage'], {'total': 1, 'observed': 1, 'fresh': 0,
+                                              'attention': 0, 'clear': 0, 'unknown': 1, 'stale': 1})
+        self.assertEqual(state['health']['items'], [])
+        self.assertEqual(traffic['unclearedCount'], 1)
+        self.assertTrue(state['warnModal'])
+        self.assertTrue(state['forceModal'])
+        item, = traffic['items']
+        self.assertIs(item['trafficAttentionFromStale'], True)
+        self.assertEqual(item['trafficAttentionFreshness'], product['trafficAttentionFreshness'])
+        self.assertEqual(item['flowLimitStatus'], 2)
+        self.assertEqual(item['trafficAttentionSource'], ops.TRAFFIC_ATTENTION_SOURCE)
+        patrol_health.clear_alert({'mall_id': '123', 'kind': 'traffic_attention',
+                                   'alert_key': item['alertKey'], 'spu_id': item['spuId']}, self.connect)
+        cleared = patrol_health.snapshot(self.connect, '123')
+        self.assertTrue(cleared['trafficAttention']['items'][0]['cleared'])
+        self.assertEqual(cleared['trafficAttention']['unclearedCount'], 0)
+        self.assertFalse(cleared['warnModal'])
+        self.assertEqual(cleared['health']['items'], [])
+
+    def test_stale_clear_and_newer_stale_unknown_keep_health_alerts(self):
+        ids = ('100001', '100002')
+        self.catalog(ids)
+        self.activities(ids)
+        self.upload('accelerators', [self.boost(2, spu='100002', skuId='300002')],
+                    when=self.now - timedelta(hours=14))
+        self.upload('accelerators', [self.boost(0), self.boost(
+            None, spu='100002', trafficAttention=None, trafficAttentionSource='', trafficAttentionLabel='')],
+            when=self.now - timedelta(hours=13))
+        products = ops.state(self.connect, '123')['products']
+        self.assertEqual({p['spuId']: patrol_health.resolve_traffic_attention(p) for p in products},
+                         {'100001': ('clear', True), '100002': ('unknown', False)})
+        self.assertTrue(all(p['trafficAttentionStatus'] == 'unknown' for p in products))
+        state = patrol_health.snapshot(self.connect, '123')
         self.assertEqual(state['trafficAttention']['items'], [])
+        self.assertEqual(state['trafficAttention']['coverage']['clear'], 0)
+        self.assertEqual({item['spuId']: item['reasons'] for item in state['health']['items']},
+                         {spu: ['有活动无加速器'] for spu in ids})
+
+    def test_stale_replay_requires_unanimous_latest_official_evidence(self):
+        latest = self.now - timedelta(hours=13)
+        old = self.observation(when=latest - timedelta(minutes=5))
+        positive = self.observation(when=latest)
+        invalid = [
+            self.observation(0, when=latest),
+            self.observation(None, when=latest, trafficAttention=None),
+            self.observation(when=latest, flowLimitStatus='2'),
+            self.observation(when=latest, trafficAttention=1),
+            self.observation(when=latest, trafficAttentionSource='guess'),
+            self.observation(when=latest, sourceUrl=positive['sourceUrl'] + '?other=1'),
+        ]
+        for second in invalid:
+            with self.subTest(second=second):
+                rows = [old, positive, second]
+                value = ops.traffic_attention_state(rows, self.now)
+                self.assertEqual(patrol_health.resolve_traffic_attention({
+                    'trafficAttentionStatus': value['status'], 'trafficAttentionFreshness': value['freshness'],
+                    'accelerators': rows,
+                }), ('unknown', False))
 
     def test_only_current_on_sale_scope_and_selected_store_are_joined(self):
         self.catalog(('100001', '100002'))

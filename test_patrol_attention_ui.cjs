@@ -2,14 +2,15 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
 const crypto=require('node:crypto');
-const {chromium}=require('./local_tools/dxm-uploader/_internal/playwright/driver/package');
+const {chromium}=require(process.env.WORKBENCH_TEST_PLAYWRIGHT||'./local_tools/dxm-uploader/_internal/playwright/driver/package');
+const testUrl=new URL(process.env.WORKBENCH_TEST_BASE_URL||'http://127.0.0.1:5173/?client_id=ui&mall_id=111&browser=Chrome');
 const workbenchVersion=JSON.parse(fs.readFileSync(path.join(__dirname,'workbench-release.json'),'utf8')).version;
 const evidence=path.resolve(process.env.WORKBENCH_TEST_EVIDENCE_DIR||path.join(__dirname,'data/verification/20261101-patrol-attention-ui'));
 fs.mkdirSync(evidence,{recursive:true});
 const now=new Date().toISOString();
 const alert=(id,kind='traffic_attention',patch={})=>({alertKey:kind+':'+id,spuId:String(id),kind,reasons:[kind==='health'?'有活动无加速器':'商品流量待关注'],cleared:false,activityNames:['限时秒杀'],activityStatusLabel:'已报名',acceleratorStatusLabel:'未开启',saleStatusLabel:'在售',...patch});
 const coverage=(patch={})=>({total:3,observed:2,fresh:2,attention:1,clear:1,unknown:1,stale:0,...patch});
-let health=[alert(101,'health')],traffic=[alert(201)],cov=coverage(),gap='1 件红标状态待确认',available=false;
+let health=[alert(101,'health')],traffic=[alert(201,'traffic_attention',{trafficAttentionFromStale:true})],cov=coverage({fresh:0,attention:0,clear:0,unknown:3,stale:1}),gap='3 件红标状态待确认',available=false;
 const result={at:now,mode:'isolated headless browser; API reads and clear writes mocked; platform requests blocked',sourceSha256:crypto.createHash('sha256').update(fs.readFileSync(path.join(__dirname,'app/patrol.tsx'))).digest('hex'),checks:[],writes:[],errors:[],externalRequests:[]};
 const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,unclearedCount:health.filter(row=>!row.cleared).length},trafficAttention:{items:traffic,available,gap,unclearedCount:traffic.filter(row=>!row.cleared).length,coverage:cov},window:{active:false,date:'2026-11-01',slot:''},warnModal:health.concat(traffic).some(row=>!row.cleared),forceModal:false});
 (async()=>{
@@ -18,7 +19,7 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
  page.setDefaultTimeout(15000);page.on('pageerror',error=>result.errors.push(error.message));
  await page.addInitScript(()=>{localStorage.setItem('workbench.quickstart.v20261029','seen');window.__copied='';Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{window.__copied=text;}}});});
  await page.route('**/*',route=>{
-  if(new URL(route.request().url()).origin==='http://127.0.0.1:5173')return route.continue();
+  if(new URL(route.request().url()).origin===testUrl.origin)return route.continue();
   result.externalRequests.push(route.request().url());return route.abort('blockedbyclient');
  });
  await page.route('**/api/**',async route=>{
@@ -41,7 +42,7 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
  const refresh=async()=>{await page.getByRole('button',{name:'刷新预警',exact:true}).click();await page.getByRole('button',{name:'刷新预警',exact:true}).waitFor({state:'visible'});};
  const dismiss=async()=>{const button=page.getByRole('button',{name:'知道了',exact:true});if(await button.count())await button.click();};
  try{
-  await page.goto('http://127.0.0.1:5173/?client_id=ui&mall_id=111&browser=Chrome',{waitUntil:'domcontentloaded',timeout:45000});
+  await page.goto(testUrl.href,{waitUntil:'domcontentloaded',timeout:45000});
   await page.locator('.connection.connected').waitFor();
   await page.getByRole('navigation',{name:'工作板块',exact:true}).getByRole('button',{name:'巡店',exact:true}).click();
   await page.getByRole('navigation',{name:'板块工具',exact:true}).getByRole('button',{name:'巡店预警',exact:true}).click();
@@ -49,9 +50,12 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
   let trafficPanel=section('商品流量待关注 · 待处理 1');
   assert((await trafficPanel.innerText()).includes('SPU 201'));
   assert(!(await section('健康预警 · 待处理 1').innerText()).includes('SPU 201'));
-  assert((await trafficPanel.innerText()).includes('1 件红标状态待确认'));
+  assert((await trafficPanel.innerText()).includes('快照较旧'));
+  assert(!(await trafficPanel.innerText()).includes('3 件红标状态待确认'));
+  const footer=page.getByRole('region',{name:'采集与通知设置',exact:true});
+  assert((await footer.innerText()).includes('3 件红标状态待确认'));
   assert((await page.getByRole('alertdialog').innerText()).includes('健康预警 1 条、流量待关注 1 条'));
-  result.checks.push('即使available=false，已有正例仍独立展示，部分覆盖及两类未清数量明确，未混普通区');
+  result.checks.push('available=false 时旧快照正例仍独立显示，覆盖详情位于底部');
   await page.screenshot({path:path.join(evidence,'separate-partial-alerts.png'),fullPage:false});
   await dismiss();
   await page.getByLabel('选择流量待关注 SPU 201',{exact:true}).check();
@@ -85,6 +89,7 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
   traffic=Array.from({length:55},(_,i)=>alert(300+i));cov=coverage({total:55,observed:55,fresh:55,attention:55,clear:0,unknown:0});await refresh();await dismiss();
   trafficPanel=section('商品流量待关注 · 待处理 55');
   const group=page.getByRole('group',{name:'流量待关注批量选择',exact:true});
+  assert.equal(await group.getByText('全选包含当前筛选的所有页',{exact:false}).count(),0);
   await group.getByRole('button',{name:'全选当前筛选（55）',exact:true}).click();
   await group.getByRole('button',{name:'复制所选 SPU',exact:true}).click();
   assert.equal((await page.evaluate(()=>window.__copied)).split('\n').length,55);

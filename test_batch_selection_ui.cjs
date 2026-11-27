@@ -1,8 +1,8 @@
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
-const {chromium}=require('./local_tools/dxm-uploader/_internal/playwright/driver/package');
-const evidence=path.join(__dirname,'data/verification/20261029-batch-selection');
+const {chromium}=require(process.env.WORKBENCH_TEST_PLAYWRIGHT||'./local_tools/dxm-uploader/_internal/playwright/driver/package');
+const evidence=path.resolve(process.env.WORKBENCH_TEST_EVIDENCE_DIR||path.join(__dirname,'data/verification/20261029-batch-selection'));
 fs.mkdirSync(evidence,{recursive:true});
 const shops=[{mall_id:'111',name:'测试甲店'},{mall_id:'222',name:'测试乙店'}];
 const now=new Date().toISOString();
@@ -14,7 +14,7 @@ const rootState={products:[],scopes:[],entries:[],rules:{},coverage:{},catalog:[
 const activityRows=[{spuId:'5001',skcId:'5101',skuId:'5201',specification:'40×50',dailyPrice:20,precheck:{categoryMatched:true,status:'needs_adjustment',priceState:'needs_adjustment',priceStateLabel:'两档均不符',blockedReasons:[],pendingReasons:[]}},{spuId:'5001',skcId:'5101',skuId:'5202',specification:'50×60',dailyPrice:25,precheck:{categoryMatched:true,status:'needs_adjustment',priceState:'needs_adjustment',priceStateLabel:'两档均不符',blockedReasons:[],pendingReasons:[]}},{spuId:'5002',skcId:'5102',skuId:'5203',specification:'40×50',dailyPrice:20,precheck:{categoryMatched:true,status:'needs_adjustment',priceState:'needs_adjustment',priceStateLabel:'两档均不符',blockedReasons:[],pendingReasons:[]}}];
 const result={at:now,mode:'isolated headless browser; all API reads mocked; all writes blocked',checks:[],writes:[],errors:[]};
 (async()=>{
- const browser=await chromium.launch({executablePath:'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true});
+ const browser=await chromium.launch({executablePath:process.env.WORKBENCH_TEST_CHROME||'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true});
  const page=await browser.newPage({viewport:{width:1500,height:1100},locale:'zh-CN'});
  page.setDefaultTimeout(20000);
  page.on('pageerror',error=>result.errors.push(error.message));
@@ -44,7 +44,7 @@ const result={at:now,mode:'isolated headless browser; all API reads mocked; all 
  const go=async(section,tool)=>{await page.getByRole('navigation',{name:'工作板块',exact:true}).getByRole('button',{name:section,exact:true}).click();await page.getByRole('navigation',{name:'板块工具',exact:true}).getByRole('button',{name:tool,exact:true}).click();};
  async function selectAll(label,total){const g=group(label);await g.getByRole('button',{name:`全选当前筛选（${total}）`,exact:true}).click();await g.getByText(`已选 ${total} / ${total} 条`,{exact:true}).waitFor();return g;}
  try{
-  await page.goto('http://127.0.0.1:5173/?client_id=ui&mall_id=111&browser=Chrome',{waitUntil:'domcontentloaded',timeout:45000});
+  await page.goto(process.env.WORKBENCH_TEST_BASE_URL||'http://127.0.0.1:5173/?client_id=ui&mall_id=111&browser=Chrome',{waitUntil:'domcontentloaded',timeout:45000});
   await page.locator('.connection.connected').waitFor();
   let g=await selectAll('健康预警',55);assert.equal(await page.getByLabel('选择健康预警 SPU 1054',{exact:true}).count(),0);
   await g.getByRole('button',{name:'复制所选 SPU',exact:true}).click();assert.equal((await copyText()).split('\n').length,54);assert((await copyText()).includes('1054'));
@@ -63,7 +63,7 @@ const result={at:now,mode:'isolated headless browser; all API reads mocked; all 
   result.checks.push('商品状态45条跨分页、筛选清选择、切店无串号、垃圾堆可复制');
   await page.getByRole('button',{name:'在售 45',exact:true}).click();await page.getByLabel('加速器状态筛选',{exact:true}).selectOption('all');await selectAll('商品状态',45);currentProductCount=44;await page.getByRole('button',{name:'刷新本地列表',exact:true}).click();await group('商品状态').getByText('已选 0 / 44 条',{exact:true}).waitFor();
   result.checks.push('刷新后清单ID范围改变立即清除旧选择');
-  await go('维护','采集任务中心');await page.locator('.stats button').filter({hasText:'商品目录'}).click();g=await selectAll('商品目录',60);await g.getByRole('button',{name:'复制所选 SPU',exact:true}).click();assert.equal((await copyText()).split('\n').length,30);await g.getByRole('button',{name:'复制所选 SKU',exact:true}).click();assert.equal((await copyText()).split('\n').length,60);
+  await go('维护','采集任务中心');await page.getByRole('button',{name:'专业模式',exact:true}).click();await page.locator('.stats button').filter({hasText:'商品目录'}).click();g=await selectAll('商品目录',60);await g.getByRole('button',{name:'复制所选 SPU',exact:true}).click();assert.equal((await copyText()).split('\n').length,30);await g.getByRole('button',{name:'复制所选 SKU',exact:true}).click();assert.equal((await copyText()).split('\n').length,60);
   await page.getByLabel('选择扩展店铺',{exact:true}).selectOption('222');await group('商品目录').getByText('已选 0 / 0 条',{exact:true}).waitFor();await page.getByLabel('选择扩展店铺',{exact:true}).selectOption('111');await page.locator('.stats button').filter({hasText:'退货退款'}).click();g=await selectAll('退货退款',1);await g.getByRole('button',{name:'复制所选 订单号',exact:true}).click();assert.equal(await copyText(),'ORDER-2');
   result.checks.push('采集明细60行复制SPU/SKU去重、跨店排除、退货订单号复制');
   await go('维护','活动作业');g=await selectAll('活动核价',2);await g.getByRole('button',{name:'复制所选 SKU',exact:true}).click();assert.equal(await copyText(),'5201\n5202\n5203');await g.getByRole('button',{name:'复制所选 SPU',exact:true}).click();assert.equal(await copyText(),'5001\n5002');await page.getByLabel('搜索 SKU 或尺寸',{exact:true}).fill('5001');await group('活动核价').getByText('已选 0 / 1 条',{exact:true}).waitFor();

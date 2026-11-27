@@ -58,6 +58,24 @@ class PatrolHealthTests(unittest.TestCase):
         self.assertEqual(item['acceleratorResolved'], 'eligible')
         self.assertTrue(item['acceleratorFromStale'])
 
+    def test_stale_traffic_badge_routes_enrolled_disabled_product(self):
+        previous = '2026-10-28T00:00:00+00:00'
+        latest = '2026-10-28T01:00:00+00:00'
+        row = {'status': 'disabled', 'siteName': '美国站', 'flowLimitStatus': 2,
+               'trafficAttention': True, 'trafficAttentionSource': 'temu_native_flow_limit_v1',
+               'sourceUrl': 'https://agentseller-us.temu.com/main/flux-analysis'}
+        self.product.update(activityStatus='enrolled', trafficAttentionStatus='unknown',
+                            trafficAttentionFreshness={'captured': latest, 'ageMinutes': 780, 'stale': True})
+        for code, expected in [(2, 'attention'), (0, 'clear'), (None, 'unknown')]:
+            with self.subTest(code=code):
+                self.product['accelerators'] = [dict(row, _captured=previous), dict(
+                    row, _captured=latest, flowLimitStatus=code, trafficAttention=None if code is None else code == 2)]
+                self.assertEqual(patrol.resolve_traffic_attention(self.product), (expected, code is not None))
+                state = patrol.snapshot(self.connect, '123')
+                self.assertEqual(bool(state['trafficAttention']['items']), code == 2)
+                self.assertEqual([item['reasons'] for item in state['health']['items']],
+                                 [] if code == 2 else [['有活动无加速器']])
+
     def test_stale_claim_is_flagged(self):
         self.product.update(activityStatus='enrolled', acceleratorStatus='enabled', activityFreshness={'stale': True})
         self.assertIn('活动记录过期/可能误报', patrol.health_anomalies(self.connect, '123')[0]['reasons'])
@@ -104,12 +122,14 @@ class PatrolHealthTests(unittest.TestCase):
     def test_snapshot_exposes_sources(self):
         self.mock.stop()
         self.product.update(activityStatus='enrolled', acceleratorStatus='disabled')
+        sources = {key: {'captured': '2026-10-28T00:00:00+00:00', 'ageMinutes': 2, 'stale': False}
+                   for key in ('products', 'activities', 'accelerators', 'trafficAttention')}
         self.mock = patch('product_operations.state', return_value={
             'products': [self.product], 'generatedAt': '2026-10-28T00:00:00+00:00',
-            'sources': {'activities': {'captured': 'y', 'ageMinutes': 2, 'stale': False}}})
+            'sources': sources})
         self.mock.start()
         value = patrol.snapshot(self.connect, '123')
-        self.assertEqual(value['sources']['activities']['ageMinutes'], 2)
+        self.assertEqual(value['sources'], sources)
         self.assertEqual(value['generatedAt'], '2026-10-28T00:00:00+00:00')
 
     def test_traffic_placeholder_is_separate(self):

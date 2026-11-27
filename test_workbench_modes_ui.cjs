@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { chromium } = require('./local_tools/dxm-uploader/_internal/playwright/driver/package');
+const { chromium } = require(process.env.WORKBENCH_TEST_PLAYWRIGHT || './local_tools/dxm-uploader/_internal/playwright/driver/package');
 
 const evidence = path.resolve(process.env.WORKBENCH_TEST_EVIDENCE_DIR || path.join(__dirname, 'data/verification/20261126-workbench-modes-ui'));
 fs.mkdirSync(evidence, { recursive: true });
@@ -67,6 +67,9 @@ const studioOffline = { online: false, base_url: 'http://127.0.0.1:18030', port:
 
     await page.getByRole('navigation', { name: '工作板块', exact: true }).getByRole('button', { name: '维护', exact: true }).click();
     await page.getByLabel('平台类目筛选', { exact: true }).waitFor();
+    const storeContext = page.getByLabel('当前店铺与静默采集', { exact: true });
+    assert(await storeContext.getByRole('button', { name: '查看全部店铺', exact: true }).isVisible());
+    assert(await storeContext.getByLabel('静默自动采集控制台', { exact: true }).isVisible());
     assert.equal(await page.getByRole('button', { name: '维护类目与规格', exact: true }).isVisible(), false);
     assert.equal(await page.getByLabel('批量归类目标', { exact: true }).isVisible(), false);
     await mode('专业模式').click();

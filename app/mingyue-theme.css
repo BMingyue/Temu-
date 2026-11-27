@@ -708,14 +708,6 @@ textarea,
   font-family: var(--font-display);
 }
 
-.patrol-mini-bar {
-  background: var(--border) !important;
-}
-
-.patrol-mini-bar i {
-  background: linear-gradient(90deg, var(--celadon), var(--moon-gold)) !important;
-}
-
 .tag {
   background: var(--moon-porcelain-soft) !important;
   color: var(--ink-secondary) !important;
@@ -914,6 +906,30 @@ textarea,
   box-shadow: 0 24px 56px -14px rgba(21, 35, 50, 0.26) !important;
 }
 
+.patrol-stale-notice {
+  background: linear-gradient(155deg, var(--moon-porcelain), var(--moon-porcelain-soft));
+  border-color: var(--border-strong);
+  color: var(--ink-deep);
+  box-shadow: 0 28px 70px -20px rgba(15, 23, 42, 0.42);
+}
+
+.patrol-stale-notice::backdrop {
+  background: color-mix(in srgb, var(--night-sky-start) 38%, transparent);
+}
+
+.patrol-footer-panel .silent-collector-bar {
+  background: var(--moon-porcelain-soft);
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  padding: 12px 15px;
+}
+
+.banner.patrol-auth-warning {
+  margin-bottom: 12px;
+  border-inline-start: 4px solid var(--moon-gold) !important;
+  font-weight: 650;
+}
+
 /* ── Windows 桌面红点实时推送控制条 ── */
 .win-notify-bar {
   display: flex;
@@ -972,23 +988,6 @@ textarea,
   font-size: 12.5px;
   padding: 0 10px;
   border-radius: 9px;
-}
-
-.win-notify-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
-  border-radius: 9px;
-  background: var(--moon-gold-soft);
-  border: 1px solid rgba(193, 161, 100, 0.36);
-  color: #7d5318;
-  font-size: 12px;
-  font-weight: 550;
-}
-
-:root[data-mingyue-preset='ink-night'] .win-notify-meta {
-  color: #e4c686;
 }
 
 .shop-alert-card.is-attention {

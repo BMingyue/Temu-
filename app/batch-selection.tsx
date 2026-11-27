@@ -75,7 +75,6 @@ function BatchSelectionToolsContent<T>({selection, total, label, copyFields, col
       <Button variant="outline" disabled={!count} onClick={() => setPreviewScope(selection.scope)}>查看所选（{count}）</Button>
       <Button variant={selection.onlySelected ? 'default' : 'outline'} disabled={!count} onClick={selection.toggleView}>{selection.onlySelected ? '显示全部筛选结果' : '仅看所选'}</Button>
     </div>
-    <p className="batch-selection-note">全选包含当前筛选的所有页；切换店铺、筛选或清单范围会清空选择。</p>
     {message.scope===selection.scope && message.text && <output className="batch-selection-note">{message.text}</output>}
     <dialog ref={dialog} className="batch-selection-dialog" aria-label={label + '所选清单'} onCancel={() => setPreviewScope(null)} onClose={() => setPreviewScope(null)}>
       {validPreview && <>

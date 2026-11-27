@@ -60,9 +60,32 @@ def resolve_accelerator(product):
     return 'unknown', False
 
 
-def _is_traffic_attention(product):
-    return (product.get('trafficAttentionStatus') == 'attention'
-            and product.get('trafficAttentionFreshness', {}).get('stale') is False)
+def resolve_traffic_attention(product):
+    """Resolve the latest official badge for patrol, including stale evidence."""
+    status = product.get('trafficAttentionStatus')
+    freshness = product.get('trafficAttentionFreshness') or {}
+    if status in {'attention', 'clear'} and freshness.get('stale') is False:
+        return status, False
+
+    # The product view records the latest badge observation time even when
+    # stale. Replay the strict resolver at that time to validate the same
+    # batch, including explicit unknowns and conflicting SKU observations.
+    latest = product_operations._time(freshness.get('captured'))
+    if status != 'unknown' or freshness.get('stale') is not True or latest is None:
+        return 'unknown', False
+
+    rows = product.get('accelerators') or []
+    result = product_operations.traffic_attention_state(rows, now=latest)
+    if (result['status'] == 'unknown'
+            or product_operations._time(result['freshness']['captured']) != latest):
+        return 'unknown', False
+    fields = ('trafficAttention', 'flowLimitStatus', 'trafficAttentionSource', 'trafficAttentionLabel')
+    if any(row.get('siteName') == '美国站' and any(field in row for field in fields)
+           and product_operations._time(row.get('_captured')) == latest
+           and row.get('sourceUrl') != 'https://agentseller-us.temu.com/main/flux-analysis'
+           for row in rows):
+        return 'unknown', False
+    return result['status'], True
 
 
 def health_anomalies(connect, mall_id, data=None):
@@ -76,7 +99,7 @@ def health_anomalies(connect, mall_id, data=None):
             continue
         # The explicit official badge has its own queue, including after a
         # manual clear. Unknown evidence must not hide ordinary health alerts.
-        if _is_traffic_attention(product):
+        if resolve_traffic_attention(product)[0] == 'attention':
             continue
         activity = product.get('activityStatus')
         boost, from_stale = resolve_accelerator(product)
@@ -114,13 +137,15 @@ def traffic_attention(connect, mall_id, data=None):
     items = []
     known = sum(p.get('trafficAttentionStatus') in {'attention', 'clear'}
                 and p.get('trafficAttentionFreshness', {}).get('stale') is False for p in products)
-    attention_count = sum(_is_traffic_attention(p) for p in products)
+    attention_count = 0
     observed = sum(bool(p.get('trafficAttentionSource')) for p in products)
     stale = sum(bool(p.get('trafficAttentionSource'))
                 and p.get('trafficAttentionFreshness', {}).get('stale') is True for p in products)
     for product in products:
-        if not _is_traffic_attention(product):
+        status, traffic_from_stale = resolve_traffic_attention(product)
+        if status != 'attention':
             continue
+        attention_count += not traffic_from_stale
         key = 'traffic_attention:' + hashlib.sha256(json.dumps(
             [product['spuId'], 'temu_native_flow_limit_v1', 2], ensure_ascii=False).encode()).hexdigest()
         images = [url for url in (product.get('images') or []) if isinstance(url, str) and url.startswith('https://')]
@@ -134,8 +159,9 @@ def traffic_attention(connect, mall_id, data=None):
             'activityStatusLabel': product.get('activityStatusLabel') or '',
             'saleStatusLabel': product.get('saleStatusLabel') or '',
             'trafficAttentionFreshness': product.get('trafficAttentionFreshness'),
-            'trafficAttentionSource': product.get('trafficAttentionSource'),
-            'flowLimitStatus': product.get('trafficAttentionRawStatus')})
+            'trafficAttentionFromStale': traffic_from_stale,
+            'trafficAttentionSource': product_operations.TRAFFIC_ATTENTION_SOURCE,
+            'flowLimitStatus': 2})
     unknown = len(products) - known
     gap = (f'还有 {unknown} 件在售商品的官方流量标记待确认，请更新加速器状态以补采'
            if unknown else '')
@@ -200,7 +226,7 @@ def snapshot(connect, mall_id, now=None):
     shop = shop_attention(connect, mall, now)
     window = windows_for(now)
     pending = sum(not item['cleared'] for item in health)
-    pending += sum(not item.get('cleared', False) for item in traffic['items']) if traffic['available'] else 0
+    pending += traffic['unclearedCount']
     pending += shop['unclearedCount']
     return {'success': True, 'mallId': mall, 'generatedAt': ops.get('generatedAt') or window['now'],
             'sources': ops.get('sources') or {},

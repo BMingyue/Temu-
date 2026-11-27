@@ -390,7 +390,8 @@ function WorkbenchContent() {
         .then((v) => {
           let live = client ? v.clients?.[client] : null;
           const fresh = (item: Row) => item?.browser === browser && Date.now() - new Date(item.at).getTime() < 90000;
-          if (!live || !fresh(live)) {
+          const boundClientPaused = live?.browser === browser && live.auto_state?.auth_paused === true;
+          if (!boundClientPaused && !fresh(live)) {
             const active = Object.values(v.clients || {}).filter((item) => fresh(item as Row)) as Row[];
             // A direct workbench URL has no client ID.  Bind it only when
             // this browser has one unambiguous active extension instance.
@@ -710,7 +711,7 @@ function WorkbenchContent() {
             </div>
           )}
           {browserContext.client_id && !isStudioPage && (
-            <section className="workspace-context-card" aria-label="当前店铺与静默采集">
+            <section className={'workspace-context-card' + (tab === 'patrol' ? ' is-patrol' : '')} aria-label="当前店铺与静默采集">
               <div className="workspace-store-row">
                 <div className="workspace-store-title">
                   <span className="store-monogram" aria-hidden="true">
@@ -722,11 +723,6 @@ function WorkbenchContent() {
                       browserContext.mall_id ||
                       '等待识别店铺'}
                   </strong>
-                  <span>
-                    {scopeMall
-                      ? '当前默认只看并操作此浏览器登录店铺；可随时切换全店汇总。'
-                      : '当前为全部店铺汇总视图；真实调价、报名、下架仍只由匹配店铺浏览器领取。'}
-                  </span>
                 </div>
                 <Button
                   variant="outline"
@@ -737,14 +733,28 @@ function WorkbenchContent() {
                   {scopeMode === 'browser' ? '查看全部店铺' : '回到当前浏览器店铺'}
                 </Button>
               </div>
-              <SilentCollectorBar
+              {tab !== 'patrol' && <SilentCollectorBar
                 mallId={scopeMall || browserContext.mall_id || ''}
                 storeName={browserContext.store_name || ''}
                 clientId={browserContext.client_id || ''}
-              />
+              />}
             </section>
           )}
-          <Patrol key={scopeMall} preferredMall={scopeMall} collectorVersion={scopeMall === browserContext.mall_id ? browserContext.version || '' : ''} active={tab === 'patrol'} onOpen={()=>setTab('patrol')} onShopAlertCount={setShopAlertCount} />
+          <Patrol
+            key={scopeMall}
+            preferredMall={scopeMall}
+            collectorVersion={scopeMall === browserContext.mall_id ? browserContext.version || '' : ''}
+            collectorClientId={browserContext.client_id || ''}
+            collectorAuthPaused={browserContext.auto_state?.auth_paused === true}
+            collectorBar={browserContext.client_id && <SilentCollectorBar
+              mallId={scopeMall || browserContext.mall_id || ''}
+              storeName={browserContext.store_name || ''}
+              clientId={browserContext.client_id}
+            />}
+            active={tab === 'patrol'}
+            onOpen={() => setTab('patrol')}
+            onShopAlertCount={setShopAlertCount}
+          />
           <div key={tab} className="view-stage">
         {tab === 'analysis' && (
           <TrafficDashboard
