@@ -1,9 +1,8 @@
 .batch-selection {
-  border: 1px solid #dbe4f2;
-  border-radius: 13px;
-  background: #f6f9fe;
-  padding: 12px 14px;
-  margin: 12px 0;
+  border-block: 1px solid var(--moon-hairline);
+  background: linear-gradient(90deg, var(--moon-sheet-soft), transparent);
+  padding: 8px 9px;
+  margin: 10px 0;
   min-inline-size: 0;
 }
 
@@ -16,7 +15,7 @@
 
 .batch-selection-actions > strong {
   font-size: 13px;
-  color: #131c2e;
+  color: var(--ink-deep);
   margin-right: 4px;
   font-variant-numeric: tabular-nums;
 }
@@ -30,7 +29,7 @@
 
 .batch-selection output {
   display: block;
-  color: #0e6f4c;
+  color: var(--heartbeat-green);
   font-weight: 550;
 }
 

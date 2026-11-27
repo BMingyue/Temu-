@@ -861,15 +861,16 @@ input[type='checkbox'] {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
+  gap: 8px 14px;
   flex-wrap: wrap;
 }
 
 .workspace-store-title {
   display: flex;
   align-items: center;
-  gap: 10px;
-  flex: 1 1 140px;
+  gap: 6px 10px;
+  flex: 1 1 245px;
+  flex-wrap: wrap;
   min-width: 0;
   font-size: 13px;
   color: var(--ink-secondary);
@@ -2560,8 +2561,8 @@ main.is-studio-page footer {
 .patrol-overview,
 .patrol-list,
 .patrol-footer-panel {
-  padding: clamp(14px, 2vw, 22px);
-  margin-bottom: 12px;
+  padding: 6px 0 0;
+  margin-bottom: 20px;
 }
 
 .patrol-overview .sectionhead {
@@ -2578,12 +2579,13 @@ main.is-studio-page footer {
 
 .patrol-product-lists {
   align-items: start;
-  gap: 0 12px;
+  gap: 0 26px;
 }
 
 .patrol-footer-panel {
   display: grid;
   gap: 12px;
+  padding: 14px clamp(10px, 1.2vw, 18px);
   overflow-wrap: anywhere;
 }
 
@@ -3163,6 +3165,9 @@ main.is-studio-page footer {
   .stats, .mapping, .listingsteps, .collector-task-stats, .feature-date-grid, .daily-audit-cards, .shop-alert-cards {
     grid-template-columns: 1fr;
   }
+  .workspace-context-card.is-patrol { padding-inline: 0; }
+  .patrol-pulse-deck { gap: 6px; }
+  .patrol-pulse-card { flex-wrap: wrap; gap: 5px; padding: 7px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

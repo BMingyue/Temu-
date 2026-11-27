@@ -32,12 +32,14 @@ import FeatureCenter from './feature-center';
 import ProductStatus from './product-status';
 import TrafficAccelerator from './traffic-accelerator';
 import SilentCollectorBar from './silent-collector-bar';
+import MingyueSnowfall from './mingyue-snowfall';
 import { WorkbenchModeProvider, WorkbenchModeSwitch, useWorkbenchMode } from './workbench-mode';
 import {BatchSelectionTools, useBatchSelection} from './batch-selection';
 import { sections, tools as nav, sectionForTab } from './workbench-navigation';
 import { applyMingyueTheme, loadSavedMingyueTheme } from './mingyue-theme-sync';
 import workbenchRelease from '../workbench-release.json';
 type Row = Record<string, any>;
+const HEARTBEAT_EXPIRY_MS = 90_000;
 const sectionIcons = { patrol: ListChecks, maintenance: Settings2, launch: PackageCheck };
 const fields: Record<string, string> = {
   date: '日期',
@@ -248,6 +250,9 @@ function WorkbenchContent() {
   const [browserContext, setBrowserContext] = useState<Row>({}),
     [scopeMall, setScopeMall] = useState(''),
     [scopeMode, setScopeMode] = useState<'browser' | 'all'>('browser');
+  const [heartbeatNow, setHeartbeatNow] = useState(Date.now);
+  const [moonlight, setMoonlight] = useState(false);
+  const [moonlightRipple, setMoonlightRipple] = useState(0);
   const scopeModeRef = useRef<'browser' | 'all'>('browser');
   function toggleScope() {
     const next = scopeModeRef.current === 'browser' ? 'all' : 'browser';
@@ -384,36 +389,57 @@ function WorkbenchContent() {
       setBrowserContext(fallback);
       setScopeMall(fallback.mall_id || '');
     }
-    const update = () =>
-      fetch('/api/collector/control')
-        .then((r) => r.json() as Promise<Row>)
-        .then((v) => {
-          let live = client ? v.clients?.[client] : null;
-          const fresh = (item: Row) => item?.browser === browser && Date.now() - new Date(item.at).getTime() < 90000;
-          const boundClientPaused = live?.browser === browser && live.auto_state?.auth_paused === true;
-          if (!boundClientPaused && !fresh(live)) {
-            const active = Object.values(v.clients || {}).filter((item) => fresh(item as Row)) as Row[];
-            // A direct workbench URL has no client ID.  Bind it only when
-            // this browser has one unambiguous active extension instance.
-            live = active.length === 1 ? active[0] : null;
-          }
-          if (live) {
-            client = live.client_id;
-            setBrowserContext(live);
-            try { localStorage.setItem(storageKey, JSON.stringify({client_id:client,browser,mall_id:live.mall_id,store_name:live.store_name})); } catch {}
-            setScopeMall((current) =>
-              scopeModeRef.current === 'browser' ? live.mall_id || current || '' : current,
-            );
-          }
-        })
-        .catch(() => {});
-    update();
-    const tick = () => { if (!document.hidden) update(); };
-    const timer = setInterval(tick, 15000);
-    document.addEventListener('visibilitychange', tick);
+    let pending: AbortController | undefined;
+    const poll = async () => {
+      if (document.hidden || pending) return;
+      const request = new AbortController();
+      pending = request;
+      const timeout = window.setTimeout(() => request.abort(), 10_000);
+      try {
+        const response = await fetch('/api/collector/control', { signal: request.signal });
+        if (!response.ok) return;
+        const control = await response.json() as Row;
+        if (request.signal.aborted) return;
+        const now = Date.now();
+        let live = client ? control.clients?.[client] : undefined;
+        if (live?.browser && live.browser !== browser) live = undefined;
+        const fresh = (item: Row | undefined) => now - Date.parse(item?.at) < HEARTBEAT_EXPIRY_MS;
+        // A paused binding still owns this shop. Otherwise only one fresh
+        // client from the same browser can replace a stale or missing binding.
+        if (live?.auto_state?.auth_paused !== true && !fresh(live)) {
+          const candidates = (Object.values(control.clients || {}) as Row[])
+            .filter((item) => item?.client_id && item.browser === browser && fresh(item));
+          if (candidates.length === 1) live = candidates[0];
+        }
+        setHeartbeatNow(now);
+        if (live) {
+          client = live.client_id || client;
+          setBrowserContext({ ...live, client_id: client });
+          try {
+            localStorage.setItem(storageKey, JSON.stringify({ client_id: client, browser, mall_id: live.mall_id, store_name: live.store_name }));
+          } catch {}
+          setScopeMall((current) =>
+            scopeModeRef.current === 'browser' ? live.mall_id || current || '' : current,
+          );
+        }
+      } catch {
+        // The clock still ages the last heartbeat during a network outage.
+      } finally {
+        window.clearTimeout(timeout);
+        pending = undefined;
+      }
+    };
+    const updateClock = () => { if (!document.hidden) setHeartbeatNow(Date.now()); };
+    const onVisibility = () => { updateClock(); void poll(); };
+    onVisibility();
+    const pollTimer = window.setInterval(poll, 15_000);
+    const clockTimer = window.setInterval(updateClock, 10_000);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', tick);
+      pending?.abort();
+      window.clearInterval(pollTimer);
+      window.clearInterval(clockTimer);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, []);
   useEffect(() => {
@@ -548,6 +574,21 @@ function WorkbenchContent() {
       setChecked(null);
     });
   }
+  const authPaused = browserContext.auto_state?.auth_paused === true;
+  const heartbeatAt = Date.parse(browserContext.at);
+  const heartbeatAge = heartbeatNow - heartbeatAt;
+  const heartbeatOnline = Number.isFinite(heartbeatAt) && heartbeatAge < HEARTBEAT_EXPIRY_MS;
+  const heartbeatStatus = authPaused ? 'paused' : heartbeatOnline ? 'online' : 'offline';
+  const heartbeatTime = Number.isFinite(heartbeatAt)
+    ? new Date(heartbeatAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+    : '';
+  const heartbeatLabel = authPaused ? '账号已掉线 · 已暂停'
+    : heartbeatOnline ? '店铺已连接 · 心跳正常' : '未连接店铺 · 无心跳';
+  const heartbeatTitle = authPaused
+    ? '检测到 Temu 登录失效，请重新登录商家后台'
+    : heartbeatOnline
+      ? `已收到浏览器助手心跳 · 最近 ${heartbeatTime}（${Math.max(0, Math.floor(heartbeatAge / 1000))} 秒前）${browserContext.version ? ` · ${browserContext.version}` : ''}`
+      : `超过 90 秒未收到浏览器助手心跳，请确认 Temu 商家后台已打开且扩展正常运行${heartbeatTime ? ` · 上次 ${heartbeatTime}` : ''}`;
   return (
     <>
       <div className="mingyue-eyecare-lift" aria-hidden="true" />
@@ -557,17 +598,18 @@ function WorkbenchContent() {
         <div className="ambient-custom-bg" />
         <div className="ambient-orb" />
         <img
+          src="/assets/mingyue/bg-snow-landscape.webp"
+          alt=""
+          className="ambient-snow-landscape"
+          decoding="async"
+        />
+        <img
           src="/assets/mingyue/ornament-moon-branch.png"
           alt=""
           className="ambient-ornament-moon"
           decoding="async"
         />
-        <img
-          src="/assets/mingyue/ornament-mist-hills.png"
-          alt=""
-          className="ambient-ornament-hills"
-          decoding="async"
-        />
+        <MingyueSnowfall paused={isStudioPage} />
       </div>
       <div
         className={
@@ -625,13 +667,29 @@ function WorkbenchContent() {
               </button>
             ))}
           </nav>
-          <div className="sidebar-ornament" aria-hidden="true">
-            <img
-              src="/assets/mingyue/ornament-jade-rabbit.png"
-              alt=""
-              decoding="async"
-            />
-            <span className="sidebar-ornament-shelf" />
+          <div className="sidebar-ornament">
+            <button
+              type="button"
+              className="sidebar-ornament-stage"
+              aria-label="切换玉兔月灯的朗月清辉"
+              aria-pressed={moonlight}
+              title={moonlight ? '朗月清辉 · 点击切换暖烛柔光' : '暖烛柔光 · 点击切换朗月清辉'}
+              onClick={() => {
+                setMoonlight((current) => !current);
+                setMoonlightRipple((current) => current + 1);
+              }}
+            >
+              <span className="sidebar-ornament-scene" aria-hidden="true">
+                <span className="ornament-moon-halo" />
+                <img src="/assets/mingyue/ornament-jade-rabbit.png" alt="" decoding="async" />
+                <span className="ornament-candle-aura" />
+                <span className="ornament-candle-flame-glow" />
+                <span className="ornament-embers"><i /><i /><i /><i /><i /></span>
+                <span className="ornament-flurries"><i /><i /><i /><i /></span>
+                {moonlightRipple > 0 && <span key={moonlightRipple} className="ornament-moon-ripple" />}
+              </span>
+              <span className="sidebar-ornament-shelf" aria-hidden="true" />
+            </button>
           </div>
           <div className="sidebottom">
             <div className="sidebottom-row">
@@ -723,6 +781,15 @@ function WorkbenchContent() {
                       browserContext.mall_id ||
                       '等待识别店铺'}
                   </strong>
+                  <span
+                    className={`store-heartbeat-badge is-${heartbeatStatus}`}
+                    data-heartbeat-status={heartbeatStatus}
+                    title={heartbeatTitle}
+                    role="status"
+                  >
+                    <span className="store-heartbeat-dot" aria-hidden="true" />
+                    {heartbeatLabel}
+                  </span>
                 </div>
                 <Button
                   variant="outline"
@@ -745,7 +812,7 @@ function WorkbenchContent() {
             preferredMall={scopeMall}
             collectorVersion={scopeMall === browserContext.mall_id ? browserContext.version || '' : ''}
             collectorClientId={browserContext.client_id || ''}
-            collectorAuthPaused={browserContext.auto_state?.auth_paused === true}
+            collectorAuthPaused={authPaused}
             collectorBar={browserContext.client_id && <SilentCollectorBar
               mallId={scopeMall || browserContext.mall_id || ''}
               storeName={browserContext.store_name || ''}

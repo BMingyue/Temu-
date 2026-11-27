@@ -31,14 +31,22 @@
   --moon-paper-end: #dfe4dc;
   --moon-porcelain: #f1f3ed;      /* 哑光素瓷卡面（不刺眼） */
   --moon-porcelain-soft: #eaede7; /* 次级子卡片底色 */
-  --moon-sidebar: rgba(235, 239, 232, 0.9);
-  --moon-header: rgba(230, 233, 226, 0.86);
+  --moon-sidebar: rgba(235, 239, 232, 0.76);
+  --moon-header: rgba(230, 233, 226, 0.58);
+  --moon-sheet-bg: rgba(245, 247, 239, 0.78);
+  --moon-sheet-soft: rgba(241, 244, 235, 0.45);
+  --moon-sheet-hover: rgba(247, 249, 241, 0.92);
+  --moon-hairline: rgba(73, 100, 96, 0.18);
+  --snow-landscape-opacity: 0.76;
+  --snow-landscape-filter: saturate(0.8);
+  --heartbeat-green: #22684f;
+  --heartbeat-paused: #8f342b;
   --moon-input-bg: #f5f6f1;
   --moon-table-head: #e9ede6;
   --moon-table-hover: #edf1eb;
   --ink-deep: #1e2d39;            /* 柔和松烟玄墨主字 */
   --ink-secondary: #4a5b68;       /* 青灰次字 */
-  --ink-muted: #6e7e8a;           /* 淡墨辅助字 */
+  --ink-muted: #556775;           /* 淡墨辅助字 */
   --night-sky-start: #1c3144;     /* 皓月夜空黛蓝（起） */
   --night-sky-end: #2b465e;       /* 皓月夜空黛蓝（止） */
   --celadon: #396978;             /* 汝窑天青主强调色 */
@@ -75,14 +83,20 @@
   --moon-paper-end: #e0d8c8;
   --moon-porcelain: #f2ede2;
   --moon-porcelain-soft: #ebe4d6;
-  --moon-sidebar: rgba(237, 231, 218, 0.92);
-  --moon-header: rgba(232, 226, 213, 0.88);
+  --moon-sidebar: rgba(237, 231, 218, 0.76);
+  --moon-header: rgba(232, 226, 213, 0.58);
+  --moon-sheet-bg: rgba(248, 241, 226, 0.79);
+  --moon-sheet-soft: rgba(242, 233, 215, 0.48);
+  --moon-sheet-hover: rgba(250, 243, 231, 0.93);
+  --moon-hairline: rgba(116, 92, 58, 0.19);
+  --snow-landscape-opacity: 0.72;
+  --snow-landscape-filter: sepia(0.14) saturate(0.85);
   --moon-input-bg: #f6f2e8;
   --moon-table-head: #eae3d4;
   --moon-table-hover: #efe9dc;
   --ink-deep: #2c261f;
   --ink-secondary: #5a5044;
-  --ink-muted: #7d7263;
+  --ink-muted: #695c4d;
   --night-sky-start: #2f3b46;
   --night-sky-end: #43525f;
   --celadon: #4c6d6b;
@@ -100,8 +114,14 @@
   --moon-paper-end: #e9ece5;
   --moon-porcelain: #f9faf6;
   --moon-porcelain-soft: #f2f4ee;
-  --moon-sidebar: rgba(247, 248, 244, 0.9);
-  --moon-header: rgba(240, 242, 236, 0.86);
+  --moon-sidebar: rgba(247, 248, 244, 0.75);
+  --moon-header: rgba(240, 242, 236, 0.56);
+  --moon-sheet-bg: rgba(250, 251, 246, 0.8);
+  --moon-sheet-soft: rgba(245, 248, 242, 0.44);
+  --moon-sheet-hover: rgba(253, 254, 250, 0.94);
+  --moon-hairline: rgba(86, 110, 113, 0.17);
+  --snow-landscape-opacity: 0.72;
+  --snow-landscape-filter: saturate(0.73) brightness(1.035);
   --moon-input-bg: #fcfcf9;
   --moon-table-head: #f2f4ef;
   --moon-table-hover: #f5f7f3;
@@ -115,14 +135,22 @@
   --moon-paper-end: #121a23;
   --moon-porcelain: #1d2a37;
   --moon-porcelain-soft: #233241;
-  --moon-sidebar: rgba(23, 34, 45, 0.94);
-  --moon-header: rgba(22, 32, 42, 0.88);
+  --moon-sidebar: rgba(23, 34, 45, 0.78);
+  --moon-header: rgba(22, 32, 42, 0.63);
+  --moon-sheet-bg: rgba(29, 43, 55, 0.83);
+  --moon-sheet-soft: rgba(27, 42, 54, 0.47);
+  --moon-sheet-hover: rgba(35, 52, 65, 0.94);
+  --moon-hairline: rgba(161, 189, 202, 0.21);
+  --snow-landscape-opacity: 0.58;
+  --snow-landscape-filter: grayscale(0.78) invert(0.9) sepia(0.36) hue-rotate(157deg) saturate(1.37) brightness(0.88);
+  --heartbeat-green: #8bd9bc;
+  --heartbeat-paused: #f4ad8e;
   --moon-input-bg: #17232f;
   --moon-table-head: #223140;
   --moon-table-hover: #263747;
   --ink-deep: #dde4e8;
   --ink-secondary: #a5b5c2;
-  --ink-muted: #7f91a0;
+  --ink-muted: #9aafbf;
   --night-sky-start: #2a4962;
   --night-sky-end: #38627d;
   --celadon: #73aebc;
@@ -173,10 +201,17 @@
 
 /* ── 皓月天幕背景层 + Nano Banana 古风摆件 ── */
 .ambient-backdrop {
+  user-select: none;
   background:
     radial-gradient(640px 640px at 88% 6%, rgba(226, 211, 175, 0.26), rgba(188, 208, 210, 0.1) 44%, transparent 72%),
     radial-gradient(840px 520px at 14% 96%, rgba(57, 105, 120, 0.08), transparent 64%),
     linear-gradient(180deg, var(--moon-paper) 0%, var(--moon-paper-end) 100%) !important;
+}
+
+:root[data-mingyue-preset='ink-night'] .ambient-backdrop {
+  background:
+    radial-gradient(630px 540px at 89% 9%, rgba(99, 132, 161, 0.21), transparent 72%),
+    linear-gradient(180deg, var(--moon-paper), var(--moon-paper-end)) !important;
 }
 
 .ambient-backdrop::before {
@@ -208,56 +243,58 @@
   filter: blur(22px) !important;
 }
 
-@keyframes moonOrnamentFloat {
-  0%, 100% { transform: translate3d(0, 0, 0); }
-  50% { transform: translate3d(-6px, 8px, 0); }
-}
-
-@keyframes rabbitCandleBreath {
-  0%, 100% { filter: drop-shadow(0 8px 16px rgba(32, 54, 66, 0.12)); }
-  50% { filter: drop-shadow(0 8px 22px rgba(215, 178, 105, 0.24)); }
+@keyframes moonBranchSway {
+  0%, 100% { transform: translate3d(0, 0, 0) rotate(-1.3deg); }
+  46% { transform: translate3d(-4px, 4px, 0) rotate(1.1deg); }
+  73% { transform: translate3d(-2px, 2px, 0) rotate(0.25deg); }
 }
 
 .ambient-ornament-moon {
   position: absolute;
-  top: -8px;
-  right: -12px;
-  width: min(360px, 28vw);
+  top: -10px;
+  right: -14px;
+  width: min(355px, 35vw);
   height: auto;
-  pointer-events: none;
-  user-select: none;
-  opacity: calc(0.42 * var(--mingyue-ornament-opacity));
-  animation: moonOrnamentFloat 18s ease-in-out infinite;
+  opacity: calc(0.70 * var(--mingyue-ornament-opacity));
+  transform-origin: 94% 10%;
+  filter: drop-shadow(0 2px 9px rgba(240, 247, 243, 0.56));
+  animation: moonBranchSway 21s ease-in-out infinite;
   transition: opacity 0.25s ease;
 }
 
-.ambient-ornament-hills {
+.ambient-snow-landscape,
+.mingyue-snowfall {
   position: absolute;
-  right: -10px;
-  bottom: -14px;
-  width: min(640px, 46vw);
-  height: auto;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   pointer-events: none;
-  user-select: none;
-  opacity: calc(0.46 * var(--mingyue-ornament-opacity));
   transition: opacity 0.25s ease;
+}
+
+.ambient-snow-landscape {
+  object-fit: cover;
+  object-position: center bottom;
+  mask-image: linear-gradient(to bottom, transparent 12%, rgba(0, 0, 0, 0.8) 51%, #000 78%);
+  opacity: calc(var(--snow-landscape-opacity) * var(--mingyue-ornament-opacity));
+  filter: var(--snow-landscape-filter);
+}
+
+.mingyue-snowfall {
+  opacity: var(--mingyue-ornament-opacity);
 }
 
 :root[data-mingyue-preset='ink-night'] .ambient-ornament-moon {
-  opacity: calc(0.28 * var(--mingyue-ornament-opacity));
-  filter: brightness(0.92) contrast(1.06);
-}
-
-:root[data-mingyue-preset='ink-night'] .ambient-ornament-hills {
-  opacity: calc(0.22 * var(--mingyue-ornament-opacity));
-  filter: invert(0.84) hue-rotate(180deg) saturate(0.75);
+  opacity: calc(0.52 * var(--mingyue-ornament-opacity));
+  filter: brightness(0.84) saturate(0.82) drop-shadow(0 0 12px rgba(166, 210, 239, 0.21));
 }
 
 /* ── 左侧云母侧栏 & 红色朱砂「月」印品牌区 ── */
 .sidebar {
   background: var(--moon-sidebar) !important;
-  border-right: 1px solid var(--border) !important;
-  box-shadow: 6px 0 32px -14px rgba(20, 34, 48, 0.08) !important;
+  border-color: var(--moon-hairline) !important;
+  backdrop-filter: blur(10px) saturate(112%);
+  box-shadow: 5px 0 24px -18px rgba(20, 34, 48, 0.19) !important;
   color: var(--ink-secondary) !important;
 }
 
@@ -279,6 +316,8 @@
 }
 
 .brandmark.cinnabar-seal {
+  position: relative;
+  overflow: hidden;
   width: 38px !important;
   height: 38px !important;
   border-radius: 10px !important;
@@ -295,6 +334,20 @@
   line-height: 1;
   letter-spacing: 0;
   transition: transform 0.32s var(--ease-atelier), box-shadow 0.32s var(--ease-atelier);
+}
+
+.brandmark.cinnabar-seal::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(ellipse at 22% 8%, rgba(255, 231, 171, 0.24), transparent 74%);
+  animation: sealLuster 8s ease-in-out infinite;
+}
+
+@keyframes sealLuster {
+  0%, 100% { opacity: 0.25; }
+  50% { opacity: 0.8; }
 }
 
 .brand:hover .brandmark.cinnabar-seal {
@@ -461,48 +514,233 @@
   transform: none !important;
 }
 
-/* ── 侧栏底部案头青瓷玉兔月灯小摆件 ── */
-.sidebar-ornament {
-  margin-top: auto;
-  padding: 12px 8px 6px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: flex-end;
-  pointer-events: none;
-  user-select: none;
-  opacity: calc(0.92 * var(--mingyue-ornament-opacity));
-  transition: opacity 0.26s ease, transform 0.35s var(--ease-atelier);
+/* ── 雪夜案头：青瓷玉兔月灯 ── */
+@property --candle-light {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: rgba(255, 193, 92, 0.66);
 }
 
-.sidebar-ornament img {
-  width: 118px;
-  height: auto;
+@property --candle-core {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: #fff0b5;
+}
+
+@property --moon-halo {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: rgba(243, 213, 154, 0.38);
+}
+
+.sidebar-ornament {
+  margin-top: auto;
+  padding: 12px 8px 4px;
+  display: grid;
+  justify-items: center;
+  user-select: none;
+}
+
+.sidebar-ornament-stage {
+  --lamp-width: 118px;
+  /* 烛芯在 360 × 457 原画中的相对位置 */
+  --flame-x: 58.3%;
+  --flame-y: 51%;
+  position: relative;
+  display: grid;
+  justify-items: center;
+  border-radius: 40% 40% 13px 13px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+  pointer-events: auto;
+  isolation: isolate;
+  transition: --candle-light 0.55s ease, --candle-core 0.55s ease, --moon-halo 0.55s ease;
+}
+
+.sidebar-ornament-stage:focus-visible {
+  outline: 2px solid var(--celadon);
+  outline-offset: 5px;
+}
+
+.sidebar-ornament-scene {
+  position: relative;
   display: block;
-  object-fit: contain;
-  animation: rabbitCandleBreath 5.5s ease-in-out infinite;
-  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 94%, transparent 100%);
-  mask-image: linear-gradient(to bottom, #000 0%, #000 94%, transparent 100%);
+  width: var(--lamp-width);
+  opacity: var(--mingyue-ornament-opacity);
+  transition: transform 0.55s var(--ease-atelier), opacity 0.25s ease;
+}
+
+.sidebar-ornament-stage:hover .sidebar-ornament-scene {
+  transform: translateY(-3px);
+}
+
+.sidebar-ornament-scene img {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: auto;
+  filter: drop-shadow(0 5px 8px rgba(44, 51, 43, 0.18));
 }
 
 :root[data-mingyue-preset='ink-night'] .sidebar-ornament img {
-  animation: none;
-  filter: brightness(0.9) contrast(1.04) drop-shadow(0 10px 18px rgba(0, 0, 0, 0.48));
+  filter: brightness(0.87) drop-shadow(0 6px 10px rgba(0, 0, 0, 0.46));
+}
+
+.sidebar-ornament-stage[aria-pressed='true'] {
+  --candle-light: rgba(177, 224, 243, 0.62);
+  --candle-core: #f0fcff;
+  --moon-halo: rgba(151, 209, 231, 0.48);
+}
+
+.ornament-moon-halo,
+.ornament-candle-aura,
+.ornament-candle-flame-glow,
+.ornament-moon-ripple {
+  position: absolute;
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+.ornament-moon-halo {
+  inset: -17% -31% 4%;
+  background: radial-gradient(ellipse at 51% 57%, var(--moon-halo), transparent 68%);
+}
+
+.ornament-candle-aura,
+.ornament-candle-flame-glow,
+.ornament-moon-ripple {
+  left: var(--flame-x);
+  top: var(--flame-y);
+  translate: -50% -50%;
+}
+
+.ornament-candle-aura {
+  width: 86%;
+  aspect-ratio: 1;
+  background: radial-gradient(circle, var(--candle-light), transparent 67%);
+  animation: candleBreath 5.8s ease-in-out infinite;
+}
+
+.ornament-candle-flame-glow {
+  width: 11%;
+  aspect-ratio: 0.76;
+  background: radial-gradient(ellipse, var(--candle-core), transparent 68%);
+  animation: candleBreath 3.6s ease-in-out -1s infinite;
+}
+
+@keyframes candleBreath {
+  0%, 100% { opacity: 0.69; transform: scale(0.92) rotate(-3deg); }
+  46% { opacity: 0.97; transform: scale(1.09) rotate(4deg); }
+  70% { opacity: 0.81; transform: scale(1.01) rotate(-1deg); }
+}
+
+.sidebar-ornament-stage:hover .ornament-candle-aura {
+  filter: saturate(1.28) brightness(1.12);
+}
+
+.ornament-embers i,
+.ornament-flurries i {
+  position: absolute;
+  display: block;
+  width: var(--particle-size, 2px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+.ornament-embers i {
+  left: var(--flame-x);
+  top: var(--flame-y);
+  background: var(--candle-core);
+  box-shadow: 0 0 5px 1px var(--candle-light);
+  animation: emberRise var(--particle-duration, 6s) ease-out var(--particle-delay, -1s) infinite;
+}
+
+.ornament-embers i:nth-child(2) { --particle-delay: -3.5s; --ember-drift: -21px; }
+.ornament-embers i:nth-child(3) { --particle-delay: -5s; --particle-size: 3px; --ember-drift: 15px; }
+.ornament-embers i:nth-child(4) { --particle-delay: -2s; --particle-duration: 7.5s; --ember-drift: -12px; }
+.ornament-embers i:nth-child(5) { --particle-delay: -5.5s; --particle-duration: 8s; --ember-drift: 23px; }
+
+@keyframes emberRise {
+  0% { opacity: 0; transform: translate3d(0, 0, 0) scale(0.7); }
+  24% { opacity: 0.93; }
+  100% { opacity: 0; transform: translate3d(var(--ember-drift, 7px), -49px, 0) scale(0.45); }
+}
+
+.ornament-flurries i {
+  left: var(--flake-left, 12%);
+  top: -10%;
+  background: #f5fbfb;
+  box-shadow: 0 0 5px rgba(113, 155, 171, 0.74);
+  animation: lampFlurry var(--particle-duration, 9s) linear var(--particle-delay, -2s) infinite;
+}
+
+.ornament-flurries i:nth-child(2) { --flake-left: 39%; --particle-delay: -5s; --particle-duration: 11s; }
+.ornament-flurries i:nth-child(3) { --flake-left: 74%; --particle-delay: -4s; --particle-size: 3px; }
+.ornament-flurries i:nth-child(4) { --flake-left: 99%; --particle-delay: -8s; --particle-duration: 12s; }
+
+@keyframes lampFlurry {
+  0% { opacity: 0; transform: translate3d(7px, 0, 0); }
+  26% { opacity: 0.89; }
+  74% { opacity: 0.62; }
+  100% { opacity: 0; transform: translate3d(-9px, 73px, 0); }
+}
+
+.ornament-moon-ripple {
+  width: 15%;
+  aspect-ratio: 1;
+  border: 1px solid rgba(220, 183, 110, 0.85);
+  box-shadow: 0 0 8px rgba(239, 205, 145, 0.8);
+  animation: lampRipple 1.25s var(--ease-atelier) both;
+}
+
+@keyframes lampRipple {
+  from { opacity: 0.9; transform: scale(0.6); }
+  to { opacity: 0; transform: scale(6.4); }
 }
 
 .sidebar-ornament-shelf {
-  width: 128px;
-  height: 1px;
-  margin-top: -2px;
-  background: linear-gradient(90deg, transparent, rgba(193, 161, 100, 0.55), transparent);
+  position: relative;
+  width: calc(var(--lamp-width) + 40px);
+  height: 9px;
+  margin-top: -8px;
+  border-radius: 50%;
+  opacity: var(--mingyue-ornament-opacity);
+  background: radial-gradient(ellipse, rgba(72, 39, 25, 0.57), rgba(118, 68, 46, 0.23) 50%, transparent 75%);
+}
+
+.sidebar-ornament-shelf::after {
+  content: '';
+  position: absolute;
+  inset: 35% 5% 24%;
+  border-radius: inherit;
+  background: radial-gradient(ellipse, var(--candle-light), transparent 71%);
+  animation: shelfLuster 9s ease-in-out infinite;
+  transition: scale 0.5s ease;
+}
+
+.sidebar-ornament-stage:hover .sidebar-ornament-shelf::after { scale: 1.2 1.5; }
+
+@keyframes shelfLuster {
+  0%, 100% { opacity: 0.43; transform: scaleX(0.92); }
+  50% { opacity: 0.9; transform: scaleX(1.07); }
 }
 
 @media (max-height: 760px) {
-  .sidebar-ornament img { width: 84px; }
+  .sidebar-ornament-stage { --lamp-width: 84px; }
 }
 
 @media (max-height: 620px), (max-width: 850px) {
   .sidebar-ornament { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ornament-embers,
+  .ornament-flurries,
+  .ornament-moon-ripple { display: none; }
+  .sidebar-ornament-stage:hover .sidebar-ornament-scene { transform: none; }
 }
 
 /* ── 精简左下角在线信息卡 ── */
@@ -543,8 +781,9 @@ body {
 }
 
 header {
-  background: var(--moon-header) !important;
-  border-bottom: 1px solid var(--border) !important;
+  background: linear-gradient(90deg, var(--moon-header) 0%, var(--moon-header) 68%, transparent) !important;
+  backdrop-filter: blur(3px);
+  border-bottom: 1px solid var(--moon-hairline) !important;
 }
 
 h1, h2, h3 {
@@ -566,13 +805,13 @@ h2 {
 }
 
 .panel,
-.workspace-context-card,
 .temu-traffic,
 .studio-toolbar {
   position: relative;
-  background: var(--moon-porcelain) !important;
-  border: 1px solid var(--border) !important;
-  box-shadow: var(--shadow-card) !important;
+  background: var(--moon-sheet-bg) !important;
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--moon-hairline) !important;
+  box-shadow: 0 10px 26px -23px rgba(13, 29, 39, 0.32) !important;
   color: var(--ink-deep) !important;
 }
 
@@ -580,17 +819,14 @@ h2 {
   content: '';
   position: absolute;
   inset: 0 24px auto 24px;
-  height: 1.5px;
+  height: 1px;
   border-radius: 99px;
   background: linear-gradient(90deg, transparent, rgba(193, 161, 100, 0.36), rgba(57, 105, 120, 0.2), transparent);
   pointer-events: none;
 }
 
 .stat,
-.patrol-pulse-card,
-.shop-alert-card,
 .daily-audit-cards > div,
-.patrol-alert-item,
 .tt-card,
 .tt-chart,
 .metricgrid > div,
@@ -601,11 +837,174 @@ h2 {
 .preview,
 .importdrop,
 .simple-task-stats > div,
-.simple-task-stats > button,
-.batch-selection {
+.simple-task-stats > button {
   background: var(--moon-porcelain-soft) !important;
   border-color: var(--border) !important;
   color: var(--ink-deep) !important;
+}
+
+/* 卷首眉条与巡店长卷 */
+.workspace-context-card {
+  position: relative;
+  border: 0;
+  border-radius: 0;
+  background: linear-gradient(90deg, var(--moon-sheet-soft), transparent);
+  backdrop-filter: none;
+  box-shadow: none;
+}
+
+.workspace-context-card::after,
+.patrol-footer-panel::after {
+  content: '';
+  position: absolute;
+  inset: auto 0 0;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, var(--moon-gold) 15%, var(--moon-hairline) 57%, transparent);
+}
+
+.store-heartbeat-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--moon-sheet-soft);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.store-heartbeat-badge.is-online { color: var(--heartbeat-green); background: var(--jade-soft); }
+.store-heartbeat-badge.is-paused { color: var(--heartbeat-paused); background: var(--cinnabar-soft); }
+
+.store-heartbeat-dot {
+  position: relative;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.is-online .store-heartbeat-dot::after {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  border: 1px solid currentColor;
+  border-radius: inherit;
+  animation: heartbeatRipple 2.7s ease-out infinite;
+}
+
+@keyframes heartbeatRipple {
+  from { opacity: 0.58; transform: scale(0.62); }
+  68%, to { opacity: 0; transform: scale(1.8); }
+}
+
+.panel:is(.patrol-overview, .patrol-list, .patrol-footer-panel) {
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  backdrop-filter: none;
+}
+
+.panel:is(.patrol-overview, .patrol-list, .patrol-footer-panel)::before { content: none; }
+
+.patrol-overview > .sectionhead {
+  flex-wrap: nowrap;
+}
+
+.patrol-overview > .sectionhead::after {
+  content: '';
+  flex: 1;
+  min-width: 12px;
+  order: 1;
+}
+
+.patrol-overview > .sectionhead > button { order: 2; }
+
+.patrol-overview > .sectionhead > h2,
+.patrol-list > h2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.patrol-overview > .sectionhead > h2::before,
+.patrol-list > h2::before {
+  content: '';
+  flex: 0 0 2px;
+  height: 0.8em;
+  border-radius: 100% 55% 80% 35%;
+  background: var(--cinnabar);
+}
+
+.patrol-product-lists > .patrol-list > h2::before { background: var(--celadon); }
+
+.patrol-overview > .sectionhead::after,
+.patrol-list > h2::after {
+  height: 1px;
+  background: linear-gradient(90deg, var(--moon-hairline), transparent);
+}
+
+.patrol-list > h2::after { content: ''; flex: 1; }
+
+.patrol-list > p {
+  width: fit-content;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: var(--moon-sheet-bg);
+}
+
+.patrol-pulse-card,
+.shop-alert-card,
+.patrol-alert-item {
+  background: var(--moon-sheet-bg);
+  border-color: var(--moon-hairline);
+  border-radius: 11px;
+  backdrop-filter: blur(8px);
+  color: var(--ink-deep);
+}
+
+.patrol-alert-thumb {
+  background: var(--moon-sheet-soft);
+  border-color: var(--moon-hairline);
+}
+
+.patrol-pulse-card:hover,
+.shop-alert-card:hover,
+.patrol-alert-item:hover {
+  background: var(--moon-sheet-hover);
+  border-color: var(--moon-hairline);
+  box-shadow: 0 9px 22px -17px rgba(18, 39, 49, 0.44);
+}
+
+.shop-alert-card.is-attention {
+  background: linear-gradient(103deg, var(--cinnabar-soft), transparent 72%), var(--moon-sheet-bg);
+  border-inline-start: 2px solid var(--cinnabar);
+}
+
+@media (min-width: 1251px) {
+  .patrol-product-lists { position: relative; }
+  .patrol-product-lists::before {
+    content: '';
+    position: absolute;
+    inset: 14px auto 14px 50%;
+    width: 1px;
+    pointer-events: none;
+    background: linear-gradient(180deg, transparent, var(--moon-hairline) 10%, var(--moon-hairline) 78%, transparent);
+  }
+}
+
+.panel.patrol-footer-panel {
+  background: var(--moon-sheet-soft) !important;
+  border-radius: 0;
+}
+
+.patrol-footer-panel::after {
+  inset: 0 0 auto;
+  background: linear-gradient(90deg, var(--moon-hairline), transparent);
 }
 
 .stat::before {
@@ -918,10 +1317,10 @@ textarea,
 }
 
 .patrol-footer-panel .silent-collector-bar {
-  background: var(--moon-porcelain-soft);
-  border: 1px solid var(--border);
-  border-radius: 13px;
-  padding: 12px 15px;
+  background: var(--moon-sheet-soft);
+  border: 0;
+  border-top: 1px solid var(--moon-hairline) !important;
+  padding: 12px 0;
 }
 
 .banner.patrol-auth-warning {
@@ -988,11 +1387,6 @@ textarea,
   font-size: 12.5px;
   padding: 0 10px;
   border-radius: 9px;
-}
-
-.shop-alert-card.is-attention {
-  border-color: rgba(181, 58, 53, 0.34) !important;
-  box-shadow: 0 10px 26px -18px rgba(181, 58, 53, 0.24);
 }
 
 .header-studio-pill.online {
