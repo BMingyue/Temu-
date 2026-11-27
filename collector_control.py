@@ -168,7 +168,7 @@ def bridge(data,body):
    task=body.get('task_state') if isinstance(body.get('task_state'),dict) else previous.get('task_state',{})
    safe_task={key:task.get(key) for key in ['status','taskMode','phase','message','progress','eta','startedAt','endedAt','stats'] if key in task}
    auto=body.get('auto_state') if isinstance(body.get('auto_state'),dict) else previous.get('auto_state',{})
-   safe_auto={key:auto.get(key) for key in ['enabled','interval_minutes','silent_mode','policy_revision','product_error','flow_error','flow_finished_at','flow_retry_at','product_finished_at','product_retry_at','accelerator_error','accelerator_finished_at','accelerator_retry_at','sidebar_checked_at','sidebar_error','sidebar_probe','last_auto_stage'] if key in auto}
+   safe_auto={key:auto.get(key) for key in ['enabled','interval_minutes','silent_mode','policy_revision','product_error','flow_error','flow_finished_at','flow_retry_at','product_finished_at','product_retry_at','accelerator_error','accelerator_finished_at','accelerator_retry_at','sidebar_checked_at','sidebar_error','sidebar_probe','last_auto_stage','auth_paused','auth_paused_at','auth_reason'] if key in auto}
    s['clients'][client]={'client_id':client,'browser':browser,'mall_id':mall if re.fullmatch(r'\d+',mall) else '',
                          'store_name':store,'version':str(body.get('version','')),'message':str(body.get('message',''))[:500],'at':now(),'task_state':safe_task,'auto_state':safe_auto}
    if safe_task.get('status') and safe_task.get('startedAt'):

@@ -6,11 +6,12 @@ function harness(options={}){
  const cn={id:1,url:CN+'/goods/list',status:'complete',active:true},us={id:2,url:US+'/main/flux-analysis',status:'complete',active:false};
  const tabs=new Map([[1,cn],[2,us]]),identities={1:mall,2:options.usMall||mall};
  const calls=[],uploads=[],created=[],guards=[];
- let state={enabled:true,scopes:{},...options.state};
- const chrome={storage:{local:{get:async key=>({[key]:key==='temuCollectorState.v2'?options.manual||{status:'done'}:state}),set:async value=>{state=value['workbench.auto.v1'];}}},
+ const local={'workbench.auto.v1':{enabled:true,scopes:{},...options.state},'temuCollectorState.v2':options.manual||{status:'done'}};
+ const chrome={storage:{local:{get:async key=>({[key]:local[key]}),set:async value=>Object.assign(local,value)}},
   runtime:{onMessage:{addListener(){}}},
   tabs:{query:async()=>options.noUs?[]:[us],get:async id=>tabs.get(id),
-   create:async value=>{const tab={id:3,status:'complete',...value};tabs.set(3,tab);identities[3]=mall;created.push(tab);return tab;},remove:async()=>{}}};
+   create:async value=>{const tab={id:3,status:'complete',...value};tabs.set(3,tab);identities[3]=mall;created.push(tab);return tab;},
+   update:async(id,value)=>Object.assign(tabs.get(id),value),remove:async id=>tabs.delete(id)}};
  const context={chrome,Date,URL,crypto:require('node:crypto').webcrypto,
   wbSellerUrl:url=>/^https:\/\/agentseller(?:-us)?\.temu\.com\//.test(url),
   wbProductHelper:tab=>new URL(tab.url).searchParams.has('wb_auto_flow'),
@@ -19,7 +20,7 @@ function harness(options={}){
   wbProductWait:async()=>{},wbEnqueue:async upload=>uploads.push(upload),wbFlush:async()=>({pending:0})};
  vm.createContext(context);vm.runInContext(source+';globalThis.tick=wbAutoTick;',context);
  context.wbAutoCall=async(id,command)=>{calls.push({id,command});if(options.onFlow)options.onFlow({identities,tabs});if(options.fail)throw Error('synthetic flow failure');return {items:[{data:{result:{impressionCount:1},trend_response:{success:true}}}]};};
- return {run:()=>context.tick(cn,options.force===true,mall),read:()=>state,calls,uploads,created,guards};
+ return {run:()=>context.tick(cn,options.force===true,mall),read:()=>local['workbench.auto.v1'],calls,uploads,created,guards};
 }
 test('automatic flow prefers existing independently confirmed same-mall US page',async()=>{
  const h=harness();await h.run();assert.equal(h.created.length,0);assert.equal(h.calls.length,6);

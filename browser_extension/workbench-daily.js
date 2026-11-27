@@ -1,9 +1,20 @@
 // Automatic current-shop traffic plus optional manual collection tools.
+function wbDailyAuthPage(value){
+ // Content scripts run in a different context from wbAuthUrl in the worker.
+ try{
+  const url=new URL(value);
+  if(url.protocol!=='https:'||!['agentseller.temu.com','agentseller-us.temu.com','ads.temu.com'].includes(url.hostname))return false;
+  return /^(?:\/mmsos)?\/(?:auth|login|signin)(?:[/.\-_]|$)/i.test(url.pathname)||
+   (/[?&]redirectUrl=/i.test(url.search)&&/auth|login|sign.?in|sso|passport|select[-_/]?(?:region|site|area)/i.test(url.pathname));
+ }catch{return false}
+}
 async function wbDailyMount(){
+ const isAuthPage=()=>typeof location!=='undefined'&&wbDailyAuthPage(location.href);
+ if(isAuthPage())return;
  if(typeof location!=='undefined'){
   try{
-   const params=new URL(location.href).searchParams;
-   if(params.has('wb_product_status')||params.has('wb_auto_flow')||params.has('wb_accelerator_status'))return;
+   const url=new URL(location.href);
+   if(['wb_product_status','wb_auto_flow','wb_accelerator_status','wb_daily_audit','wb_schedule'].some(key=>url.searchParams.has(key)))return;
   }catch{}
  }
  if(document.getElementById('wbDailyBar'))return;
@@ -19,11 +30,11 @@ async function wbDailyMount(){
  const autoStatus=document.createElement('div');autoStatus.style.margin='6px 0';box.append(autoStatus);
  const autoButton=document.createElement('button');autoButton.style.marginRight='8px';box.append(autoButton);
  let autoEnabled=true;
- function showAuto(s){if(!s)return;autoEnabled=s.enabled!==false;autoButton.textContent=autoEnabled?'暂停自动更新':'开启自动更新';const mins=Number(s.intervalMinutes)||60;autoStatus.textContent=(autoEnabled?`静默自动更新已开启（每 ${mins} 分钟） · `:'已暂停 · ')+(s.message||'手动刷新优先；后台静默更新商品、活动、加速器与流量')+(s.productError?' · 商品/报名更新失败：'+s.productError:'')+(s.acceleratorError?' · 加速器更新失败：'+s.acceleratorError:'')+(s.error&&s.error!==s.productError?' · '+s.error:'')+(s.job?' · 编号 '+s.job:'');}
+ function showAuto(s){if(!s)return;autoEnabled=s.enabled!==false;autoButton.textContent=autoEnabled?'暂停自动更新':'开启自动更新';const mins=Number(s.intervalMinutes)||60;autoStatus.textContent=s.authPaused?'账号掉线 · 已暂停，重新登录商家后台后自动恢复':(autoEnabled?`静默自动更新已开启（每 ${mins} 分钟） · `:'已暂停 · ')+(s.message||'手动刷新优先；后台静默更新商品、活动、加速器与流量')+(s.productError?' · 商品/报名更新失败：'+s.productError:'')+(s.acceleratorError?' · 加速器更新失败：'+s.acceleratorError:'')+(s.error&&s.error!==s.productError?' · '+s.error:'')+(s.job?' · 编号 '+s.job:'');}
  autoButton.onclick=async()=>{showAuto(await chrome.runtime.sendMessage({type:'WORKBENCH_AUTO_ENABLE',enabled:!autoEnabled}));if(autoEnabled)tick()};
- async function tick(){try{showAuto(await chrome.runtime.sendMessage({type:'WORKBENCH_AUTO_TICK'}));await check()}catch{autoStatus.textContent='扩展连接失效，请刷新此店铺页面'}}
+ async function tick(){if(isAuthPage())return;try{showAuto(await chrome.runtime.sendMessage({type:'WORKBENCH_AUTO_TICK'}));await check()}catch{autoStatus.textContent='扩展连接失效，请刷新此店铺页面'}}
  async function autoCheck(){
-  if(document.hidden)return;
+  if(document.hidden||isAuthPage())return;
   chrome.runtime.sendMessage({type:'WORKBENCH_CONTROL_POLL'}).catch(()=>{});
   try{showAuto(await chrome.runtime.sendMessage({type:'WORKBENCH_AUTO_STATUS'}))}catch{}
  }
@@ -33,7 +44,7 @@ async function wbDailyMount(){
  setTimeout(tick,10000);
  setInterval(tick,60000);
  setInterval(autoCheck,8000);
- const badgeTick=()=>{if(!document.hidden)chrome.runtime.sendMessage({type:'WORKBENCH_SIDEBAR_TICK'}).catch(()=>{})};
+ const badgeTick=()=>{if(!document.hidden&&!isAuthPage())chrome.runtime.sendMessage({type:'WORKBENCH_SIDEBAR_TICK'}).catch(()=>{})};
  setTimeout(()=>{badgeTick();setInterval(badgeTick,60000)},8000);
  await autoCheck();
 }

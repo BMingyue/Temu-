@@ -62,11 +62,15 @@ test('flow calls preserve independently observed native request filters for each
 });
 async function runFlow(options={}){
  let state={enabled:true,scopes:{}};
+ const storage={};
  const track=options.track||{created:[],closed:[]};
- const chrome={storage:{local:{get:async key=>({[key]:key==='temuCollectorState.v2'?{status:'done'}:state}),set:async patch=>state=patch['workbench.auto.v1']}},
+ const chrome={storage:{local:{get:async key=>({[key]:key==='temuCollectorState.v2'?{status:'done'}:key==='workbench.auto.v1'?state:storage[key]}),set:async patch=>{
+  if(patch['workbench.auto.v1'])state=patch['workbench.auto.v1'];
+  Object.assign(storage,patch);
+ }}},
   runtime:{onMessage:{addListener(){}}},
   tabs:{create:async value=>{const tab={id:2,...value};track.created.push(tab);return tab},
-   get:async()=>track.created[0],remove:async id=>track.closed.push(id)}};
+   get:async()=>track.created[0],update:async(_id,patch)=>Object.assign(track.created[0],patch),remove:async id=>track.closed.push(id)}};
  const context={chrome,Date,URL,crypto:require('node:crypto').webcrypto,wbProductWait:async()=>{},wbSellerUrl:()=>true,wbSellerIdentity:async()=>({current_mall_id:'123'}),
   wbProductHelper:()=>false,wbProductGuard:async id=>id===1?{id:1,url:options.sourceUrl||'https://agentseller.temu.com/main/flux-analysis'}:track.created[0],wbEnqueue:async()=>{},wbFlush:async()=>({pending:options.pending||0})};
  vm.createContext(context);vm.runInContext(source+";wbAutoCall=async()=>({items:[{data:{result:"+(options.empty?"{}":"{impressionCount:0}")+",trend_response:{success:true}}}]});globalThis.tick=wbAutoTick;",context);

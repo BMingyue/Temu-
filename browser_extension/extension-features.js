@@ -4,6 +4,15 @@ const WBF_SCHEDULE_RUN_KEY='workbench.collector.schedule.run.v2';
 const WBF_IMAGE_KEY='temuImageHoverDownload.v1';
 const WBF_IMAGE_SCRIPT_ID='temu-image-hover-download';
 const WBF_ALARMS={morning:'workbench-collector-morning',night:'workbench-collector-night'};
+const WBF_LAUNCH_KEY='temuCollectorLaunch.v1';
+const WBF_STAGE_TIMEOUT=60*60000;
+let wbfStageQueue=Promise.resolve();
+
+function wbfSerializeStage(operation){
+ const task=wbfStageQueue.then(operation);
+ wbfStageQueue=task.catch(()=>{});
+ return task;
+}
 
 function wbfScheduleMinutes(value){const m=/^(\d{2}):(\d{2})$/.exec(String(value||''));if(!m)return null;const h=Number(m[1]),n=Number(m[2]);return h<24&&n<60?h*60+n:null}
 function wbfNextTime(value,now=Date.now()){const n=wbfScheduleMinutes(value);if(n==null)return null;const d=new Date(now);d.setHours(Math.floor(n/60),n%60,0,0);if(d.getTime()<=now)d.setDate(d.getDate()+1);return d.getTime()}
@@ -17,51 +26,137 @@ async function wbfRestoreAlarms(){
  return {success:true,schedule:saved};
 }
 async function wbfLaunchMode(mode,runId){
+ if((await wbAutoRead()).authPaused)throw wbAuthError();
  await globalThis.wbTrafficReady?.catch?.(()=>{});
  if(globalThis.wbTrafficActive)throw Error('流量加速器正在运行，定时采集等待下次执行');
  const seller=mode!=='ads';
  const matches=seller?['https://agentseller-us.temu.com/*','https://agentseller.temu.com/*']:['https://ads.temu.com/*'];
  const url=mode==='products'?'https://agentseller.temu.com/goods/list':mode==='ads'?'https://ads.temu.com/ad-list.html':'https://agentseller-us.temu.com/main/flux-analysis';
- let tabs=await chrome.tabs.query({url:matches});
- let tab=tabs.find(item=>!item.active&&item.status==='complete')||tabs.find(item=>item.status==='complete')||tabs[0];
- if(!tab)throw new Error(`${mode==='ads'?'广告':'商家后台'}页面未打开；定时任务没有自动登录账号`);
+ const tabs=await chrome.tabs.query({url:matches});
+ const candidates=tabs.filter(tab=>tab.status==='complete'&&!wbProductHelper(tab)&&!wbAuthUrl(tab.url)&&(!seller||wbSellerUrl(tab.url)));
+ const tab=candidates.find(item=>!item.active)||candidates[0];
+ if(!tab){
+  if(tabs.length&&tabs.every(item=>wbAuthUrl(item.url)))await wbCheckTabAuth(tabs[0]);
+  throw Error(`${seller?'商家后台':'广告'}页面尚未就绪，请先打开并登录`);
+ }
+ if(seller){
+  if(!await wbCollectionIdentity(tab,true))throw Error(WB_AUTH_REQUIRED);
+ }else{
+  await wbAutoCall(tab.id,'ADS_AUTH_STATUS');
+ }
  // When scheduled seller/products runs in silent mode, prefer silent background collection without hijacking or masking the user's active tab.
  if(mode==='products'&&typeof wbProductStatusTick==='function'&&typeof wbAcceleratorStatusTick==='function'){
-  await wbProductStatusTick(tab,true);
-  await wbAcceleratorStatusTick(tab,true);
+  const product=await wbProductStatusTick(tab,true);
+  if(product?.authPaused)throw wbAuthError();
+  if(product?.error)throw Error(product.error);
+  const accelerator=await wbAcceleratorStatusTick(tab,true);
+  if(accelerator?.authPaused)throw wbAuthError();
+  if(accelerator?.acceleratorError||accelerator?.error)throw Error(accelerator.acceleratorError||accelerator.error);
   return {success:true,tabId:tab.id,silentImmediate:true};
  }
- const launch={mode,at:Date.now(),scheduleAutoStart:true,scheduleRunId:runId};
- await chrome.storage.local.set({'temuCollectorLaunch.v1':launch});
- if(tab.active&&typeof chrome.tabs?.create==='function'){
-  const created=typeof globalThis.wbCreateSilentTab==='function'?await globalThis.wbCreateSilentTab(url):await chrome.tabs.create({url,active:false});
+ const prepare=async(target,helperTabId=null)=>{
+  const saved=await chrome.storage.local.get(WBF_SCHEDULE_RUN_KEY);
+  const run=saved[WBF_SCHEDULE_RUN_KEY];
+  if(run?.id!==runId||run.status!=='running')throw Error('定时任务标识已变化');
+  const at=Date.now();
+  const launch={mode,at,tabId:target.id,scheduleAutoStart:true,scheduleRunId:runId};
+  await chrome.storage.local.set({[WBF_LAUNCH_KEY]:launch,
+   [WBF_SCHEDULE_RUN_KEY]:{...run,tabId:target.id,helperTabId,stageStartedAt:at}});
+ };
+ if(tab.active){
+  const target=new URL(url);
+  target.searchParams.set('wb_schedule',runId);
+  const created=await wbCreateSilentTab(target.href,{prepare:tab=>prepare(tab,tab.id)});
+  await wbCheckTabAuth(created);
   return {success:true,tabId:created.id,silentHelper:true};
  }
+ await prepare(tab);
+ await wbRequireAuthAvailable();
  await chrome.tabs.update(tab.id,{url,active:false});
  return {success:true,tabId:tab.id};
 }
 async function wbfStartSchedule(alarm){
- if(globalThis.wbTrafficActive)return;
- const saved=(await chrome.storage.local.get(WBF_SCHEDULE_KEY))[WBF_SCHEDULE_KEY]||{};
- if(saved.enabled!==true)return;
- if(Number(alarm?.scheduledTime||0)&&Date.now()-Number(alarm.scheduledTime)>10*60*1000)return;
- const manual=(await chrome.storage.local.get('temuCollectorState.v2'))['temuCollectorState.v2']||{};
- if(['running','paused'].includes(manual.status)&&manual.phase!=='done')return;
- const modes=(Array.isArray(saved.modes)?saved.modes:['seller','products','ads']).filter(mode=>['seller','products','ads'].includes(mode));
- if(!modes.length)return;
- const run={id:crypto.randomUUID(),modes,index:0,startedAt:Date.now(),status:'running',alarm:alarm.name};
- await chrome.storage.local.set({[WBF_SCHEDULE_RUN_KEY]:run});
- try{await wbfLaunchMode(modes[0],run.id)}catch(error){run.status='failed';run.error=String(error.message||error);run.finishedAt=Date.now();await chrome.storage.local.set({[WBF_SCHEDULE_RUN_KEY]:run})}
+ if((await wbAutoRead()).authPaused||globalThis.wbTrafficActive)return;
+ return wbfSerializeStage(async()=>{
+  if((await wbAutoRead()).authPaused)return;
+  const saved=(await chrome.storage.local.get(WBF_SCHEDULE_KEY))[WBF_SCHEDULE_KEY]||{};
+  if(saved.enabled!==true)return;
+  if(Number(alarm?.scheduledTime||0)&&Date.now()-Number(alarm.scheduledTime)>10*60*1000)return;
+  const manual=(await chrome.storage.local.get('temuCollectorState.v2'))['temuCollectorState.v2']||{};
+  if(['running','paused'].includes(manual.status)&&manual.phase!=='done')return;
+  const modes=(Array.isArray(saved.modes)?saved.modes:['seller','products','ads']).filter(mode=>['seller','products','ads'].includes(mode));
+  if(!modes.length)return;
+  const previous=(await chrome.storage.local.get(WBF_SCHEDULE_RUN_KEY))[WBF_SCHEDULE_RUN_KEY];
+  if(previous?.status==='running'&&previous.tabId!=null)return;
+  const run={id:crypto.randomUUID(),modes,index:0,startedAt:Date.now(),status:'running',alarm:alarm.name};
+  await chrome.storage.local.set({[WBF_SCHEDULE_RUN_KEY]:run});
+  await wbfRunStages(run);
+ });
 }
-async function wbfAdvanceSchedule(message){
- const run=(await chrome.storage.local.get(WBF_SCHEDULE_RUN_KEY))[WBF_SCHEDULE_RUN_KEY]||{};
- if(!message.runId||message.runId!==run.id)return {success:false,error:'定时任务标识已变化'};
- if(message.failed){run.status='failed';run.error=String(message.error||'采集失败');run.finishedAt=Date.now();await chrome.storage.local.set({[WBF_SCHEDULE_RUN_KEY]:run});return {success:true,done:true};}
- run.index=Number(run.index||0)+1;
- if(run.index>=run.modes.length){run.status='finished';run.finishedAt=Date.now();await chrome.storage.local.set({[WBF_SCHEDULE_RUN_KEY]:run});return {success:true,done:true};}
- await chrome.storage.local.set({[WBF_SCHEDULE_RUN_KEY]:run});
- await wbfLaunchMode(run.modes[run.index],run.id);return {success:true,done:false,next:run.modes[run.index]};
+async function wbfEndStage(run,error){
+ const {tabId,helperTabId,stageStartedAt,...saved}=run;
+ const next={...saved,...(error?{status:'failed',error,finishedAt:Date.now()}:{index:run.index+1})};
+ if(!error&&next.index>=next.modes.length)Object.assign(next,{status:'finished',finishedAt:Date.now()});
+ try{
+  await chrome.storage.local.set({[WBF_SCHEDULE_RUN_KEY]:next});
+  const pending=(await chrome.storage.local.get(WBF_LAUNCH_KEY))[WBF_LAUNCH_KEY];
+  if(pending?.scheduleRunId===run.id)await chrome.storage.local.remove(WBF_LAUNCH_KEY);
+  if(error){
+   const taskKey='temuCollectorState.v2';
+   const task=(await chrome.storage.local.get(taskKey))[taskKey];
+   if(task?.scheduleRunId===run.id&&task.status==='running'){
+    await chrome.storage.local.set({[taskKey]:{...task,status:'failed',message:error,endedAt:Date.now()}});
+   }
+  }
+ }finally{
+  if(helperTabId!=null)await wbCloseSilentTab(helperTabId,'wb_schedule',run.id);
+ }
+ return next;
 }
+async function wbfRunStages(run){
+ while(run.status==='running'){
+  try{
+   const result=await wbfLaunchMode(run.modes[run.index],run.id);
+   if(!result.silentImmediate)return {success:true,done:false,next:run.modes[run.index]};
+   run=await wbfEndStage(run);
+  }catch(error){
+   const expired=await wbPauseOnAuthError(error);
+   const current=(await chrome.storage.local.get(WBF_SCHEDULE_RUN_KEY))[WBF_SCHEDULE_RUN_KEY];
+   await wbfEndStage(current,expired?WB_AUTH_REQUIRED:String(error?.message||error));
+   return {success:false,done:true,error:expired?WB_AUTH_REQUIRED:String(error?.message||error)};
+  }
+ }
+ return {success:true,done:true};
+}
+async function wbfAdvanceSchedule(message,senderTab){
+ return wbfSerializeStage(async()=>{
+  const run=(await chrome.storage.local.get(WBF_SCHEDULE_RUN_KEY))[WBF_SCHEDULE_RUN_KEY]||{};
+  if(run.status!=='running'||message.runId!==run.id||senderTab?.id!==run.tabId)return {success:false,error:'定时任务标识已变化'};
+  const error=message.failed?String(message.error||'采集失败'):'';
+  if(error)await wbPauseOnAuthError(error,senderTab?.url);
+  return wbfRunStages(await wbfEndStage(run,error));
+ });
+}
+async function wbfScheduleTabLost(tabId,authUrl){
+ return wbfSerializeStage(async()=>{
+  const run=(await chrome.storage.local.get(WBF_SCHEDULE_RUN_KEY))[WBF_SCHEDULE_RUN_KEY];
+  if(run?.status!=='running'||run.tabId!==tabId)return;
+  if(authUrl)await wbTripAuthPause(WB_AUTH_REQUIRED,authUrl);
+  await wbfEndStage(run,authUrl?WB_AUTH_REQUIRED:'定时采集页面已关闭');
+ });
+}
+async function wbfExpireSchedule(){
+ const run=(await chrome.storage.local.get(WBF_SCHEDULE_RUN_KEY))[WBF_SCHEDULE_RUN_KEY];
+ if(run?.status!=='running'||run.tabId==null||Date.now()-run.stageStartedAt<WBF_STAGE_TIMEOUT)return;
+ return wbfSerializeStage(async()=>{
+  const current=(await chrome.storage.local.get(WBF_SCHEDULE_RUN_KEY))[WBF_SCHEDULE_RUN_KEY];
+  if(current?.id===run.id&&current.stageStartedAt===run.stageStartedAt&&current.status==='running'){
+   await wbfEndStage(current,'定时采集阶段超时');
+  }
+ });
+}
+globalThis.wbfScheduleTabLost=wbfScheduleTabLost;
+globalThis.wbfExpireSchedule=wbfExpireSchedule;
 
 function wbfPrefixes(settings){return [...new Set((Array.isArray(settings?.urlPrefixes)?settings.urlPrefixes:[]).map(value=>String(value||'').trim()).filter(value=>{try{return ['http:','https:'].includes(new URL(value).protocol)}catch{return false}}))]}
 function wbfOrigins(prefixes){return [...new Set(prefixes.map(prefix=>`${new URL(prefix).origin}/*`))]}
@@ -104,7 +199,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
   (async()=>{const schedule=message.schedule||{};for(const key of ['morning','night'])if(schedule[key]?.enabled&&wbfScheduleMinutes(schedule[key].time)==null)throw new Error('定时时间格式无效');schedule.enabled=Boolean(schedule.morning?.enabled||schedule.night?.enabled);schedule.modes=(schedule.modes||[]).filter(mode=>['seller','products','ads'].includes(mode));schedule.updatedAt=Date.now();await chrome.storage.local.set({[WBF_SCHEDULE_KEY]:schedule});await wbfRestoreAlarms();reply({success:true,schedule});})().catch(error=>reply({success:false,error:String(error.message||error)}));return true;
  }
  if(message?.type==='GET_LOCAL_SCHEDULE'){chrome.storage.local.get([WBF_SCHEDULE_KEY,WBF_SCHEDULE_RUN_KEY]).then(value=>reply({success:true,schedule:value[WBF_SCHEDULE_KEY]||{},run:value[WBF_SCHEDULE_RUN_KEY]||{}}));return true;}
- if(message?.type==='LOCAL_SCHEDULE_STAGE_DONE'){wbfAdvanceSchedule(message).then(reply).catch(error=>reply({success:false,error:String(error.message||error)}));return true;}
+ if(message?.type==='LOCAL_SCHEDULE_STAGE_DONE'){wbfAdvanceSchedule(message,sender.tab).then(reply).catch(error=>reply({success:false,error:String(error.message||error)}));return true;}
  if(message?.type==='IMAGE_HOVER_SETTINGS_UPDATED'){wbfRefreshImageRegistration().then(reply).catch(error=>reply({success:false,error:String(error.message||error)}));return true;}
  if(message?.type==='DOWNLOAD_HOVERED_IMAGE'){wbfDownload(message,sender).then(reply).catch(error=>reply({success:false,error:String(error.message||error)}));return true;}
  if(message?.type==='WORKBENCH_FEATURE_API'){

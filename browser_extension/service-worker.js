@@ -15,17 +15,19 @@ async function wbReconnectLocalWebBridges() {
   return {attempted:targets.length,connected:results.filter(result => result.status === "fulfilled").length};
 }
 async function wbCleanOrphanHelperTabs() {
+  await globalThis.wbCleanSilentOrphanTabs?.();
   if (typeof chrome.tabs?.query !== "function") return;
   try {
-    const tabs = await chrome.tabs.query({url:["https://agentseller-us.temu.com/*","https://agentseller.temu.com/*"]});
+    const tabs = await chrome.tabs.query({url:["https://agentseller-us.temu.com/*","https://agentseller.temu.com/*","https://ads.temu.com/*"]});
     for (const tab of tabs) {
-      if (tab?.id && typeof wbProductHelper === "function" && wbProductHelper(tab)) {
+      if (tab?.id && !globalThis.wbOwnsSilentTab?.(tab.id) && typeof wbProductHelper === "function" && wbProductHelper(tab)) {
         await chrome.tabs.remove(tab.id).catch(() => null);
       }
     }
   } catch {}
 }
 wbReconnectLocalWebBridges().catch(() => {});
+if(globalThis.wbCleanSilentOrphanTabs)wbCleanOrphanHelperTabs().catch(() => {});
 chrome.runtime.onStartup?.addListener(() => { wbReconnectLocalWebBridges().catch(() => {}); wbCleanOrphanHelperTabs().catch(() => {}); });
 
 chrome.runtime.onInstalled.addListener(async () => {
@@ -96,9 +98,20 @@ const captureRequestPart = (details,kind,part) => {
   if (capture.headers && (!previous || capture.sequence >= previous.sequence)) capturedRequests.set(publishedKey,capture);
 };
 chrome.tabs.onUpdated.addListener((tabId, change) => {
-  if (change.status === "loading" || change.url) clearTabCaptures(tabId);
+  if (change.status === "loading" || change.url) {
+    clearTabCaptures(tabId);
+    globalThis.wbIdentityCacheClear?.(tabId);
+  }
+  if (globalThis.wbAuthUrl?.(change.url)) {
+    if(globalThis.wbOwnsSilentTab?.(tabId))globalThis.wbCheckTabAuth({url:change.url}).catch(()=>{});
+    globalThis.wbfScheduleTabLost?.(tabId,change.url).catch(()=>{});
+  }
 });
-chrome.tabs.onRemoved.addListener(clearTabCaptures);
+chrome.tabs.onRemoved.addListener(tabId=>{
+  clearTabCaptures(tabId);
+  globalThis.wbIdentityCacheClear?.(tabId);
+  globalThis.wbfScheduleTabLost?.(tabId).catch(()=>{});
+});
 chrome.webRequest.onBeforeRequest.addListener((details) => {
   const kind = details.url.includes("recentOrderList") ? "orders" : details.url.includes("queryReturnAndRefundPaList") ? "returns" : details.url.includes("/visage-agent-seller/product/skc/pageQuery") ? "products" : details.url.includes("/api/kiana/gamblers/marketing/enroll/list") ? "activities" : details.url.includes("/api/flow/analysis/list") ? "flow_list" : details.url.includes("/api/flow/analysis/overview") ? "flow" : details.url.includes("/api/flow/analysis/trend") ? "flow_trend" : "";
   if (!kind) return;

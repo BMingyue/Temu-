@@ -21,10 +21,14 @@ function wbAuditWaitForTab(tabId,timeout=30000){
  return new Promise((resolve,reject)=>{
   let settled=false;
   const done=(error)=>{if(settled)return;settled=true;clearTimeout(timer);chrome.tabs.onUpdated.removeListener(listener);if(error)reject(error);else resolve()};
-  const listener=(id,change)=>{if(id===tabId&&change.status==='complete')done()};
+  const check=async tab=>{
+   await wbCheckTabAuth(tab);
+   if(tab.status==='complete'&&tab.url&&!tab.url.startsWith('about:')&&(!tab.pendingUrl||tab.pendingUrl===tab.url))done();
+  };
+  const listener=(id,change,tab)=>{if(id===tabId)check({...tab,...change}).catch(done)};
   const timer=setTimeout(()=>done(new Error('后台巡检页面加载超时')),timeout);
   chrome.tabs.onUpdated.addListener(listener);
-  chrome.tabs.get(tabId).then(tab=>{if(tab.status==='complete')done()}).catch(error=>done(error));
+  chrome.tabs.get(tabId).then(check).catch(done);
  });
 }
 async function wbAuditScanConsultations(tabId){
@@ -126,18 +130,24 @@ async function wbAuditScanOrders(tabId){
 }
 async function wbAuditBackgroundPages(tab){
  const origin=new URL(tab.url).origin;
+ const marker=crypto.randomUUID();
+ const urlFor=path=>origin+path+'?wb_daily_audit='+marker;
  let temporary=null,consultations={status:'partial',has_unreplied:null,unreplied_count:null,page_recognized:false,message:'消费者咨询页面未完成自动核对'},orderPage={status:'partial',message:'订单页面徽标未完成自动核对'};
  const serviceAlerts=await wbAuditScanServiceAlerts(tab.id).catch(()=>({page_recognized:false,has_attention:false,attention_count:null,items:[]}));
  try{
-  temporary=await chrome.tabs.create({url:origin+'/chat-app/index',active:false});
+  temporary=await wbCreateSilentTab(urlFor('/chat-app/index'));
   await wbAuditWaitForTab(temporary.id);await new Promise(resolve=>setTimeout(resolve,4500));
+  await wbCheckTabAuth(await chrome.tabs.get(temporary.id));
   try{consultations=await wbAuditScanConsultations(temporary.id)}catch(error){consultations.message=String(error?.message||error)}
-  await chrome.tabs.update(temporary.id,{url:origin+'/mmsos/orders.html',active:false});
+  await wbCheckTabAuth(await chrome.tabs.get(temporary.id));
+  await chrome.tabs.update(temporary.id,{url:urlFor('/mmsos/orders.html'),active:false});
   await wbAuditWaitForTab(temporary.id);await new Promise(resolve=>setTimeout(resolve,4500));
+  await wbCheckTabAuth(await chrome.tabs.get(temporary.id));
   orderPage=await wbAuditScanOrders(temporary.id);
  }catch(error){
+  if(await wbPauseOnAuthError(error))throw error;
   if(!serviceAlerts.has_attention)consultations.message=String(error?.message||error);
- }finally{if(temporary?.id)await chrome.tabs.remove(temporary.id).catch(()=>{})}
+ }finally{if(temporary?.id!=null)await wbCloseSilentTab(temporary.id,'wb_daily_audit',marker)}
  return {consultations:wbAuditMergeServiceAlerts(consultations,serviceAlerts),orderPage};
 }
 async function wbRunDailyAudit(tab,command,context){
@@ -149,7 +159,9 @@ async function wbRunDailyAudit(tab,command,context){
   await wbControlPost({...context,message,task_state:{status:'running',taskMode:'daily_audit',phase,message,progress:{current,total},startedAt}}).catch(()=>{});
  };
  try{
-  const identity=await wbSellerIdentity(tab),mall=String(identity.current_mall_id||'');
+  const identity=await wbCollectionIdentity(tab,true);
+  if(!identity)throw Error(WB_AUTH_REQUIRED);
+  const mall=String(identity.current_mall_id||'');
   if(mall!==String(command.mall_id||''))throw new Error('当前浏览器店铺与每日巡检目标不一致');
   await report('traffic','正在读取实时与近1日流量',1,5);
   const flow=await wbAutoCall(tab.id,'FLOW',{dimensions:[0,1],mallId:mall,requestHeaders:{mallid:mall}});
@@ -165,7 +177,10 @@ async function wbRunDailyAudit(tab,command,context){
 
   await report('pages','正在后台核对消费者咨询和订单页面徽标',3,5);
   let pageAudit={consultations:{status:'partial',has_unreplied:null,unreplied_count:null,message:'消费者咨询页面未完成自动核对'},orderPage:{status:'partial',message:'订单页面徽标未完成自动核对'}};
-  try{pageAudit=await wbAuditBackgroundPages(tab)}catch(error){warnings.push(String(error?.message||error))}
+  try{pageAudit=await wbAuditBackgroundPages(tab)}catch(error){
+   if(wbIsAuthExpiredError(error))throw error;
+   warnings.push(String(error?.message||error));
+  }
   if(pageAudit.consultations.status!=='finished')warnings.push(pageAudit.consultations.message);
 
   await report('save','正在保存巡检结果',4,5);

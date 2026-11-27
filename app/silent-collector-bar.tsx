@@ -67,6 +67,8 @@ export default function SilentCollectorBar({
     policies.default ||
     {};
   const autoState = client?.auto_state || {};
+  const authPaused = autoState.auth_paused === true;
+  const authReason = typeof autoState.auth_reason === 'string' ? autoState.auth_reason : '';
 
   const enabled = typeof policy.enabled === 'boolean' ? policy.enabled : autoState.enabled !== false;
   const interval = Number(policy.interval_minutes || autoState.interval_minutes || 60);
@@ -74,7 +76,7 @@ export default function SilentCollectorBar({
   const runningCmd = (control?.commands || []).find(
     (cmd: Row) => (!targetMall || cmd.mall_id === targetMall) && ['queued', 'running'].includes(cmd.status),
   );
-  const runningAuto = Boolean(autoState.running || runningCmd);
+  const runningAuto = !authPaused && Boolean(autoState.running || runningCmd);
 
   const lastSync =
     stamp(autoState.flow_finished_at) ||
@@ -113,6 +115,10 @@ export default function SilentCollectorBar({
   }
 
   async function runFullSilentSync() {
+    if (authPaused) {
+      setFeedback('账号已掉线，请先重新登录商家后台');
+      return;
+    }
     if (!targetMall) {
       setFeedback('请先保持已登录的卖家后台标签页打开以识别店铺');
       return;
@@ -143,15 +149,15 @@ export default function SilentCollectorBar({
   return (
     <div className={'silent-collector-bar' + (compact ? ' compact' : '')} aria-label="静默自动采集控制台">
       <div className="scb-status">
-        <span className={'scb-dot ' + (runningAuto ? 'pulsing' : enabled && online ? 'active' : 'paused')} />
+        <span className={'scb-dot ' + (runningAuto ? 'pulsing' : !authPaused && enabled && online ? 'active' : 'paused')} />
         <div className="scb-text">
           <div className="scb-title-row">
             <strong>
               <VolumeX size={13} />
               静默自动采集
             </strong>
-            <span className={'tag ' + (runningAuto ? 'amber' : enabled ? 'green' : '')}>
-              {runningAuto ? '后台同步中' : enabled ? `每 ${interval} 分钟巡航` : '已暂停'}
+            <span className={'tag ' + (authPaused || runningAuto ? 'amber' : enabled ? 'green' : '')} title={authPaused ? authReason : undefined}>
+              {authPaused ? '账号掉线 · 已暂停' : runningAuto ? '后台同步中' : enabled ? `每 ${interval} 分钟巡航` : '已暂停'}
             </span>
             {runningAuto && (
               <span className="scb-wave" aria-hidden="true">
@@ -169,9 +175,11 @@ export default function SilentCollectorBar({
               <small className="scb-meta">等待浏览器统一助手心跳连接</small>
             )}
           </div>
-          {(feedback || lastErr) && (
-            <small className={'scb-sub ' + (lastErr && !feedback ? 'warn' : '')}>
-              {feedback || `上次异常已排入自动重试：${lastErr}`}
+          {(authPaused || feedback || lastErr) && (
+            <small className={'scb-sub ' + (authPaused || (lastErr && !feedback) ? 'warn' : '')}>
+              {authPaused
+                ? '检测到 Temu 账号已退出或被同事挤下线，已自动停止轮询以防重复开页卡死；重新登录商家后台后将自动恢复。'
+                : feedback || `上次异常已排入自动重试：${lastErr}`}
             </small>
           )}
         </div>
@@ -207,12 +215,12 @@ export default function SilentCollectorBar({
         <Button
           variant="outline"
           size="sm"
-          disabled={busy || !targetMall || Boolean(runningCmd)}
+          disabled={busy || authPaused || !targetMall || Boolean(runningCmd)}
           onClick={runFullSilentSync}
           title="在后台静默标签页依次同步商品、活动、加速器与店铺流量，不抢夺当前窗口焦点"
         >
           <RefreshCw size={13} className={runningAuto ? 'spin-slow' : ''} />
-          {runningCmd ? '后台同步中…' : '一键静默全量同步'}
+          {runningCmd && !authPaused ? '后台同步中…' : '一键静默全量同步'}
         </Button>
       </div>
     </div>

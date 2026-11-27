@@ -37,6 +37,12 @@ function harness(options={}){
     get:async id=>tabs.get(id),sendMessage:async()=>({success:true,current_mall_id:'123'}),
     remove:async id=>{closed.push(id);tabs.delete(id)}}}
  };
+ Object.assign(context,{
+  wbCollectionIdentity:context.wbSellerIdentity,wbCheckTabAuth:async()=>{},
+  wbIsAuthExpiredError:()=>false,wbPauseOnAuthError:async()=>false,
+  wbCreateSilentTab:url=>context.chrome.tabs.create({url,active:false}),
+  wbCloseSilentTab:id=>context.chrome.tabs.remove(id),
+ });
  vm.createContext(context);vm.runInContext(source+';globalThis.tick=wbAcceleratorStatusTick;',context);
  return {run:(force=true,mall='123')=>context.tick(tabs.get(1),force,mall,message=>progress.push(message)),saved,created,closed,calls,context,read:()=>state,progress};
 }

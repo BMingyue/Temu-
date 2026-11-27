@@ -7,7 +7,22 @@ const WB_CLIENT_KEY='workbench.browser.identity.v1';
 let wbQueueLock=Promise.resolve(),wbFlushLock=null;
 const wbSerial=fn=>{const task=wbQueueLock.then(fn);wbQueueLock=task.catch(()=>{});return task};
 function wbBrowserName(){return /Edg\//.test(navigator.userAgent)?'Edge':/Chrome\//.test(navigator.userAgent)?'Chrome':'Chromium'}
-function wbSellerUrl(value){try{return /^https:\/\/agentseller(?:-us)?\.temu\.com\//.test(String(value||''))}catch{return false}}
+function wbAuthUrl(value){
+ try{
+  const url=new URL(value);
+  if(url.protocol!=='https:'||!['agentseller.temu.com','agentseller-us.temu.com','ads.temu.com'].includes(url.hostname))return false;
+  return /^(?:\/mmsos)?\/(?:auth|login|signin)(?:[/.\-_]|$)/i.test(url.pathname)||
+   (/[?&]redirectUrl=/i.test(url.search)&&/auth|login|sign.?in|sso|passport|select[-_/]?(?:region|site|area)/i.test(url.pathname));
+ }catch{return false}
+}
+function wbSellerUrl(value){return /^https:\/\/agentseller(?:-us)?\.temu\.com\//i.test(String(value||''))&&!wbAuthUrl(value)}
+function wbIsAuthExpiredError(value){
+ if(value?.authExpired===true||Number(value?.errorCode??value?.error_code)===40001)return true;
+ const message=typeof value==='string'?value:[value?.message,value?.error,value?.errorMsg,value?.error_msg,value?.technicalInfo].filter(Boolean).join(' ');
+ return /未登录|登录已失效|登录状态|登录.*(?:失效|过期|无效)|invalid login state|not logged|login.*expired|\b40001\b|authentication/i.test(message);
+}
+globalThis.wbAuthUrl=wbAuthUrl;
+globalThis.wbIsAuthExpiredError=wbIsAuthExpiredError;
 async function wbBrowserIdentity(){
  const saved=(await chrome.storage.local.get(WB_CLIENT_KEY))[WB_CLIENT_KEY];
  if(saved?.client_id)return {...saved,browser:wbBrowserName()};
@@ -15,29 +30,49 @@ async function wbBrowserIdentity(){
  await chrome.storage.local.set({[WB_CLIENT_KEY]:value});return value;
 }
 const wbIdentityCache=new Map();
-async function wbSellerIdentity(tab){
- let info={},mall='',store='',cookieMall='';
- if(tab?.id&&wbSellerUrl(tab.url)){
-  try{const cookie=await chrome.cookies?.get?.({url:new URL(tab.url).origin+'/',name:'mallid'});cookieMall=String(cookie?.value||'')}catch{cookieMall=''}
-  const cacheKey=`${tab.id}|${tab.url}|${cookieMall}`;
-  const cached=wbIdentityCache.get(cacheKey);
-  if(cached&&Date.now()-cached.at<12000)return cached.value;
-  try{info=await chrome.tabs.sendMessage(tab.id,{type:'TEMU_COLLECT',tabId:tab.id,command:'USER_INFO',payload:{},timeout:15000})||{}}catch{}
-  mall=String(info.current_mall_id||'');
-  if(!/^\d+$/.test(mall))mall=cookieMall;
-  store=String((info.shops||[]).find(s=>String(s.mall_id)===mall)?.name||'');
+globalThis.wbIdentityCacheClear=(tabId)=>tabId==null?wbIdentityCache.clear():wbIdentityCache.delete(tabId);
+async function wbSellerIdentity(tab,{verifiedOnly=false}={}){
+ const empty={success:false,current_mall_id:'',store_name:'',shops:[]};
+ const expired=()=>{
+  wbIdentityCache.delete(tab?.id);
+  return {...empty,authExpired:true};
+ };
+ if(wbAuthUrl(tab?.url))return expired();
+ if(tab?.id==null||!wbSellerUrl(tab.url))return empty;
+
+ const readCookie=async()=>{
+  try{
+   const cookie=await chrome.cookies?.get?.({url:new URL(tab.url).origin+'/',name:'mallid'});
+   return String(cookie?.value||'');
+  }catch{return ''}
+ };
+ const cached=wbIdentityCache.get(tab.id);
+ if(!verifiedOnly&&cached?.url===tab.url&&Date.now()-cached.at<12000&&
+    await readCookie()===cached.value.current_mall_id)return cached.value;
+
+ let info;
+ try{info=await chrome.tabs.sendMessage(tab.id,{type:'TEMU_COLLECT',tabId:tab.id,command:'USER_INFO',payload:{},timeout:15000})}
+ catch(error){if(wbIsAuthExpiredError(error))return expired()}
+ if(wbIsAuthExpiredError(info))return expired();
+
+ let mall=String(info?.current_mall_id||'');
+ const verified=info?.success===true&&/^\d+$/.test(mall);
+ if(verifiedOnly&&!verified)return empty;
+ if(!/^\d+$/.test(mall))mall=await readCookie();
+ if(!/^\d+$/.test(mall))return empty;
+ const shops=Array.isArray(info?.shops)?info.shops:[];
+ let store=String(shops.find(s=>String(s.mall_id)===mall)?.name||'');
+ if(!store){
   const saved=(await chrome.storage.local.get('temuCollectorState.v2'))['temuCollectorState.v2']||{};
-  if(!store&&mall)store=String((saved.shops||[]).find(s=>String(s.database_mall_id||s.mall_id)===mall)?.database_name||(saved.shops||[]).find(s=>String(s.mall_id)===mall)?.name||'');
-  const resolved={success:Boolean(/^\d+$/.test(mall)),current_mall_id:/^\d+$/.test(mall)?mall:'',store_name:store,shops:Array.isArray(info.shops)?info.shops:[]};
-  if(resolved.success){
-   for(const [k,v] of wbIdentityCache)if(Date.now()-v.at>60000)wbIdentityCache.delete(k);
-   wbIdentityCache.set(cacheKey,{at:Date.now(),value:resolved});
-  }
-  return resolved;
+  store=String((saved.shops||[]).find(s=>String(s.database_mall_id||s.mall_id)===mall)?.database_name||
+   (saved.shops||[]).find(s=>String(s.mall_id)===mall)?.name||'');
  }
- const saved=(await chrome.storage.local.get('temuCollectorState.v2'))['temuCollectorState.v2']||{};
- if(!store&&mall)store=String((saved.shops||[]).find(s=>String(s.database_mall_id||s.mall_id)===mall)?.database_name||(saved.shops||[]).find(s=>String(s.mall_id)===mall)?.name||'');
- return {success:Boolean(/^\d+$/.test(mall)),current_mall_id:/^\d+$/.test(mall)?mall:'',store_name:store,shops:Array.isArray(info.shops)?info.shops:[]};
+ const resolved={success:true,current_mall_id:mall,store_name:store,shops};
+ if(verified){
+  for(const [id,value] of wbIdentityCache)if(Date.now()-value.at>60000)wbIdentityCache.delete(id);
+  wbIdentityCache.set(tab.id,{at:Date.now(),url:tab.url,value:resolved});
+ }else wbIdentityCache.delete(tab.id);
+ return resolved;
 }
 async function wbContextForTab(tab){
  const base=await wbBrowserIdentity(),identity=await wbSellerIdentity(tab);

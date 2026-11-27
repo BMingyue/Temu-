@@ -66,7 +66,15 @@ const runtime = async (message) => {
 };
 const currentTab = async () => (await runtime({type:"CURRENT_TAB"})).tabId;
 const tabMessage = (tabId, message) => runtime({type:"TAB_MESSAGE",tabId,message});
-const tabUpdate = (tabId, update) => runtime({type:"TAB_UPDATE",tabId,update});
+const tabUpdate = (tabId, update) => {
+  if(pendingLaunchContext.scheduleRunId&&pendingLaunchContext.tabId===tabId&&update.url){
+    const url=new URL(update.url);
+    if(new URL(location.href).searchParams.has("wb_schedule"))url.searchParams.set("wb_schedule",pendingLaunchContext.scheduleRunId);
+    update={...update,url:url.href};
+    delete update.active;
+  }
+  return runtime({type:"TAB_UPDATE",tabId,update});
+};
 const tabReload = (tabId) => runtime({type:"TAB_RELOAD",tabId});
 const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g,(char)=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[char]);
 const formatDuration = (seconds) => { const rounded=Math.max(1,Math.round(seconds));return rounded<60?`${rounded}秒`:`${Math.floor(rounded/60)}分${rounded%60}秒`; };
@@ -295,6 +303,7 @@ async function api(path, options={}) {
 async function temuTab(kind="seller") {
   const seller=kind!=="ads", sellerMatches=["https://agentseller-us.temu.com/*","https://agentseller.temu.com/*"];
   if (seller && (location.hostname==="agentseller-us.temu.com" || location.hostname==="agentseller.temu.com")) return currentTab();
+  if (!seller&&location.hostname==="ads.temu.com"&&pendingLaunchContext.scheduleRunId) return currentTab();
   const response=await runtime({type:"TEMU_TAB",matches:seller?sellerMatches:["https://ads.temu.com/*"],url:kind==="products"?"https://agentseller.temu.com/goods/list":seller?"https://agentseller.temu.com/main/flux-analysis":"https://ads.temu.com/ad-list.html"});
   if (response?.error) throw new Error(response.error);
   return response.tabId;
@@ -654,6 +663,7 @@ async function recordCompletion(){const endedAt=Date.now();state.endedAt=endedAt
 async function run(){const manualRunId=crypto.randomUUID(),admission=await runtime({type:'WORKBENCH_COLLECTOR_RESERVE',runId:manualRunId});if(!admission?.ok){state.message=admission?.error||'当前任务占用中，请稍后重试';render();return;}paused=false;const generation=++runGeneration;const resumedAt=Date.now();if(state.endedAt&&state.startedAt)state.startedAt+=Math.max(0,resumedAt-state.endedAt);delete state.endedAt;state.status="running";state.startedAt ||= resumedAt;syncElapsedTimer();try{await save()}finally{await runtime({type:'WORKBENCH_COLLECTOR_COMMIT',runId:manualRunId})}try{while(!paused&&generation===runGeneration&&state.phase!=="done"){if(state.phase==="discover"){await discover();continue;}if(state.phase==="ads"){await runAds();continue;}const shop=currentShop();shop.etaStartedAt ||= Date.now();const tabId=await temuTab(state.taskMode==="products"?"products":"seller");if(state.phase==="products"){const switchResult=await switchSeller(tabId,shop);if(switchResult==="navigating")return;const result=await runProducts(tabId,shop);if(result==="navigating")return;continue;}if(state.phase==="activities"){const result=await runProductActivities(tabId,shop);if(result==="navigating")return;continue;}if(state.phase==="flow"){if(await enterFlowPage(tabId,shop))return;const switchResult=await switchSeller(tabId,shop);if(switchResult==="navigating")return;await runFlow(tabId,shop);continue;}if(state.phase==="orders"){const verified=await collect(tabId,"VERIFY_SELLER_SHOP",{name:shop.name,mallId:shop.mall_id},30000);if(!verified.matches||verified.refreshNotice)throw new Error(`订单采集前店铺校验失败：目标 ${shop.name}，页面顶部显示 ${verified.currentShop||"未知店铺"}；已停止以避免数据错位`);const result=await runOrders(tabId,shop);if(result==="navigating")return;continue;}if(state.phase==="money"){const verified=await collect(tabId,"VERIFY_SELLER_SHOP",{name:shop.name,mallId:shop.mall_id},30000);if(!verified.matches||verified.refreshNotice)throw new Error(`金额采集前店铺校验失败：目标 ${shop.name}，页面顶部显示 ${verified.currentShop||"未知店铺"}；已停止以避免数据错位`);await runMoney(tabId,shop);continue;}if(state.phase==="shipping"){const verified=await collect(tabId,"VERIFY_SELLER_SHOP",{name:shop.name,mallId:shop.mall_id},30000);if(!verified.matches||verified.refreshNotice)throw new Error(`物流费用采集前店铺校验失败：目标 ${shop.name}，页面顶部显示 ${verified.currentShop||"未知店铺"}；已停止以避免数据错位`);await runShipping(tabId,shop);continue;}if(state.phase==="returns"){const verified=await collect(tabId,"VERIFY_SELLER_SHOP",{name:shop.name,mallId:shop.mall_id},30000);if(!verified.matches||verified.refreshNotice)throw new Error(`退货退款采集前店铺校验失败：目标 ${shop.name}，页面顶部显示 ${verified.currentShop||"未知店铺"}；已停止以避免数据错位`);const result=await runReturns(tabId,shop);if(result==="navigating")return;continue;}}if(state.phase==="done"&&generation===runGeneration)await recordCompletion();}catch(error){if(generation!==runGeneration)return;const shop=currentShop();if(shop&&state.phase!=="done")shop.status=`${phaseLabel(state.phase)}失败，可继续`;state.status="failed";state.endedAt=Date.now();syncElapsedTimer();state.message=friendlyErrorMessage(error);log(`失败：${state.message}`);logTechnicalError(error);await save();if(pendingLaunchContext?.scheduleRunId)runtime({type:"LOCAL_SCHEDULE_STAGE_DONE",runId:pendingLaunchContext.scheduleRunId,failed:true,error:state.message}).catch(()=>{});}}
 async function beginMode(mode,launchContext={}){pendingMode=mode;pendingLaunchContext=launchContext||{};const label=mode==="seller"?"订单＋流量信息抓取":mode==="products"?"商品与活动采集":"广告抓取";$("confirmTitle").textContent=`确认开始${label}`;let message=mode==="seller"?"插件会锁定当前浏览器正在登录的店铺，采集流量、订单、金额和退货退款并保存到本机。":mode==="products"?"插件会锁定当前浏览器店铺，采集在售商品、SKU 申报价和活动状态并保存到本机。":"插件会锁定广告平台当前店铺，采集最近30天广告数据并保存到本机。";if(forceFreshTask)message="当前浏览器登录店铺与保存中的任务不同。确认后将为当前店铺开始新任务，旧店铺已经保存的数据不会删除。";$("confirmMessage").textContent=message;$("confirmMessage").classList.remove("collector-error");$("confirmStart").disabled=false;$("confirmStart").textContent=mode==="ads"?"确认并检查店铺":"确认并开始";showView("confirmView");}
 async function startConfirmed(){
+  const [launch] = arguments;
   const button=$("confirmStart");
   button.disabled=true;
   button.textContent=pendingMode==="ads"?"正在检查登录账号…":"正在启动…";
@@ -667,6 +677,8 @@ async function startConfirmed(){
     currentLoginMatchesSavedTask=true;
     state.taskMode=pendingMode;
     state.phone="";
+    if(launch?.scheduleRunId)state.scheduleRunId=launch.scheduleRunId;
+    else delete state.scheduleRunId;
     delete state.endedAt;
     if(pendingMode==="ads"){
       state.status="idle";
@@ -696,6 +708,7 @@ async function startConfirmed(){
     }
     run();
   }catch(error){
+    if(launch?.scheduleRunId)runtime({type:"LOCAL_SCHEDULE_STAGE_DONE",runId:launch.scheduleRunId,failed:true,error:String(error?.message||error)}).catch(()=>{});
     if(pendingMode==="ads"){
       state.status="idle";
       state.startedAt=0;
@@ -728,7 +741,46 @@ function receiveProgress(progress={}){if(state.status!=="running")return;observe
 document.addEventListener("temu-collector-progress",(event)=>receiveProgress(event.detail));
 document.addEventListener("temu-collector-open",async(event)=>{const mode=event.detail?.mode==="ads"?"ads":event.detail?.mode==="products"?"products":"seller",active=(state.status==="running"||state.status==="failed"||state.status==="paused")&&state.phase!=="done"&&state.taskMode===mode;if(active&&currentLoginMatchesSavedTask){showView("progressView");return;}forceFreshTask=Boolean(active&&!currentLoginMatchesSavedTask);await beginMode(mode,event.detail||{});});
 
-(async()=>{history=await storageGet(HISTORY_KEY)||[];etaProfile=await storageGet(ETA_PROFILE_KEY)||[];state=await storageGet(STATE_KEY)||state;state.phone="";state.stats={...emptyStats(),...(state.stats||{})};syncElapsedTimer();let authenticated=false,auth=null;try{const id=await currentTab();const command=location.hostname==="ads.temu.com"?"ADS_AUTH_STATUS":"USER_INFO";auth=command==="USER_INFO"?await sellerAuth(id):await collect(id,command,{},15000);authenticated=Boolean(auth.success);}catch{}const adsLogin=location.hostname==="ads.temu.com"&&location.pathname.includes("login");const correctTaskHost=(state.taskMode==="ads"&&location.hostname==="ads.temu.com")||((state.taskMode==="seller"||state.taskMode==="products")&&(location.hostname==="agentseller-us.temu.com"||location.hostname==="agentseller.temu.com"));const activeSavedTask=(state.status==="running"||state.status==="failed"||state.status==="paused")&&state.phase!=="done"&&correctTaskHost;currentLoginMatchesSavedTask=!activeSavedTask||savedTaskMatchesAuth(auth);forceFreshTask=Boolean(activeSavedTask&&authenticated&&!currentLoginMatchesSavedTask);const resuming=!adsLogin&&state.status==="running"&&correctTaskHost&&currentLoginMatchesSavedTask;const recoverable=!adsLogin&&state.status==="failed"&&state.phase!=="done"&&correctTaskHost&&currentLoginMatchesSavedTask;$("temuCollectorRoot").hidden=!(authenticated||resuming||recoverable);render();if(authenticated&&typeof wbDailyMount==="function")wbDailyMount().catch(()=>{});if(resuming){showView("progressView");run();return;}if(recoverable){showView("progressView");return;}const launch=await storageGet(LAUNCH_KEY);const correctHost=((launch?.mode==="seller"||launch?.mode==="products")&&(location.hostname==="agentseller-us.temu.com"||location.hostname==="agentseller.temu.com"))||(launch?.mode==="ads"&&location.hostname==="ads.temu.com");if(authenticated&&correctHost&&Date.now()-Number(launch.at||0)<1800000){await storageSet({[LAUNCH_KEY]:null});await beginMode(launch.mode,launch);if(launch.scheduleAutoStart===true){await startConfirmed();}}})();
+(async()=>{
+ history=await storageGet(HISTORY_KEY)||[];
+ etaProfile=await storageGet(ETA_PROFILE_KEY)||[];
+ state=await storageGet(STATE_KEY)||state;
+ state.phone="";
+ state.stats={...emptyStats(),...(state.stats||{})};
+ syncElapsedTimer();
+ const id=await currentTab().catch(()=>null);
+ const authPage=typeof wbDailyAuthPage==="function"&&wbDailyAuthPage(location.href);
+ if(authPage)return;
+ const scheduled=state.scheduleRunId&&await storageGet("workbench.collector.schedule.run.v2");
+ const ownsScheduledTask=scheduled?.status==="running"&&scheduled.id===state.scheduleRunId&&scheduled.tabId===id;
+ let authenticated=false,auth=null;
+ try{
+  const command=location.hostname==="ads.temu.com"?"ADS_AUTH_STATUS":"USER_INFO";
+  auth=command==="USER_INFO"?await sellerAuth(id):await collect(id,command,{},15000);
+  authenticated=Boolean(auth.success);
+ }catch{}
+ const correctTaskHost=(state.taskMode==="ads"&&location.hostname==="ads.temu.com")||
+  ((state.taskMode==="seller"||state.taskMode==="products")&&(location.hostname==="agentseller-us.temu.com"||location.hostname==="agentseller.temu.com"));
+ const activeSavedTask=["running","failed","paused"].includes(state.status)&&state.phase!=="done"&&correctTaskHost;
+ currentLoginMatchesSavedTask=!activeSavedTask||savedTaskMatchesAuth(auth);
+ forceFreshTask=Boolean(activeSavedTask&&authenticated&&!currentLoginMatchesSavedTask);
+ const resuming=state.status==="running"&&correctTaskHost&&currentLoginMatchesSavedTask&&(!state.scheduleRunId||ownsScheduledTask);
+ const recoverable=state.status==="failed"&&state.phase!=="done"&&correctTaskHost&&currentLoginMatchesSavedTask;
+ $("temuCollectorRoot").hidden=!(authenticated||resuming||recoverable);
+ render();
+ if(authenticated&&typeof wbDailyMount==="function")wbDailyMount().catch(()=>{});
+ if(resuming){
+  if(ownsScheduledTask)pendingLaunchContext={scheduleRunId:scheduled.id,tabId:id};
+  showView("progressView");run();return;
+ }
+ const launch=await storageGet(LAUNCH_KEY);
+ const correctHost=((launch?.mode==="seller"||launch?.mode==="products")&&(location.hostname==="agentseller-us.temu.com"||location.hostname==="agentseller.temu.com"))||(launch?.mode==="ads"&&location.hostname==="ads.temu.com");
+ if(authenticated&&correctHost&&Date.now()-Number(launch.at||0)<1800000&&(launch.tabId==null||launch.tabId===id)){
+  await storageSet({[LAUNCH_KEY]:null});
+  await beginMode(launch.mode,launch);
+  if(launch.scheduleAutoStart===true)await startConfirmed(launch);
+ }else if(recoverable)showView("progressView");
+})();
 
 
 $('collectorTrafficOpen')?.addEventListener('click',async()=>{const result=await runtime({type:'WORKBENCH_OPEN_TRAFFIC_ACCELERATOR'});if(result?.ok)closeOverlay();else alert(result?.error||'流量加速器打开失败')});

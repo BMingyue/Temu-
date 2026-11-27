@@ -76,6 +76,20 @@ class CollectorControlIsolationTests(unittest.TestCase):
         self.assertEqual(saved['sidebar_error'],'menu timeout')
         self.assertNotIn('unexpected',saved)
 
+    def test_auth_pause_is_retained_and_does_not_claim_a_queued_command(self):
+        client = {**self.client('chromeclient1', '10001', 'Chrome'), 'claim': False}
+        auth_state = {'auth_paused': True, 'auth_paused_at': 123456, 'auth_reason': 'Temu 登录已失效'}
+        requested = collector_control.request(self.data, {'mall_id': '10001', 'client_id': 'chromeclient1'})
+        response = collector_control.bridge(self.data, {**client, 'auto_state': auth_state})
+        self.assertIsNone(response['command'])
+        self.assertTrue(response['pending'])
+        self.assertEqual(collector_control.read(self.data)['clients']['chromeclient1']['auto_state'], auth_state)
+
+        recovered = {'auth_paused': False, 'auth_paused_at': 0, 'auth_reason': ''}
+        response = collector_control.bridge(self.data, {**client, 'claim': True, 'auto_state': recovered})
+        self.assertEqual(response['command']['id'], requested['command_id'])
+        self.assertEqual(collector_control.read(self.data)['clients']['chromeclient1']['auto_state'], recovered)
+
     def test_accelerator_requires_02010_and_only_matching_shop_claims(self):
         old={**self.client('chromeclient1','10001','Chrome'),'version':'0.20.8'}
         collector_control.bridge(self.data,old)

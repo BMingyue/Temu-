@@ -318,6 +318,7 @@ async function wbCollectSidebarAlerts(tab,identity) {
   for(const [old,at] of wbSidebarAttempts)if(now-at>3600000)wbSidebarAttempts.delete(old);
   try {
     const autoState=(await chrome.storage?.local?.get?.('workbench.auto.v1'))?.['workbench.auto.v1']||{};
+    if(autoState.authPaused)return;
     const prevSidebar=(await chrome.storage?.local?.get?.('workbench.sidebar.status.v1'))?.['workbench.sidebar.status.v1']||{};
     const recentFull=prevSidebar.mall_id===mall&&Date.now()-Number(prevSidebar.full_checked_at||0)<15*60000;
     const passiveOnly=Boolean(tab.active&&autoState.silentMode!==false&&recentFull);
@@ -325,6 +326,8 @@ async function wbCollectSidebarAlerts(tab,identity) {
     const result=(await chrome.scripting.executeScript({target:{tabId:tab.id,frameIds:[0]},func:wbReadSidebarBadges,args:[{passiveOnly}]}))[0]?.result;
     if(!result||result.sourceMallId!==mall)return;
     const after=await wbSellerIdentity(await chrome.tabs.get(tab.id));
+    if(after.authExpired)await globalThis.wbPauseOnAuthError?.(after);
+    if((await globalThis.wbAutoRead?.())?.authPaused)return;
     if(String(after.current_mall_id||'')!==mall)return;
     // In passive foreground mode, keep previously verified clear/attention leaf state rather than overwriting with 'unknown'.
     if(passiveOnly&&!result.rows.some(r=>r.status==='attention')&&result.rows.some(r=>r.status==='unknown')&&recentFull){
@@ -343,12 +346,17 @@ globalThis.wbCollectSidebarAlerts=wbCollectSidebarAlerts;
 // toggle: this only observes the navigation of an already open seller tab.
 const wbSidebarPollAttempts=new Map();
 async function wbSidebarPoll(tab) {
+  if((await globalThis.wbAutoRead?.())?.authPaused)return;
   if(!wbSellerUrl(tab?.url)||wbProductHelper(tab))return;
   const now=Date.now();
   if(now-(wbSidebarPollAttempts.get(tab.id)||0)<60000)return;
   wbSidebarPollAttempts.set(tab.id,now);
   for(const [id,at] of wbSidebarPollAttempts)if(now-at>3600000)wbSidebarPollAttempts.delete(id);
-  try {await wbCollectSidebarAlerts(tab,await wbSellerIdentity(tab))}
+  try {
+    const identity=await wbSellerIdentity(tab);
+    if(identity.authExpired){await globalThis.wbPauseOnAuthError?.(identity);return}
+    await wbCollectSidebarAlerts(tab,identity);
+  }
   catch(error) {
     await chrome.storage?.local?.set({'workbench.sidebar.status.v1':{checked_at:0,error:String(error.message||error).slice(0,200)}});
     throw error;
@@ -357,8 +365,10 @@ async function wbSidebarPoll(tab) {
 // MV3 alarms run independently of page-panel mounting and background page
 // timers. Keep a bounded number of existing tabs; never create or navigate one.
 async function wbSidebarBackgroundPoll() {
+  if((await globalThis.wbAutoRead?.())?.authPaused)return;
   const tabs=await chrome.tabs.query({url:['https://agentseller.temu.com/*','https://agentseller-us.temu.com/*']});
-  for(const tab of tabs.filter(tab=>tab.status==='complete'&&!wbProductHelper(tab)).sort((a,b)=>Number(b.active)-Number(a.active)).slice(0,8)) {
+  for(const tab of tabs.filter(tab=>tab.status==='complete'&&wbSellerUrl(tab.url)&&!wbProductHelper(tab)).sort((a,b)=>Number(b.active)-Number(a.active)).slice(0,8)) {
+    if((await globalThis.wbAutoRead?.())?.authPaused)break;
     await wbSidebarPoll(tab).catch(()=>{});
   }
 }

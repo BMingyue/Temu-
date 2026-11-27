@@ -105,6 +105,12 @@ function harness(options={}) {
       }
     }
   };
+  Object.assign(context,{
+    wbCollectionIdentity:context.wbSellerIdentity,wbCheckTabAuth:async()=>{},
+    wbIsAuthExpiredError:()=>false,wbPauseOnAuthError:async()=>false,
+    wbCreateSilentTab:url=>context.chrome.tabs.create({url,active:false}),
+    wbCloseSilentTab:id=>context.chrome.tabs.remove(id),
+  });
   vm.createContext(context);
   vm.runInContext(fs.readFileSync('./browser_extension/workbench-auto.js','utf8').split('\n').find(line=>line.startsWith('const wbManualTaskBusy=')),context);
   vm.runInContext(source+';globalThis.runTick=wbProductStatusTick;',context);

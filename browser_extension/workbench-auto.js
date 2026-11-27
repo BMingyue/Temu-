@@ -25,20 +25,186 @@ async function wbWithKeepAlive(fn){
  try{return await fn();}
  finally{if(timer!=null&&typeof clearInterval==='function')clearInterval(timer);}
 }
-async function wbCreateSilentTab(url){
- const created=await chrome.tabs.create({url,active:false});
- if(created?.id!=null&&typeof chrome.tabs?.update==='function'){
-  await chrome.tabs.update(created.id,{muted:true,autoDiscardable:false}).catch(()=>{});
+const WB_SILENT_TABS_KEY='workbench.silentTabs.v1';
+const WB_SILENT_PARAMS=['wb_product_status','wb_auto_flow','wb_accelerator_status','wb_daily_audit','wb_schedule'];
+const wbLiveSilentTabs=new Set();
+let wbSilentTabQueue=Promise.resolve();
+let wbSilentCleanupNeeded=false;
+function wbSilentSerial(operation){
+ const task=wbSilentTabQueue.then(operation);
+ wbSilentTabQueue=task.catch(()=>{});
+ return task;
+}
+async function wbSilentRegistry(){
+ const entries=(await chrome.storage.local.get(WB_SILENT_TABS_KEY))[WB_SILENT_TABS_KEY];
+ return Array.isArray(entries)?entries:[];
+}
+async function wbRemoveOwnedTab(tabId,expectedParam,expectedMarker){
+ let tab;
+ try{tab=await chrome.tabs.get(tabId)}
+ catch(error){if(/no tab with id|invalid tab id/i.test(String(error?.message||error)))return;throw error}
+ if(!tab)return;
+ const authUrl=[tab.pendingUrl,tab.url].find(value=>globalThis.wbAuthUrl?.(value));
+ if(authUrl)await wbTripAuthPause(WB_AUTH_REQUIRED,authUrl).catch(()=>{});
+ let keep=false;
+ try{
+  const url=new URL(tab.url);
+  const marked=WB_SILENT_PARAMS.some(key=>url.searchParams.has(key))||
+   (expectedParam&&url.searchParams.get(expectedParam)===expectedMarker);
+  keep=tab.active===true&&['https:','http:'].includes(url.protocol)&&!marked&&!authUrl;
+ }catch{}
+ if(keep)return;
+ try{await chrome.tabs.remove(tabId)}
+ catch(error){if(!/no tab with id|invalid tab id/i.test(String(error?.message||error)))throw error}
+}
+async function wbSweepSilentTabs(entries){
+ const remaining=[];
+ for(const entry of entries){
+  if(wbLiveSilentTabs.has(entry)){remaining.push(entry);continue}
+  try{
+   if(typeof entry==='number')await wbRemoveOwnedTab(entry);
+   else if(entry?.pendingUrl){
+    const tabs=await chrome.tabs.query({});
+    for(const tab of tabs){
+     if(tab.url===entry.pendingUrl||tab.pendingUrl===entry.pendingUrl)await wbRemoveOwnedTab(tab.id);
+    }
+   }
+  }catch{wbSilentCleanupNeeded=true;remaining.push(entry)}
  }
- return created;
+ if(remaining.length!==entries.length)await chrome.storage.local.set({[WB_SILENT_TABS_KEY]:remaining});
+ return remaining;
+}
+async function wbCleanSilentOrphanTabs(){
+ return wbSilentSerial(async()=>{
+  wbSilentCleanupNeeded=false;
+  try{return await wbSweepSilentTabs(await wbSilentRegistry())}
+  catch(error){wbSilentCleanupNeeded=true;throw error}
+ });
+}
+async function wbCreateSilentTab(url,{prepare}={}){
+ return wbSilentSerial(async()=>{
+  await wbRequireAuthAvailable();
+  // Stage at a unique blank page until its ID is durable. The reservation
+  // also identifies the blank tab if the worker stops during tabs.create.
+  const orphans=await wbSweepSilentTabs(await wbSilentRegistry());
+  await wbRequireAuthAvailable();
+  if(orphans.length||wbLiveSilentTabs.size)throw Error('已有静默采集助手页，请稍后重试');
+  const pendingUrl='about:blank#workbench-silent-'+crypto.randomUUID();
+  await chrome.storage.local.set({[WB_SILENT_TABS_KEY]:[{pendingUrl}]});
+  let created;
+  try{
+   await wbRequireAuthAvailable();
+   created=await chrome.tabs.create({url:pendingUrl,active:false});
+   wbLiveSilentTabs.add(created.id);
+   await chrome.storage.local.set({[WB_SILENT_TABS_KEY]:[created.id]});
+   await prepare?.(created);
+   await wbRequireAuthAvailable();
+   try{await chrome.tabs.update(created.id,{muted:true,autoDiscardable:false})}catch{}
+   await wbRequireAuthAvailable();
+   const updated=await chrome.tabs.update(created.id,{url});
+   return {...created,...updated};
+  }catch(error){
+   if(created){
+    wbLiveSilentTabs.delete(created.id);
+    try{
+     await wbRemoveOwnedTab(created.id);
+     await chrome.storage.local.set({[WB_SILENT_TABS_KEY]:[]});
+    }catch{wbSilentCleanupNeeded=true}
+   }else wbSilentCleanupNeeded=true;
+   throw error;
+  }
+ });
+}
+async function wbCloseSilentTab(tabId,expectedParam,expectedMarker){
+ return wbSilentSerial(async()=>{
+  const live=wbLiveSilentTabs.has(tabId);
+  let entries=[];
+  try{entries=await wbSilentRegistry()}
+  catch{wbSilentCleanupNeeded=true}
+  if(!live&&!entries.includes(tabId))return;
+  try{
+   await wbRemoveOwnedTab(tabId,expectedParam,expectedMarker);
+   if(entries.includes(tabId))await chrome.storage.local.set({[WB_SILENT_TABS_KEY]:entries.filter(id=>id!==tabId)});
+  }catch{wbSilentCleanupNeeded=true} // Keep the durable ID for the next cleanup.
+  finally{wbLiveSilentTabs.delete(tabId)}
+ });
 }
 globalThis.wbAutoIntervalMs=wbAutoIntervalMs;
 globalThis.wbRetryBackoffMs=wbRetryBackoffMs;
 globalThis.wbWithKeepAlive=wbWithKeepAlive;
 globalThis.wbCreateSilentTab=wbCreateSilentTab;
+globalThis.wbCloseSilentTab=wbCloseSilentTab;
+globalThis.wbCleanSilentOrphanTabs=wbCleanSilentOrphanTabs;
+globalThis.wbOwnsSilentTab=tabId=>wbLiveSilentTabs.has(tabId);
 const wbAutoDay=()=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date());
 async function wbAutoRead(){const {leaseUntil,...state}=(await chrome.storage.local.get(WB_AUTO_KEY))[WB_AUTO_KEY]||{enabled:true,scopes:{}};return state}
-async function wbAutoWrite(patch){const state=await wbAutoRead();await chrome.storage.local.set({[WB_AUTO_KEY]:{...state,...patch}})}
+let wbAutoWriteQueue=Promise.resolve();
+function wbAutoWrite(patch){
+ const task=wbAutoWriteQueue.then(async()=>{
+  const state=await wbAutoRead();
+  const next=typeof patch==='function'?patch(state):patch;
+  if(next)await chrome.storage.local.set({[WB_AUTO_KEY]:{...state,...next}});
+ });
+ wbAutoWriteQueue=task.catch(()=>{});
+ return task;
+}
+globalThis.wbAutoRead=wbAutoRead;
+const WB_AUTH_REQUIRED='账号已掉线，请先重新登录商家后台';
+const wbAuthBackoffReset={retryAt:0,productRetryAt:0,acceleratorRetryAt:0,flowFailures:0,productFailures:0,acceleratorFailures:0,error:'',productError:'',acceleratorError:''};
+let wbAuthPausePending=0;
+function wbAuthError(url=''){
+ return Object.assign(Error(WB_AUTH_REQUIRED),{authExpired:true,authUrl:url});
+}
+async function wbRequireAuthAvailable(){
+ if((await wbAutoRead()).authPaused||wbAuthPausePending)throw wbAuthError();
+}
+async function wbTripAuthPause(reason,authUrl=''){
+ wbAuthPausePending++;
+ try{
+  await wbAutoWrite(state=>state.authPaused
+   ? (!state.authUrl&&authUrl?{authUrl}:null)
+   : {authPaused:true,authPausedAt:Date.now(),authReason:String(reason||WB_AUTH_REQUIRED),authUrl,message:WB_AUTH_REQUIRED});
+  globalThis.wbIdentityCacheClear?.();
+ }finally{wbAuthPausePending--}
+}
+async function wbClearAuthPause(){
+ await wbAutoWrite(state=>state.authPaused&&!wbAuthPausePending?{
+  authPaused:false,authPausedAt:0,authReason:'',authUrl:'',...wbAuthBackoffReset,message:'商家后台登录已恢复，静默采集已就绪',
+ }:null);
+}
+async function wbPauseOnAuthError(error,url=''){
+ if(!globalThis.wbIsAuthExpiredError?.(error)&&error?.authExpired!==true)return false;
+ const reason=error?.message||error?.error||error?.errorMsg||WB_AUTH_REQUIRED;
+ await wbTripAuthPause(reason,error?.authUrl||(globalThis.wbAuthUrl?.(url)?url:''));
+ return true;
+}
+async function wbCheckTabAuth(tab){
+ const url=[tab?.pendingUrl,tab?.url].find(value=>globalThis.wbAuthUrl?.(value));
+ if(!url)return;
+ const error=wbAuthError(url);
+ await wbPauseOnAuthError(error);
+ throw error;
+}
+async function wbCollectionIdentity(tab,force=false){
+ await wbCheckTabAuth(tab);
+ if(force&&tab?.status&&tab.status!=='complete')return null;
+ const identity=await wbSellerIdentity(tab,{verifiedOnly:force});
+ if(identity.authExpired){
+  const error=wbAuthError();
+  await wbPauseOnAuthError(error);
+  throw error;
+ }
+ if(force&&(identity.success===false||!/^\d+$/.test(String(identity.current_mall_id||''))))return null;
+ if(force&&(await wbAutoRead()).authPaused){
+  const current=await chrome.tabs.get(tab.id).catch(()=>null);
+  if(!wbSameReadyTab(tab,current))return null;
+  await wbClearAuthPause();
+ }
+ return identity;
+}
+globalThis.wbCheckTabAuth=wbCheckTabAuth;
+globalThis.wbPauseOnAuthError=wbPauseOnAuthError;
+globalThis.wbCollectionIdentity=wbCollectionIdentity;
 const wbTransientTabMessageError=error=>/message (?:channel|port) closed|receiving end does not exist|could not establish connection|no tab with id/i.test(String(error?.message||error||''));
 const wbTabMessageSleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function wbWaitForTabReady(tabId,timeout=10000){
@@ -47,10 +213,13 @@ async function wbWaitForTabReady(tabId,timeout=10000){
  while(Date.now()<deadline){
   const tab=await chrome.tabs.get(tabId).catch(()=>null);
   if(!tab)throw Error(`No tab with id: ${tabId}.`);
+  await wbCheckTabAuth(tab);
   if(tab.status!=='loading')return tab;
   await wbTabMessageSleep(250);
  }
- return chrome.tabs.get(tabId);
+ const tab=await chrome.tabs.get(tabId);
+ await wbCheckTabAuth(tab);
+ return tab;
 }
 async function wbAutoCall(tabId,command,payload={}){
  const timeout=command==='ACTIVITIES'?1020000:command==='PRODUCTS'?600000:command==='VERIFY_SELLER_SHOP'?15000:180000;
@@ -61,10 +230,17 @@ async function wbAutoCall(tabId,command,payload={}){
    await wbWaitForTabReady(tabId);
    const response=chrome.tabs.sendMessage(tabId,{type:'TEMU_COLLECT',tabId,command,payload,timeout});
    const r=await Promise.race([response,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('页面读取超时（'+command+'），请刷新对应商家页面后重试')),timeout+5000)})]);
-   if(r?.success!==true){const error=Error(r?.error||r?.errorMsg||'页面未返回有效数据');if(r?.errorCode==='FLOW_EMPTY_SUMMARY')error.errorCode='FLOW_EMPTY_SUMMARY';throw error}
+   if(r?.success!==true){
+    const expired=r?.authExpired===true||globalThis.wbIsAuthExpiredError?.(r);
+    const error=Error(r?.error||r?.errorMsg||(expired?WB_AUTH_REQUIRED:'页面未返回有效数据'));
+    if(r?.errorCode==='FLOW_EMPTY_SUMMARY')error.errorCode='FLOW_EMPTY_SUMMARY';
+    if(expired)error.authExpired=true;
+    throw error;
+   }
    return r;
   }catch(error){
    lastError=error;
+   if(await wbPauseOnAuthError(error))throw wbAuthError(error.authUrl);
    if(!wbTransientTabMessageError(error)||attempt===2)throw error;
    await wbTabMessageSleep(250*(attempt+1));
   }finally{clearTimeout(timer)}
@@ -80,15 +256,17 @@ async function wbFlowTarget(source,mall,name){
  candidates.sort((a,b)=>Number(b.id===source.id)-Number(a.id===source.id)||Number(b.active)-Number(a.active)||Number(b.lastAccessed||0)-Number(a.lastAccessed||0));
  for(const candidate of candidates){
   try{
-   const identity=await wbSellerIdentity(candidate);
+   const identity=await wbCollectionIdentity(candidate);
    if(String(identity.current_mall_id||'')!==mall)continue;
    const checked=await wbProductGuard(candidate.id,mall,name);
    if(wbUsFlowCandidate(checked))return checked;
-  }catch{}
+  }catch(error){if(await wbPauseOnAuthError(error))throw error}
  }
  return source;
 }
 async function wbAutoTick(tab,force=false,expectedMall=""){
+ const initial=await wbAutoRead();
+ if(initial.authPaused&&!force)return initial;
  await globalThis.wbTrafficReady?.catch?.(()=>{});
  if(wbAutoRunning||globalThis.wbTrafficActive)return wbAutoRead();
  wbAutoRunning=true;
@@ -96,12 +274,14 @@ async function wbAutoTick(tab,force=false,expectedMall=""){
  return wbWithKeepAlive(async()=>{
  try{
   let state=await wbAutoRead();
-  if(!force&&!state.enabled)return state;
-  if(!tab?.id||!wbSellerUrl(tab.url))return state;
+  if(!force&&(state.authPaused||!state.enabled))return state;
+  await wbCheckTabAuth(tab);
+  if(!tab?.id||!wbSellerUrl(tab.url))return force?{...state,error:WB_AUTH_REQUIRED,message:WB_AUTH_REQUIRED}:state;
+  const identity=await wbCollectionIdentity(tab,force);
+  if(!identity)return {...state,error:WB_AUTH_REQUIRED,message:WB_AUTH_REQUIRED};
   const manual=(await chrome.storage.local.get('temuCollectorState.v2'))['temuCollectorState.v2'];
   if(wbManualTaskBusy(manual)){await wbAutoWrite({message:'手动采集正在运行，自动更新等待中'});return wbAutoRead()}
   await wbAutoWrite({message:'正在识别当前店铺'});
-  const identity=await wbSellerIdentity(tab);
   const mall=String(identity.current_mall_id||'');
   const shop=identity.shops?.find(s=>String(s.mall_id)===mall)||{mall_id:mall,name:identity.store_name||''};
   if(!/^\d+$/.test(mall))throw Error('无法确认当前店铺，请先完成商家后台登录');
@@ -117,6 +297,7 @@ async function wbAutoTick(tab,force=false,expectedMall=""){
   const job='FLOW-'+Date.now()+'-'+mall.slice(-4);
   await wbAutoWrite({job,lastAutoStage:'flow',message:`${shop.name}：正在后台静默采集流量`,startedAt:Date.now()});
   if(new URL(target.url).pathname!=='/main/flux-analysis'){
+   await wbProductGuard(tab.id,mall,shop.name);
    flowMarker=crypto.randomUUID();
    const url=new URL('/main/flux-analysis',target.url);url.searchParams.set('wb_auto_flow',flowMarker);
    target=await wbCreateSilentTab(url.href);flowTab=target.id;
@@ -129,10 +310,10 @@ async function wbAutoTick(tab,force=false,expectedMall=""){
   };
   await guardTarget();
   for(const dimension of dimensions){
-   state=await wbAutoRead();if(!force&&!state.enabled)throw Error('自动更新已暂停');
+   state=await wbAutoRead();if(state.authPaused)throw wbAuthError();if(!force&&!state.enabled)throw Error('自动更新已暂停');
    const currentManual=(await chrome.storage.local.get('temuCollectorState.v2'))['temuCollectorState.v2'];
    if(wbManualTaskBusy(currentManual))throw Error('手动采集已开始，自动更新让路');
-   const before=await wbSellerIdentity(tab);
+   const before=await wbCollectionIdentity(tab);
    if(String(before.current_mall_id)!==mall)throw Error('店铺已切换，本轮停止以避免数据混入');
    await wbProductGuard(tab.id,mall,shop.name);
    await guardTarget();
@@ -140,7 +321,7 @@ async function wbAutoTick(tab,force=false,expectedMall=""){
    try{result=await wbAutoCall(target.id,'FLOW',{dimensions:[dimension],mallId:mall,requestHeaders:{mallid:mall}})}
    catch(error){if(error?.errorCode!=='FLOW_EMPTY_SUMMARY')throw error;empty=true}
    await guardTarget();
-   const after=await wbSellerIdentity(tab);
+   const after=await wbCollectionIdentity(tab);
    if(String(after.current_mall_id)!==mall)throw Error('采集中店铺发生变化，本批不保存');
    await wbProductGuard(tab.id,mall,shop.name);
    if(empty){
@@ -167,17 +348,15 @@ async function wbAutoTick(tab,force=false,expectedMall=""){
    await wbAutoWrite({scopes:{...state.scopes,[key]:{...state.scopes?.[key],updatedAt:finishedStamp,day:full&&!emptyDimensions.length?wbAutoDay():last.day,emptyDimensions}},retryAt:0,flowFailures:0,retryScope:key,error:warning,message:warning?`${shop.name}：已静默更新 ${validDimensions.length}/${dimensions.length} 个流量范围；${warning}`:`${shop.name}：流量已静默同步`,finishedAt:finishedStamp,flowFinishedAt:finishedStamp});
 
  }catch(e){
+  if(await wbPauseOnAuthError(e,tab?.url))return {...await wbAutoRead(),error:WB_AUTH_REQUIRED,message:WB_AUTH_REQUIRED};
   const prev=await wbAutoRead();
   const failures=Number(prev.flowFailures||0)+1;
   const delay=wbRetryBackoffMs(failures);
   await wbAutoWrite({flowFailures:failures,retryAt:Date.now()+delay,retryScope:flowScope,error:String(e.message||e),message:`流量自动采集暂缓，${Math.round(delay/60000)} 分钟后自动重试`});
  }
  finally{
-  if(flowTab!=null){
-   const owned=await chrome.tabs.get(flowTab).catch(()=>null);
-   if(owned&&new URL(owned.url||'about:blank').searchParams.get('wb_auto_flow')===flowMarker)await chrome.tabs.remove(flowTab).catch(()=>{});
-  }
-  wbAutoRunning=false;
+  try{if(flowTab!=null)await wbCloseSilentTab(flowTab,'wb_auto_flow',flowMarker)}
+  finally{wbAutoRunning=false}
  }
  return wbAutoRead();
  });
@@ -186,14 +365,21 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
  if(sender.id!==chrome.runtime.id)return false;
  if(message?.type==='WORKBENCH_AUTO_TICK'){(wbProductHelper(sender.tab)?wbAutoRead():wbScheduledCollect(sender.tab)).then(reply).catch(e=>reply({error:String(e)}));return true}
  if(message?.type==='WORKBENCH_AUTO_STATUS'){wbAutoRead().then(reply);return true}
- if(message?.type==='WORKBENCH_AUTO_ENABLE'){wbAutoWrite({enabled:message.enabled===true,retryAt:0,productRetryAt:0,acceleratorRetryAt:0,flowFailures:0,productFailures:0,acceleratorFailures:0}).then(wbAutoRead).then(reply);return true}
+ if(message?.type==='WORKBENCH_AUTO_ENABLE'){
+  (async()=>{
+   await wbAutoWrite({enabled:message.enabled===true,...wbAuthBackoffReset});
+   if(message.enabled===true&&(await wbAutoRead()).authPaused)await wbTryAuthResume();
+   return wbAutoRead();
+  })().then(reply).catch(error=>reply({error:String(error?.message||error)}));
+  return true;
+ }
  if(message?.type==='WORKBENCH_ACCELERATOR_NOW'){
   (async()=>{
    const tab=sender.tab;
-   if(!tab||!wbSellerUrl(tab.url)||wbProductHelper(tab))throw Error('请在当前店铺卖家页点击更新加速器');
-   const identity=await wbSellerIdentity(tab);
+   if(wbProductHelper(tab))throw Error('请在当前店铺卖家页点击更新加速器');
+   const identity=await wbCollectionIdentity(tab,true);
+   if(!identity)throw Error(WB_AUTH_REQUIRED);
    const mall=String(identity.current_mall_id||'');
-   if(!/^\d+$/.test(mall))throw Error('无法识别当前店铺，请确认已登录卖家中心');
    const browser=await wbBrowserIdentity();
    const body={mall_id:mall,task_type:'accelerator_status',client_id:browser.client_id};
    const response=await wbBridgeFetch(WORKBENCH_CONFIG.api+'/api/collector/collect-now',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(8000)});
@@ -214,6 +400,12 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
 // Page timers are throttled when seller tabs are in the background. Alarms
 // also wake the MV3 worker and check the same guarded, current-shop collector.
 async function wbScheduledCollect(tab) {
+ const state=await wbAutoRead();
+ if(state.authPaused)return state;
+ if(globalThis.wbAuthUrl?.(tab?.url)){
+  await wbTripAuthPause(WB_AUTH_REQUIRED,tab.url);
+  return wbAutoRead();
+ }
  await globalThis.wbTrafficReady?.catch?.(()=>{});
  if(wbScheduledRunning||wbAutoRunning||globalThis.wbTrafficActive)return wbAutoRead();
  wbScheduledRunning=true;
@@ -222,18 +414,60 @@ async function wbScheduledCollect(tab) {
   // received while the previous stage was running.
   for(const collect of [wbProductStatusTick,wbAcceleratorStatusTick,wbAutoTick]){
    const control=await wbControlPoll(tab);
-   if(control?.pending||control?.handled||wbAutoRunning)return wbAutoRead();
-   await collect(tab);
+   if(control?.pending||control?.handled||wbAutoRunning||(await wbAutoRead()).authPaused)return wbAutoRead();
+   const result=await collect(tab);
+   if(result?.authPaused){
+    await wbReportAuthPause(result).catch(()=>{});
+    return result;
+   }
   }
   return wbAutoRead();
  }finally{wbScheduledRunning=false}
 }
+const WB_SELLER_TAB_MATCHES=['https://agentseller.temu.com/*','https://agentseller-us.temu.com/*'];
+const wbReadySellerTabs=tabs=>tabs.filter(tab=>wbSellerUrl(tab.url)&&!wbProductHelper(tab)&&tab.status==='complete')
+ .sort((a,b)=>Number(b.active)-Number(a.active)||Number(b.lastAccessed||0)-Number(a.lastAccessed||0));
+const wbSameReadyTab=(before,current)=>current?.status==='complete'&&current.url===before.url&&(!current.pendingUrl||current.pendingUrl===current.url);
+let wbAuthRecoveryInFlight=null;
+async function wbTryAuthResume(tabs){
+ if(wbAuthRecoveryInFlight)return wbAuthRecoveryInFlight;
+ wbAuthRecoveryInFlight=(async()=>{
+  const candidates=wbReadySellerTabs(tabs??await chrome.tabs.query({url:WB_SELLER_TAB_MATCHES}));
+  for(const tab of candidates){
+   const identity=await wbSellerIdentity(tab,{verifiedOnly:true});
+   if(identity.success===true&&/^\d+$/.test(String(identity.current_mall_id||''))){
+    const current=await chrome.tabs.get(tab.id).catch(()=>null);
+    if(!wbSameReadyTab(tab,current))continue;
+    await wbClearAuthPause();
+    return current;
+   }
+  }
+  return null;
+ })().finally(()=>{wbAuthRecoveryInFlight=null});
+ return wbAuthRecoveryInFlight;
+}
 async function wbBackgroundCollect() {
- await globalThis.wbTrafficReady?.catch?.(()=>{});
- const tabs = await chrome.tabs.query({url:["https://agentseller.temu.com/*","https://agentseller-us.temu.com/*"]});
- const tab = tabs.filter(tab=>wbSellerUrl(tab.url)&&!wbProductHelper(tab)&&tab.status==="complete")
-   .sort((a,b)=>Number(b.active)-Number(a.active)||Number(b.lastAccessed||0)-Number(a.lastAccessed||0))[0];
- if (!tab) return;
+ if(wbSilentCleanupNeeded)await wbCleanSilentOrphanTabs().catch(()=>{});
+ await globalThis.wbfExpireSchedule?.();
+ const state=await wbAutoRead();
+ const tabs=await chrome.tabs.query({url:[...WB_SELLER_TAB_MATCHES,'https://ads.temu.com/*']});
+ if(state.authPaused){
+  const recovered=await wbTryAuthResume(tabs);
+  if(recovered)return wbScheduledCollect(recovered);
+  await wbReportAuthPause(state).catch(()=>{});
+  return state;
+ }
+ const tab=wbReadySellerTabs(tabs)[0];
+ if(!tab){
+  const auth=tabs.find(item=>globalThis.wbAuthUrl?.(item.url));
+  if(auth&&!tabs.some(item=>wbSellerUrl(item.url)&&!wbProductHelper(item))){
+   await wbTripAuthPause(WB_AUTH_REQUIRED,auth.url);
+   const paused=await wbAutoRead();
+   await wbReportAuthPause(paused).catch(()=>{});
+   return paused;
+  }
+  return;
+ }
  return wbScheduledCollect(tab);
 }
 if(chrome.alarms) {
@@ -251,13 +485,73 @@ async function wbControlPost(body){
  const r=await wbBridgeFetch(WORKBENCH_CONFIG.api+'/api/bridge/collector-control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({version:chrome.runtime.getManifest().version,...body}),signal:AbortSignal.timeout(5000)});
  if(!r.ok)throw Error('本地采集控制连接失败');return r.json();
 }
+const wbAuthStateFields=state=>({
+ auth_paused:state.authPaused===true,
+ auth_paused_at:Number(state.authPausedAt||0),
+ auth_reason:String(state.authReason||''),
+});
+async function wbControlAutoState(status,mall){
+ const sidebar=(await chrome.storage.local.get('workbench.sidebar.status.v1'))['workbench.sidebar.status.v1']||{};
+ return {
+  enabled:status.enabled!==false,interval_minutes:Number(status.intervalMinutes)||60,
+  silent_mode:status.silentMode!==false,policy_revision:Number(status.policyRevision||0),
+  ...wbAuthStateFields(status),
+  product_error:(!status.productMallId||status.productMallId===mall)?status.productError||'':'',
+  flow_error:status.error||'',
+  flow_finished_at:Number(status.flowFinishedAt||status.finishedAt||0),flow_retry_at:Number(status.retryAt||0),
+  product_finished_at:status.productMallId===mall?Number(status.productFinishedAt||0):0,
+  product_retry_at:status.productMallId===mall?Number(status.productRetryAt||0):0,
+  accelerator_error:status.acceleratorMallId===mall?status.acceleratorError||'':'',
+  accelerator_finished_at:status.acceleratorMallId===mall?Number(status.acceleratorFinishedAt||0):0,
+  accelerator_retry_at:status.acceleratorMallId===mall?Number(status.acceleratorRetryAt||0):0,
+  sidebar_checked_at:sidebar.mall_id===mall?Number(sidebar.checked_at||0):0,
+  sidebar_error:String(sidebar.error||''),sidebar_probe:sidebar.mall_id===mall?JSON.stringify(sidebar.probe||{}):'',
+  last_auto_stage:String(status.lastAutoStage||''),
+ };
+}
+async function wbApplyAutoPolicy(policy){
+ let reset=false;
+ await wbAutoWrite(status=>{
+  if(!policy||Number(policy.revision||0)<=Number(status.policyRevision||0))return null;
+  reset=policy.reset_backoff!==false;
+  return {
+   enabled:policy.enabled!==false,intervalMinutes:Number(policy.interval_minutes)||60,
+   silentMode:policy.silent_mode!==false,policyRevision:Number(policy.revision),
+   ...(reset?wbAuthBackoffReset:{}),
+   ...(reset&&!status.authPaused?{message:policy.enabled!==false?'已按工作台指令开启静默自动采集':'已按工作台指令暂停自动采集'}:{}),
+  };
+ });
+ return reset&&policy.enabled!==false;
+}
+let wbAuthHeartbeatInFlight=null,wbLastAuthHeartbeat='';
+let wbLastAuthHeartbeatAt=0;
+async function wbReportAuthPause(status){
+ const heartbeat=String(status.authPausedAt||'');
+ if(wbAuthHeartbeatInFlight)return wbAuthHeartbeatInFlight;
+ if(heartbeat===wbLastAuthHeartbeat&&Date.now()-wbLastAuthHeartbeatAt<60000)return;
+ wbLastAuthHeartbeat=heartbeat;
+ wbLastAuthHeartbeatAt=Date.now();
+ wbAuthHeartbeatInFlight=(async()=>{
+  const browser=await wbBrowserIdentity();
+  const mall=status.lastSellerMallId||'';
+  const response=await wbControlPost({
+   client_id:browser.client_id,browser:browser.browser,mall_id:mall,store_name:status.lastSellerStoreName||'',
+   claim:false,blocked_reason:WB_AUTH_REQUIRED,message:WB_AUTH_REQUIRED,
+   auto_state:await wbControlAutoState(status,mall),
+  });
+  if(await wbApplyAutoPolicy(response.auto_policy))await wbTryAuthResume();
+ })().finally(()=>{wbAuthHeartbeatInFlight=null});
+ return wbAuthHeartbeatInFlight;
+}
 async function wbRunFullSilentSync(tab,mall,onProgress){
  const parts=[],errors=[];
  await onProgress('第 1/3 步：正在静默同步在售商品与活动报名').catch(()=>{});
  const prod=await wbProductStatusTick(tab,true,mall,onProgress);
+ if(prod?.authPaused||prod?.error===WB_AUTH_REQUIRED)return prod;
  if(prod?.productError)errors.push('商品＋活动：'+prod.productError);else parts.push(prod?.message||'商品＋活动已同步');
  await onProgress('第 2/3 步：正在静默核对全部在售商品加速器状态').catch(()=>{});
  const accel=await wbAcceleratorStatusTick(tab,true,mall,onProgress);
+ if(accel?.authPaused||accel?.error===WB_AUTH_REQUIRED)return accel;
  if(accel?.acceleratorError)errors.push('加速器：'+accel.acceleratorError);else parts.push('加速器已核对');
  await onProgress('第 3/3 步：正在静默采集店铺流量汇总与趋势').catch(()=>{});
  const flow=await wbAutoTick(tab,true,mall);
@@ -269,6 +563,15 @@ async function wbRunFullSilentSync(tab,mall,onProgress){
  };
 }
 async function wbControlPoll(tab){
+ let status=await wbAutoRead();
+ if(!status.authPaused&&globalThis.wbAuthUrl?.(tab?.url)&&!wbProductHelper(tab)){
+  await wbTripAuthPause(WB_AUTH_REQUIRED,tab.url);
+  status=await wbAutoRead();
+ }
+ if(status.authPaused){
+  await wbReportAuthPause(status).catch(()=>{});
+  return {pending:false,skipped:true};
+ }
  if(!wbSellerUrl(tab?.url)||wbProductHelper(tab))return {pending:false,skipped:true};
  if(wbControlPollInFlight)return wbControlPollInFlight;
  wbControlPolling=true;
@@ -277,35 +580,24 @@ async function wbControlPoll(tab){
   try{
    await globalThis.wbTrafficReady?.catch?.(()=>{});
    let status=await wbAutoRead();
-   const sidebar=(await chrome.storage.local.get('workbench.sidebar.status.v1'))['workbench.sidebar.status.v1']||{};
    const manual=(await chrome.storage.local.get('temuCollectorState.v2'))['temuCollectorState.v2'];
    const blocked=globalThis.wbTrafficActive?'流量加速器正在运行，请先暂停或停止加速任务':wbManualTaskBusy(manual)?'手动采集仍在运行，请先在采集面板停止任务':wbAutoRunning?'静默采集正在执行：'+(status.message||'正在读取当前店铺')+'；本次请求已排队，当前阶段结束后优先领取':'';
-   const identity=await wbSellerIdentity(tab);
+   const identity=await wbCollectionIdentity(tab);
    const mall=String(identity.current_mall_id||''),shop=identity.shops?.find(s=>String(s.mall_id)===mall)||{name:identity.store_name||''};
    const browser=await wbBrowserIdentity();
-   const productError = (!status.productMallId || status.productMallId===mall) ? status.productError || '' : '';
-   context={client_id:browser.client_id,browser:browser.browser,mall_id:mall,store_name:String(shop?.name||''),
-    auto_state:{enabled:status.enabled!==false,interval_minutes:Number(status.intervalMinutes)||60,silent_mode:status.silentMode!==false,policy_revision:Number(status.policyRevision||0),
-     product_error:productError,flow_error:status.error||'',
-     flow_finished_at:Number(status.flowFinishedAt||status.finishedAt||0),flow_retry_at:Number(status.retryAt||0),
-     product_finished_at:status.productMallId===mall?Number(status.productFinishedAt||0):0,
-     product_retry_at:status.productMallId===mall?Number(status.productRetryAt||0):0,
-     accelerator_error:status.acceleratorMallId===mall?status.acceleratorError||'':'',
-     accelerator_finished_at:status.acceleratorMallId===mall?Number(status.acceleratorFinishedAt||0):0,
-     accelerator_retry_at:status.acceleratorMallId===mall?Number(status.acceleratorRetryAt||0):0,
-     sidebar_checked_at:sidebar.mall_id===mall?Number(sidebar.checked_at||0):0,
-     sidebar_error:String(sidebar.error||''),sidebar_probe:sidebar.mall_id===mall?JSON.stringify(sidebar.probe||{}):'',
-     last_auto_stage:String(status.lastAutoStage||'')}};
-   const response=await wbControlPost({...context,claim:!blocked&&/^\d+$/.test(mall),blocked_reason:blocked,message:blocked||productError||status.error||status.message||'静默自动采集已连接'});
+   const name=String(shop?.name||'');
+   if(/^\d+$/.test(mall)&&(status.lastSellerMallId!==mall||status.lastSellerStoreName!==name)){
+    await wbAutoWrite({lastSellerMallId:mall,lastSellerStoreName:name});
+   }
+   status=await wbAutoRead();
+   const auto_state=await wbControlAutoState(status,mall);
+   status=await wbAutoRead();
+   if(status.authPaused){await wbReportAuthPause(status).catch(()=>{});return {pending:false,skipped:true}}
+   context={client_id:browser.client_id,browser:browser.browser,mall_id:mall,store_name:name,auto_state};
+   const response=await wbControlPost({...context,claim:!blocked&&!wbAuthPausePending&&/^\d+$/.test(mall),blocked_reason:blocked,message:blocked||auto_state.product_error||status.error||status.message||'静默自动采集已连接'});
    const policy=response.auto_policy;
    if(policy&&Number(policy.revision||0)>Number(status.policyRevision||0)){
-    await wbAutoWrite({
-     enabled:policy.enabled!==false,
-     intervalMinutes:Number(policy.interval_minutes)||60,
-     silentMode:policy.silent_mode!==false,
-     policyRevision:Number(policy.revision),
-     ...(policy.reset_backoff!==false?{retryAt:0,productRetryAt:0,acceleratorRetryAt:0,flowFailures:0,productFailures:0,acceleratorFailures:0,error:'',productError:'',acceleratorError:'',message:policy.enabled!==false?'已按工作台指令开启静默自动采集':'已按工作台指令暂停自动采集'}:{}),
-    });
+    await wbApplyAutoPolicy(policy);
     status=await wbAutoRead();
     context.auto_state.enabled=status.enabled!==false;
     context.auto_state.interval_minutes=Number(status.intervalMinutes)||60;
@@ -315,7 +607,8 @@ async function wbControlPoll(tab){
    command=response.command;
    if(command){
     const began=Date.now();
-    const progress=message=>wbControlPost({...context,claim:false,progress_id:command.id,message});
+    const progress=async message=>wbControlPost({...context,claim:false,progress_id:command.id,message,
+     auto_state:{...context.auto_state,...wbAuthStateFields(await wbAutoRead())}});
     const result=command.kind==='daily_audit'?await globalThis.wbRunDailyAudit(tab,command,context)
      :command.kind==='full_sync'?await wbRunFullSilentSync(tab,command.mall_id,progress)
      :command.kind==='product_status'?await wbProductStatusTick(tab,true,command.mall_id,progress)
@@ -323,12 +616,21 @@ async function wbControlPoll(tab){
      :await wbAutoTick(tab,true,command.mall_id);
     const sync=await wbStatus();
     const commandError=command.kind==='full_sync'?result.error:(command.kind==='accelerator_status'?result.acceleratorError:result.error||(command.kind==='product_status'?result.productError:''))||(Number((command.kind==='accelerator_status'?result.acceleratorFinishedAt:result.finishedAt)||0)<began?'本次采集未启动，可能已有任务运行，请稍后重试':'');
-    await wbControlPost({...context,finished_id:command.id,error:commandError,message:result.message+(sync.pending?'；待补传 '+sync.pending+' 批':'；已同步本地')});
+    const finalStatus=await wbAutoRead();
+    await wbControlPost({...context,claim:false,finished_id:command.id,error:commandError,
+     auto_state:{...context.auto_state,...wbAuthStateFields(finalStatus)},
+     message:finalStatus.authPaused?WB_AUTH_REQUIRED:result.message+(sync.pending?'；待补传 '+sync.pending+' 批':'；已同步本地')});
    }
    return {handled:!!command,pending:response.pending===true};
   }catch(error){
+   const expired=await wbPauseOnAuthError(error,tab?.url);
+   if(expired&&!command){
+    await wbReportAuthPause(await wbAutoRead()).catch(()=>{});
+    return {pending:false,skipped:true};
+   }
    const message=String(error.message||error);
-   if(command&&context)await wbControlPost({...context,claim:false,finished_id:command.id,error:message}).catch(()=>{});
+   if(command&&context)await wbControlPost({...context,claim:false,finished_id:command.id,error:message,
+    auto_state:{...context.auto_state,...wbAuthStateFields(await wbAutoRead())}}).catch(()=>{});
    await wbAutoWrite({controlError:message}).catch(()=>{});
    return {pending:false,unreachable:true};
   }finally{
