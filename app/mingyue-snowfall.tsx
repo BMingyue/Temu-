@@ -1,30 +1,96 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
+import {useEffect, useRef} from 'react';
 
 const depthLayers = [
-  { size: 4.4, drift: 8, fall: 13, sway: 5, opacity: 0.68 },
-  { size: 7.8, drift: 14, fall: 22, sway: 8, opacity: 0.72 },
-  { size: 14, drift: 21, fall: 32, sway: 11, opacity: 0.53 },
+  {size: 4.5, drift: 8, fall: 15, sway: 5, opacity: .73, spin: 0},
+  {size: 8, drift: 14, fall: 24, sway: 8, opacity: .79, spin: 0},
+  {size: 16, drift: 21, fall: 34, sway: 11, opacity: .67, spin: .34},
+  {size: 9, drift: 13, fall: 23, sway: 13, opacity: .66, spin: .68},
 ];
+const margin = 20;
+const breezeRadius = 100;
+const turn = Math.PI * 2;
 
-const fallingMargin = 16;
+type Particle = {
+  depth: number;
+  x: number;
+  y: number;
+  phase: number;
+  scale: number;
+  angle: number;
+};
+type BurstParticle = Particle & {vx: number; vy: number; age: number; life: number; blush: boolean};
+type SnowBurst = {x: number; y: number; petals: number; flakes: number};
 
-function makeSnowSprite(night: boolean, near: boolean) {
+function makeSprite(night: boolean, depth: number, blush = false) {
   const sprite = document.createElement('canvas');
-  const context = sprite.getContext('2d')!;
   sprite.width = sprite.height = 48;
+  const context = sprite.getContext('2d');
+  if (!context) return sprite;
+
+  if (depth === 3) {
+    const pigment = context.createLinearGradient(14, 9, 33, 38);
+    pigment.addColorStop(0, night ? '#ffb1a3' : '#d97868');
+    pigment.addColorStop(.55, night ? '#d97770' : '#b54a42');
+    pigment.addColorStop(1, night ? '#853740' : '#863a40');
+    context.fillStyle = pigment;
+    context.beginPath();
+    context.moveTo(11, 29);
+    context.bezierCurveTo(15, 20, 24, 15, 30, 10);
+    context.bezierCurveTo(32, 11, 33, 15, 34, 17);
+    context.bezierCurveTo(47, 17, 33, 36, 21, 38);
+    context.bezierCurveTo(17, 39, 11, 36, 11, 29);
+    context.fill();
+    context.strokeStyle = 'rgba(255,221,206,.56)';
+    context.beginPath();
+    context.moveTo(14, 32);
+    context.quadraticCurveTo(22, 29, 34, 17);
+    context.stroke();
+    return sprite;
+  }
+
   const glow = context.createRadialGradient(24, 24, 0, 24, 24, 24);
-  glow.addColorStop(0, night ? 'rgba(245,251,255,.97)' : 'rgba(255,255,251,.99)');
-  glow.addColorStop(near ? 0.23 : 0.27, night ? 'rgba(224,242,255,.8)' : 'rgba(253,255,254,.92)');
-  glow.addColorStop(near ? 0.51 : 0.48, night ? 'rgba(185,220,248,.23)' : 'rgba(112,150,162,.36)');
+  glow.addColorStop(0, night ? 'rgba(248,253,255,.99)' : 'rgba(255,255,251,.99)');
+  glow.addColorStop(depth === 0 ? .32 : .24, night ? 'rgba(224,241,255,.88)' : 'rgba(253,255,254,.94)');
+  glow.addColorStop(.54, blush ? 'rgba(233,147,153,.65)' : night ? 'rgba(181,218,247,.23)' : 'rgba(106,149,157,.39)');
   glow.addColorStop(1, 'rgba(150,180,201,0)');
   context.fillStyle = glow;
+  context.globalAlpha = depth === 2 ? .52 : 1;
   context.fillRect(0, 0, 48, 48);
+
+  if (depth === 2) {
+    context.translate(24, 24);
+    const drawArms = () => {
+      context.beginPath();
+      for (let arm = 0; arm < 6; arm++) {
+        context.moveTo(0, 1);
+        context.lineTo(0, -18);
+        context.moveTo(-4.5, -14);
+        context.lineTo(0, -10);
+        context.lineTo(4.5, -14);
+        context.rotate(turn / 6);
+      }
+      context.stroke();
+    };
+    context.lineCap = 'round';
+    context.lineJoin = 'round';
+    context.globalAlpha = 1;
+    context.strokeStyle = night ? 'rgba(184,220,250,.38)' : 'rgba(98,145,153,.42)';
+    context.lineWidth = 3.6;
+    drawArms();
+    context.strokeStyle = night ? 'rgba(248,253,255,.96)' : 'rgba(255,255,251,.98)';
+    context.lineWidth = 1.55;
+    drawArms();
+  }
   return sprite;
 }
 
-export default function MingyueSnowfall({ paused }: { paused: boolean }) {
+function particle(depth: number, x: number, y: number): Particle {
+  return {depth, x, y, phase: Math.random() * turn, scale: .72 + Math.random() * .6, angle: Math.random() * turn};
+}
+
+export default function MingyueSnowfall({paused}: {paused: boolean}) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
@@ -40,57 +106,74 @@ export default function MingyueSnowfall({ paused }: { paused: boolean }) {
     let lastTime = 0;
     let elapsed = 0;
     let sprites: HTMLCanvasElement[] = [];
-    let particles: ReturnType<typeof createParticles> = [];
+    let blushSprite: HTMLCanvasElement;
+    let particles: Particle[] = [];
+    let bursts: BurstParticle[] = [];
+    let breeze = {x: 0, y: 0, until: 0, direction: 1};
 
-    function createParticles() {
-      const count = motion.matches ? 8 : Math.round(Math.min(70, Math.max(45, width * height / 24_000)));
-      return Array.from({ length: count }, (_, index) => {
-        const depth = index % 9 < 5 ? 0 : index % 9 < 8 ? 1 : 2;
-        return {
-          depth,
-          x: Math.random() * width,
-          y: Math.random() * height,
-          phase: Math.random() * Math.PI * 2,
-          scale: 0.7 + Math.random() * 0.6,
-        };
-      });
+    function drawParticle(context: CanvasRenderingContext2D, snow: Particle, opacity = 1, sprite = sprites[snow.depth]) {
+      const layer = depthLayers[snow.depth];
+      const size = layer.size * snow.scale;
+      context.globalAlpha = layer.opacity * opacity;
+      if (layer.spin) {
+        context.save();
+        context.translate(snow.x, snow.y);
+        context.rotate(snow.angle);
+        context.drawImage(sprite, -size / 2, -size / 2, size, size);
+        context.restore();
+      } else {
+        context.drawImage(sprite, snow.x - size / 2, snow.y - size / 2, size, size);
+      }
     }
 
     function draw() {
       if (!context) return;
       context.clearRect(0, 0, width, height);
-      for (const snow of particles) {
-        const layer = depthLayers[snow.depth];
-        const size = layer.size * snow.scale;
-        context.globalAlpha = layer.opacity * (motion.matches ? 0.62 : 1);
-        if (snow.depth === 2) {
-          context.save();
-          context.translate(snow.x, snow.y);
-          context.rotate(snow.phase + elapsed * 0.42);
-          context.drawImage(sprites[snow.depth], -size / 2, -size * 0.34, size, size * 0.68);
-          context.restore();
-        } else {
-          context.drawImage(sprites[snow.depth], snow.x - size / 2, snow.y - size / 2, size, size);
-        }
+      for (const snow of particles) drawParticle(context, snow, motion.matches ? .72 : 1);
+      for (const snow of bursts) {
+        drawParticle(context, snow, Math.min(1, (snow.life - snow.age) * 1.55), snow.blush ? blushSprite : undefined);
       }
     }
 
     function animate(time: number) {
       frame = undefined;
       if (document.hidden || motion.matches) return;
-      const delta = lastTime ? Math.min((time - lastTime) / 1000, 0.05) : 0;
+      const delta = lastTime ? Math.min((time - lastTime) / 1000, .05) : 0;
       lastTime = time;
       elapsed += delta;
+      const gust = Math.sin(elapsed * .49) * .48 + Math.sin(elapsed * .19 + 1) * .34;
+      const breezeStrength = Math.max(0, (breeze.until - time) / 430);
       for (const snow of particles) {
         const layer = depthLayers[snow.depth];
-        snow.x += (Math.sin(elapsed * 1.2 + snow.phase) * layer.sway - layer.drift) * delta;
+        snow.x += (Math.sin(elapsed * .92 + snow.phase) * layer.sway - layer.drift * (1 + gust)) * delta;
         snow.y += layer.fall * snow.scale * delta;
-        if (snow.y > height + fallingMargin) {
-          snow.y = -fallingMargin;
+        snow.angle += layer.spin * Math.sin(snow.phase + .6) * delta;
+        if (breezeStrength > 0) {
+          const dx = snow.x - breeze.x;
+          const dy = snow.y - breeze.y;
+          const squareDistance = dx * dx + dy * dy;
+          if (squareDistance < breezeRadius * breezeRadius) {
+            const swirl = (1 - Math.sqrt(squareDistance) / breezeRadius) * breezeStrength * breeze.direction * delta;
+            snow.x -= dy * swirl;
+            snow.y += dx * swirl;
+            snow.angle += swirl * 2.8;
+          }
+        }
+        if (snow.y > height + margin) {
+          snow.y = -margin;
           snow.x = Math.random() * width;
         }
-        if (snow.x < -fallingMargin) snow.x = width + fallingMargin;
+        if (snow.x < -margin) snow.x = width + margin;
+        if (snow.x > width + margin) snow.x = -margin;
       }
+
+      for (const snow of bursts) {
+        snow.age += delta;
+        snow.x += (snow.vx * Math.exp(-snow.age * 1.7) - 9 * gust + Math.sin(elapsed + snow.phase) * 8) * delta;
+        snow.y += (25 + snow.vy * Math.exp(-snow.age) + snow.age * 10) * delta;
+        snow.angle += (snow.phase < Math.PI ? 1 : -1) * delta;
+      }
+      bursts = bursts.filter(snow => snow.age < snow.life);
       draw();
       frame = window.requestAnimationFrame(animate);
     }
@@ -113,21 +196,56 @@ export default function MingyueSnowfall({ paused }: { paused: boolean }) {
       canvas.width = Math.round(width * resolution);
       canvas.height = Math.round(height * resolution);
       context.setTransform(resolution, 0, 0, resolution, 0, 0);
-      particles = createParticles();
+      const count = motion.matches ? 18 : Math.round(Math.min(190, Math.max(125, width * height / 9500)));
+      const petals = motion.matches ? 0 : width < 650 ? 2 : 3;
+      particles = Array.from({length: count}, (_, index) => {
+        const depth = index >= count - petals ? 3 : index % 12 < 7 ? 0 : index % 12 < 11 ? 1 : 2;
+        return particle(depth, Math.random() * width, Math.random() * height);
+      });
+      canvas.dataset.snowParticles = String(count);
+      bursts = [];
       syncMotion();
     }
 
     function updatePalette() {
       const night = root.dataset.mingyuePreset === 'ink-night';
-      sprites = depthLayers.map((_, depth) => makeSnowSprite(night, depth === 2));
+      sprites = depthLayers.map((_, depth) => makeSprite(night, depth));
+      blushSprite = makeSprite(night, 1, true);
       if (!document.hidden) draw();
+    }
+
+    function moveBreeze(event: PointerEvent) {
+      if (motion.matches || document.hidden) return;
+      breeze = {x: event.clientX, y: event.clientY, until: performance.now() + 430, direction: event.movementX < 0 ? -1 : 1};
+    }
+
+    function burst(event: Event) {
+      if (motion.matches || document.hidden) return;
+      const detail = (event as CustomEvent<Partial<SnowBurst>>).detail;
+      if (!detail || typeof detail.x !== 'number' || typeof detail.y !== 'number'
+        || !Number.isFinite(detail.x) || !Number.isFinite(detail.y)) return;
+      const {x, y} = detail;
+      const petals = Math.round(Math.min(14, Math.max(0, Number(detail.petals) || 0)));
+      const flakes = Math.round(Math.min(24, Math.max(0, Number(detail.flakes) || 0)));
+      breeze = {x: detail.x, y: detail.y, until: performance.now() + 430, direction: 1};
+      const additions = Array.from({length: petals + flakes}, (_, index) => ({
+        ...particle(index < petals ? 3 : 1, x + (Math.random() - .5) * 28, y + Math.random() * 12),
+        blush: petals > 0 && index >= petals,
+        vx: (Math.random() - .63) * 150,
+        vy: Math.random() * 62 - 26,
+        age: 0,
+        life: 1.8 + Math.random() * 1.35,
+      }));
+      bursts = [...bursts.slice(-72), ...additions];
     }
 
     const observer = new MutationObserver(updatePalette);
     updatePalette();
     resize();
-    observer.observe(root, { attributes: true, attributeFilter: ['data-mingyue-preset'] });
+    observer.observe(root, {attributes: true, attributeFilter: ['data-mingyue-preset']});
     window.addEventListener('resize', resize);
+    window.addEventListener('pointermove', moveBreeze, {passive: true});
+    window.addEventListener('mingyue:snow-burst', burst);
     document.addEventListener('visibilitychange', syncMotion);
     motion.addEventListener('change', resize);
 
@@ -135,6 +253,8 @@ export default function MingyueSnowfall({ paused }: { paused: boolean }) {
       if (frame !== undefined) window.cancelAnimationFrame(frame);
       observer.disconnect();
       window.removeEventListener('resize', resize);
+      window.removeEventListener('pointermove', moveBreeze);
+      window.removeEventListener('mingyue:snow-burst', burst);
       document.removeEventListener('visibilitychange', syncMotion);
       motion.removeEventListener('change', resize);
     };

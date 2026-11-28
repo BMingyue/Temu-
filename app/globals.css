@@ -843,13 +843,8 @@ input[type='checkbox'] {
 .workspace-context-card {
   display: grid;
   gap: 11px;
-  background: rgba(255, 255, 255, 0.88);
-  backdrop-filter: blur(14px);
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  border-radius: 16px;
   padding: 14px 18px;
   margin-bottom: 18px;
-  box-shadow: var(--shadow-card), inset 0 1px 0 rgba(255, 255, 255, 0.9);
 }
 
 .workspace-context-card.is-patrol {
@@ -1160,73 +1155,25 @@ input[type='checkbox'] {
   color: var(--ink-muted);
 }
 
-/* Executive Patrol Pulse Telemetry Strip */
+/* 巡店题额 */
 .patrol-pulse-deck {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
+  max-width: 890px;
+  margin: 0 auto;
 }
 
 .patrol-pulse-card {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  padding: 10px 12px;
-  text-align: start;
-  border-radius: 14px;
-  background: linear-gradient(180deg, #fafbfe 0%, #f3f6fc 100%);
-  border: 1px solid #e2e8f3;
-  transition: transform 0.2s var(--ease-atelier), border-color 0.2s ease, box-shadow 0.2s ease;
-}
-
-.patrol-pulse-card:hover {
-  transform: translateY(-2px);
-  border-color: rgba(70, 98, 214, 0.34);
-  box-shadow: 0 12px 24px -14px rgba(30, 48, 94, 0.18);
-}
-
-.patrol-ring {
   position: relative;
-  width: 48px;
-  height: 48px;
-  flex-shrink: 0;
   display: grid;
-  place-items: center;
-}
-
-.patrol-ring svg {
-  position: absolute;
-  inset: 0;
-  transform: rotate(-90deg);
-}
-
-.patrol-ring-track {
-  stroke: var(--border);
-}
-
-.patrol-ring span {
-  font-size: 14px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  color: #0f172a;
-}
-
-.patrol-pulse-info {
+  justify-items: center;
+  align-content: start;
+  gap: 2px;
   min-width: 0;
-  flex: 1;
-}
-
-.patrol-pulse-info strong {
-  display: block;
-  font-size: 13.5px;
-  color: inherit;
-}
-
-.patrol-pulse-info small {
-  display: block;
-  color: var(--ink-muted);
-  margin-top: 2px;
+  padding: 8px 4px 4px;
+  text-align: center;
+  border: 0;
+  background: transparent;
 }
 
 /* Crisp Jewel & Mineral Badges */
@@ -2538,15 +2485,12 @@ main.is-studio-page footer {
 /* Patrol, Activity, Collector & Feature Grids */
 .patrol-alert-item {
   display: grid;
-  grid-template-columns: 74px minmax(0, 1fr);
-  gap: 14px;
+  grid-template-columns: 62px minmax(0, 1fr);
+  gap: 12px;
   align-items: start;
-  padding: 16px;
-  margin-top: 12px;
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  background: #fafbfe;
-  transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s var(--ease-atelier);
+  padding: 9px 8px;
+  background: transparent;
+  transition: background-color 0.18s ease, box-shadow 0.18s ease;
 }
 
 .patrol-alert-item .buttons {
@@ -2642,16 +2586,11 @@ main.is-studio-page footer {
   margin-top: 18px;
 }
 
-.patrol-alert-item:hover {
-  border-color: rgba(70, 98, 214, 0.34);
-  box-shadow: 0 10px 24px -16px rgba(30, 48, 94, 0.16);
-  transform: translateY(-1px);
-}
-
 .patrol-alert-thumb {
-  width: 74px;
-  height: 74px;
-  border-radius: 10px;
+  width: 62px;
+  height: 62px;
+  padding: 2px;
+  border-radius: 4px;
   overflow: hidden;
   background: #eef2f8;
   border: 1px solid var(--border);
@@ -2997,15 +2936,7 @@ main.is-studio-page footer {
   gap: 6px;
   min-width: 0;
   padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  background: #fafbfe;
-  transition: transform 0.2s var(--ease-atelier), border-color 0.2s ease;
-}
-
-.shop-alert-card:hover {
-  transform: translateY(-2px);
-  border-color: rgba(70, 98, 214, 0.3);
+  border-radius: 4px;
 }
 
 .shop-alert-card h3 {
@@ -3093,15 +3024,6 @@ main.is-studio-page footer {
   }
 }
 
-@media (max-width: 640px) {
-  .patrol-pulse-card {
-    flex-direction: column;
-    gap: 4px;
-    padding: 8px 4px;
-    text-align: center;
-  }
-}
-
 @media (max-width: 850px) {
   .sidebar {
     position: static;
@@ -3166,8 +3088,6 @@ main.is-studio-page footer {
     grid-template-columns: 1fr;
   }
   .workspace-context-card.is-patrol { padding-inline: 0; }
-  .patrol-pulse-deck { gap: 6px; }
-  .patrol-pulse-card { flex-wrap: wrap; gap: 5px; padding: 7px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

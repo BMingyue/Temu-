@@ -9,6 +9,7 @@ const PAGE_SIZE = 50;
 const STALE_MINUTES = 12 * 60;
 const NOTICE_SNOOZE_MS = 2 * 60 * 60 * 1000;
 const COLLECTOR_LOGIN_REQUIRED = 'Temu 账号已掉线，请先重新登录商家后台。';
+type PatrolDetail = 'shop' | 'health' | 'traffic';
 const CORE_SOURCES = [
   ['products', '商品'],
   ['activities', '活动'],
@@ -151,6 +152,7 @@ export default function Patrol({
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [healthPage, setHealthPage] = useState(1);
   const [trafficPage, setTrafficPage] = useState(1);
+  const [expanded, setExpanded] = useState<Partial<Record<PatrolDetail, boolean>>>({});
   const [status, setStatus] = useState('');
   const [dismissal, setDismissal] = useState<{key: string; at: number} | null>(null);
   const [collectionBusy, setCollectionBusy] = useState(false);
@@ -161,6 +163,7 @@ export default function Patrol({
   const healthList = useRef<HTMLElement>(null);
   const trafficList = useRef<HTMLElement>(null);
   const shopList = useRef<HTMLElement>(null);
+  const shopQuietToggle = useRef<HTMLButtonElement>(null);
   const noticeDialog = useRef<HTMLDialogElement>(null);
   const lastFingerprint = useRef('');
 
@@ -458,6 +461,45 @@ export default function Patrol({
     status:'unknown', cleared:false, message:'尚未采集，请加载最新版助手并保持商家后台登录、页面打开'}));
   const shopUnknown = shopItems.filter(item => item.status === 'unknown').length;
   const shopCounts = [shopUncleared || !shopUnknown ? `待处理 ${shopUncleared}` : '', shopUnknown ? `待核对 ${shopUnknown}` : ''].filter(Boolean).join(' · ');
+  const quietShopItems = shopItems.filter(item => item.status === 'clear');
+  const shopAllClear = quietShopItems.length === shopItems.length && shopUnknown === 0 && shopUncleared === 0;
+  const healthQuiet = !healthItems.length || (healthUncleared === 0 && healthItems.every(item => item.cleared));
+  const trafficQuiet = !trafficItems.length || (trafficUncleared === 0 && trafficItems.every(item => item.cleared));
+  const healthFolded = healthQuiet && !expanded.health;
+  const trafficFolded = trafficQuiet && !expanded.traffic;
+  const quietLedger = healthFolded ? (trafficFolded ? 'both' : 'health') : (trafficFolded ? 'traffic' : undefined);
+  const zen = healthUncleared === 0 && trafficUncleared === 0 && shopUncleared === 0 && shopUnknown === 0
+    && !expanded.shop && !expanded.health && !expanded.traffic;
+  const trafficEmpty = trafficComplete
+    ? trafficCoverage?.total ? '当前完整快照暂无流量待关注商品。' : '当前在售商品范围为空。'
+    : '流量标记尚未完整确认。';
+  const detailTargets = {shop: shopList, health: healthList, traffic: trafficList};
+  const compact = {shop: quietShopItems.length > 0, health: healthQuiet, traffic: trafficQuiet};
+
+  function toggleDetail(detail: PatrolDetail) {
+    setExpanded(previous => ({...previous, [detail]: !previous[detail]}));
+  }
+
+  function jumpToDetail(detail: PatrolDetail) {
+    if (compact[detail]) setExpanded(previous => ({...previous, [detail]: true}));
+    requestAnimationFrame(() => detailTargets[detail].current?.scrollIntoView({
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+    }));
+  }
+
+  function ledgerHeading(detail: 'health' | 'traffic', title: string, count: number, summary: string) {
+    const quiet = compact[detail];
+    const showToggle = quiet && (detail === 'traffic' || healthItems.length > 0 || expanded.health);
+    return <div className="patrol-ledger-heading">
+      <h2>{title} · 待处理 {count}</h2>
+      {quiet && !expanded[detail] && <p className="panelnote">{summary}</p>}
+      {showToggle && <button type="button" className="patrol-detail-toggle" aria-expanded={!!expanded[detail]}
+        aria-controls={`patrol-${detail}-details`} onClick={() => toggleDetail(detail)}>
+        {expanded[detail] ? '收起查看' : '展开查看'}
+      </button>}
+    </div>;
+  }
+
   const versionParts = collectorVersion.split('.').map(Number);
   const sidebarVersionOld = /^\d+\.\d+\.\d+$/.test(collectorVersion) && (versionParts[0] === 0 && (versionParts[1] < 20 || versionParts[1] === 20 && versionParts[2] < 25));
   const slotLabel = current?.window.slot === 'morning' ? '上午 09:00–12:00' : current?.window.slot === 'afternoon' ? '下午 14:00–18:00' : '';
@@ -510,7 +552,7 @@ export default function Patrol({
         </div>
       </>}
     </dialog>
-    {active && <div ref={lists}>
+    {active && <div ref={lists} className="patrol-scroll">
       {collectorAuthPaused && <div className="banner warning patrol-auth-warning" role="alert">Temu 账号已掉线，自动采集已暂停。请重新登录商家后台。</div>}
       <section className="panel patrol-overview">
         <div className="sectionhead">
@@ -524,73 +566,43 @@ export default function Patrol({
         {collectionFeedback && <p className="panelnote" role="status">{collectionFeedback}</p>}
         {current && (
           <div className="patrol-pulse-deck" aria-label="巡店健康概览">
-            {[
-              {
-                label: '健康预警',
-                count: healthUncleared,
-                target: healthList,
-                color: healthUncleared ? '#b83b36' : '#25785c',
-                ratio: healthUncleared
-                  ? Math.max(0.32, Math.min(0.94, healthUncleared / Math.max(healthItems.length, 3)))
-                  : 1,
-              },
-              {
-                label: '流量待关注',
-                count: trafficUncleared,
-                target: trafficList,
-                sub: !trafficComplete ? '采集待确认' : '',
-                color: trafficUncleared ? '#b57b1f' : '#396978',
-                ratio: trafficUncleared ? 0.75 : 1,
-              },
-              {
-                label: '客服与订单提醒',
-                count: shopUncleared,
-                target: shopList,
-                sub: shopUnknown ? `待核对 ${shopUnknown} 项` : '',
-                color: shopUncleared ? '#b83b36' : shopUnknown ? '#b57b1f' : '#25785c',
-                ratio: shopUncleared
-                  ? Math.max(0.36, Math.min(0.95, shopUncleared / Math.max(shopItems.length, 1)))
-                  : shopUnknown
-                    ? 0.65
-                    : 1,
-              },
-            ].map((card) => {
-              const r = 19;
-              const circ = 2 * Math.PI * r;
-              const offset = circ * (1 - card.ratio);
-              return (
-                <button type="button" className="patrol-pulse-card" key={card.label} onClick={() => card.target.current?.scrollIntoView({behavior: 'smooth'})}>
-                  <div className="patrol-ring">
-                    <svg viewBox="0 0 48 48" width={48} height={48} aria-hidden="true">
-                      <circle cx={24} cy={24} r={r} fill="none" className="patrol-ring-track" strokeWidth={3.5} />
-                      <circle
-                        cx={24}
-                        cy={24}
-                        r={r}
-                        fill="none"
-                        stroke={card.color}
-                        strokeWidth={3.5}
-                        strokeLinecap="round"
-                        strokeDasharray={circ}
-                        strokeDashoffset={offset}
-                      />
-                    </svg>
-                    <span>{card.count}</span>
-                  </div>
-                  <div className="patrol-pulse-info">
-                    <strong>{card.label}</strong>
-                    {card.sub && <small>{card.sub}</small>}
-                  </div>
-                </button>
-              );
-            })}
+            {([
+              {detail: 'health', label: '健康预警', count: healthUncleared},
+              {detail: 'traffic', label: '流量待关注', count: trafficUncleared, sub: !trafficComplete ? '采集待确认' : ''},
+              {detail: 'shop', label: '客服与订单提醒', count: shopUncleared, sub: shopUnknown ? `待核对 ${shopUnknown} 项` : ''},
+            ] as const).map(card => (
+              <button type="button" className="patrol-pulse-card" key={card.detail}
+                data-pulse-tone={card.count ? card.detail === 'traffic' ? 'amber' : 'cinnabar' : 'jade'}
+                aria-controls={`patrol-${card.detail}`} onClick={() => jumpToDetail(card.detail)}>
+                <strong className="patrol-pulse-number">{card.count}</strong>
+                <span className="patrol-pulse-label">{card.label}</span>
+                {'sub' in card && card.sub && <small>{card.sub}</small>}
+              </button>
+            ))}
           </div>
         )}
       </section>
-      {current && <section className="panel patrol-list" ref={shopList} aria-label="客服与订单红点预警">
-        <h2>客服与订单提醒 · {shopCounts}</h2>
-        <div className="shop-alert-cards">
-          {shopItems.map(item => (
+      {current && <section className="panel patrol-list" id="patrol-shop" ref={shopList} aria-label="客服与订单红点预警">
+        {(!shopAllClear || expanded.shop) && <h2>客服与订单提醒 · {shopCounts}</h2>}
+        {quietShopItems.length > 0 && <div className="shop-quiet-strip">
+          {shopAllClear && !expanded.shop && <h2>客服与订单提醒 <small>· {quietShopItems.length === 4 ? '四项清平，' : ''}暂无红点</small></h2>}
+          {!expanded.shop && <div className="shop-quiet-tags">
+            {quietShopItems.map(item => <button type="button" className="shop-quiet-tag" key={item.badgeKind}
+              aria-controls="patrol-shop-details" aria-expanded={false} onClick={() => {
+                toggleDetail('shop');
+                shopQuietToggle.current?.focus({preventScroll: true});
+              }}>
+              <span className="shop-quiet-dot" aria-hidden="true" />
+              <span>{item.label}</span><strong>0</strong><span className="shop-quiet-status">无红点</span>
+            </button>)}
+          </div>}
+          <button type="button" className="patrol-detail-toggle" ref={shopQuietToggle} aria-controls="patrol-shop-details"
+            aria-expanded={!!expanded.shop} onClick={() => toggleDetail('shop')}>
+            {expanded.shop ? '收起无红点' : shopAllClear ? '展开明细' : '展开无红点'}
+          </button>
+        </div>}
+        <div className="shop-alert-cards" id="patrol-shop-details">
+          {shopItems.filter(item => item.status !== 'clear' || expanded.shop).map(item => (
             <article className={'shop-alert-card' + (item.status === 'attention' && !item.cleared ? ' is-attention' : '')} key={item.badgeKind} aria-label={item.label + '预警'}>
               <div className="sectionhead"><h3>{item.label}</h3>
                 <span className={'tag ' + (item.status === 'attention' ? item.cleared ? 'green' : 'red' : item.status === 'clear' ? 'green' : 'amber')}>
@@ -610,26 +622,41 @@ export default function Patrol({
           ))}
         </div>
       </section>}
-      {current && <div className="daily-audit-grid patrol-product-lists">
-        <section className="panel patrol-list" ref={healthList}>
-          <h2>健康预警 · 待处理 {current.health.unclearedCount}</h2>
-          {healthItems.length > 0 && batchTools(healthBatch,healthItems.length,'健康预警')}
-          {alerts(healthSlice,healthBatch,'健康预警')}
-          {!healthItems.length && <p>当前快照未发现健康异常。</p>}
-          <Pager page={Math.min(healthPage, healthPages)} total={healthVisible.length} onChange={(page) => { setHealthPage(page); healthList.current?.scrollIntoView({behavior: 'smooth'}); }} />
+      {current && <div className="daily-audit-grid patrol-product-lists" data-quiet-ledger={quietLedger}>
+        <section className="panel patrol-list" id="patrol-health" ref={healthList}>
+          {ledgerHeading('health', '健康预警', healthUncleared, '当前无待处理异常')}
+          <div id="patrol-health-details" hidden={healthFolded}>
+            {healthItems.length > 0 && batchTools(healthBatch,healthItems.length,'健康预警')}
+            {alerts(healthSlice,healthBatch,'健康预警')}
+            {!healthItems.length && <p className="panelnote">当前快照未发现健康异常。</p>}
+            <Pager page={Math.min(healthPage, healthPages)} total={healthVisible.length} onChange={(page) => { setHealthPage(page); healthList.current?.scrollIntoView({behavior: 'smooth'}); }} />
+          </div>
         </section>
-        <section className="panel patrol-list" ref={trafficList}>
-          <h2>商品流量待关注 · 待处理 {trafficUncleared}</h2>
-          {trafficItems.length
+        <section className="panel patrol-list" id="patrol-traffic" ref={trafficList}>
+          {ledgerHeading('traffic', '商品流量待关注', trafficUncleared, trafficItems.length ? '当前无待处理商品' : trafficEmpty)}
+          <div id="patrol-traffic-details" hidden={trafficFolded}>
+            {trafficItems.length
               ? <>
                   {batchTools(trafficBatch,trafficItems.length,'流量待关注')}
                   {alerts(trafficSlice,trafficBatch,'流量待关注')}
                   <Pager page={Math.min(trafficPage, trafficPages)} total={trafficVisible.length} onChange={setTrafficPage} />
                 </>
-              : trafficComplete
-                ? <p>{trafficCoverage?.total ? '当前完整快照暂无流量待关注商品。' : '当前在售商品范围为空。'}</p>
-                : <p>流量标记尚未完整确认。</p>}
+              : <p className="panelnote">{trafficEmpty}</p>}
+          </div>
         </section>
+        {zen && <div className="patrol-zen-space">
+          <div className="patrol-zen-banner">
+            <h2>今日巡店清平 · 静候雪落</h2>
+            <p>点寒江雪舟亮灯，或轻点右上梅枝落雪。</p>
+            <button type="button" className="patrol-detail-toggle" aria-controls="patrol-shop-details patrol-health-details patrol-traffic-details" onClick={() => {
+              setExpanded({shop: true, health: true, traffic: true});
+              requestAnimationFrame(() => {
+                const firstToggle = shopQuietToggle.current ?? healthList.current?.querySelector<HTMLButtonElement>('.patrol-detail-toggle');
+                firstToggle?.focus();
+              });
+            }}>展开巡店明细</button>
+          </div>
+        </div>}
       </div>}
       {(collectorBar || current) && <section className="panel patrol-footer-panel" aria-label="采集与通知设置">
         <h2>采集与通知设置</h2>

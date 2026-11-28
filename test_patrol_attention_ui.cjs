@@ -5,7 +5,7 @@ const crypto=require('node:crypto');
 const {chromium}=require(process.env.WORKBENCH_TEST_PLAYWRIGHT||'./local_tools/dxm-uploader/_internal/playwright/driver/package');
 const testUrl=new URL(process.env.WORKBENCH_TEST_BASE_URL||'http://127.0.0.1:5173/?client_id=ui&mall_id=111&browser=Chrome');
 const workbenchVersion=JSON.parse(fs.readFileSync(path.join(__dirname,'workbench-release.json'),'utf8')).version;
-const evidence=path.resolve(process.env.WORKBENCH_TEST_EVIDENCE_DIR||path.join(__dirname,'data/verification/20261101-patrol-attention-ui'));
+const evidence=path.resolve(process.env.WORKBENCH_TEST_EVIDENCE_DIR||path.join(__dirname,'data/verification/20261128-carriers-scenery'));
 fs.mkdirSync(evidence,{recursive:true});
 const now=new Date().toISOString();
 const alert=(id,kind='traffic_attention',patch={})=>({alertKey:kind+':'+id,spuId:String(id),kind,reasons:[kind==='health'?'有活动无加速器':'商品流量待关注'],cleared:false,activityNames:['限时秒杀'],activityStatusLabel:'已报名',acceleratorStatusLabel:'未开启',saleStatusLabel:'在售',...patch});
@@ -52,6 +52,10 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
   assert(!(await section('健康预警 · 待处理 1').innerText()).includes('SPU 201'));
   assert((await trafficPanel.innerText()).includes('快照较旧'));
   assert(!(await trafficPanel.innerText()).includes('3 件红标状态待确认'));
+  assert(await page.locator('.patrol-alert-item').evaluateAll(rows=>rows.every(row=>{
+   const style=getComputedStyle(row);
+   return style.borderBottomWidth==='1px'&&style.borderInlineStartWidth==='0px'&&style.borderRadius==='0px'&&style.backdropFilter==='none';
+  })));
   const footer=page.getByRole('region',{name:'采集与通知设置',exact:true});
   assert((await footer.innerText()).includes('3 件红标状态待确认'));
   assert((await page.getByRole('alertdialog').innerText()).includes('健康预警 1 条、流量待关注 1 条'));
@@ -64,19 +68,28 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
   assert((await page.getByRole('group',{name:'健康预警批量选择',exact:true}).innerText()).includes('已选 0 / 1 条'));
   result.checks.push('流量区独立选择及复制SPU，不污染健康区选择');
   health=[];await refresh();
-  await page.getByRole('heading',{name:'健康预警 · 待处理 0',exact:true}).waitFor();
+  const healthPanel=section('健康预警 · 待处理 0');
+  await healthPanel.getByText('当前无待处理异常',{exact:true}).waitFor();
+  assert.equal(await page.locator('.patrol-product-lists').getAttribute('data-quiet-ledger'),'health');
   assert((await page.getByRole('alertdialog').innerText()).includes('健康预警 0 条、流量待关注 1 条'));
   result.checks.push('只有流量待关注未清时仍弹出非阻塞巡店提醒');
   await dismiss();
   await page.getByLabel('消警备注 201',{exact:true}).fill('已核对流量红标');
   await trafficPanel.getByRole('button',{name:'确认已处理并消警',exact:true}).click();
   await page.getByRole('heading',{name:'商品流量待关注 · 待处理 0',exact:true}).waitFor();
+  trafficPanel=section('商品流量待关注 · 待处理 0');
+  assert.equal(await trafficPanel.getByRole('article').count(),0);
+  await trafficPanel.getByRole('button',{name:'展开查看',exact:true}).click();
+  await trafficPanel.getByText('已消警',{exact:true}).waitFor();
+  await trafficPanel.getByRole('button',{name:'收起查看',exact:true}).click();
+  assert.equal(await trafficPanel.getByRole('article').count(),0);
   assert.deepEqual(result.writes,[{path:'/api/patrol/clear',body:{mall_id:'111',alert_key:'traffic_attention:201',spu_id:'201',kind:'traffic_attention',note:'已核对流量红标'}}]);
   assert((await page.getByRole('status').filter({hasText:'已重新读取本地库'}).innerText()).includes('清单有变化'));
   assert.equal(await page.getByRole('alertdialog').count(),0);
-  result.checks.push('流量清警发送正确kind/store/key，固定时间戳下清警变化仍计入刷新指纹且提醒消失');
+  result.checks.push('流量清警发送正确kind/store/key，固定时间戳下清警变化仍计入刷新指纹且提醒消失，已消警账目可展开');
   traffic=[];cov=coverage({observed:0,fresh:0,attention:0,clear:0,unknown:3});gap='3 件红标状态待确认';available=false;await refresh();
   await page.getByRole('status').filter({hasText:'3 件红标状态待确认'}).waitFor();
+  await trafficPanel.getByText('流量标记尚未完整确认。',{exact:true}).filter({visible:true}).waitFor();
   assert.equal(await page.getByText('当前完整快照暂无流量待关注商品。',{exact:true}).count(),0);
   result.checks.push('全部未知保留待确认，不显示暂无红标');
   cov=coverage({fresh:0,attention:0,clear:0,unknown:3,stale:2});gap='3 件红标状态待确认，其中 2 件已过期';await refresh();
@@ -84,7 +97,7 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
   assert.equal(await page.getByText('当前完整快照暂无流量待关注商品。',{exact:true}).count(),0);
   result.checks.push('过期红标不被解释成无红标');
   cov=coverage({observed:3,fresh:3,attention:0,clear:3,unknown:0});gap='';available=true;await refresh();
-  await page.getByText('当前完整快照暂无流量待关注商品。',{exact:true}).waitFor();
+  await page.getByText('当前完整快照暂无流量待关注商品。',{exact:true}).filter({visible:true}).waitFor();
   result.checks.push('仅完整新鲜无红标快照才显示暂无');
   traffic=Array.from({length:55},(_,i)=>alert(300+i));cov=coverage({total:55,observed:55,fresh:55,attention:55,clear:0,unknown:0});await refresh();await dismiss();
   trafficPanel=section('商品流量待关注 · 待处理 55');
@@ -102,8 +115,9 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
   await page.getByRole('group',{name:'流量待关注批量选择',exact:true}).getByText('已选 0 / 1 条',{exact:true}).waitFor();
   await page.getByLabel('选择流量待关注 SPU 401',{exact:true}).waitFor();
   result.checks.push('清单变更重置流量选择并收回合法页码');
-  assert.equal(result.errors.length,0);assert.equal(result.writes.length,1);
+  assert.equal(result.errors.length,0);assert.equal(result.externalRequests.length,0);assert.equal(result.writes.length,1);
   result.passed=true;
  }catch(error){result.passed=false;result.error=error.stack;await page.screenshot({path:path.join(evidence,'failure.png')}).catch(()=>{});throw error;}
  finally{fs.writeFileSync(path.join(evidence,'ui-verification.json'),JSON.stringify(result,null,2));await browser.close();}
+ console.log(JSON.stringify({checks:result.checks.length,errors:result.errors.length,external:result.externalRequests.length,writes:result.writes.length}));
 })().catch(error=>{console.error(error);process.exit(1)});

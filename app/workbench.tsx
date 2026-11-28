@@ -33,6 +33,7 @@ import ProductStatus from './product-status';
 import TrafficAccelerator from './traffic-accelerator';
 import SilentCollectorBar from './silent-collector-bar';
 import MingyueSnowfall from './mingyue-snowfall';
+import MingyueScenery from './mingyue-scenery';
 import { WorkbenchModeProvider, WorkbenchModeSwitch, useWorkbenchMode } from './workbench-mode';
 import {BatchSelectionTools, useBatchSelection} from './batch-selection';
 import { sections, tools as nav, sectionForTab } from './workbench-navigation';
@@ -603,12 +604,7 @@ function WorkbenchContent() {
           className="ambient-snow-landscape"
           decoding="async"
         />
-        <img
-          src="/assets/mingyue/ornament-moon-branch.png"
-          alt=""
-          className="ambient-ornament-moon"
-          decoding="async"
-        />
+        <MingyueScenery paused={isStudioPage} />
         <MingyueSnowfall paused={isStudioPage} />
       </div>
       <div
@@ -713,7 +709,7 @@ function WorkbenchContent() {
             </button>
           </div>
         </aside>
-        <main className={isStudioPage ? 'is-studio-page' : ''}>
+        <main className={isStudioPage ? 'is-studio-page' : tab === 'patrol' ? 'is-patrol-page' : ''}>
           <header>
             <div className="header-left">
               <button
