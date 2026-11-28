@@ -35,7 +35,7 @@ function event() {
   };
 }
 
-async function harness({saved = {}, initialTabs = [updated(1)]} = {}) {
+async function harness({saved = {}, initialTabs = [updated(1)], targetIds = ['456']} = {}) {
   const storage = {[AUTO]:{enabled:true,scopes:{},authPaused:false},[SCHEDULE]:{enabled:true,modes:['seller']},...saved};
   const tabs = new Map(initialTabs.map(tab => [tab.id,{...tab}]));
   const created = [], closed = [], calls = [], posted = [], uploads = [], sleeps = [], navigations = [];
@@ -45,7 +45,7 @@ async function harness({saved = {}, initialTabs = [updated(1)]} = {}) {
   let failedRemoval;
   const onUpdated = event(), onRemoved = event(), messages = event();
   const chrome = {
-    runtime:{id:'extension',getManifest:()=>({version:'0.22.2'}),onMessage:messages,onInstalled:event(),onStartup:event()},
+    runtime:{id:'extension',getManifest:()=>({version:'0.22.3'}),onMessage:messages,onInstalled:event(),onStartup:event()},
     alarms:{create(){},clear:async()=>true,onAlarm:event()},
     webRequest:{onBeforeRequest:event(),onBeforeSendHeaders:event()},
     storage:{local:{
@@ -87,7 +87,7 @@ async function harness({saved = {}, initialTabs = [updated(1)]} = {}) {
         }
         closed.push(id);tabs.delete(id);onRemoved.fire(id);
       },
-      sendMessage:async (id,{command})=>{
+      sendMessage:async (id,{command,payload})=>{
         calls.push({id,command});
         if(command==='USER_INFO'){
           const reply=typeof authReply==='function'?authReply(id):authReply;
@@ -96,6 +96,12 @@ async function harness({saved = {}, initialTabs = [updated(1)]} = {}) {
         }
         if(command==='VERIFY_SELLER_SHOP')return {success:true,matches:true};
         if(command==='FLOW')return {success:true,items:[{data:{result:{impressionCount:0},trend_response:{success:true}}}]};
+        if(command==='ACCELERATORS_QUERY')return {
+          success:true,sourceMallId:'123',complete:true,stateRule:'flow_grow_badge_v1',
+          trafficAttentionRule:'temu_native_flow_limit_v1',trafficAttentionRows:0,trafficAttentionKnown:0,
+          pages:1,rawCount:0,total:0,rows:payload.productIds.map(spuId=>({spuId,siteName:'美国站',status:'disabled',
+            trafficAttention:null,flowLimitStatus:null,trafficAttentionSource:'',trafficAttentionLabel:''})),
+        };
         if(command==='PRODUCTS'||command==='ACTIVITIES')return {
           success:true,sourceMallId:'123',complete:true,total:0,rows:[],pages:1,pageSize:50,
           collectedSkcs:0,enrollmentCount:0,enrollmentScope:'current',sessionStatusFilter:10,
@@ -121,7 +127,7 @@ async function harness({saved = {}, initialTabs = [updated(1)]} = {}) {
       if(url.includes('accelerator-targets')&&targetError)return {ok:false,json:async()=>({error:targetError})};
       if(url.includes('accelerator-targets'))return {ok:true,json:async()=>({
         success:true,mallId:'123',complete:true,catalogCaptured:'2026-11-27T00:00:00Z',
-        targetHash:'a'.repeat(64),spuIds:['456'],skcIdsBySpu:{456:['789']},
+        targetHash:'a'.repeat(64),spuIds:targetIds,skcIdsBySpu:Object.fromEntries(targetIds.map(id=>[id,['789']])),
       })};
       posted.push(JSON.parse(request.body));
       return {ok:true,json:async()=>({auto_policy:policy})};
@@ -394,6 +400,111 @@ test('transient missing identity leaves all three collection stages online and o
     }
   }
   assert.equal(h.created.length,0);
+});
+
+test('all three forced stages wait for a refreshing seller source before verifying identity',async()=>{
+  for(const [tick,finished] of [['wbAutoTick','finishedAt'],['wbProductStatusTick','productFinishedAt'],
+    ['wbAcceleratorStatusTick','acceleratorFinishedAt']]){
+    const h=await harness({initialTabs:[{...updated(1),status:'loading'}]});
+    h.setRedirect(false);
+    h.onSleep(ms=>{
+      assert.equal(ms,250);
+      assert.deepEqual(h.calls,[],'identity must wait for the source tab');
+      h.tabs.get(1).status='complete';
+      h.onSleep(undefined);
+    });
+    const result=await h.context[tick](h.tabs.get(1),true,'123');
+    assert.ok(result[finished],tick);
+    assert.deepEqual(h.sleeps.filter(ms=>ms===250),[250]);
+    assert.equal(result.authPaused,false);
+  }
+});
+
+const acceleratorTargets=Array.from({length:337},(_,index)=>String(1000+index));
+
+test('accelerator finishes all 17 batches after source, silent tab and USER_INFO readiness flicker',async()=>{
+  const h=await harness({targetIds:acceleratorTargets});
+  h.setRedirect(false);
+  let waitingTab, missingIdentity=false;
+  const recovered=[];
+  h.setCookie('');
+  h.setAuth(()=>missingIdentity?Error('Receiving end does not exist'):loggedIn);
+  h.onSleep(ms=>{
+    if(ms===350&&h.uploads.length===1){
+      if(missingIdentity){missingIdentity=false;recovered.push('USER_INFO');return}
+      waitingTab=h.tabs.get(1);
+      waitingTab.status='loading';
+    }
+    if(ms===350&&h.uploads.length===2){
+      waitingTab=h.tabs.get(h.created[0].id);
+      waitingTab.status='loading';
+    }
+    if(ms===250&&waitingTab){
+      if(waitingTab.id===1)missingIdentity=true;
+      recovered.push(waitingTab.id);
+      waitingTab.status='complete';
+      waitingTab=null;
+    }
+  });
+  const result=await h.context.wbAcceleratorStatusTick(h.tabs.get(1),true,'123');
+  const helperId=h.created[0].id;
+  assert.deepEqual(recovered,[1,'USER_INFO',helperId]);
+  assert.equal(result.acceleratorError,'');
+  assert.equal(result.authPaused,false);
+  assert.equal(result.acceleratorResult.unknown,0);
+  assert.equal(result.acceleratorResult.rows,337);
+  assert.equal(h.calls.filter(call=>call.command==='ACCELERATORS_QUERY').length,17);
+  assert.deepEqual(h.uploads.map(value=>value.body.rows.length),[...Array(16).fill(20),17]);
+  assert.deepEqual(h.closed,[helperId]);
+});
+
+test('accelerator trips immediately on a real login redirect before batch three',async()=>{
+  for(const redirectHelper of [false,true]){
+    const h=await harness({targetIds:acceleratorTargets});
+    h.setRedirect(false);
+    let authTab;
+    h.onSleep(ms=>{
+      assert.equal(ms,350,'the auth navigation must be detected before another readiness wait');
+      if(h.uploads.length===2){
+        authTab=h.tabs.get(redirectHelper?h.created[0].id:1);
+        Object.assign(authTab,{pendingUrl:AUTH,status:'loading'});
+      }
+    });
+    const result=await h.context.wbAcceleratorStatusTick(h.tabs.get(1),true,'123');
+    assert.match(result.acceleratorError,/掉线/);
+    assert.equal(result.authPaused,true);
+    assert.equal(h.storage[AUTO].authUrl,AUTH);
+    assert.equal(h.calls.filter(call=>call.command==='ACCELERATORS_QUERY').length,2);
+    assert.equal(h.uploads.length,2);
+    assert.equal(result.acceleratorFinishedAt,undefined);
+    assert.ok(authTab);
+    assert.deepEqual(h.closed,[h.created[0].id]);
+  }
+});
+
+test('a loading guard falls back after ten seconds only with live same-store proof',async()=>{
+  for(const outcome of ['verified','missing USER_INFO','other shop','unconfirmed page','pending navigation']){
+    const loading={...updated(1),status:'loading'};
+    if(outcome==='pending navigation')loading.pendingUrl=SELLER+'/another-page';
+    const h=await harness({initialTabs:[loading]});
+    const sendMessage=h.context.chrome.tabs.sendMessage;
+    h.context.chrome.tabs.sendMessage=(id,message)=>outcome==='unconfirmed page'&&message.command==='VERIFY_SELLER_SHOP'
+      ?{success:true,matches:false}:sendMessage(id,message);
+    if(outcome==='missing USER_INFO')h.setAuth(Error('Receiving end does not exist'));
+    if(outcome==='other shop')h.setAuth({...loggedIn,current_mall_id:'999'});
+    const start=h.now();
+    const guard=h.context.wbProductGuard(1,'123','测试店铺');
+    if(outcome==='verified'){
+      assert.equal((await guard).status,'loading');
+      assert.equal(h.now()-start,10000);
+      assert.deepEqual(h.calls.map(call=>call.command),['USER_INFO','VERIFY_SELLER_SHOP']);
+    }else{
+      await assert.rejects(guard,/尚未就绪|店铺/);
+      assert.ok(h.now()-start<=30700);
+    }
+    assert.equal(h.cookieReads(),0,'a loading tab cannot pass with cached identity or a cookie');
+    assert.equal(h.storage[AUTO].authPaused,false);
+  }
 });
 
 test('auth URLs are excluded, and explicit auth replies invalidate identity with no cookie fallback',async()=>{

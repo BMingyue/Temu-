@@ -232,11 +232,15 @@ async function wbCheckTabAuth(tab){
  await wbPauseOnAuthError(error);
  throw error;
 }
-async function wbCollectionIdentity(tab,force=false){
+async function wbCollectionIdentity(tab,force=false,{allowLoading=false}={}){
  await wbCheckTabAuth(tab);
- if(tab?.status&&tab.status!=='complete')return null;
- const identity=await wbSellerIdentity(tab,{verifiedOnly:force});
+ const verifyWhileLoading=!force&&allowLoading&&tab?.status==='loading'&&
+  wbSellerUrl(tab.url)&&(!tab.pendingUrl||tab.pendingUrl===tab.url);
+ if(tab?.status&&tab.status!=='complete'&&!verifyWhileLoading)return null;
+ const identity=await wbSellerIdentity(tab,{verifiedOnly:force||verifyWhileLoading});
  if(identity.authExpired){
+  const redirect=wbCrossOriginAuthError(tab.url,wbLiveSilentTabs.get(tab.id)?.sourceOrigin);
+  if(redirect)throw redirect;
   const error=wbAuthError();
   await wbPauseOnAuthError(error);
   throw error;
@@ -268,20 +272,31 @@ async function wbWaitForTabReady(tabId,timeout=10000){
  await wbCheckTabAuth(tab);
  return tab;
 }
-async function wbAutoCall(tabId,command,payload={}){
+async function wbPrepareManualSourceTab(tab,force,state){
+ await wbCheckTabAuth(tab);
+ if(force&&!state.authPaused&&tab?.status==='loading'&&wbSellerUrl(tab.url)){
+  return wbWaitForTabReady(tab.id,8000);
+ }
+ return tab;
+}
+async function wbAutoCall(tabId,command,payload={}, {readyTimeout=10000}={}){
  const timeout=command==='ACTIVITIES'?1020000:command==='PRODUCTS'?600000:command==='VERIFY_SELLER_SHOP'?15000:180000;
  let lastError;
  for(let attempt=0;attempt<3;attempt+=1){
   let timer;
   try{
-   await wbWaitForTabReady(tabId);
+   const tab=await wbWaitForTabReady(tabId,readyTimeout);
    const response=chrome.tabs.sendMessage(tabId,{type:'TEMU_COLLECT',tabId,command,payload,timeout});
    const r=await Promise.race([response,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('页面读取超时（'+command+'），请刷新对应商家页面后重试')),timeout+5000)})]);
    if(r?.success!==true){
     const expired=r?.authExpired===true||globalThis.wbIsAuthExpiredError?.(r);
     const error=Error(r?.error||r?.errorMsg||(expired?WB_AUTH_REQUIRED:'页面未返回有效数据'));
     if(r?.errorCode==='FLOW_EMPTY_SUMMARY')error.errorCode='FLOW_EMPTY_SUMMARY';
-    if(expired)error.authExpired=true;
+    if(expired){
+     const redirect=wbCrossOriginAuthError(tab?.url,wbLiveSilentTabs.get(tabId)?.sourceOrigin);
+     if(redirect)throw redirect;
+     error.authExpired=true;
+    }
     throw error;
    }
    return r;
@@ -322,7 +337,7 @@ async function wbAutoTick(tab,force=false,expectedMall=""){
  try{
   let state=await wbAutoRead();
   if(!force&&(state.authPaused||!state.enabled))return state;
-  await wbCheckTabAuth(tab);
+  tab=await wbPrepareManualSourceTab(tab,force,state);
   if(!tab?.id||!wbSellerUrl(tab.url)){
    const message=state.authPaused?WB_AUTH_REQUIRED:WB_SELLER_NOT_READY;
    return force?{...state,error:message,message}:state;

@@ -106,7 +106,8 @@ function harness(options={}) {
     }
   };
   Object.assign(context,{
-    wbCollectionIdentity:context.wbSellerIdentity,wbCheckTabAuth:async()=>{},
+    wbCollectionIdentity:context.wbSellerIdentity,wbPrepareManualSourceTab:async tab=>tab,
+    wbWaitForTabReady:id=>context.chrome.tabs.get(id),
     wbIsAuthExpiredError:()=>false,wbPauseOnAuthError:async()=>false,
     wbCreateSilentTab:url=>context.chrome.tabs.create({url,active:false}),
     wbCloseSilentTab:id=>context.chrome.tabs.remove(id),
