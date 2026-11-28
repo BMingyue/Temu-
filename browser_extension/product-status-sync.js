@@ -8,13 +8,19 @@ const wbProductHelper = tab => {
     return ["wb_product_status","wb_auto_flow","wb_accelerator_status","wb_daily_audit","wb_schedule"].some(key=>url.searchParams.has(key));
   } catch { return false; }
 };
-async function wbProductGuard(tabId, mall, name) {
+async function wbProductGuard(tabId, mall, name, {sourceOrigin} = {}) {
   const tab = await chrome.tabs.get(tabId);
   await wbCheckTabAuth(tab);
   if (!wbSellerUrl(tab.url)) throw Error("商品同步页面离开商家后台，已停止");
   const identity = await wbCollectionIdentity(tab);
   if (!identity) throw Error(WB_SELLER_NOT_READY);
-  if (String(identity.current_mall_id || "") !== mall) throw Error("商品同步店铺已变化，本批不保存");
+  if (String(identity.current_mall_id || "") !== mall) {
+    const tabOrigin = new URL(tab.url).origin;
+    if (sourceOrigin && tabOrigin !== sourceOrigin) {
+      throw Error(`另一站点（${tabOrigin}）当前仍是其他店铺，请先在浏览器打开该站点切换到当前店铺后再同步`);
+    }
+    throw Error("商品同步店铺已变化，本批不保存");
+  }
   const checked = await wbAutoCall(tabId, "VERIFY_SELLER_SHOP", {mallId:mall,name});
   if (!checked.matches) throw Error("店铺正在切换或身份未确认，本批不保存");
   const manual = (await chrome.storage.local.get("temuCollectorState.v2"))["temuCollectorState.v2"];
@@ -94,7 +100,10 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
     if (!force && Date.now() - Number(state.scopes?.[scopeKey]?.productUpdatedAt || 0) < interval) return state;
     ownMarker = crypto.randomUUID();
     const sourceOrigin = wbSellerUrl(sourceTab?.url) ? new URL(sourceTab.url).origin : "https://agentseller.temu.com";
-    const urlFor = path => sourceOrigin + path + "?wb_product_status=" + ownMarker;
+    // Temu serves on-sale catalog (/visage-agent-seller/product/skc/pageQuery)
+    // and enrollment log (/api/kiana/gamblers/marketing/enroll/list) on agentseller.temu.com.
+    const origin = "https://agentseller.temu.com";
+    const urlFor = path => origin + path + "?wb_product_status=" + ownMarker;
     const created = await wbCreateSilentTab(urlFor("/goods/list"),{sourceOrigin,sourceTabId:sourceTab.id,mall});
     ownTabId = created.id;
     await wbAutoWrite({productMallId:mall,productStartedAt:Date.now(),lastAutoStage:"products",productError:"",error:""});
@@ -107,13 +116,13 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
         if ((await wbAutoRead()).authPaused) throw wbAuthError();
         await report("正在采集"+label+"，请保持商家后台登录");
         if (command !== "PRODUCTS") await chrome.tabs.update(ownTabId,{url:urlFor(path),active:false});
-        const readyTab = await wbProductWait(ownTabId,urlFor(path),{sourceOrigin,allowSellerOriginRedirect:true});
+        const readyTab = await wbProductWait(ownTabId,urlFor(path),{sourceOrigin,crossOriginGraceMs:8000});
         await wbProductGuard(sourceTab.id,mall,identity.store_name || "");
-        await wbProductGuard(ownTabId,mall,identity.store_name || "");
+        await wbProductGuard(ownTabId,mall,identity.store_name || "",{sourceOrigin});
         const result = await wbAutoCall(ownTabId,command,{mallId:mall,requestHeaders:{mallid:mall},
           ...(dataset === "activities" ? {enrollmentScope:"current"} : {})});
         await wbProductGuard(sourceTab.id,mall,identity.store_name || "");
-        await wbProductGuard(ownTabId,mall,identity.store_name || "");
+        await wbProductGuard(ownTabId,mall,identity.store_name || "",{sourceOrigin});
         if (String(result.sourceMallId || "") !== mall) throw Error("采集请求 mallid 不匹配，本批未保存");
         if (result.complete !== true) {
           const reasons={page_limit:"达到分页安全上限",time_limit:"达到本轮采集时限",empty_page_before_total:"平台提前返回空页"};

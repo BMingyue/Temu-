@@ -45,7 +45,7 @@ async function harness({saved = {}, initialTabs = [updated(1)]} = {}) {
   let failedRemoval;
   const onUpdated = event(), onRemoved = event(), messages = event();
   const chrome = {
-    runtime:{id:'extension',getManifest:()=>({version:'0.22.1'}),onMessage:messages,onInstalled:event(),onStartup:event()},
+    runtime:{id:'extension',getManifest:()=>({version:'0.22.2'}),onMessage:messages,onInstalled:event(),onStartup:event()},
     alarms:{create(){},clear:async()=>true,onAlarm:event()},
     webRequest:{onBeforeRequest:event(),onBeforeSendHeaders:event()},
     storage:{local:{
@@ -187,19 +187,18 @@ for(const tick of ['wbAutoTick','wbProductStatusTick','wbAcceleratorStatusTick']
 }
 
 for(const sourceOrigin of [SELLER,OTHER_SELLER]){
-  test('product and activity use the source seller origin and report the actual redirected origin from '+sourceOrigin,async()=>{
+  test('product and activity always collect from agentseller.temu.com when triggered from '+sourceOrigin,async()=>{
     const source={...updated(1),url:sourceOrigin+'/main/flux-analysis'};
     const h=await harness({initialTabs:[source]});
-    const otherOrigin=sourceOrigin===SELLER?OTHER_SELLER:SELLER;
     h.emitNavigation();
-    h.setRedirect(url=>({url:url.replace(sourceOrigin,otherOrigin)}));
+    h.setRedirect(false);
     const result=await h.context.wbProductStatusTick(source);
 
     assert.deepEqual(h.navigations.map(url=>new URL(url).origin+new URL(url).pathname),[
-      sourceOrigin+'/goods/list',sourceOrigin+ACTIVITY_PATH,
+      OTHER_SELLER+'/goods/list',OTHER_SELLER+ACTIVITY_PATH,
     ]);
     assert.deepEqual(h.uploads.map(item=>item.body.crawl_result.source_url),[
-      otherOrigin+'/goods/list',otherOrigin+ACTIVITY_PATH,
+      OTHER_SELLER+'/goods/list',OTHER_SELLER+ACTIVITY_PATH,
     ]);
     assert.equal(result.authPaused,false);
     assert.ok(result.productFinishedAt);
@@ -207,7 +206,7 @@ for(const sourceOrigin of [SELLER,OTHER_SELLER]){
   });
 }
 
-test('a short cross-origin SSO page can return to the product page and finish collection',async()=>{
+test('a short cross-origin SSO page can return to agentseller.temu.com/goods/list and finish collection',async()=>{
   const h=await harness();
   h.emitNavigation();
   h.setRedirect(url=>url.includes('/goods/list')?{url:CROSS_AUTH,status:'complete'}:{});
@@ -222,8 +221,22 @@ test('a short cross-origin SSO page can return to the product page and finish co
   assert.deepEqual(h.sleeps.filter(ms=>ms<=500),[500]);
   assert.equal(result.authPaused,false);
   assert.ok(result.productFinishedAt);
-  assert.deepEqual(h.uploads.map(item=>item.body.crawl_result.source_url),[SOURCE,SELLER+ACTIVITY_PATH]);
+  assert.deepEqual(h.uploads.map(item=>item.body.crawl_result.source_url),[OTHER_SELLER+'/goods/list',OTHER_SELLER+ACTIVITY_PATH]);
   assert.deepEqual(h.closed,[h.created[0].id]);
+});
+
+test('cross-origin product page logged into a different shop reports actionable shop mismatch without global pause',async()=>{
+  const source={...updated(1),url:SELLER+'/main/flux-analysis'};
+  const h=await harness({initialTabs:[source]});
+  h.setRedirect(false);
+  h.setAuth(id=>id===source.id?loggedIn:{success:true,current_mall_id:'999',shops:[{mall_id:'999',name:'旧店铺'}]});
+  const result=await h.context.wbProductStatusTick(source);
+
+  assert.equal(result.authPaused,false);
+  assert.match(result.productError,/另一站点.*其他店铺/);
+  assert.equal(h.uploads.length,0);
+  assert.deepEqual(h.closed,[h.created[0].id]);
+  assert.deepEqual(h.storage[SILENT],[]);
 });
 
 test('settled cross-origin authentication backs off products without blocking flow or triggering a stale-catalog reopen',async()=>{
@@ -266,7 +279,7 @@ test('settled cross-origin authentication backs off products without blocking fl
 test('a cross-origin 40001 on a redirected business page backs off without global pause when source stays online',async()=>{
   const source={...updated(1),url:SELLER+'/main/flux-analysis'};
   const h=await harness({initialTabs:[source]});
-  h.setRedirect(url=>({url:url.replace(SELLER,OTHER_SELLER),status:'complete'}));
+  h.setRedirect(false);
   h.setAuth(id=>id===source.id?loggedIn:{success:false,errorCode:40001});
   const result=await h.context.wbProductStatusTick(source);
 
@@ -285,7 +298,7 @@ test('cross-origin authentication still trips the circuit when the source USER_I
   const began=h.now();
   const result=await h.context.wbProductStatusTick(h.tabs.get(1));
 
-  assert.equal(h.now()-began,6000);
+  assert.equal(h.now()-began,8000);
   assert.equal(result.authPaused,true);
   assert.match(result.error,/账号已掉线/);
   assert.equal(h.storage[AUTO].authUrl,CROSS_AUTH);
