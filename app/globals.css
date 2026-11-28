@@ -572,39 +572,6 @@ main.is-studio-page header h1 {
   color: #5b6e94;
 }
 
-.headtools {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-}
-
-.header-studio-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 34px;
-  padding: 0 12px;
-  border-radius: 999px;
-  border: 1px solid rgba(15, 23, 42, 0.09);
-  background: rgba(255, 255, 255, 0.92);
-  color: #334155;
-  font-size: 12.5px;
-  font-weight: 550;
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
-}
-
-.header-studio-pill:hover {
-  border-color: rgba(70, 98, 214, 0.42);
-  color: #131c2e;
-  transform: translateY(-1px);
-}
-
-.header-studio-pill.online {
-  border-color: rgba(16, 152, 104, 0.28);
-  background: linear-gradient(180deg, #ffffff 0%, #f0fdf8 100%);
-  color: #0d6a49;
-}
-
 .view-stage {
   animation: tabReveal 0.24s var(--ease-atelier) both;
 }
@@ -892,6 +859,9 @@ input[type='checkbox'] {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+
+/* Collector's legacy control has no client binding. The workspace renders the bound control above it. */
+.shop-scoped-collector > .silent-collector-bar { display: none; }
 
 .silent-collector-bar {
   display: flex;
@@ -3108,9 +3078,6 @@ main.is-studio-page footer {
   }
   .patrol-list {
     scroll-margin-top: 18px;
-  }
-  .headtools > .tag, .header-studio-pill {
-    display: none;
   }
   h1 {
     font-size: 22px;

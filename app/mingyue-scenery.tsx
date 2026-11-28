@@ -139,7 +139,6 @@ export default function MingyueScenery({paused}: {paused: boolean}) {
         ? hits(boat.current, x, y, 7) ? 'boat' : hits(branch.current, x, y, 0) ? 'branch' : null
         : null;
       setHover(previous => previous === target ? previous : target);
-      document.body.classList.toggle('scenery-sky-cursor', open);
 
       if (!open || target || y > root.clientHeight * .58 || motion.matches) {
         previousPoint = undefined;
@@ -162,7 +161,6 @@ export default function MingyueScenery({paused}: {paused: boolean}) {
 
     function clearHover() {
       setHover(null);
-      document.body.classList.remove('scenery-sky-cursor');
       previousPoint = undefined;
       skyDistance = 0;
     }
@@ -221,7 +219,6 @@ export default function MingyueScenery({paused}: {paused: boolean}) {
       document.removeEventListener('visibilitychange', syncVisibility);
       motion.removeEventListener('change', syncVisibility);
       window.clearTimeout(ambientTimer);
-      document.body.classList.remove('scenery-sky-cursor');
     };
   }, [paused]);
 
@@ -251,12 +248,7 @@ export default function MingyueScenery({paused}: {paused: boolean}) {
         style={{left: x, top: y}} onAnimationEnd={event => {
           if (event.target === event.currentTarget) setCranes(previous => previous.filter(item => item.id !== id));
         }}>
-        <svg viewBox="0 0 128 56" fill="currentColor">
-          <path d="M24 35 2 38l25-1L9 43l34-7q15 4 32-2c11-4 17-12 28-12l10 3 13-1-14-4q-4-6-12-4c-12 2-19 11-30 12-17 1-26-5-43 3z" />
-          <path className="scenery-crane-wing" d="M53 31C42 23 38 8 15 4c14 11 15 27 41 31l11-5z" />
-          <path className="scenery-crane-far-wing" d="M56 31C53 19 54 13 41 4c21 6 21 16 29 26z" opacity=".48" />
-          <path d="m102 17 6 2-4 1z" fill="var(--cinnabar)" />
-        </svg>
+        <img src="/assets/mingyue/scenery-crane.webp" alt="" className="scenery-crane-art" decoding="async" draggable={false} />
       </div>)}
     </div>}
   </div>;

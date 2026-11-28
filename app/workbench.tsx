@@ -1,17 +1,15 @@
 'use client';
-import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, type CSSProperties } from 'react';
 import {
   PackageCheck,
   Settings2,
   Upload,
-  RefreshCw,
   ArrowUpRight,
   AlertCircle,
   Layers,
   ListChecks,
   PanelLeftClose,
   PanelLeftOpen,
-  Sparkles,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -34,8 +32,8 @@ import TrafficAccelerator from './traffic-accelerator';
 import SilentCollectorBar from './silent-collector-bar';
 import MingyueSnowfall, {type SnowDensity} from './mingyue-snowfall';
 import MingyueScenery from './mingyue-scenery';
-import {RabbitGuide, RabbitStage} from './mingyue-rabbit';
-import { WorkbenchModeProvider, WorkbenchModeSwitch, useWorkbenchMode } from './workbench-mode';
+import {RabbitGuide, RabbitStage, useMingyueDialog} from './mingyue-rabbit';
+import { WorkbenchModeProvider, useWorkbenchMode } from './workbench-mode';
 import {BatchSelectionTools, useBatchSelection} from './batch-selection';
 import { sections, tools as nav, sectionForTab } from './workbench-navigation';
 import { applyMingyueTheme, loadSavedMingyueTheme } from './mingyue-theme-sync';
@@ -43,6 +41,37 @@ import workbenchRelease from '../workbench-release.json';
 type Row = Record<string, any>;
 const SNOW_DENSITY_KEY = 'mingyue.snow.density.v1';
 const HEARTBEAT_EXPIRY_MS = 90_000;
+type ShopClient = {
+  client_id: string;
+  mall_id?: string;
+  store_name?: string;
+  browser?: string;
+  at?: string;
+  version?: string;
+  auto_state?: {auth_paused?: boolean};
+};
+type StoredShop = {mall_id: string; name: string; captured?: string};
+type SelectedShop = {kind: 'client'; client_id: string; mall_id: string; store_name: string; browser?: string}
+  | {kind: 'stored'; mall_id: string; store_name: string}
+  | {kind: 'all'};
+type ShopContext = Omit<ShopClient, 'client_id'> & {client_id?: string};
+const heartbeatLabels = {
+  online: '店铺已连接 · 心跳正常',
+  paused: '账号已掉线 · 已暂停',
+  offline: '未连接店铺 · 无心跳',
+};
+function heartbeatStatus(client: ShopContext | undefined, now: number): keyof typeof heartbeatLabels {
+  if (client?.auto_state?.auth_paused === true) return 'paused';
+  return now - Date.parse(client?.at || '') < HEARTBEAT_EXPIRY_MS ? 'online' : 'offline';
+}
+function currentBrowser() {
+  const agent = navigator.userAgent;
+  if (/Edg\//.test(agent)) return 'Edge';
+  if (/OPR\//.test(agent)) return 'Opera';
+  if (/Firefox\//.test(agent)) return 'Firefox';
+  if (/Chrome\//.test(agent)) return 'Chrome';
+  return /Safari\//.test(agent) ? 'Safari' : '';
+}
 const sectionIcons = { patrol: ListChecks, maintenance: Settings2, launch: PackageCheck };
 const fields: Record<string, string> = {
   date: '日期',
@@ -254,14 +283,84 @@ function WorkbenchContent() {
     document.addEventListener('visibilitychange', check);
     return () => { active = false; window.clearInterval(timer); document.removeEventListener('visibilitychange', check); };
   }, []);
-  const [browserContext, setBrowserContext] = useState<Row>({}),
-    [scopeMall, setScopeMall] = useState(''),
-    [scopeMode, setScopeMode] = useState<'browser' | 'all'>('browser');
+  const [homeClient, setHomeClient] = useState<ShopClient | null>(null);
+  const [clients, setClients] = useState<Record<string, ShopClient>>({});
+  const [storedShops, setStoredShops] = useState<StoredShop[]>([]);
+  const [selectedShop, setSelectedShop] = useState<SelectedShop | null>(null);
+  const [shopSwitcherOpen, setShopSwitcherOpen] = useState(false);
+  const [shopAnchor, setShopAnchor] = useState({top: 80, right: 16});
+  const shopSwitcher = useMingyueDialog(shopSwitcherOpen);
+  const shopSwitcherButton = useRef<HTMLButtonElement>(null);
   const [heartbeatNow, setHeartbeatNow] = useState(Date.now);
   const [moonlight, setMoonlight] = useState(false);
   const [snowDensity, setSnowDensity] = useState<SnowDensity>('medium');
+  const shopNames = new Map(storedShops.map(shop => [shop.mall_id, shop.name]));
+  const browserShops = Object.values(clients).filter(
+    (client): client is ShopClient & {mall_id: string} => Boolean(client.mall_id),
+  );
+  for (const client of browserShops) {
+    if (client.store_name && !shopNames.get(client.mall_id)) shopNames.set(client.mall_id, client.store_name);
+  }
+  const selectedClient = selectedShop?.kind === 'client' ? clients[selectedShop.client_id] : undefined;
+  const selectedClientMatches = selectedShop?.kind === 'client' && selectedClient?.mall_id === selectedShop.mall_id;
+  const activeShopContext: ShopContext = selectedShop?.kind === 'all' ? {}
+    : selectedShop && !selectedClientMatches
+      ? {mall_id: selectedShop.mall_id, store_name: shopNames.get(selectedShop.mall_id) || selectedShop.store_name, browser: '本地记录'}
+      : (selectedClientMatches ? selectedClient : homeClient) || {};
+  const scopeMall = activeShopContext.mall_id || '';
+  const scopeClientId = activeShopContext.client_id || '';
+  const storeName = activeShopContext.store_name || shopNames.get(scopeMall) || '';
+  const scopeKey = JSON.stringify([scopeMall, scopeClientId]);
   const currentPatrol = patrolSummary?.mallId === scopeMall ? patrolSummary : null;
   const shopAlertCount = currentPatrol?.shopPending ?? 0;
+  const browserMallIds = new Set(browserShops.map(client => client.mall_id));
+  const localShops = storedShops.filter(shop => !browserMallIds.has(shop.mall_id));
+  browserShops.sort((left, right) =>
+    Number(right.client_id === homeClient?.client_id) - Number(left.client_id === homeClient?.client_id)
+    || Number(heartbeatStatus(right, heartbeatNow) === 'online') - Number(heartbeatStatus(left, heartbeatNow) === 'online')
+    || (right.at || '').localeCompare(left.at || ''),
+  );
+  function chooseShop(shop: SelectedShop | null) {
+    setSelectedShop(shop);
+    setGuideTarget(null);
+    setMessage('');
+    setShopSwitcherOpen(false);
+  }
+  function openShopSwitcher() {
+    const anchor = shopSwitcherButton.current?.getBoundingClientRect();
+    setShopAnchor({
+      top: anchor ? Math.max(12, Math.min(anchor.bottom + 8, window.innerHeight - 240)) : 80,
+      right: anchor ? Math.max(12, window.innerWidth - anchor.right) : 16,
+    });
+    setShopSwitcherOpen(true);
+  }
+  const browserShopOptions = browserShops.map(client => {
+    const mallId = client.mall_id;
+    const label = client.store_name || shopNames.get(mallId) || mallId;
+    const home = client.client_id === homeClient?.client_id;
+    const current = scopeClientId === client.client_id && scopeMall === mallId;
+    const status = heartbeatStatus(client, heartbeatNow);
+    const browser = client.browser || '浏览器';
+    return {
+      id: 'client:' + client.client_id, label, browser, status,
+      detail: [browser, home && '本浏览器', current && '当前查看', heartbeatLabels[status]].filter(Boolean).join(' · '),
+      home, current, select: () => chooseShop(home ? null : {
+        kind: 'client', client_id: client.client_id, mall_id: mallId, store_name: label, browser,
+      }),
+    };
+  });
+  const localShopOptions = localShops.map(shop => {
+    const current = scopeMall === shop.mall_id && !scopeClientId;
+    const date = Date.parse(shop.captured || '');
+    const captured = Number.isFinite(date) ? new Date(date).toLocaleDateString('zh-CN') : '';
+    const label = shop.name || shop.mall_id;
+    return {
+      id: 'stored:' + shop.mall_id, label, captured, current,
+      detail: ['本地记录', captured, current && '当前查看'].filter(Boolean).join(' · '),
+      select: () => chooseShop({kind: 'stored', mall_id: shop.mall_id, store_name: label}),
+    };
+  });
+  const otherShopCount = browserShopOptions.filter(shop => !shop.home).length + localShopOptions.length;
   useEffect(() => {
     try {
       const saved = localStorage.getItem(SNOW_DENSITY_KEY);
@@ -272,15 +371,7 @@ function WorkbenchContent() {
     setSnowDensity(next);
     try { localStorage.setItem(SNOW_DENSITY_KEY, next); } catch {}
   }
-  const scopeModeRef = useRef<'browser' | 'all'>('browser');
-  function toggleScope() {
-    const next = scopeModeRef.current === 'browser' ? 'all' : 'browser';
-    scopeModeRef.current = next;
-    setScopeMode(next);
-    setScopeMall(next === 'all' ? '' : browserContext.mall_id || '');
-  }
   function openCollectorSettings() {
-    if (scopeMode === 'all' && browserContext.mall_id) toggleScope();
     setSettingsOpen(true);
   }
   async function restartWorkbench() {
@@ -373,8 +464,11 @@ function WorkbenchContent() {
     ctr: 1,
     order_ratio: 2,
   });
+  const stateRequest = useRef(0);
   const load = useCallback(async () => {
+    const request = ++stateRequest.current;
     const s = await api('state?' + new URLSearchParams(filters));
+    if (request !== stateRequest.current) return;
     setState(s);
     setError('');
   }, [filters]);
@@ -393,60 +487,61 @@ function WorkbenchContent() {
     };
   }, [load]);
   useEffect(() => {
-    const browser = /Edg\//.test(navigator.userAgent) ? 'Edge' : /Chrome\//.test(navigator.userAgent) ? 'Chrome' : '';
+    const browser = currentBrowser();
     const storageKey = 'workbench.browser.context.v1';
     const q = new URLSearchParams(window.location.search);
     const queryBrowser = q.get('browser') || '';
     const fromQuery = q.get('client_id') && (!queryBrowser || queryBrowser === browser)
-      ? { client_id: q.get('client_id'), browser: queryBrowser || browser, mall_id: q.get('mall_id') || '', store_name: q.get('store_name') || '' }
+      ? { client_id: q.get('client_id')!, browser: queryBrowser || browser, mall_id: q.get('mall_id') || '', store_name: q.get('store_name') || '' }
       : null;
-    let saved: Row | null = null;
-    try { saved = JSON.parse(localStorage.getItem(storageKey) || 'null') as Row | null; } catch {}
+    let saved: ShopClient | null = null;
+    try { saved = JSON.parse(localStorage.getItem(storageKey) || 'null') as ShopClient | null; } catch {}
     const sameBrowserSaved = saved?.browser === browser ? saved : null;
     let fallback = fromQuery || sameBrowserSaved;
     if (fromQuery && sameBrowserSaved?.client_id === fromQuery.client_id) {
       fallback = { ...fromQuery, mall_id: sameBrowserSaved.mall_id || fromQuery.mall_id, store_name: sameBrowserSaved.store_name || fromQuery.store_name };
     }
     let client = String(fallback?.client_id || '');
-    if (fallback) {
-      setBrowserContext(fallback);
-      setScopeMall(fallback.mall_id || '');
-    }
+    if (fallback) setHomeClient(fallback);
     let pending: AbortController | undefined;
+    async function pollControl(signal: AbortSignal) {
+      const response = await fetch('/api/collector/control', {signal, cache: 'no-store'});
+      if (!response.ok) return;
+      const control = await response.json() as {clients?: Record<string, ShopClient>};
+      if (signal.aborted) return;
+      const connected = control.clients || {};
+      const now = Date.now();
+      setClients(connected);
+      setHeartbeatNow(now);
+      let live = client ? connected[client] : undefined;
+      if (live?.browser && live.browser !== browser) live = undefined;
+      // A paused binding still owns this shop. Only a unique, fresh client
+      // from the current browser can replace a stale or missing binding.
+      if (heartbeatStatus(live, now) === 'offline') {
+        const candidates = Object.values(connected)
+          .filter(item => item.client_id && item.browser === browser && heartbeatStatus(item, now) === 'online');
+        if (candidates.length === 1) live = candidates[0];
+      }
+      if (!live) return;
+      client = live.client_id;
+      setHomeClient(live);
+      try {
+        localStorage.setItem(storageKey, JSON.stringify({client_id: client, browser, mall_id: live.mall_id, store_name: live.store_name}));
+      } catch {}
+    }
+    async function pollStoredShops(signal: AbortSignal) {
+      const response = await fetch('/api/collector/state?mall_id=__none__', {signal, cache: 'no-store'});
+      if (!response.ok) return;
+      const data = await response.json() as {shops?: StoredShop[]};
+      if (!signal.aborted) setStoredShops(data.shops || []);
+    }
     const poll = async () => {
       if (document.hidden || pending) return;
       const request = new AbortController();
       pending = request;
       const timeout = window.setTimeout(() => request.abort(), 10_000);
       try {
-        const response = await fetch('/api/collector/control', { signal: request.signal });
-        if (!response.ok) return;
-        const control = await response.json() as Row;
-        if (request.signal.aborted) return;
-        const now = Date.now();
-        let live = client ? control.clients?.[client] : undefined;
-        if (live?.browser && live.browser !== browser) live = undefined;
-        const fresh = (item: Row | undefined) => now - Date.parse(item?.at) < HEARTBEAT_EXPIRY_MS;
-        // A paused binding still owns this shop. Otherwise only one fresh
-        // client from the same browser can replace a stale or missing binding.
-        if (live?.auto_state?.auth_paused !== true && !fresh(live)) {
-          const candidates = (Object.values(control.clients || {}) as Row[])
-            .filter((item) => item?.client_id && item.browser === browser && fresh(item));
-          if (candidates.length === 1) live = candidates[0];
-        }
-        setHeartbeatNow(now);
-        if (live) {
-          client = live.client_id || client;
-          setBrowserContext({ ...live, client_id: client });
-          try {
-            localStorage.setItem(storageKey, JSON.stringify({ client_id: client, browser, mall_id: live.mall_id, store_name: live.store_name }));
-          } catch {}
-          setScopeMall((current) =>
-            scopeModeRef.current === 'browser' ? live.mall_id || current || '' : current,
-          );
-        }
-      } catch {
-        // The clock still ages the last heartbeat during a network outage.
+        await Promise.allSettled([pollControl(request.signal), pollStoredShops(request.signal)]);
       } finally {
         window.clearTimeout(timeout);
         pending = undefined;
@@ -468,9 +563,9 @@ function WorkbenchContent() {
   useEffect(() => {
     setFilters((value) => ({
       ...value,
-      shop: scopeMall ? browserContext.store_name || '' : '',
+      shop: storeName,
     }));
-  }, [scopeMall, browserContext.store_name]);
+  }, [scopeMall, storeName]);
   useEffect(() => {
     if (state?.rules) setRuleDraft(state.rules);
   }, [state?.rules]);
@@ -542,15 +637,15 @@ function WorkbenchContent() {
     scopes: Row[] = state?.scopes || [];
   const spuTitles = useMemo(() => {
     const titles = new Map<string, string>();
-    if (scopeMall && browserContext.store_name) {
+    if (scopeMall && storeName) {
       for (const row of state?.products || []) {
-        if (row.level === 'SPU' && row.shop === browserContext.store_name && row.product_id && row.title) {
+        if (row.level === 'SPU' && row.shop === storeName && row.product_id && row.title) {
           titles.set(String(row.product_id), String(row.title));
         }
       }
     }
     return titles;
-  }, [state?.products, scopeMall, browserContext.store_name]);
+  }, [state?.products, scopeMall, storeName]);
   const shown = products.filter((r) =>
     `${r.title} ${r.product_id}`.toLowerCase().includes(search.toLowerCase()),
   );
@@ -608,21 +703,22 @@ function WorkbenchContent() {
       setChecked(null);
     });
   }
-  const authPaused = browserContext.auto_state?.auth_paused === true;
-  const heartbeatAt = Date.parse(browserContext.at);
+  const heartbeat = heartbeatStatus(activeShopContext, heartbeatNow);
+  const authPaused = heartbeat === 'paused';
+  const heartbeatAt = Date.parse(activeShopContext.at || '');
   const heartbeatAge = heartbeatNow - heartbeatAt;
-  const heartbeatOnline = Number.isFinite(heartbeatAt) && heartbeatAge < HEARTBEAT_EXPIRY_MS;
-  const heartbeatStatus = authPaused ? 'paused' : heartbeatOnline ? 'online' : 'offline';
   const heartbeatTime = Number.isFinite(heartbeatAt)
     ? new Date(heartbeatAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
     : '';
-  const heartbeatLabel = authPaused ? '账号已掉线 · 已暂停'
-    : heartbeatOnline ? '店铺已连接 · 心跳正常' : '未连接店铺 · 无心跳';
   const heartbeatTitle = authPaused
     ? '检测到 Temu 登录失效，请重新登录商家后台'
-    : heartbeatOnline
-      ? `已收到浏览器助手心跳 · 最近 ${heartbeatTime}（${Math.max(0, Math.floor(heartbeatAge / 1000))} 秒前）${browserContext.version ? ` · ${browserContext.version}` : ''}`
+    : heartbeat === 'online'
+      ? `已收到浏览器助手心跳 · 最近 ${heartbeatTime}（${Math.max(0, Math.floor(heartbeatAge / 1000))} 秒前）${activeShopContext.version ? ` · ${activeShopContext.version}` : ''}`
       : `超过 90 秒未收到浏览器助手心跳，请确认 Temu 商家后台已打开且扩展正常运行${heartbeatTime ? ` · 上次 ${heartbeatTime}` : ''}`;
+  const displayShop = selectedShop?.kind === 'all' ? '全部店铺汇总' : storeName || scopeMall || '等待识别店铺';
+  const collectorBar = scopeClientId && scopeMall && heartbeat !== 'offline' ? <SilentCollectorBar
+    key={scopeKey} mallId={scopeMall} storeName={storeName} clientId={scopeClientId}
+  /> : null;
   return (
     <>
       <div className="mingyue-eyecare-lift" aria-hidden="true" />
@@ -641,7 +737,8 @@ function WorkbenchContent() {
         <MingyueSnowfall paused={isStudioPage} density={snowDensity} />
       </div>
       <RabbitGuide open={guideOpen} onOpenChange={setGuideOpen} summary={currentPatrol}
-        storeName={browserContext.store_name || scopeMall} authPaused={authPaused} moonlight={moonlight} density={snowDensity}
+        storeName={storeName || scopeMall} authPaused={authPaused} moonlight={moonlight} density={snowDensity}
+        version={workbenchRelease.version} shopOptions={[...browserShopOptions, ...localShopOptions]} onShopSwitcher={openShopSwitcher}
         onSettings={openCollectorSettings} onNavigate={setTab} onLocate={entry => {
           setGuideTarget({mallId: scopeMall, entry: {...entry}});
           setTab('patrol');
@@ -649,7 +746,13 @@ function WorkbenchContent() {
         onTheme={preset => applyMingyueTheme({...loadSavedMingyueTheme(), preset})}
         onDensity={chooseSnowDensity} onMoonlight={setMoonlight}
         onCollect={() => patrolGuide.current?.collect() ?? Promise.resolve('巡店正在加载，请稍后重试。')}
-        onRefresh={() => patrolGuide.current?.refresh() ?? Promise.resolve('巡店正在加载，请稍后重试。')} />
+        onRefresh={async () => {
+          const [workbench, patrol] = await Promise.allSettled([load(), patrolGuide.current?.refresh()]);
+          const workbenchMessage = workbench.status === 'fulfilled' ? '全站数据已刷新。' : '全站数据刷新失败。';
+          const patrolMessage = patrol.status === 'fulfilled' ? patrol.value || '' : '巡店预警刷新失败。';
+          return workbenchMessage + patrolMessage;
+        }}
+        onRestart={() => { if (!busy) void restartWorkbench(); }} />
       <div
         className={
           'shell ' +
@@ -749,92 +852,89 @@ function WorkbenchContent() {
                 <h1>{currentTool?.title || '辅助与设置'}</h1>
               </div>
             </div>
-            <div className="headtools">
-              {!isStudioPage && studioOnline !== null && (
-                <button
-                  type="button"
-                  className={'header-studio-pill ' + (studioOnline ? 'online' : '')}
-                  onClick={() => setTab('images')}
-                  title="点击直达上新工作台画布"
-                >
-                  <Sparkles size={13} />
-                  <span>上新画布 {studioOnline ? '在线' : '待启动'}</span>
-                </button>
-              )}
-              <WorkbenchModeSwitch />
-              {professional && <span className="tag" title={`页面 ${workbenchRelease.version} / 服务 ${serverVersion || '连接中'}`}>工作台 {workbenchRelease.version}</span>}
-              <Button
-                variant="outline"
-                onClick={() => act(load)}
-                disabled={busy || restarting}
-              >
-                <RefreshCw size={15} className={busy ? 'spin-slow' : ''} />
-                刷新
-              </Button>
-              {professional && <Button
-                variant="outline"
-                onClick={restartWorkbench}
-                disabled={busy || restarting}
-              >
-                {restarting ? '正在重启…' : '重启工作台'}
-              </Button>}
-            </div>
           </header>
           {serverVersion && serverVersion !== workbenchRelease.version && (
             <div className="banner warning" role="alert">
-              页面版本 {workbenchRelease.version}，后台服务版本 {serverVersion}。请先结束正在运行的任务，再点击“重启工作台”加载更新。
+              页面版本 {workbenchRelease.version}，后台服务版本 {serverVersion}。请先结束正在运行的任务，再从玉兔向导选择“重启工作台”加载更新。
             </div>
           )}
-          {browserContext.client_id && !isStudioPage && (
+          {!isStudioPage && (
             <section className={'workspace-context-card' + (tab === 'patrol' ? ' is-patrol' : '')} aria-label="当前店铺与静默采集">
               <div className="workspace-store-row">
                 <div className="workspace-store-title">
                   <span className="store-monogram" aria-hidden="true">
-                    {String(browserContext.store_name || browserContext.browser || 'T').slice(0, 1)}
+                    {displayShop.slice(0, 1)}
                   </span>
-                  <span className="tag green">{browserContext.browser || '浏览器'}</span>
-                  <strong>
-                    {browserContext.store_name ||
-                      browserContext.mall_id ||
-                      '等待识别店铺'}
-                  </strong>
-                  <span
-                    className={`store-heartbeat-badge is-${heartbeatStatus}`}
-                    data-heartbeat-status={heartbeatStatus}
+                  {selectedShop?.kind !== 'all' && <span className="tag green">{activeShopContext.browser || '浏览器'}</span>}
+                  <strong>{displayShop}</strong>
+                  {selectedShop?.kind !== 'all' && <span
+                    className={`store-heartbeat-badge is-${heartbeat}`}
+                    data-heartbeat-status={heartbeat}
                     title={heartbeatTitle}
                     role="status"
                   >
                     <span className="store-heartbeat-dot" aria-hidden="true" />
-                    {heartbeatLabel}
-                  </span>
+                    {heartbeatLabels[heartbeat]}
+                  </span>}
+                  {selectedClientMatches && <span className="store-view-label">跨浏览器查看</span>}
+                  {selectedShop && <button type="button" className="shop-return" onClick={() => chooseShop(null)}>回本店</button>}
                 </div>
                 <Button
+                  ref={shopSwitcherButton}
                   variant="outline"
                   size="sm"
-                  onClick={toggleScope}
-                  disabled={!browserContext.mall_id}
+                  aria-haspopup="dialog"
+                  aria-expanded={shopSwitcherOpen}
+                  onClick={openShopSwitcher}
                 >
-                  {scopeMode === 'browser' ? '查看全部店铺' : '回到当前浏览器店铺'}
+                  切换本机店铺{otherShopCount > 0 && ` (${otherShopCount})`}
                 </Button>
               </div>
-              {professional && tab !== 'patrol' && !settingsOpen && <SilentCollectorBar
-                mallId={scopeMall || browserContext.mall_id || ''}
-                storeName={browserContext.store_name || ''}
-                clientId={browserContext.client_id || ''}
-              />}
+              {professional && tab !== 'patrol' && !settingsOpen && collectorBar}
             </section>
           )}
+          <dialog ref={shopSwitcher} className="shop-switcher-dialog" aria-labelledby="shop-switcher-title"
+            style={{'--shop-anchor-top': `${shopAnchor.top}px`, '--shop-anchor-right': `${shopAnchor.right}px`} as CSSProperties}
+            onCancel={event => {event.preventDefault(); setShopSwitcherOpen(false);}}
+            onClick={event => {if (event.target === event.currentTarget) setShopSwitcherOpen(false);}}>
+            {shopSwitcherOpen && <div className="shop-switcher-sheet">
+              <div className="shop-switcher-heading">
+                <h2 id="shop-switcher-title">切换本机店铺</h2>
+                <button type="button" autoFocus className="rabbit-dialog-close" onClick={() => setShopSwitcherOpen(false)}>关闭</button>
+              </div>
+              <section aria-label="本机浏览器店铺">
+                <h3>本机浏览器店铺</h3>
+                {browserShopOptions.length ? browserShopOptions.map(shop => <button type="button" key={shop.id}
+                  className="shop-switcher-item" aria-current={shop.current || undefined} onClick={shop.select}>
+                  <strong>{shop.label}</strong><span className="tag">{shop.browser}</span>
+                  <small className={`shop-switcher-status is-${shop.status}`} data-heartbeat-status={shop.status}>
+                    <i className="store-heartbeat-dot" aria-hidden="true" />{heartbeatLabels[shop.status]}
+                  </small>
+                  {(shop.home || shop.current) && <small>{[shop.home && '本浏览器', shop.current && '当前查看'].filter(Boolean).join(' · ')}</small>}
+                </button>) : <p>尚无已识别的浏览器店铺</p>}
+              </section>
+              <section aria-label="本地已采集店铺">
+                <h3>本地已采集店铺</h3>
+                {localShopOptions.length ? localShopOptions.map(shop => <button type="button" key={shop.id}
+                  className="shop-switcher-item" aria-current={shop.current || undefined} onClick={shop.select}>
+                  <strong>{shop.label}</strong>
+                  <small>{shop.captured ? `最近采集 ${shop.captured}` : '采集日期未记录'}</small>
+                  {shop.current && <small>当前查看</small>}
+                </button>) : <p>暂无其他店铺的采集记录</p>}
+              </section>
+              <div className="shop-switcher-actions">
+                {selectedShop && <button type="button" className="shop-return" onClick={() => chooseShop(null)}>回到本浏览器店铺</button>}
+                <button type="button" className="shop-return" onClick={() => chooseShop({kind: 'all'})}>查看全部店铺汇总</button>
+              </div>
+            </div>}
+          </dialog>
           <Patrol
-            key={scopeMall}
+            key={scopeKey}
             preferredMall={scopeMall}
-            collectorVersion={scopeMall === browserContext.mall_id ? browserContext.version || '' : ''}
-            collectorClientId={browserContext.client_id || ''}
+            collectorVersion={activeShopContext.version || ''}
+            collectorClientId={scopeClientId}
             collectorAuthPaused={authPaused}
-            collectorBar={browserContext.client_id && <SilentCollectorBar
-              mallId={scopeMall || browserContext.mall_id || ''}
-              storeName={browserContext.store_name || ''}
-              clientId={browserContext.client_id}
-            />}
+            collectorBar={collectorBar}
             active={tab === 'patrol'}
             onOpen={() => setTab('patrol')}
             onPatrolSummary={setPatrolSummary}
@@ -844,19 +944,24 @@ function WorkbenchContent() {
             guideTarget={guideTarget?.mallId === scopeMall ? guideTarget.entry : null}
             spuTitles={spuTitles}
           />
-          <div key={tab} className="view-stage">
+          <div key={isStudioPage ? tab : tab + scopeKey} className="view-stage">
         {tab === 'analysis' && (
           <TrafficDashboard
             open={setTab}
             preferredMall={scopeMall}
-            preferredStore={browserContext.store_name || ''}
-            preferredClient={browserContext.client_id || ''}
+            preferredStore={storeName}
+            preferredClient={scopeClientId}
           />
         )}
         {tab === 'qualification' && <Qualification />}
         {tab === 'activity' && <ActivityJobs preferredMall={scopeMall} />}
-        {tab === 'traffic-accelerator' && <TrafficAccelerator preferredMall={scopeMall} preferredStore={scopeMall ? browserContext.store_name || '' : ''} />}
-        {tab === 'product-status' && <ProductStatus preferredMall={scopeMall} clientId={browserContext?.client_id || ''} />}
+        {tab === 'traffic-accelerator' && (selectedShop && scopeMall ? (
+          <div className="banner">
+            <span>打开加速器面板需要在所选店铺所在的浏览器操作。{storeName || scopeMall} 的采集记录可在商品状态中查看。</span>
+            <Button variant="outline" onClick={() => setTab('product-status')}>查看商品状态</Button>
+          </div>
+        ) : <TrafficAccelerator preferredMall={scopeMall} preferredStore={storeName} />)}
+        {tab === 'product-status' && <ProductStatus preferredMall={scopeMall} clientId={scopeClientId} />}
         {tab === 'features' && <FeatureCenter preferredMall={scopeMall} open={setTab} />}
         {tab === 'delisting' && <Delisting />}
         {tab === 'more' && <MoreTools open={setTab} />}
@@ -898,19 +1003,20 @@ function WorkbenchContent() {
             navigate={setTab}
             onChanged={() => load().catch((e) => setError(e.message))}
             preferredMall={scopeMall}
-            preferredStore={browserContext.store_name || ''}
-            preferredClient={browserContext.client_id || ''}
+            preferredStore={storeName}
+            preferredClient={scopeClientId}
           />
         )}
-        {tab === 'collector' && (
-          <Collector
+        {tab === 'collector' && <>
+          {!professional && !settingsOpen && collectorBar}
+          <div className="shop-scoped-collector"><Collector
             preferredMall={scopeMall}
             onReview={(r) => {
               setReview({ ...review, ...r });
               setTab('reviews');
             }}
-          />
-        )}
+          /></div>
+        </>}
         {tab === 'traffic' && (
           <Traffic
             rows={state?.traffic || []}

@@ -54,7 +54,13 @@ const studioOffline = { online: false, base_url: 'http://127.0.0.1:18030', port:
     else if (p === '/api/sync-audit') data = { items: [] };
     return route.fulfill({ json: data });
   });
-  const mode = name => page.getByRole('group', { name: '工作模式', exact: true }).getByRole('button', { name, exact: true });
+  const guide = page.getByRole('dialog', { name: '青瓷玉兔向导 · 快捷搜索' });
+  const mode = async (professional) => {
+    await page.keyboard.press('Control+k');
+    await guide.getByRole('option', { name: professional ? /^切换到专业模式/ : /^切回普通模式/ }).click();
+    await guide.waitFor({ state: 'hidden' });
+    await page.locator(professional ? '.workbench-professional' : '.workbench-simple').waitFor();
+  };
   const openStudio = async () => {
     await page.getByRole('navigation', { name: '工作板块', exact: true }).getByRole('button', { name: '上新', exact: true }).click();
     const launchTools = await page.getByRole('navigation', { name: '板块工具', exact: true }).getByRole('button').allTextContents();
@@ -64,39 +70,39 @@ const studioOffline = { online: false, base_url: 'http://127.0.0.1:18030', port:
   try {
     await page.goto(testUrl.href, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await page.locator('.connection.connected').waitFor();
-    assert.equal(await mode('普通模式').getAttribute('aria-pressed'), 'true');
+    await page.locator('.workbench-simple').waitFor();
+    assert.equal(await page.locator('header .headtools, header .workbench-mode-switch').count(), 0);
     await openStudio();
     assert(await page.getByRole('button', { name: '后台静默启动 18030 服务', exact: true }).isVisible());
     result.checks.push('点击上新直达上新工作台画布，且仅保留上新工作台入口');
 
-    await mode('专业模式').click();
+    await mode(true);
     assert.equal(await page.evaluate(() => localStorage.getItem('textile-workbench-ui-mode')), 'professional');
     await page.reload({ waitUntil: 'domcontentloaded' });
-    await mode('专业模式').waitFor();
-    await page.waitForFunction(() => document.querySelector('[aria-label="工作模式"] button[aria-pressed="true"]')?.textContent === '专业模式');
-    await mode('普通模式').click();
+    await page.locator('.workbench-professional').waitFor();
+    await mode(false);
 
     await page.getByRole('navigation', { name: '工作板块', exact: true }).getByRole('button', { name: '维护', exact: true }).click();
     await page.getByLabel('平台类目筛选', { exact: true }).waitFor();
     const storeContext = page.getByLabel('当前店铺与静默采集', { exact: true });
-    assert(await storeContext.getByRole('button', { name: '查看全部店铺', exact: true }).isVisible());
+    assert(await storeContext.getByRole('button', { name: '切换本机店铺', exact: true }).isVisible());
     assert.equal(await storeContext.getByLabel('静默自动采集控制台', { exact: true }).count(), 0);
-    const guide = page.getByRole('dialog', { name: '青瓷玉兔向导 · 快捷搜索' });
     const settings = page.getByRole('dialog', { name: '采集与通知设置', exact: true });
     await page.keyboard.press('Meta+k');
     await guide.getByRole('option', { name: /^采集与通知设置/ }).click();
     await settings.getByLabel('静默自动采集控制台', { exact: true }).waitFor();
     await settings.getByLabel('Windows 桌面推送开关', { exact: true }).waitFor();
+    await settings.getByText('当前为普通模式 · v' + version, { exact: true }).waitFor();
     await page.keyboard.press('Escape');
     await settings.waitFor({ state: 'hidden' });
     assert(await page.getByLabel('平台类目筛选', { exact: true }).isVisible());
     assert.equal(await page.getByRole('button', { name: '维护类目与规格', exact: true }).isVisible(), false);
     assert.equal(await page.getByLabel('批量归类目标', { exact: true }).isVisible(), false);
-    await mode('专业模式').click();
+    await mode(true);
     await storeContext.getByLabel('静默自动采集控制台', { exact: true }).waitFor();
     assert(await page.getByRole('button', { name: '维护类目与规格', exact: true }).isVisible());
     assert(await page.getByLabel('批量归类目标', { exact: true }).isVisible());
-    await mode('普通模式').click();
+    await mode(false);
     result.checks.push('维护页普通模式收纳采集条，玉兔可跨板块打开设置，专业模式直接展示采集和类目规则维护');
 
     await page.getByRole('navigation', { name: '板块工具', exact: true }).getByRole('button', { name: '采集任务中心', exact: true }).click();
@@ -107,20 +113,16 @@ const studioOffline = { online: false, base_url: 'http://127.0.0.1:18030', port:
     assert.equal(await page.getByRole('heading', { name: '连接检查', exact: true }).isVisible(), false);
     assert.equal(await page.getByText('最近采集任务：成功、失败与执行记录', { exact: true }).isVisible(), false);
     assert(await page.getByText('正在读取商品', { exact: false }).isVisible());
-    await mode('专业模式').click();
+    await mode(true);
     assert(await page.getByRole('heading', { name: '连接检查', exact: true }).isVisible());
     assert.equal(await collectorSummary.locator('.stat').count(), 5);
     result.checks.push('采集中心普通3卡并保留实时进度，连接诊断/历史仅专业');
 
-    await mode('普通模式').click();
+    await mode(false);
     await openStudio();
     await page.screenshot({ path: path.join(evidence, 'studio-simple-desktop.png'), fullPage: true });
     await page.setViewportSize({ width: 375, height: 850 });
-    assert(await mode('普通模式').isVisible());
-    assert(await mode('专业模式').isVisible());
-    await page.keyboard.press('Control+k');
-    await guide.getByRole('option', { name: /^切换到专业模式/ }).click();
-    assert.equal(await mode('专业模式').getAttribute('aria-pressed'), 'true');
+    await mode(true);
     await page.screenshot({ path: path.join(evidence, 'studio-simple-narrow.png'), fullPage: true });
     result.checks.push('桌面与窄屏模式入口及18030生图页可用，已保留截图');
     assert.equal(result.writes.length, 0);

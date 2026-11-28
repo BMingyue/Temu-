@@ -6,6 +6,7 @@ import {useWorkbenchMode} from './workbench-mode';
 import {useMingyueDialog} from './mingyue-rabbit';
 
 import {BatchSelectionTools,useBatchSelection} from './batch-selection';
+import workbenchRelease from '../workbench-release.json';
 const PAGE_SIZE = 50;
 const STALE_MINUTES = 12 * 60;
 const NOTICE_SNOOZE_MS = 2 * 60 * 60 * 1000;
@@ -202,7 +203,7 @@ export default function Patrol({
   }, [preferredMall]);
 
   const load = useCallback(async (signal?: AbortSignal, manual = false) => {
-    if (!preferredMall) return '请先连接当前浏览器店铺。';
+    if (!preferredMall) return '请选择单个店铺查看巡店预警。';
     if (manual && manualRead.current) return '正在重读本地巡店数据。';
     if (manual) {
       manualRead.current = true;
@@ -319,21 +320,27 @@ export default function Patrol({
       setCollectionError(COLLECTOR_LOGIN_REQUIRED);
       return COLLECTOR_LOGIN_REQUIRED;
     }
-    if (!preferredMall) return '请先连接当前浏览器店铺。';
+    if (!preferredMall || !collectorClientId) {
+      const message = '请切换到已连接浏览器助手的店铺再采集。';
+      setCollectionError(message);
+      return message;
+    }
     if (collecting.current) return '正在下发后台静默同步。';
     collecting.current = true;
     setCollectionBusy(true);
     setCollectionError('');
     try {
-      const control = await api<{clients?: Record<string, {mall_id?: string; auto_state?: {auth_paused?: boolean}}>}>('/api/collector/control');
+      const control = await api<{clients?: Record<string, {mall_id?: string; at?: string; auto_state?: {auth_paused?: boolean}}>}>('/api/collector/control');
       if (scope.current !== preferredMall) return '店铺已切换，请重新确认采集范围。';
       const client = control.clients?.[collectorClientId];
       if (client?.auto_state?.auth_paused === true) throw Error(COLLECTOR_LOGIN_REQUIRED);
-      if (client?.mall_id && client.mall_id !== preferredMall) throw Error('浏览器店铺已切换，请刷新后重试。');
+      if (!client) throw Error('所选浏览器助手未连接，请刷新后重试。');
+      if (client.mall_id !== preferredMall) throw Error('浏览器店铺已切换，请刷新后重试。');
+      if (!(Date.now() - Date.parse(client.at || '') < 90_000)) throw Error('所选浏览器助手已离线，请恢复连接后重试。');
       const result = await api<{message?: string; command_id?: string}>('/api/collector/collect-now', {
         mall_id: preferredMall,
         task_type: 'full_sync',
-        ...(collectorClientId ? {client_id: collectorClientId} : {}),
+        client_id: collectorClientId,
       });
       const feedback = result.command_id ? '已下发后台静默同步。' : result.message || '已下发后台静默同步。';
       if (scope.current !== preferredMall) return feedback;
@@ -763,7 +770,7 @@ export default function Patrol({
         {versionWarning}
         {settingsBody}
         <div className="patrol-settings-mode">
-          <span>{professional ? '专业模式在页面中展示采集控制和诊断。' : '专业模式可在页面中直接查看采集控制和诊断。'}</span>
+          <span>{professional ? '当前为专业模式' : '当前为普通模式'} · v{workbenchRelease.version}</span>
           <Button variant="outline" size="sm" onClick={() => setMode(professional ? 'simple' : 'professional')}>
             {professional ? '切回普通模式' : '切换到专业模式'}
           </Button>
@@ -780,7 +787,7 @@ export default function Patrol({
             {refreshing ? '正在重读本地库…' : '刷新预警'}
           </Button>
         </div>
-        {!preferredMall && <p>请切换到当前浏览器店铺后查看巡店预警。</p>}
+        {!preferredMall && <p>请从「切换本机店铺」选择单个店铺查看巡店预警。</p>}
         {error && <div className="banner danger" role="alert">{error}</div>}
         {collectionFeedback && <p className="panelnote" role="status">{collectionFeedback}</p>}
         {current && (

@@ -59,7 +59,7 @@ class ReleaseCompatibilityTests(unittest.TestCase):
             builder.stage_maintenance_source(target)
             assets = ('mingyue-icon.png', 'ornament-jade-rabbit.png',
                       'ornament-mist-hills.png', 'ornament-moon-branch.png',
-                      'bg-snow-landscape.webp')
+                      'bg-snow-landscape.webp', 'scenery-crane.webp')
             for name in assets:
                 with self.subTest(asset=name):
                     relative = Path('public/assets/mingyue') / name

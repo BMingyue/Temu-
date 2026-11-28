@@ -9,7 +9,7 @@ const testUrl=new URL(process.env.WORKBENCH_TEST_BASE_URL||'http://127.0.0.1:517
 const clientId='patrol_ui_test';
 testUrl.searchParams.set('client_id',clientId);
 const version=JSON.parse(fs.readFileSync('workbench-release.json','utf8')).version;
-const evidence=path.resolve(process.env.WORKBENCH_TEST_EVIDENCE_DIR||'data/verification/20261128-rabbit-guide');
+const evidence=path.resolve(process.env.WORKBENCH_TEST_EVIDENCE_DIR||'data/verification/20261128-crane-cleanheader-multishop');
 fs.mkdirSync(evidence,{recursive:true});
 const captured=new Date().toISOString();
 const presets=['celadon-soft','ink-night','parchment-warm','moon-ivory'];
@@ -19,6 +19,10 @@ let items=[row('customer_service','客服中心 / 消费者咨询'),row('cancell
  row('refunds','退货 / 退款',{status:'unknown',message:'菜单未展开或尚未识别，请在后台展开对应菜单',captured:''})];
 let sources, authPaused=false, collectorVersion='0.20.20';
 let heartbeatAt, collectorName='巡店测试店铺', collectorPresent=true, controlAvailable=true, extraClients={};
+const edgeClientId='patrol_edge_test';
+let edgeItems=[row('cancellations','Edge 店待处理订单',{count:7})];
+const localItems=[row('refunds','历史店待核对退款',{status:'unknown'})];
+const shopRows=[{mall_id:'111',name:'巡店测试店铺',captured}];
 let healthItems=[], trafficItems=[];
 let importedSpuTitles=[];
 let autoPolicy={enabled:true,interval_minutes:60};
@@ -28,12 +32,17 @@ const stale={captured:new Date(Date.now()-15.2*3600000).toISOString(),ageMinutes
 const missing={captured:'',ageMinutes:null,stale:true};
 const dismissalKey='mingyue.patrol.staleNoticeDismissed.111';
 const result={checks:[],writes:[],errors:[],external:[]};
-const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:healthItems,unclearedCount:healthItems.length},
- trafficAttention:{items:trafficItems,available:true,unclearedCount:trafficItems.length,
-  coverage:{total:trafficItems.length,observed:trafficItems.length,fresh:trafficItems.length,attention:trafficItems.length,clear:0,unknown:0,stale:0}},
- shopAttention:{items,unclearedCount:items.filter(r=>r.status==='attention'&&!r.cleared).length,
- unknownCount:items.filter(r=>r.status==='unknown').length,freshnessMinutes:5},
- window:{active:false,date:'2026-11-12',slot:''},warnModal:items.some(r=>r.status==='attention'&&!r.cleared)});
+const snapshot=mall=>{
+ const shopItems=mall==='222'?edgeItems:mall==='333'?localItems:items;
+ const health=mall==='111'?healthItems:[];
+ const traffic=mall==='111'?trafficItems:[];
+ return {mallId:mall,generatedAt:captured,sources,health:{items:health,unclearedCount:health.length},
+ trafficAttention:{items:traffic,available:true,unclearedCount:traffic.length,
+  coverage:{total:traffic.length,observed:traffic.length,fresh:traffic.length,attention:traffic.length,clear:0,unknown:0,stale:0}},
+ shopAttention:{items:shopItems,unclearedCount:shopItems.filter(r=>r.status==='attention'&&!r.cleared).length,
+ unknownCount:shopItems.filter(r=>r.status==='unknown').length,freshnessMinutes:5},
+ window:{active:false,date:'2026-11-12',slot:''},warnModal:shopItems.some(r=>r.status==='attention'&&!r.cleared)};
+};
 (async()=>{
  const browser=await chromium.launch({executablePath,headless:true});
  let page;
@@ -62,7 +71,8 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
     const body=request.postDataJSON();result.writes.push({path:p,body});
     if(p==='/api/collector/collect-now'){
      assert.equal(authPaused,false);
-     assert.deepEqual(body,{mall_id:'111',task_type:'full_sync',client_id:clientId});
+     const expectedClient=body.mall_id==='222'?edgeClientId:clientId;
+     assert.deepEqual(body,{mall_id:body.mall_id==='222'?'222':'111',task_type:'full_sync',client_id:expectedClient});
      return route.fulfill({json:{command_id:'test-command'}});
     }
     if(p==='/api/collector/auto-settings'){
@@ -79,8 +89,9 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
     if(p==='/api/patrol/notifications/test'){
      assert.equal(body.mall_id,'111');return route.fulfill({json:{success:true,message:'测试通知已发送'}});
     }
-    assert.equal(p,'/api/patrol/clear');assert.equal(body.kind,'shop_attention');assert.equal(body.spu_id,'');assert.equal(body.mall_id,'111');
-    const item=items.find(r=>r.alertKey===body.alert_key);assert(item);item.cleared=true;
+    assert.equal(p,'/api/patrol/clear');assert.equal(body.kind,'shop_attention');assert.equal(body.spu_id,'');
+    assert(['111','222'].includes(body.mall_id));
+    const item=(body.mall_id==='222'?edgeItems:items).find(r=>r.alertKey===body.alert_key);assert(item);item.cleared=true;
     return route.fulfill({json:{success:true}});
    }
    let data={};
@@ -93,7 +104,7 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
      at:heartbeatAt??(authPaused?stale.captured:new Date().toISOString()),version:collectorVersion,auto_state:{auth_paused:authPaused}};
     data={clients,commands:[],auto_policies:{default:autoPolicy}};
    }
-   else if(p==='/api/collector/state')data={shops:[{mall_id:'111',name:'巡店测试店铺'}],records:{},receipts:[],counts:{}};
+   else if(p==='/api/collector/state')data={shops:shopRows,records:{},receipts:[],counts:{}};
    else if(p==='/api/patrol/state')data=snapshot(url.searchParams.get('mall_id'));
    else if(p==='/api/patrol/notifications')data=notifyPolicy;
    else if(p==='/api/features/product-status')data={mallId:'111',products:[],trash:[],pending:[],counts:{},
@@ -124,6 +135,8 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
    await guideOption(name).click();
    await guide.waitFor({state:'hidden'});
   };
+  const chooseProfessional=()=>chooseGuide('切换到专业模式',/^切换到专业模式/);
+  const chooseSimple=()=>chooseGuide('切回普通模式',/^切回普通模式/);
   const overview=page.locator('.patrol-overview');
   const notice=page.getByRole('dialog',{name:'数据采集提醒公告',exact:true});
   const badge=page.locator('.workspace-store-title strong + .store-heartbeat-badge');
@@ -136,6 +149,10 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
    await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
    await response;
   };
+  const header=page.locator('main > header');
+  assert.equal(await header.locator('.headtools').count(),0);
+  assert.equal(await header.getByRole('button',{name:/普通模式|专业模式|刷新|重启|上新画布/}).count(),0);
+  result.checks.push('顶栏仅保留导航折叠与标题，右上角工具已移入玉兔');
   await page.getByRole('heading',{name:'客服与订单提醒 · 待处理 2 · 待核对 1',exact:true}).waitFor();
   await page.locator('.patrol-version-warning').filter({hasText:'当前浏览器助手为 0.20.20'}).waitFor();
   assert((await page.locator('.patrol-version-warning').innerText()).includes('折叠菜单自动核对需要 0.20.25'));
@@ -179,7 +196,7 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   await panel.getByRole('button',{name:'收起无红点',exact:true}).click();
   assert.equal(await panel.getByRole('article').count(),0);
   result.checks.push('仅新鲜明确 clear 收成无红点 0 挂签，点挂签展开全部后台入口并可重新收起');
-  await page.getByRole('button',{name:'专业模式',exact:true}).click();
+  await chooseProfessional();
   assert.equal(await footer.locator('.silent-collector-bar').count(),1);
   assert.equal(await footer.getByLabel('Windows 桌面推送开关',{exact:true}).count(),1);
   assert.equal(await page.locator('.daily-audit-grid + .patrol-footer-panel').count(),1);
@@ -355,11 +372,19 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   await panel.getByRole('button',{name:'收起无红点',exact:true}).click();
   result.checks.push('混合态保留活跃宣纸折笺与待核对，明确零项默认收纳并可展开；四套主题题额和折笺均无磨砂');
 
-  await page.getByRole('button',{name:'普通模式',exact:true}).click();
+  await chooseSimple();
   await applyScreenshotPreset('celadon-soft');
   assert.equal(await footer.count(),0);
   assert.equal(await lamp.getAttribute('data-rabbit-mood'),'alert');
   await lamp.getByText('待巡 5 项',{exact:true}).waitFor();
+  assert(await lamp.locator('.rabbit-mood').evaluate(mood=>{
+   const style=getComputedStyle(mood);
+   const shelf=mood.closest('button').querySelector('.sidebar-ornament-shelf');
+   const dot=mood.querySelector('.rabbit-mood-dot');
+   return style.borderTopWidth==='0px'&&style.borderRadius==='0px'&&style.backgroundColor==='rgba(0, 0, 0, 0)'
+    &&style.boxShadow==='none'&&dot.getBoundingClientRect().width===5
+    &&mood.getBoundingClientRect().top>=shelf.getBoundingClientRect().bottom;
+  }));
   await openGuide();
   for(const heading of ['常用设置与采集','当前店铺待办与 SPU 快搜','功能板块直达','护眼主题与雪景氛围']){
    assert.equal(await guide.getByText(heading,{exact:true}).count(),1);
@@ -369,6 +394,7 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   await settings.getByText('商品流量标记',{exact:true}).waitFor();
   await settings.getByText('新鲜确认 2/2',{exact:false}).waitFor();
   await settings.getByLabel('流量待关注覆盖',{exact:true}).waitFor();
+  await settings.getByText('当前为普通模式 · v'+version,{exact:true}).waitFor();
   await shot('settings-dialog-open');
   const autoSwitch=settings.getByRole('switch',{name:'静默自动采集开关'});
   const notifySwitch=settings.getByRole('switch',{name:'Windows 桌面推送开关'});
@@ -409,11 +435,22 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   await located.waitFor({state:'detached'});
   await chooseGuide('订单',/^取消订单/);
   await panel.locator('[data-guide-highlight]').filter({hasText:'取消订单'}).waitFor();
-  await chooseGuide('刷新巡店预警',/^刷新巡店预警/);
-  await page.locator('.rabbit-command-feedback').filter({hasText:'已重新读取本地库'}).waitFor();
+  const globalRefresh=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/state');
+  const patrolRefresh=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/patrol/state');
+  await chooseGuide('刷新数据与巡店预警',/^刷新数据与巡店预警/);
+  await Promise.all([globalRefresh,patrolRefresh]);
+  await page.locator('.rabbit-command-feedback').filter({hasText:/全站数据已刷新。.*已重新读取本地库/}).waitFor();
   await chooseGuide('静默采集',/^立即一键静默采集/);
   await page.locator('.rabbit-command-feedback').filter({hasText:'已下发后台静默同步'}).waitFor();
   assert.equal(result.writes.filter(write=>write.path==='/api/collector/collect-now').length,2);
+  const restartConfirmation=new Promise(resolve=>page.once('dialog',async dialog=>{
+   const result={type:dialog.type(),message:dialog.message()};
+   await dialog.dismiss();
+   resolve(result);
+  }));
+  await chooseGuide('重启工作台',/^重启工作台/);
+  assert.match((await restartConfirmation).message,/确定重启工作台/);
+  assert(!result.writes.some(write=>write.path==='/api/workbench/restart'));
   result.checks.push('Ctrl+K 支持中文商品标题与 SPU 数字搜索、维护跨页返回并定位流量条目、定位订单、切换模式、刷新和静默采集');
 
   await page.evaluate(()=>localStorage.setItem('mingyue.theme.v1',JSON.stringify({preset:'celadon-soft',brightness:92,warmth:24,ornamentOpacity:83})));
@@ -486,7 +523,19 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   assert.equal(await branch.evaluate(el=>getComputedStyle(el).pointerEvents),'none');
   await page.mouse.click(1260,493);
   await cranes.first().waitFor();
-  await page.waitForFunction(()=>Number(getComputedStyle(document.querySelector('[data-scenery-crane]')).opacity)>.35);
+  const craneArt=cranes.first().locator('img.scenery-crane-art[src="/assets/mingyue/scenery-crane.webp"]');
+  await craneArt.waitFor();
+  await page.waitForFunction(()=>{
+   const image=document.querySelector('.scenery-crane-art');
+   return image?.complete&&image.naturalWidth===520&&Number(getComputedStyle(image.parentElement).opacity)>.63;
+  });
+  assert.equal(await craneArt.evaluate(image=>getComputedStyle(image).scale),'-1 1');
+  assert(await page.evaluate(()=>{
+   const branch=document.querySelector('[data-scenery-branch]').getBoundingClientRect();
+   return [...document.querySelectorAll('.workspace-store-row > button,.patrol-overview .sectionhead > button')]
+    .every(button=>button.getBoundingClientRect().right<branch.left);
+  }));
+  await shot('patrol-clean-header-celadon');
   const box=await boat.boundingBox();
   const boatAt={x:box.x+box.width*.5,y:box.y+box.height*.52};
   await page.mouse.move(boatAt.x,boatAt.y);
@@ -499,8 +548,8 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   assert.equal(await boat.getAttribute('data-boat-hover'),'false');
   const branchBox=await branch.boundingBox();
   await page.mouse.move(branchBox.x+branchBox.width*.60,branchBox.y+branchBox.height*.85);
-  await page.locator('body.scenery-sky-cursor').waitFor();
-  assert.match(await page.locator('body').evaluate(body=>getComputedStyle(body).cursor),/^url\("data:image\/svg\+xml,.*4 10, auto$/);
+  assert.equal(await page.locator('body.scenery-sky-cursor').count(),0);
+  assert.doesNotMatch(await page.locator('body').evaluate(body=>getComputedStyle(body).cursor),/url\(/);
   await page.mouse.down();
   await page.mouse.up();
   await page.locator('[data-branch-shaken="true"]').waitFor();
@@ -529,6 +578,18 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   result.checks.push('背景点击点亮雪舟并撑行、空白江面起波、梅枝摇落梅雪、天空至多两只孤鹤，前景点击无误触');
 
   await page.evaluate(()=>document.getSelection().removeAllRanges());
+  await applyScreenshotPreset('ink-night');
+  await page.mouse.click(1260,493);
+  await page.waitForFunction(()=>{
+   const image=document.querySelector('.scenery-crane-art');
+   return image?.complete&&image.naturalWidth>0&&Number(getComputedStyle(image.parentElement).opacity)>.63;
+  });
+  assert.match(await craneArt.evaluate(image=>getComputedStyle(image).filter),/brightness\(0\.95\) drop-shadow/);
+  await shot('patrol-crane-ink-night');
+  await cranes.first().waitFor({state:'detached'});
+  await applyScreenshotPreset('celadon-soft');
+  result.checks.push('深浅主题均加载透明工笔仙鹤，西向正确镜像，案台小楷无框且天空沿用系统指针');
+
   await page.mouse.move(1220,485);
   await page.mouse.move(1440,485,{steps:16});
   await page.locator('[data-scenery-crane="pointer"]').waitFor();
@@ -573,11 +634,11 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   },petalOrigin);
   assert(warmPixels>20,`expected visibly rendered ivory/gold petals, saw ${warmPixels} warm pixels`);
   await shot('patrol-simple-clean');
-  await page.getByRole('button',{name:'专业模式',exact:true}).click();
+  await chooseProfessional();
   await footer.getByLabel('流量待关注覆盖',{exact:true}).waitFor();
   await footer.scrollIntoViewIfNeeded();
   await shot('patrol-professional-mode');
-  await page.getByRole('button',{name:'普通模式',exact:true}).click();
+  await chooseSimple();
 
   items=mixedShopItems;
   healthItems=mixedHealthItems;
@@ -604,6 +665,98 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   await page.setViewportSize({width:1540,height:1040});
   await desktopLayout();
   await applyScreenshotPreset('celadon-soft');
+  const multiHeartbeatAt=await page.evaluate(()=>new Date().toISOString());
+  heartbeatAt=multiHeartbeatAt;
+  extraClients={
+   [edgeClientId]:{client_id:edgeClientId,browser:'Edge',mall_id:'222',store_name:'',at:multiHeartbeatAt,version:'0.22.0'},
+   firefox:{client_id:'firefox',browser:'Firefox',mall_id:'222',store_name:'',at:stale.captured,version:'0.22.0'},
+  };
+  shopRows.push({mall_id:'222',name:'HomeLumina',captured},{mall_id:'333',name:'cutemomomo',captured});
+  const storedShopsRequest=page.waitForRequest(request=>{
+   const url=new URL(request.url());
+   return url.pathname==='/api/collector/state'&&url.searchParams.get('mall_id')==='__none__';
+  });
+  await pollHeartbeat();
+  await storedShopsRequest;
+  const switcherButton=page.getByRole('button',{name:/^切换本机店铺/});
+  const switcher=page.getByRole('dialog',{name:'切换本机店铺',exact:true});
+  await page.getByRole('button',{name:'切换本机店铺 (3)',exact:true}).waitFor();
+  await switcherButton.click();
+  const browserShops=switcher.getByRole('region',{name:'本机浏览器店铺',exact:true});
+  const localShops=switcher.getByRole('region',{name:'本地已采集店铺',exact:true});
+  await browserShops.getByRole('button',{name:/巡店测试店铺.*Chrome.*心跳正常.*本浏览器.*当前查看/}).waitFor();
+  await browserShops.getByRole('button',{name:/HomeLumina.*Firefox.*无心跳/}).waitFor();
+  await localShops.getByRole('button',{name:/cutemomomo.*最近采集/}).waitFor();
+  assert.equal(await localShops.getByText('HomeLumina',{exact:true}).count(),0);
+  await shot('multishop-switcher-open');
+  await browserShops.getByRole('button',{name:/HomeLumina.*Edge.*心跳正常/}).click();
+  const storeTitle=page.locator('.workspace-store-title');
+  await storeTitle.getByText('HomeLumina',{exact:true}).waitFor();
+  await storeTitle.getByText('Edge',{exact:true}).waitFor();
+  await storeTitle.getByText('跨浏览器查看',{exact:true}).waitFor();
+  await waitHeartbeat('online','店铺已连接 · 心跳正常');
+  const edgeAlert=panel.getByRole('article',{name:'Edge 店待处理订单预警'});
+  await edgeAlert.waitFor();
+  assert.equal(await panel.getByRole('article',{name:'客服中心 / 消费者咨询预警'}).count(),0);
+  await page.evaluate(()=>window.scrollTo(0,0));
+  await shot('multishop-switched-edge');
+  await chooseGuide('立即一键静默采集',/^立即一键静默采集/);
+  await page.locator('.rabbit-command-feedback').filter({hasText:'已下发后台静默同步'}).waitFor();
+  assert.deepEqual(result.writes.at(-1).body,{mall_id:'222',task_type:'full_sync',client_id:edgeClientId});
+  await edgeAlert.getByRole('button',{name:'确认已处理',exact:true}).click();
+  await page.waitForFunction(()=>document.querySelector('.patrol-pulse-deck')?.textContent.includes('客服与订单提醒'));
+  assert.equal(result.writes.at(-1).body.mall_id,'222');
+  await storeTitle.getByRole('button',{name:'回本店',exact:true}).click();
+  await storeTitle.getByText('巡店测试店铺',{exact:true}).waitFor();
+  await storeTitle.getByText('Chrome',{exact:true}).waitFor();
+  await openGuide();
+  await guideSearch.fill('cutemomomo');
+  await guideOption(/^cutemomomo/).waitFor();
+  await guideSearch.press('Enter');
+  await storeTitle.getByText('本地记录',{exact:true}).waitFor();
+  await waitHeartbeat('offline','未连接店铺 · 无心跳');
+  await panel.getByRole('article',{name:'历史店待核对退款预警'}).waitFor();
+  const writesBeforeOffline=result.writes.length;
+  await chooseGuide('静默采集',/^立即一键静默采集/);
+  await page.locator('.rabbit-command-feedback').filter({hasText:'请切换到已连接浏览器助手的店铺再采集'}).waitFor();
+  assert.equal(result.writes.length,writesBeforeOffline);
+  await openGuide();
+  await guideSearch.fill('Edge');
+  await guideOption(/^HomeLumina.*Edge/).waitFor();
+  await guideSearch.press('Enter');
+  await storeTitle.getByText('Edge',{exact:true}).waitFor();
+  await storeTitle.getByRole('button',{name:'回本店',exact:true}).click();
+  await storeTitle.getByText('Chrome',{exact:true}).waitFor();
+  await switcherButton.click();
+  await switcher.getByRole('button',{name:'查看全部店铺汇总',exact:true}).click();
+  await storeTitle.getByText('全部店铺汇总',{exact:true}).waitFor();
+  assert.equal(await badge.count(),0);
+  await storeTitle.getByRole('button',{name:'回本店',exact:true}).click();
+  await chooseProfessional();
+  await page.locator('.rabbit-command-feedback').waitFor({state:'detached'});
+  await openGuide();
+  await guide.getByText('巡店测试店铺 · 待巡 5 项 · v'+version,{exact:true}).waitFor();
+  for(const label of [/^采集与通知设置/,/^切回普通模式/,/^刷新数据与巡店预警/,/^立即一键静默采集/,/^重启工作台/,/^切换本机店铺/]){
+   await guideOption(label).waitFor();
+  }
+  await shot('rabbit-guide-all-in-one');
+  await page.keyboard.press('Escape');
+  await chooseSimple();
+  await page.setViewportSize({width:375,height:760});
+  await switcherButton.click();
+  const switcherBounds=await switcher.boundingBox();
+  assert(switcherBounds.x>=0&&switcherBounds.y>=0&&switcherBounds.x+switcherBounds.width<=375&&switcherBounds.y+switcherBounds.height<=760);
+  await page.keyboard.press('Escape');
+  await switcher.waitFor({state:'hidden'});
+  await switcherButton.click();
+  await page.mouse.click(2,2);
+  await switcher.waitFor({state:'hidden'});
+  await page.setViewportSize({width:1540,height:1040});
+  extraClients={};
+  shopRows.splice(1);
+  result.checks.push('跨浏览器保留同店独立客户端，Edge 采集和消警准确路由，历史店可巡查，支持向导搜索、回本店与全部汇总');
+  result.checks.push('店铺切换器在 375px 视口内可操作，Esc 和点击外部均可关闭');
+
   heartbeatAt=await page.evaluate(()=>new Date().toISOString());
   await pollHeartbeat();
   controlAvailable=false;
@@ -665,8 +818,9 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   await page.evaluate(()=>localStorage.removeItem('workbench.browser.context.v1'));
   await page.reload({waitUntil:'domcontentloaded'});
   await page.locator('.connection.connected').waitFor();
-  assert.equal(await page.locator('section.workspace-context-card').count(),0);
-  result.checks.push('本地存储冷启动缺少时间戳时离线，从未绑定时保持原布局');
+  await switcherButton.waitFor();
+  await storeTitle.getByText('等待识别店铺',{exact:true}).waitFor();
+  result.checks.push('本地存储冷启动缺少时间戳时离线，未绑定时仍可打开店铺切换器');
   assert.equal(result.errors.length,0);assert.equal(result.external.length,0);
  }catch(error){if(page){fs.writeFileSync(path.join(evidence,'ui-failure.txt'),await page.locator('body').innerText());await page.screenshot({path:path.join(evidence,'ui-failure.png'),fullPage:false});}throw error;
  }finally{await browser.close();fs.writeFileSync(path.join(evidence,'patrol-ui-tests.json'),JSON.stringify(result,null,2));}
