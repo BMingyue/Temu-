@@ -5,7 +5,7 @@ const crypto=require('node:crypto');
 const {chromium}=require(process.env.WORKBENCH_TEST_PLAYWRIGHT||'./local_tools/dxm-uploader/_internal/playwright/driver/package');
 const testUrl=new URL(process.env.WORKBENCH_TEST_BASE_URL||'http://127.0.0.1:5173/?client_id=ui&mall_id=111&browser=Chrome');
 const workbenchVersion=JSON.parse(fs.readFileSync(path.join(__dirname,'workbench-release.json'),'utf8')).version;
-const evidence=path.resolve(process.env.WORKBENCH_TEST_EVIDENCE_DIR||path.join(__dirname,'data/verification/20261128-carriers-scenery'));
+const evidence=path.resolve(process.env.WORKBENCH_TEST_EVIDENCE_DIR||path.join(__dirname,'data/verification/20261128-rabbit-guide'));
 fs.mkdirSync(evidence,{recursive:true});
 const now=new Date().toISOString();
 const alert=(id,kind='traffic_attention',patch={})=>({alertKey:kind+':'+id,spuId:String(id),kind,reasons:[kind==='health'?'有活动无加速器':'商品流量待关注'],cleared:false,activityNames:['限时秒杀'],activityStatusLabel:'已报名',acceleratorStatusLabel:'未开启',saleStatusLabel:'在售',...patch});
@@ -24,6 +24,7 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
  });
  await page.route('**/api/**',async route=>{
   const req=route.request(),url=new URL(req.url()),p=url.pathname;
+  if(url.origin!==testUrl.origin){result.externalRequests.push(url.href);return route.abort('blockedbyclient');}
   if(req.method()!=='GET'){
    result.writes.push({path:p,body:req.postDataJSON()});
    if(p!=='/api/patrol/clear')return route.abort('blockedbyclient');
@@ -57,9 +58,17 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
    return style.borderBottomWidth==='1px'&&style.borderInlineStartWidth==='0px'&&style.borderRadius==='0px'&&style.backdropFilter==='none';
   })));
   const footer=page.getByRole('region',{name:'采集与通知设置',exact:true});
-  assert((await footer.innerText()).includes('3 件红标状态待确认'));
+  const guide=page.getByRole('dialog',{name:'青瓷玉兔向导 · 快捷搜索'});
+  const settings=page.getByRole('dialog',{name:'采集与通知设置',exact:true});
+  assert.equal(await footer.count(),0);
   assert((await page.getByRole('alertdialog').innerText()).includes('健康预警 1 条、流量待关注 1 条'));
-  result.checks.push('available=false 时旧快照正例仍独立显示，覆盖详情位于底部');
+  await page.keyboard.press('Control+k');
+  await guide.getByRole('option',{name:/^采集与通知设置/}).click();
+  await settings.getByText('3 件红标状态待确认',{exact:true}).waitFor();
+  await settings.getByRole('button',{name:'切换到专业模式',exact:true}).click();
+  await settings.getByRole('button',{name:'关闭',exact:true}).click();
+  await footer.getByText('3 件红标状态待确认',{exact:true}).waitFor();
+  result.checks.push('available=false 时旧快照正例独立显示，普通模式设置弹窗与专业模式底部均显示覆盖详情');
   await page.screenshot({path:path.join(evidence,'separate-partial-alerts.png'),fullPage:false});
   await dismiss();
   await page.getByLabel('选择流量待关注 SPU 201',{exact:true}).check();
@@ -103,13 +112,24 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
   trafficPanel=section('商品流量待关注 · 待处理 55');
   const group=page.getByRole('group',{name:'流量待关注批量选择',exact:true});
   assert.equal(await group.getByText('全选包含当前筛选的所有页',{exact:false}).count(),0);
+  await page.getByLabel('选择流量待关注 SPU 300',{exact:true}).check();
+  await group.getByRole('button',{name:'仅看所选',exact:true}).click();
+  await page.keyboard.press('Control+k');
+  const search=guide.getByRole('combobox');
+  await search.fill('354');
+  await guide.getByRole('option',{name:/^SPU 354/}).waitFor();
+  await search.press('Enter');
+  await trafficPanel.locator('[data-guide-highlight]').filter({hasText:'SPU 354'}).waitFor();
+  assert.equal(await trafficPanel.locator('article').count(),5);
+  assert((await group.innerText()).includes('已选 1 / 55 条'));
+  await trafficPanel.getByRole('button',{name:'上一页',exact:true}).click();
   await group.getByRole('button',{name:'全选当前筛选（55）',exact:true}).click();
   await group.getByRole('button',{name:'复制所选 SPU',exact:true}).click();
   assert.equal((await page.evaluate(()=>window.__copied)).split('\n').length,55);
   await trafficPanel.getByRole('button',{name:'下一页',exact:true}).click();
   await page.getByLabel('选择流量待关注 SPU 354',{exact:true}).waitFor();
   assert.equal(await trafficPanel.locator('article').count(),5);
-  result.checks.push('55条流量红标跨页独立全选复制，末页覆盖正确');
+  result.checks.push('55条流量红标跨页全选复制，玉兔定位可退出仅看所选并跳到末页，保留此前勾选');
   await page.screenshot({path:path.join(evidence,'traffic-attention.png'),fullPage:false});
   traffic=[alert(401)];cov=coverage({total:1,observed:1,fresh:1,attention:1,clear:0,unknown:0});await refresh();await dismiss();
   await page.getByRole('group',{name:'流量待关注批量选择',exact:true}).getByText('已选 0 / 1 条',{exact:true}).waitFor();

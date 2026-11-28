@@ -2555,6 +2555,40 @@ main.is-studio-page footer {
 .patrol-source-details dt { font-weight: 600; }
 .patrol-source-details dd { margin: 2px 0 0; color: var(--ink-secondary); }
 
+.rabbit-guide-dialog,
+.patrol-settings-dialog {
+  position: fixed;
+  inset: 0;
+  width: min(860px, calc(100vw - 28px));
+  max-height: calc(100dvh - 28px);
+  margin: auto;
+  padding: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.rabbit-guide-scroll,
+.patrol-settings-sheet {
+  min-width: 0;
+  padding: clamp(14px, 3vw, 30px);
+  overflow-wrap: anywhere;
+}
+
+.rabbit-guide-heading,
+.patrol-settings-heading,
+.patrol-settings-mode {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.rabbit-guide-heading > div,
+.patrol-settings-heading > h2 { flex: 1; min-width: 0; }
+.rabbit-dialog-close { flex-shrink: 0; }
+
+.patrol-settings-sheet { display: grid; gap: 12px; }
+.patrol-settings-mode { justify-content: space-between; flex-wrap: wrap; }
+
 .patrol-stale-notice {
   position: fixed;
   inset: 0;

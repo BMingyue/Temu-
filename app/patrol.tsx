@@ -1,8 +1,9 @@
 'use client';
-import {type ReactNode,useCallback,useEffect,useMemo,useRef,useState} from 'react';
+import {type ReactNode,type Ref,useCallback,useEffect,useImperativeHandle,useMemo,useRef,useState} from 'react';
 import {Bell,BellOff,BellRing,Volume2,VolumeX} from 'lucide-react';
 import {Button} from '@/components/ui/button';
 import {useWorkbenchMode} from './workbench-mode';
+import {useMingyueDialog} from './mingyue-rabbit';
 
 import {BatchSelectionTools,useBatchSelection} from './batch-selection';
 const PAGE_SIZE = 50;
@@ -10,6 +11,11 @@ const STALE_MINUTES = 12 * 60;
 const NOTICE_SNOOZE_MS = 2 * 60 * 60 * 1000;
 const COLLECTOR_LOGIN_REQUIRED = 'Temu 账号已掉线，请先重新登录商家后台。';
 type PatrolDetail = 'shop' | 'health' | 'traffic';
+export type PatrolGuideEntry = {
+  detail: PatrolDetail; key: string; label: string; description: string; keywords: string[];
+};
+export type PatrolSummary = {mallId: string; pendingTotal: number; shopPending: number; needsReview: boolean; entries: PatrolGuideEntry[]};
+export type PatrolGuideActions = {collect: () => Promise<string>; refresh: () => Promise<string>};
 const CORE_SOURCES = [
   ['products', '商品'],
   ['activities', '活动'],
@@ -21,6 +27,7 @@ type Sources = Partial<Record<(typeof CORE_SOURCES)[number][0] | 'trafficAttenti
 type TrafficCoverage = {total: number; observed: number; fresh: number; attention: number; clear: number; unknown: number; stale: number};
 type Alert = {
   alertKey: string; spuId: string; kind: string; reasons: string[]; tags?: string[]; cleared: boolean;
+  title?: string;
   imageUrl?: string; images?: string[]; activityNames?: string[];
   activityStatus?: string; activityStatusLabel?: string;
   acceleratorStatus?: string; acceleratorResolved?: string; acceleratorStatusLabel?: string;
@@ -129,7 +136,12 @@ export default function Patrol({
   collectorBar,
   active,
   onOpen,
-  onShopAlertCount,
+  onPatrolSummary,
+  settingsOpen,
+  onCloseSettings,
+  guideTarget,
+  guideActions,
+  spuTitles,
 }: {
   preferredMall?: string;
   collectorVersion?: string;
@@ -138,9 +150,14 @@ export default function Patrol({
   collectorBar?: ReactNode;
   active: boolean;
   onOpen: () => void;
-  onShopAlertCount?: (count: number) => void;
+  onPatrolSummary: (summary: PatrolSummary | null) => void;
+  settingsOpen: boolean;
+  onCloseSettings: () => void;
+  guideTarget: PatrolGuideEntry | null;
+  guideActions: Ref<PatrolGuideActions>;
+  spuTitles: ReadonlyMap<string, string>;
 }) {
-  const {professional} = useWorkbenchMode();
+  const {professional, setMode} = useWorkbenchMode();
   const [data, setData] = useState<State | null>(null);
   const [notifyState, setNotifyState] = useState<NotifyState | null>(null);
   const [notifyBusy, setNotifyBusy] = useState(false);
@@ -165,6 +182,11 @@ export default function Patrol({
   const shopList = useRef<HTMLElement>(null);
   const shopQuietToggle = useRef<HTMLButtonElement>(null);
   const noticeDialog = useRef<HTMLDialogElement>(null);
+  const settingsDialog = useMingyueDialog(settingsOpen);
+  const located = useRef<PatrolGuideEntry>(null);
+  const highlightTimer = useRef<number>(undefined);
+  const manualRead = useRef(false);
+  const collecting = useRef(false);
   const lastFingerprint = useRef('');
 
   const loadNotify = useCallback(async (signal?: AbortSignal) => {
@@ -180,11 +202,15 @@ export default function Patrol({
   }, [preferredMall]);
 
   const load = useCallback(async (signal?: AbortSignal, manual = false) => {
-    if (!preferredMall) return;
-    if (manual) setRefreshing(true);
+    if (!preferredMall) return '请先连接当前浏览器店铺。';
+    if (manual && manualRead.current) return '正在重读本地巡店数据。';
+    if (manual) {
+      manualRead.current = true;
+      setRefreshing(true);
+    }
     try {
       const value = await api<State>('/api/patrol/state?mall_id=' + encodeURIComponent(preferredMall), undefined, signal);
-      if (scope.current !== preferredMall || signal?.aborted) return;
+      if (scope.current !== preferredMall || signal?.aborted) return '店铺已切换，请重新刷新。';
       const fingerprint = JSON.stringify({
         generatedAt: value.generatedAt,
         uncleared: value.health?.unclearedCount,
@@ -214,6 +240,7 @@ export default function Patrol({
           + (staleBoost ? '；其中 ' + staleBoost + ' 条仍用较旧加速器快照（需在商品状态页点「更新加速器状态」）' : '')
           + ' · ' + stamp(value.generatedAt)
         );
+        return changed ? '已重新读取本地库，巡店清单有变化。' : '已重新读取本地库，巡店清单与上次相同。';
       } else {
         lastFingerprint.current = fingerprint;
       }
@@ -222,9 +249,14 @@ export default function Patrol({
         setError(reason.message);
         if (manual) setStatus('刷新失败：' + reason.message);
       }
+      return reason instanceof Error ? '刷新失败：' + reason.message : '巡店预警刷新失败。';
     } finally {
-      if (manual) setRefreshing(false);
+      if (manual) {
+        manualRead.current = false;
+        setRefreshing(false);
+      }
     }
+    return '已重新读取本地巡店数据。';
   }, [preferredMall, loadNotify]);
 
   useEffect(() => {
@@ -251,7 +283,7 @@ export default function Patrol({
   const current = data?.mallId === preferredMall ? data : null;
   const notice = collectionNotice(current?.sources);
   const dismissalKey = `mingyue.patrol.staleNoticeDismissed.${preferredMall}`;
-  const showNotice = active && !!notice && dismissal?.key === dismissalKey && Date.now() - dismissal.at >= NOTICE_SNOOZE_MS;
+  const showNotice = active && !settingsOpen && !!notice && dismissal?.key === dismissalKey && Date.now() - dismissal.at >= NOTICE_SNOOZE_MS;
 
   useEffect(() => {
     if (!preferredMall) return;
@@ -283,16 +315,18 @@ export default function Patrol({
   }
 
   async function collectNow() {
-    if (!preferredMall || collectionBusy) return;
     if (collectorAuthPaused) {
       setCollectionError(COLLECTOR_LOGIN_REQUIRED);
-      return;
+      return COLLECTOR_LOGIN_REQUIRED;
     }
+    if (!preferredMall) return '请先连接当前浏览器店铺。';
+    if (collecting.current) return '正在下发后台静默同步。';
+    collecting.current = true;
     setCollectionBusy(true);
     setCollectionError('');
     try {
       const control = await api<{clients?: Record<string, {mall_id?: string; auto_state?: {auth_paused?: boolean}}>}>('/api/collector/control');
-      if (scope.current !== preferredMall) return;
+      if (scope.current !== preferredMall) return '店铺已切换，请重新确认采集范围。';
       const client = control.clients?.[collectorClientId];
       if (client?.auto_state?.auth_paused === true) throw Error(COLLECTOR_LOGIN_REQUIRED);
       if (client?.mall_id && client.mall_id !== preferredMall) throw Error('浏览器店铺已切换，请刷新后重试。');
@@ -301,15 +335,24 @@ export default function Patrol({
         task_type: 'full_sync',
         ...(collectorClientId ? {client_id: collectorClientId} : {}),
       });
-      if (scope.current !== preferredMall) return;
-      setCollectionFeedback(result.command_id ? '已下发后台静默同步。' : result.message || '已下发后台静默同步。');
+      const feedback = result.command_id ? '已下发后台静默同步。' : result.message || '已下发后台静默同步。';
+      if (scope.current !== preferredMall) return feedback;
+      setCollectionFeedback(feedback);
       dismissNotice();
+      return feedback;
     } catch (reason: unknown) {
-      if (scope.current === preferredMall) setCollectionError(reason instanceof Error ? reason.message : '静默采集发起失败。');
+      const message = reason instanceof Error ? reason.message : '静默采集发起失败。';
+      if (scope.current === preferredMall) setCollectionError(message);
+      return message;
     } finally {
+      collecting.current = false;
       if (scope.current === preferredMall) setCollectionBusy(false);
     }
   }
+  useImperativeHandle(guideActions, () => ({
+    collect: collectNow,
+    refresh: () => busy ? Promise.resolve('正在处理巡店事务，请稍后刷新。') : load(undefined, true),
+  }));
 
   const signature = current
     ? [preferredMall, current.window.date, current.window.slot,
@@ -323,10 +366,6 @@ export default function Patrol({
   const shopUncleared = current?.shopAttention?.unclearedCount ?? 0;
   const shouldWarn = !!current && (current.warnModal ?? current.forceModal) && healthUncleared + trafficUncleared + shopUncleared > 0;
   const showWarn = shouldWarn && handled !== signature;
-
-  useEffect(() => {
-    onShopAlertCount?.(shopUncleared);
-  }, [shopUncleared, onShopAlertCount]);
 
   const healthItems = current?.health.items || [];
   const trafficItems = current?.trafficAttention.items || [];
@@ -423,7 +462,7 @@ export default function Patrol({
   function batchTools(batch:typeof healthBatch,total:number,label:string){return <BatchSelectionTools selection={batch} total={total} label={label} copyFields={[{label:'SPU',value:item=>item.spuId}]} columns={[{label:'SPU',value:item=>item.spuId},{label:'原因',value:item=>item.reasons.join('；')},{label:'状态',value:item=>item.cleared?'已消警':'待处理'},{label:'活动',value:item=>(item.activityNames||[]).join('；')},{label:'加速器',value:item=>item.acceleratorStatusLabel}]}/>;}
   function alerts(items: Alert[],batch:typeof healthBatch,label:string) {
     return items.map((item) => (
-      <article key={item.alertKey} className="patrol-alert-item">
+      <article key={item.alertKey} className="patrol-alert-item" data-guide-key={item.alertKey} tabIndex={-1}>
         <div className="patrol-alert-thumb">
           {item.imageUrl
             ? <img src={item.imageUrl} alt={'SPU ' + item.spuId} width={74} height={74} style={{width: '100%', height: '100%', objectFit: 'cover'}} loading="lazy" referrerPolicy="no-referrer" />
@@ -460,6 +499,33 @@ export default function Patrol({
   ].map(([badgeKind, label]) => ({alertKey:badgeKind, badgeKind, label, kind:'shop_attention', spuId:'',
     status:'unknown', cleared:false, message:'尚未采集，请加载最新版助手并保持商家后台登录、页面打开'}));
   const shopUnknown = shopItems.filter(item => item.status === 'unknown').length;
+  const needsReview = shopUnknown > 0 || !trafficComplete || !!notice || !!error;
+
+  useEffect(() => {
+    if (!current) {
+      onPatrolSummary(null);
+      return;
+    }
+    const entries: PatrolGuideEntry[] = [];
+    for (const [detail, label, items] of [
+      ['health', '健康预警', current.health.items], ['traffic', '流量待关注', current.trafficAttention.items],
+    ] as const) {
+      for (const item of items) {
+        const title = item.title || spuTitles.get(item.spuId);
+        entries.push({detail, key: item.alertKey, label: `SPU ${item.spuId}${title ? ` · ${title}` : ''}`,
+          description: `${label} · ${item.cleared ? '已消警' : item.reasons.join(' · ') || '待处理'}`,
+          keywords: [...item.reasons, ...(item.tags || []), ...(item.activityNames || [])]});
+      }
+    }
+    for (const item of current.shopAttention?.items || []) {
+      entries.push({detail: 'shop', key: item.alertKey, label: item.label,
+        description: `客服与订单提醒 · ${item.status === 'unknown' ? '待核对' : item.cleared ? '已处理' : item.status === 'clear' ? '无红点' : '待处理'}`,
+        keywords: []});
+    }
+    onPatrolSummary({mallId: current.mallId, entries, needsReview, shopPending: shopUncleared,
+      pendingTotal: shopUncleared + healthUncleared + trafficUncleared});
+  }, [current, needsReview, shopUncleared, healthUncleared, trafficUncleared, onPatrolSummary, spuTitles]);
+
   const shopCounts = [shopUncleared || !shopUnknown ? `待处理 ${shopUncleared}` : '', shopUnknown ? `待核对 ${shopUnknown}` : ''].filter(Boolean).join(' · ');
   const quietShopItems = shopItems.filter(item => item.status === 'clear');
   const shopAllClear = quietShopItems.length === shopItems.length && shopUnknown === 0 && shopUncleared === 0;
@@ -476,6 +542,42 @@ export default function Patrol({
   const detailTargets = {shop: shopList, health: healthList, traffic: trafficList};
   const compact = {shop: quietShopItems.length > 0, health: healthQuiet, traffic: trafficQuiet};
 
+  useEffect(() => {
+    if (!guideTarget || !active || !current || showNotice || located.current === guideTarget) return;
+    const {detail, key} = guideTarget;
+    const folded = detail === 'health' ? healthFolded : detail === 'traffic' ? trafficFolded
+      : !expanded.shop && shopItems.some(item => item.alertKey === key && item.status === 'clear');
+    if (folded) {
+      setExpanded(previous => ({...previous, [detail]: true}));
+      return;
+    }
+    const section = detail === 'shop' ? shopList : detail === 'health' ? healthList : trafficList;
+    if (detail !== 'shop') {
+      const [batch, items, page, setPage] = detail === 'health'
+        ? [healthBatch, healthItems, healthPage, setHealthPage] : [trafficBatch, trafficItems, trafficPage, setTrafficPage];
+      const index = batch.visibleRows.findIndex(item => item.alertKey === key);
+      if (index < 0 && batch.onlySelected && items.some(item => item.alertKey === key)) {
+        batch.toggleView();
+        return;
+      }
+      if (index >= 0 && page !== Math.floor(index / PAGE_SIZE) + 1) {
+        setPage(Math.floor(index / PAGE_SIZE) + 1);
+        return;
+      }
+    }
+    const row = section.current?.querySelector<HTMLElement>(`[data-guide-key="${CSS.escape(key)}"]`);
+    const target = row ?? section.current;
+    if (!target) return;
+    located.current = guideTarget;
+    row?.focus({preventScroll: true});
+    target.scrollIntoView({block: 'center', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'});
+    window.clearTimeout(highlightTimer.current);
+    lists.current?.querySelector('[data-guide-highlight]')?.removeAttribute('data-guide-highlight');
+    target.setAttribute('data-guide-highlight', '');
+    highlightTimer.current = window.setTimeout(() => target.removeAttribute('data-guide-highlight'), 2000);
+  }, [active, current, expanded, guideTarget, healthBatch, healthItems, healthPage, healthFolded, shopItems, showNotice, trafficBatch, trafficItems, trafficPage, trafficFolded]);
+
+  useEffect(() => () => window.clearTimeout(highlightTimer.current), []);
   function toggleDetail(detail: PatrolDetail) {
     setExpanded(previous => ({...previous, [detail]: !previous[detail]}));
   }
@@ -511,6 +613,104 @@ export default function Patrol({
   const repeatMinutes = notifyState?.repeatMinutes ?? 10;
   const notifySound = notifyState?.sound !== false;
   const noticeError = collectorAuthPaused ? COLLECTOR_LOGIN_REQUIRED : collectionError;
+
+  const versionWarning = sidebarVersionOld && <p className="banner danger patrol-version-warning" role="status">当前浏览器助手为 {collectorVersion}，折叠菜单自动核对需要 0.20.25 或以上版本。请在浏览器扩展管理中重新加载「统一助手」，再刷新 Temu 页面。仅刷新网页不会加载新版扩展。</p>;
+  const settingsBody = <>
+    {collectorBar}
+    {current && <>
+    <div className="win-notify-bar" aria-label="Windows 桌面实时通知设置">
+      <div className="win-notify-status">
+        <span className={'win-notify-dot ' + (notifyEnabled ? 'on' : '')} />
+        <span className="win-notify-title">
+          {notifyEnabled ? <BellRing size={15} /> : <BellOff size={15} />}
+          Windows 桌面实时推送
+        </span>
+        <span className={'tag ' + (notifyEnabled ? 'green' : '')}>
+          {notifyEnabled ? `实时推送 · 未处理每 ${repeatMinutes} 分钟重推` : '已暂停推送'}
+        </span>
+        {notifyState?.lastDispatchError && (
+          <span className="tag red" title={notifyState.lastDispatchError}>通知通道异常</span>
+        )}
+      </div>
+      <div className="win-notify-controls">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={notifyEnabled}
+          aria-label="Windows 桌面推送开关"
+          disabled={notifyBusy}
+          className={'scb-switch ' + (notifyEnabled ? 'on' : 'off')}
+          onClick={() => void updateNotifySettings({ enabled: !notifyEnabled })}
+        >
+          <span className="scb-track" aria-hidden="true">
+            <span className="scb-knob" />
+          </span>
+          <span>{notifyEnabled ? '已开启' : '已暂停'}</span>
+        </button>
+        <select
+          aria-label="Windows 重推间隔"
+          value={String(repeatMinutes)}
+          disabled={notifyBusy}
+          onChange={(e) => void updateNotifySettings({ enabled: true, repeat_minutes: Number(e.target.value) })}
+        >
+          <option value="5">每 5 分钟重推</option>
+          <option value="10">每 10 分钟重推</option>
+          <option value="15">每 15 分钟重推</option>
+          <option value="30">每 30 分钟重推</option>
+        </select>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={notifyBusy}
+          onClick={() => void updateNotifySettings({ sound: !notifySound })}
+          title={notifySound ? '点击切换为静音推送' : '点击开启通知提示音'}
+        >
+          {notifySound ? <Volume2 size={14} /> : <VolumeX size={14} />}
+          {notifySound ? '提示音开' : '静音'}
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={notifyBusy}
+          onClick={() => void sendTestNotify()}
+          title="立即发送一条 Windows 原生系统通知到屏幕右下角"
+        >
+          <Bell size={14} />
+          测试推送
+        </Button>
+      </div>
+    </div>
+    {notifyNotice && <div className="banner success" role="status">{notifyNotice}</div>}
+    {status ? <div className="banner" role="status">{status}</div> : <p className="panelnote">本次打开后尚未手动刷新预警。</p>}
+    {current.sources && (
+      <dl className="patrol-source-details">
+        {[...CORE_SOURCES, ['trafficAttention', '商品流量标记'] as const].map(([key, label]) => {
+          const source = current.sources?.[key];
+          return <div key={key}>
+            <dt>{label}</dt>
+            <dd>{ageText(source)}{source?.freshProducts != null && ` · 新鲜确认 ${source.freshProducts}/${source.observedProducts ?? '—'}`}</dd>
+          </div>;
+        })}
+      </dl>
+    )}
+    {trafficCoverage && <p className="panelnote" aria-label="流量待关注覆盖">
+      在售 {trafficCoverage.total} 件 · 新鲜确认 {trafficCoverage.fresh} 件 · 待关注标记 {trafficCoverage.attention} 件 · 无此标记 {trafficCoverage.clear} 件 · 待确认 {trafficCoverage.unknown} 件
+      {trafficCoverage.stale ? `（含过期 ${trafficCoverage.stale} 件）` : ''}
+    </p>}
+    {current.trafficAttention.gap && <p className="panelnote" role="status">{current.trafficAttention.gap}</p>}
+    {notifyEnabled && shopItems.map(item => {
+      const notification = notifyState?.items?.[item.alertKey];
+      if (!notification || item.cleared || item.status !== 'attention') return null;
+      const minutes = Math.ceil(notification.secondsUntilNext / 60);
+      return <p className="panelnote" key={item.alertKey}>
+        {item.label} · 已推送 {notification.notifyCount} 次 · {minutes > 0 ? `约 ${minutes} 分钟后重推` : '即将再次提醒'}
+      </p>;
+    })}
+    </>}
+    {(!current || !collectorBar) && <p className="panelnote">{!preferredMall
+      ? '请先连接当前浏览器店铺，再设置推送和查看数据源。'
+      : !current ? '正在等待当前店铺的巡店数据。' : '等待浏览器助手连接后，可调整静默采集。'}</p>}
+  </>;
 
   return <>
     {showWarn && !showNotice && (
@@ -552,8 +752,27 @@ export default function Patrol({
         </div>
       </>}
     </dialog>
+    <dialog ref={settingsDialog} className="patrol-settings-dialog" aria-label="采集与通知设置"
+      onCancel={event => { event.preventDefault(); onCloseSettings(); }}
+      onClick={event => { if (event.target === event.currentTarget) onCloseSettings(); }}>
+      {settingsOpen && <div className="patrol-settings-sheet">
+        <div className="patrol-settings-heading">
+          <h2>采集与通知设置</h2>
+          <button type="button" autoFocus className="rabbit-dialog-close" onClick={onCloseSettings}>关闭</button>
+        </div>
+        {versionWarning}
+        {settingsBody}
+        <div className="patrol-settings-mode">
+          <span>{professional ? '专业模式在页面中展示采集控制和诊断。' : '专业模式可在页面中直接查看采集控制和诊断。'}</span>
+          <Button variant="outline" size="sm" onClick={() => setMode(professional ? 'simple' : 'professional')}>
+            {professional ? '切回普通模式' : '切换到专业模式'}
+          </Button>
+        </div>
+      </div>}
+    </dialog>
     {active && <div ref={lists} className="patrol-scroll">
       {collectorAuthPaused && <div className="banner warning patrol-auth-warning" role="alert">Temu 账号已掉线，自动采集已暂停。请重新登录商家后台。</div>}
+      {versionWarning}
       <section className="panel patrol-overview">
         <div className="sectionhead">
           <h2>待处理事务总览</h2>
@@ -603,7 +822,8 @@ export default function Patrol({
         </div>}
         <div className="shop-alert-cards" id="patrol-shop-details">
           {shopItems.filter(item => item.status !== 'clear' || expanded.shop).map(item => (
-            <article className={'shop-alert-card' + (item.status === 'attention' && !item.cleared ? ' is-attention' : '')} key={item.badgeKind} aria-label={item.label + '预警'}>
+            <article className={'shop-alert-card' + (item.status === 'attention' && !item.cleared ? ' is-attention' : '')} key={item.badgeKind}
+              aria-label={item.label + '预警'} data-guide-key={item.alertKey} tabIndex={-1}>
               <div className="sectionhead"><h3>{item.label}</h3>
                 <span className={'tag ' + (item.status === 'attention' ? item.cleared ? 'green' : 'red' : item.status === 'clear' ? 'green' : 'amber')}>
                   {item.status === 'attention' ? item.cleared ? '已确认处理' : '待处理' : item.status === 'clear' ? '无红点' : '待核对'}
@@ -658,100 +878,9 @@ export default function Patrol({
           </div>
         </div>}
       </div>}
-      {(collectorBar || current) && <section className="panel patrol-footer-panel" aria-label="采集与通知设置">
+      {professional && (collectorBar || current) && <section className="panel patrol-footer-panel" aria-label="采集与通知设置">
         <h2>采集与通知设置</h2>
-        {collectorBar}
-        {current && <>
-        <div className="win-notify-bar" aria-label="Windows 桌面实时通知设置">
-          <div className="win-notify-status">
-            <span className={'win-notify-dot ' + (notifyEnabled ? 'on' : '')} />
-            <span className="win-notify-title">
-              {notifyEnabled ? <BellRing size={15} /> : <BellOff size={15} />}
-              Windows 桌面实时推送
-            </span>
-            <span className={'tag ' + (notifyEnabled ? 'green' : '')}>
-              {notifyEnabled ? `实时推送 · 未处理每 ${repeatMinutes} 分钟重推` : '已暂停推送'}
-            </span>
-            {notifyState?.lastDispatchError && (
-              <span className="tag red" title={notifyState.lastDispatchError}>通知通道异常</span>
-            )}
-          </div>
-          <div className="win-notify-controls">
-            <button
-              type="button"
-              role="switch"
-              aria-checked={notifyEnabled}
-              aria-label="Windows 桌面推送开关"
-              disabled={notifyBusy}
-              className={'scb-switch ' + (notifyEnabled ? 'on' : 'off')}
-              onClick={() => void updateNotifySettings({ enabled: !notifyEnabled })}
-            >
-              <span className="scb-track" aria-hidden="true">
-                <span className="scb-knob" />
-              </span>
-              <span>{notifyEnabled ? '已开启' : '已暂停'}</span>
-            </button>
-            <select
-              aria-label="Windows 重推间隔"
-              value={String(repeatMinutes)}
-              disabled={notifyBusy}
-              onChange={(e) => void updateNotifySettings({ enabled: true, repeat_minutes: Number(e.target.value) })}
-            >
-              <option value="5">每 5 分钟重推</option>
-              <option value="10">每 10 分钟重推</option>
-              <option value="15">每 15 分钟重推</option>
-              <option value="30">每 30 分钟重推</option>
-            </select>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={notifyBusy}
-              onClick={() => void updateNotifySettings({ sound: !notifySound })}
-              title={notifySound ? '点击切换为静音推送' : '点击开启通知提示音'}
-            >
-              {notifySound ? <Volume2 size={14} /> : <VolumeX size={14} />}
-              {notifySound ? '提示音开' : '静音'}
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={notifyBusy}
-              onClick={() => void sendTestNotify()}
-              title="立即发送一条 Windows 原生系统通知到屏幕右下角"
-            >
-              <Bell size={14} />
-              测试推送
-            </Button>
-          </div>
-        </div>
-        {notifyNotice && <div className="banner success" role="status">{notifyNotice}</div>}
-        {sidebarVersionOld && <p className="banner danger" role="status" style={{marginTop: 12}}>当前浏览器助手为 {collectorVersion}，折叠菜单自动核对需要 0.20.25 或以上版本。请在浏览器扩展管理中重新加载「统一助手」，再刷新 Temu 页面。仅刷新网页不会加载新版扩展。</p>}
-        {status && <div className="banner" role="status">{status}</div>}
-        {current.sources && (
-          <dl className="patrol-source-details">
-            {[...CORE_SOURCES, ['trafficAttention', '商品流量标记'] as const].map(([key, label]) => {
-              const source = current.sources?.[key];
-              return <div key={key}>
-                <dt>{label}</dt>
-                <dd>{ageText(source)}{source?.freshProducts != null && ` · 新鲜确认 ${source.freshProducts}/${source.observedProducts ?? '—'}`}</dd>
-              </div>;
-            })}
-          </dl>
-        )}
-        {trafficCoverage && <p className="panelnote" aria-label="流量待关注覆盖">
-          在售 {trafficCoverage.total} 件 · 新鲜确认 {trafficCoverage.fresh} 件 · 待关注标记 {trafficCoverage.attention} 件 · 无此标记 {trafficCoverage.clear} 件 · 待确认 {trafficCoverage.unknown} 件
-          {trafficCoverage.stale ? `（含过期 ${trafficCoverage.stale} 件）` : ''}
-        </p>}
-        {current.trafficAttention.gap && <p className="panelnote" role="status">{current.trafficAttention.gap}</p>}
-        {professional && notifyEnabled && shopItems.map(item => {
-          const notification = notifyState?.items?.[item.alertKey];
-          if (!notification || item.cleared || item.status !== 'attention') return null;
-          const minutes = Math.ceil(notification.secondsUntilNext / 60);
-          return <p className="panelnote" key={item.alertKey}>
-            {item.label} · 已推送 {notification.notifyCount} 次 · {minutes > 0 ? `约 ${minutes} 分钟后重推` : '即将再次提醒'}
-          </p>;
-        })}
-        </>}
+        {!settingsOpen && settingsBody}
       </section>}
     </div>}
   </>;

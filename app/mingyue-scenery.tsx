@@ -3,19 +3,22 @@
 import {useEffect, useId, useRef, useState} from 'react';
 
 type Figure = {id: number; x: number; y: number};
+type CraneSource = 'click' | 'pointer' | 'ambient';
+type Crane = Figure & {source: CraneSource};
 
 const foreground = [
   'button, a, input, textarea, select, label, summary, [contenteditable], [tabindex]',
   'dialog, [role="dialog"], [role="alertdialog"], article, table, header, nav',
-  'h1, h2, h3, h4, p, span, strong, small, dl',
-  '.sidebar, .workspace-context-card, .panel:not(.patrol-overview), .panel-interactive, .batch-selection, .banner, .patrol-zen-banner',
+  'h1, h2, h3, h4, h5, h6, p, span, strong, small, dl, li, pre, img, svg, iframe',
+  '.sidebar, .workspace-context-card, .panel:not(.patrol-overview), .panel-interactive, .batch-selection, .banner, .patrol-zen-banner, .card, [data-slot="card"]',
 ].join(', ');
 
 function openSceneryAt(event: MouseEvent) {
   const {clientX, clientY, target} = event;
   const root = document.documentElement;
   return target instanceof Element && !target.closest(foreground)
-    && clientX >= 0 && clientX < root.clientWidth && clientY >= 0 && clientY < root.clientHeight;
+    && clientX >= 0 && clientX < root.clientWidth && clientY >= 0 && clientY < root.clientHeight
+    && !document.querySelector('dialog[open], [aria-modal="true"]:not(dialog):not([hidden])');
 }
 
 function hits(figure: Element | null, x: number, y: number, padding: number) {
@@ -73,7 +76,7 @@ export default function MingyueScenery({paused}: {paused: boolean}) {
   const [journey, setJourney] = useState({offset: 0, heading: 1});
   const [shake, setShake] = useState(0);
   const [ripples, setRipples] = useState<Figure[]>([]);
-  const [cranes, setCranes] = useState<Figure[]>([]);
+  const [cranes, setCranes] = useState<Crane[]>([]);
   const lit = lantern ?? night;
 
   useEffect(() => {
@@ -86,11 +89,40 @@ export default function MingyueScenery({paused}: {paused: boolean}) {
   }, []);
 
   useEffect(() => {
+    const toggleLantern = () => setLantern(previous => !(previous ?? night));
+    window.addEventListener('mingyue:boat-lantern-toggle', toggleLantern);
+    return () => window.removeEventListener('mingyue:boat-lantern-toggle', toggleLantern);
+  }, [night]);
+
+  useEffect(() => {
     if (paused) {
       setHover(null);
       setRipples([]);
       setCranes([]);
       return;
+    }
+
+    const root = document.documentElement;
+    const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    let ambientTimer: number | undefined;
+    let previousPoint: {x: number; y: number; at: number} | undefined;
+    let skyDistance = 0;
+    let nextPointerCraneAt = 0;
+
+    function releaseCrane(x: number, y: number, source: CraneSource) {
+      const crane = {id: ++nextId.current, x, y, source};
+      setCranes(previous => previous.length < 2 ? [...previous, crane] : previous);
+    }
+
+    function scheduleAmbientCrane() {
+      window.clearTimeout(ambientTimer);
+      if (document.hidden || motion.matches) return;
+      ambientTimer = window.setTimeout(() => {
+        if (document.hidden || motion.matches) return;
+        releaseCrane(root.clientWidth * (Math.random() < .5 ? .22 : .78),
+          root.clientHeight * (.16 + Math.random() * .2), 'ambient');
+        scheduleAmbientCrane();
+      }, 40000 + Math.random() * 35000);
     }
 
     function rememberPress(event: PointerEvent) {
@@ -101,14 +133,44 @@ export default function MingyueScenery({paused}: {paused: boolean}) {
 
     function pointAt(event: PointerEvent) {
       const {clientX: x, clientY: y} = event;
-      const target = openSceneryAt(event) && document.getSelection()?.type !== 'Range'
+      const open = event.pointerType !== 'touch' && event.buttons === 0 && !document.hidden
+        && openSceneryAt(event) && document.getSelection()?.type !== 'Range';
+      const target = open
         ? hits(boat.current, x, y, 7) ? 'boat' : hits(branch.current, x, y, 0) ? 'branch' : null
         : null;
       setHover(previous => previous === target ? previous : target);
+      document.body.classList.toggle('scenery-sky-cursor', open);
+
+      if (!open || target || y > root.clientHeight * .58 || motion.matches) {
+        previousPoint = undefined;
+        skyDistance = 0;
+        return;
+      }
+      const at = performance.now();
+      if (previousPoint && at - previousPoint.at < 400) {
+        const distance = Math.hypot(x - previousPoint.x, y - previousPoint.y);
+        skyDistance = distance <= 75 ? skyDistance + distance : 0;
+      } else {
+        skyDistance = 0;
+      }
+      previousPoint = {x, y, at};
+      if (skyDistance < 160 || at < nextPointerCraneAt) return;
+      skyDistance = 0;
+      nextPointerCraneAt = at + 24000 + Math.random() * 12000;
+      releaseCrane(x, Math.max(root.clientHeight * .13, y), 'pointer');
     }
 
     function clearHover() {
       setHover(null);
+      document.body.classList.remove('scenery-sky-cursor');
+      previousPoint = undefined;
+      skyDistance = 0;
+    }
+
+    function syncVisibility() {
+      clearHover();
+      if (document.hidden || motion.matches) setCranes([]);
+      scheduleAmbientCrane();
     }
 
     function click(event: MouseEvent) {
@@ -120,10 +182,10 @@ export default function MingyueScenery({paused}: {paused: boolean}) {
         || !origin || Math.hypot(x - origin.x, y - origin.y) > 8) return;
 
       const id = ++nextId.current;
-      const height = document.documentElement.clientHeight;
+      const height = root.clientHeight;
       if (boat.current && hits(boat.current, x, y, 7)) {
         const hull = boat.current.getBoundingClientRect();
-        setLantern(previous => !(previous ?? night));
+        window.dispatchEvent(new Event('mingyue:boat-lantern-toggle'));
         setJourney(previous => {
           const heading = previous.offset >= 3 ? -1 : previous.offset <= -2 ? 1 : previous.heading;
           return {offset: previous.offset + heading, heading};
@@ -134,30 +196,34 @@ export default function MingyueScenery({paused}: {paused: boolean}) {
         snowBurst(x, y, 12, 22);
       } else if (y >= height * .76) {
         setRipples(previous => [...previous.slice(-5), {id, x, y}]);
-      } else if (y <= height * .56) {
-        setCranes(previous => previous.length < 2 ? [...previous, {id, x, y: Math.max(height * .13, y)}] : previous);
+      } else if (y <= height * .58) {
+        releaseCrane(x, Math.max(height * .13, y), 'click');
         snowBurst(x, y, 0, 9);
       }
     }
 
     window.addEventListener('pointerdown', rememberPress, {passive: true});
     window.addEventListener('pointermove', pointAt, {passive: true});
+    window.addEventListener('pointerover', pointAt, {passive: true});
     window.addEventListener('click', click, {passive: true});
     window.addEventListener('blur', clearHover);
     document.documentElement.addEventListener('pointerleave', clearHover);
+    document.addEventListener('visibilitychange', syncVisibility);
+    motion.addEventListener('change', syncVisibility);
+    scheduleAmbientCrane();
     return () => {
       window.removeEventListener('pointerdown', rememberPress);
       window.removeEventListener('pointermove', pointAt);
+      window.removeEventListener('pointerover', pointAt);
       window.removeEventListener('click', click);
       window.removeEventListener('blur', clearHover);
       document.documentElement.removeEventListener('pointerleave', clearHover);
+      document.removeEventListener('visibilitychange', syncVisibility);
+      motion.removeEventListener('change', syncVisibility);
+      window.clearTimeout(ambientTimer);
+      document.body.classList.remove('scenery-sky-cursor');
     };
-  }, [paused, night]);
-
-  useEffect(() => {
-    document.body.classList.toggle('scenery-hover', !paused && hover !== null);
-    return () => document.body.classList.remove('scenery-hover');
-  }, [hover, paused]);
+  }, [paused]);
 
   return <div className="mingyue-scenery" data-scenery-paused={paused} aria-hidden="true">
     <div className="scenery-branch-sway">
@@ -180,7 +246,7 @@ export default function MingyueScenery({paused}: {paused: boolean}) {
       </div>)}
     </div>}
     {!paused && <div data-scenery-cranes="">
-      {cranes.map(({id, x, y}) => <div key={id} className="scenery-crane" data-scenery-crane=""
+      {cranes.map(({id, x, y, source}) => <div key={id} className="scenery-crane" data-scenery-crane={source}
         data-crane-direction={x < window.innerWidth / 2 ? 'east' : 'west'}
         style={{left: x, top: y}} onAnimationEnd={event => {
           if (event.target === event.currentTarget) setCranes(previous => previous.filter(item => item.id !== id));

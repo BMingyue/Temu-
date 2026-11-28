@@ -7,7 +7,8 @@ const evidence = path.resolve(process.env.WORKBENCH_TEST_EVIDENCE_DIR || path.jo
 fs.mkdirSync(evidence, { recursive: true });
 const version = JSON.parse(fs.readFileSync(path.join(__dirname, 'workbench-release.json'), 'utf8')).version;
 const now = new Date().toISOString();
-const result = { at: now, mode: 'isolated headless browser; every API response mocked; every write blocked', checks: [], writes: [], errors: [] };
+const testUrl = new URL(process.env.WORKBENCH_TEST_BASE_URL || 'http://127.0.0.1:5173/?client_id=ui&mall_id=111&browser=Chrome');
+const result = { at: now, mode: 'isolated headless browser; every API response mocked; every write blocked', checks: [], writes: [], errors: [], external: [] };
 
 const clients = { ui: { client_id: 'ui', browser: 'Chrome', mall_id: '111', store_name: '验收店铺', at: now, version: '0.21.0' } };
 const control = {
@@ -29,8 +30,18 @@ const studioOffline = { online: false, base_url: 'http://127.0.0.1:18030', port:
   page.setDefaultTimeout(15000);
   page.on('pageerror', error => result.errors.push(error.message));
   await page.addInitScript(() => { localStorage.setItem('workbench.quickstart.v20261029', 'seen'); });
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin === testUrl.origin) return route.continue();
+    result.external.push(url.href);
+    return route.abort('blockedbyclient');
+  });
   await page.route('**/api/**', async route => {
     const req = route.request(), url = new URL(req.url()), p = url.pathname;
+    if (url.origin !== testUrl.origin) {
+      result.external.push(url.href);
+      return route.abort('blockedbyclient');
+    }
     if (req.method() !== 'GET') { result.writes.push({ path: p, method: req.method() }); return route.abort('blockedbyclient'); }
     let data = {};
     if (p === '/api/state') data = state;
@@ -51,7 +62,7 @@ const studioOffline = { online: false, base_url: 'http://127.0.0.1:18030', port:
     await page.getByRole('tablist', { name: '上新工作台视图', exact: true }).waitFor();
   };
   try {
-    await page.goto(process.env.WORKBENCH_TEST_BASE_URL || 'http://127.0.0.1:5173/?client_id=ui&mall_id=111&browser=Chrome', { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await page.goto(testUrl.href, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await page.locator('.connection.connected').waitFor();
     assert.equal(await mode('普通模式').getAttribute('aria-pressed'), 'true');
     await openStudio();
@@ -69,14 +80,24 @@ const studioOffline = { online: false, base_url: 'http://127.0.0.1:18030', port:
     await page.getByLabel('平台类目筛选', { exact: true }).waitFor();
     const storeContext = page.getByLabel('当前店铺与静默采集', { exact: true });
     assert(await storeContext.getByRole('button', { name: '查看全部店铺', exact: true }).isVisible());
-    assert(await storeContext.getByLabel('静默自动采集控制台', { exact: true }).isVisible());
+    assert.equal(await storeContext.getByLabel('静默自动采集控制台', { exact: true }).count(), 0);
+    const guide = page.getByRole('dialog', { name: '青瓷玉兔向导 · 快捷搜索' });
+    const settings = page.getByRole('dialog', { name: '采集与通知设置', exact: true });
+    await page.keyboard.press('Meta+k');
+    await guide.getByRole('option', { name: /^采集与通知设置/ }).click();
+    await settings.getByLabel('静默自动采集控制台', { exact: true }).waitFor();
+    await settings.getByLabel('Windows 桌面推送开关', { exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+    await settings.waitFor({ state: 'hidden' });
+    assert(await page.getByLabel('平台类目筛选', { exact: true }).isVisible());
     assert.equal(await page.getByRole('button', { name: '维护类目与规格', exact: true }).isVisible(), false);
     assert.equal(await page.getByLabel('批量归类目标', { exact: true }).isVisible(), false);
     await mode('专业模式').click();
+    await storeContext.getByLabel('静默自动采集控制台', { exact: true }).waitFor();
     assert(await page.getByRole('button', { name: '维护类目与规格', exact: true }).isVisible());
     assert(await page.getByLabel('批量归类目标', { exact: true }).isVisible());
     await mode('普通模式').click();
-    result.checks.push('商品状态普通保留平台类目筛选，规则维护和批量归类仅专业可见');
+    result.checks.push('维护页普通模式收纳采集条，玉兔可跨板块打开设置，专业模式直接展示采集和类目规则维护');
 
     await page.getByRole('navigation', { name: '板块工具', exact: true }).getByRole('button', { name: '采集任务中心', exact: true }).click();
     const collectorSummary = page.getByLabel('采集任务摘要', { exact: true });
@@ -94,13 +115,17 @@ const studioOffline = { online: false, base_url: 'http://127.0.0.1:18030', port:
     await mode('普通模式').click();
     await openStudio();
     await page.screenshot({ path: path.join(evidence, 'studio-simple-desktop.png'), fullPage: true });
-    await page.setViewportSize({ width: 820, height: 1100 });
+    await page.setViewportSize({ width: 375, height: 850 });
     assert(await mode('普通模式').isVisible());
     assert(await mode('专业模式').isVisible());
+    await page.keyboard.press('Control+k');
+    await guide.getByRole('option', { name: /^切换到专业模式/ }).click();
+    assert.equal(await mode('专业模式').getAttribute('aria-pressed'), 'true');
     await page.screenshot({ path: path.join(evidence, 'studio-simple-narrow.png'), fullPage: true });
     result.checks.push('桌面与窄屏模式入口及18030生图页可用，已保留截图');
     assert.equal(result.writes.length, 0);
     assert.deepEqual(result.errors, []);
+    assert.deepEqual(result.external, []);
     result.passed = true;
   } catch (error) {
     result.failure = String(error.stack || error);

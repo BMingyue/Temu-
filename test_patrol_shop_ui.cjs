@@ -9,7 +9,7 @@ const testUrl=new URL(process.env.WORKBENCH_TEST_BASE_URL||'http://127.0.0.1:517
 const clientId='patrol_ui_test';
 testUrl.searchParams.set('client_id',clientId);
 const version=JSON.parse(fs.readFileSync('workbench-release.json','utf8')).version;
-const evidence=path.resolve(process.env.WORKBENCH_TEST_EVIDENCE_DIR||'data/verification/20261128-carriers-scenery');
+const evidence=path.resolve(process.env.WORKBENCH_TEST_EVIDENCE_DIR||'data/verification/20261128-rabbit-guide');
 fs.mkdirSync(evidence,{recursive:true});
 const captured=new Date().toISOString();
 const presets=['celadon-soft','ink-night','parchment-warm','moon-ivory'];
@@ -20,6 +20,9 @@ let items=[row('customer_service','客服中心 / 消费者咨询'),row('cancell
 let sources, authPaused=false, collectorVersion='0.20.20';
 let heartbeatAt, collectorName='巡店测试店铺', collectorPresent=true, controlAvailable=true, extraClients={};
 let healthItems=[], trafficItems=[];
+let importedSpuTitles=[];
+let autoPolicy={enabled:true,interval_minutes:60};
+let notifyPolicy={enabled:true,repeatMinutes:10,sound:true};
 const fresh={captured,ageMinutes:10,stale:false};
 const stale={captured:new Date(Date.now()-15.2*3600000).toISOString(),ageMinutes:912,stale:true};
 const missing={captured:'',ageMinutes:null,stale:true};
@@ -39,13 +42,22 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   page.setDefaultTimeout(15000);
   await page.clock.install();
   page.on('pageerror',e=>result.errors.push(e.message));
-  await page.addInitScript(()=>localStorage.setItem('workbench.quickstart.v20261029','seen'));
+  await page.addInitScript(()=>{
+   localStorage.setItem('workbench.quickstart.v20261029','seen');
+   window.__snowColors=new Set();
+   const addColor=CanvasGradient.prototype.addColorStop;
+   CanvasGradient.prototype.addColorStop=function(offset,color){
+    window.__snowColors.add(color);
+    return addColor.call(this,offset,color);
+   };
+  });
   await page.route('**/*',route=>{
    if(new URL(route.request().url()).origin===testUrl.origin)return route.continue();
    result.external.push(route.request().url());return route.abort('blockedbyclient');
   });
   await page.route('**/api/**',async route=>{
    const request=route.request(),url=new URL(request.url()),p=url.pathname;
+   if(url.origin!==testUrl.origin){result.external.push(url.href);return route.abort('blockedbyclient');}
    if(request.method()!=='GET'){
     const body=request.postDataJSON();result.writes.push({path:p,body});
     if(p==='/api/collector/collect-now'){
@@ -53,22 +65,39 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
      assert.deepEqual(body,{mall_id:'111',task_type:'full_sync',client_id:clientId});
      return route.fulfill({json:{command_id:'test-command'}});
     }
+    if(p==='/api/collector/auto-settings'){
+     assert.equal(body.mall_id,'111');assert.equal(body.client_id,clientId);
+     autoPolicy={enabled:body.enabled,interval_minutes:body.interval_minutes};
+     return route.fulfill({json:{ok:true}});
+    }
+    if(p==='/api/patrol/notifications/settings'){
+     assert.equal(body.mall_id,'111');
+     notifyPolicy={...notifyPolicy,...('enabled' in body?{enabled:body.enabled}:{}),
+      ...('repeat_minutes' in body?{repeatMinutes:body.repeat_minutes}:{}),...('sound' in body?{sound:body.sound}:{})};
+     return route.fulfill({json:notifyPolicy});
+    }
+    if(p==='/api/patrol/notifications/test'){
+     assert.equal(body.mall_id,'111');return route.fulfill({json:{success:true,message:'测试通知已发送'}});
+    }
     assert.equal(p,'/api/patrol/clear');assert.equal(body.kind,'shop_attention');assert.equal(body.spu_id,'');assert.equal(body.mall_id,'111');
     const item=items.find(r=>r.alertKey===body.alert_key);assert(item);item.cleared=true;
     return route.fulfill({json:{success:true}});
    }
    let data={};
-   if(p==='/api/state')data={products:[],scopes:[],entries:[],rules:{},coverage:{},catalog:[],collections:[],traffic:[],traffic_captures:[]};
+   if(p==='/api/state')data={products:importedSpuTitles,scopes:[],entries:[],rules:{},coverage:{},catalog:[],collections:[],traffic:[],traffic_captures:[]};
    else if(p==='/api/health')data={ok:true,version};
    else if(p==='/api/collector/control'){
     if(!controlAvailable)return route.abort('failed');
     const clients={...extraClients};
     if(collectorPresent)clients[clientId]={client_id:clientId,browser:'Chrome',mall_id:'111',store_name:collectorName,
      at:heartbeatAt??(authPaused?stale.captured:new Date().toISOString()),version:collectorVersion,auto_state:{auth_paused:authPaused}};
-    data={clients,commands:[]};
+    data={clients,commands:[],auto_policies:{default:autoPolicy}};
    }
    else if(p==='/api/collector/state')data={shops:[{mall_id:'111',name:'巡店测试店铺'}],records:{},receipts:[],counts:{}};
    else if(p==='/api/patrol/state')data=snapshot(url.searchParams.get('mall_id'));
+   else if(p==='/api/patrol/notifications')data=notifyPolicy;
+   else if(p==='/api/features/product-status')data={mallId:'111',products:[],trash:[],pending:[],counts:{},
+    sources:{products:fresh,activities:fresh,accelerators:fresh}};
    return route.fulfill({json:data});
   });
   const refresh=async()=>{
@@ -79,7 +108,22 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   await page.goto(testUrl.href,{waitUntil:'domcontentloaded',timeout:45000});
   await page.locator('.connection.connected').waitFor();
   const panel=page.getByRole('region',{name:'客服与订单红点预警'});
-  const footer=page.getByRole('region',{name:'采集与通知设置',exact:true});
+  const footer=page.locator('.patrol-footer-panel');
+  const guide=page.getByRole('dialog',{name:'青瓷玉兔向导 · 快捷搜索'});
+  const guideSearch=guide.getByRole('combobox');
+  const settings=page.getByRole('dialog',{name:'采集与通知设置',exact:true});
+  const lamp=page.getByRole('button',{name:'玉兔向导',exact:true});
+  const guideOption=(name)=>guide.getByRole('option',{name});
+  const openGuide=async()=>{
+   await page.keyboard.press('Control+k');
+   await guideSearch.waitFor();
+  };
+  const chooseGuide=async (query,name)=>{
+   await openGuide();
+   await guideSearch.fill(query);
+   await guideOption(name).click();
+   await guide.waitFor({state:'hidden'});
+  };
   const overview=page.locator('.patrol-overview');
   const notice=page.getByRole('dialog',{name:'数据采集提醒公告',exact:true});
   const badge=page.locator('.workspace-store-title strong + .store-heartbeat-badge');
@@ -93,12 +137,11 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
    await response;
   };
   await page.getByRole('heading',{name:'客服与订单提醒 · 待处理 2 · 待核对 1',exact:true}).waitFor();
-  await footer.getByText('当前浏览器助手为 0.20.20', {exact:false}).waitFor();
-  assert((await footer.innerText()).includes('折叠菜单自动核对需要 0.20.25'));
+  await page.locator('.patrol-version-warning').filter({hasText:'当前浏览器助手为 0.20.20'}).waitFor();
+  assert((await page.locator('.patrol-version-warning').innerText()).includes('折叠菜单自动核对需要 0.20.25'));
   assert.equal(await page.locator('.workspace-context-card .silent-collector-bar').count(),0);
-  assert.equal(await footer.locator('.silent-collector-bar').count(),1);
-  assert.equal(await footer.getByLabel('Windows 桌面推送开关',{exact:true}).count(),1);
-  assert.equal(await page.locator('.daily-audit-grid + .patrol-footer-panel').count(),1);
+  assert.equal(await footer.count(),0);
+  assert.equal(await page.locator('.patrol-footer-panel').count(),0);
   assert.equal(await notice.count(),0);
   assert((await page.getByRole('alertdialog').innerText()).includes('客服与订单提醒 2 项'));
   await page.getByRole('button',{name:'知道了',exact:true}).click();
@@ -137,6 +180,9 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   assert.equal(await panel.getByRole('article').count(),0);
   result.checks.push('仅新鲜明确 clear 收成无红点 0 挂签，点挂签展开全部后台入口并可重新收起');
   await page.getByRole('button',{name:'专业模式',exact:true}).click();
+  assert.equal(await footer.locator('.silent-collector-bar').count(),1);
+  assert.equal(await footer.getByLabel('Windows 桌面推送开关',{exact:true}).count(),1);
+  assert.equal(await page.locator('.daily-audit-grid + .patrol-footer-panel').count(),1);
   assert.equal(await panel.getByText('无红点',{exact:true}).count(),3);result.checks.push('普通与专业模式都保留三类提醒');
   assert.equal(await overview.getByText('已重新读取本地库',{exact:false}).count(),0);
   assert.equal(await footer.getByText('已重新读取本地库',{exact:false}).count(),1);
@@ -201,6 +247,10 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   assert.equal(result.writes.length,1);
   await notice.getByRole('button',{name:'知道了（2 小时内不再提醒）',exact:true}).click();
   await page.getByRole('alert').filter({hasText:'Temu 账号已掉线，自动采集已暂停'}).waitFor();
+  assert.equal(await lamp.getAttribute('data-rabbit-mood'),'paused');
+  await chooseGuide('静默采集',/^立即一键静默采集/);
+  await page.locator('.rabbit-command-feedback').filter({hasText:'请先重新登录'}).waitFor();
+  assert.equal(result.writes.length,1);
   authPaused=false;
   await page.evaluate(key=>localStorage.removeItem(key),dismissalKey);
   await page.reload({waitUntil:'domcontentloaded'});await notice.waitFor();
@@ -218,6 +268,8 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
    activityNames:['限时秒杀'],activityStatusLabel:'已报名',acceleratorStatusLabel:'未开启'}];
   trafficItems=['11100000002','11100000003'].map(spuId=>({kind:'traffic_attention',spuId,alertKey:'traffic_attention:'+spuId,
    reasons:['商品流量待关注'],activityStatusLabel:'未报名',acceleratorStatusLabel:'已开启',trafficAttentionFromStale:true}));
+  sources={...sources,trafficAttention:{...fresh,observedProducts:2,freshProducts:2}};
+  importedSpuTitles=[{level:'SPU',shop:collectorName,product_id:'11100000001',title:'冬日针织围巾'}];
   await page.setViewportSize({width:1540,height:1040});
   await page.reload({waitUntil:'domcontentloaded'});
   await waitHeartbeat('online','店铺已连接 · 心跳正常');
@@ -225,7 +277,6 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   await page.getByRole('alertdialog').getByRole('button',{name:'知道了',exact:true}).click();
   await page.locator('.patrol-alert-item').first().waitFor();
   const snow=page.locator('.mingyue-snowfall');
-  const lamp=page.getByRole('button',{name:'切换玉兔月灯的朗月清辉'});
   await page.waitForFunction(()=>[...document.querySelectorAll('.ambient-snow-landscape,.ambient-ornament-moon,.sidebar-ornament img')]
    .every(image=>image.complete&&image.naturalWidth>0));
   assert.equal(await page.locator('.ambient-snow-landscape').evaluate(image=>image.naturalWidth),1376);
@@ -237,10 +288,20 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   await lamp.hover();
   await page.waitForFunction(()=>getComputedStyle(document.querySelector('.sidebar-ornament-scene')).transform!=='none');
   await lamp.click();
-  assert.equal(await lamp.getAttribute('aria-pressed'),'true');
+  await guideSearch.waitFor();
+  assert.equal(await guideSearch.evaluate(input=>input===document.activeElement),true);
   await page.locator('.ornament-moon-ripple').waitFor();
+  await page.keyboard.press('Control+k');
+  await guide.waitFor({state:'hidden'});
+  assert.equal(await lamp.evaluate(button=>button===document.activeElement),true);
   await lamp.press('Enter');
-  assert.equal(await lamp.getAttribute('aria-pressed'),'false');
+  await guide.waitFor();
+  await page.keyboard.press('Escape');
+  await guide.waitFor({state:'hidden'});
+  await lamp.evaluate(button=>button.dispatchEvent(new KeyboardEvent('keydown',{
+   key:'k',ctrlKey:true,isComposing:true,bubbles:true,cancelable:true,
+  })));
+  assert.equal(await guide.count(),0);
   await page.mouse.move(1000,90);
   await page.locator('h1').click();
   const sections=page.locator('section.panel.patrol-overview,section.panel.patrol-list');
@@ -254,7 +315,7 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
    await Promise.allSettled(transitions.map(animation=>animation.finished));
   },preset);
   const noHorizontalOverflow=async()=>{
-   const overflowing=await page.locator('main,.workspace-context-card,.patrol-overview,.patrol-list,.patrol-footer-panel')
+   const overflowing=await page.locator('main,.workspace-context-card,.patrol-overview,.patrol-list,.patrol-footer-panel,.rabbit-guide-dialog[open],.patrol-settings-dialog[open]')
     .evaluateAll(nodes=>nodes.filter(node=>node.scrollWidth>node.clientWidth+2).map(node=>node.className));
    assert.deepEqual(overflowing,[]);
   };
@@ -294,6 +355,95 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   await panel.getByRole('button',{name:'收起无红点',exact:true}).click();
   result.checks.push('混合态保留活跃宣纸折笺与待核对，明确零项默认收纳并可展开；四套主题题额和折笺均无磨砂');
 
+  await page.getByRole('button',{name:'普通模式',exact:true}).click();
+  await applyScreenshotPreset('celadon-soft');
+  assert.equal(await footer.count(),0);
+  assert.equal(await lamp.getAttribute('data-rabbit-mood'),'alert');
+  await lamp.getByText('待巡 5 项',{exact:true}).waitFor();
+  await openGuide();
+  for(const heading of ['常用设置与采集','当前店铺待办与 SPU 快搜','功能板块直达','护眼主题与雪景氛围']){
+   assert.equal(await guide.getByText(heading,{exact:true}).count(),1);
+  }
+  await shot('rabbit-guide-open-celadon');
+  await guideOption(/^采集与通知设置/).click();
+  await settings.getByText('商品流量标记',{exact:true}).waitFor();
+  await settings.getByText('新鲜确认 2/2',{exact:false}).waitFor();
+  await settings.getByLabel('流量待关注覆盖',{exact:true}).waitFor();
+  await shot('settings-dialog-open');
+  const autoSwitch=settings.getByRole('switch',{name:'静默自动采集开关'});
+  const notifySwitch=settings.getByRole('switch',{name:'Windows 桌面推送开关'});
+  await autoSwitch.click();
+  await settings.getByText('已暂停自动巡航',{exact:true}).waitFor();
+  await settings.getByRole('switch',{name:'静默自动采集开关',checked:false}).waitFor();
+  await settings.getByLabel('自动采集间隔',{exact:true}).selectOption('120');
+  await settings.getByText('每 120 分钟巡航',{exact:true}).waitFor();
+  await notifySwitch.click();
+  await settings.getByText('已暂停 Windows 桌面推送',{exact:true}).waitFor();
+  await settings.getByRole('switch',{name:'Windows 桌面推送开关',checked:false}).waitFor();
+  await settings.getByLabel('Windows 重推间隔',{exact:true}).selectOption('15');
+  await settings.getByText('Windows 桌面推送已生效（未处理每 15 分钟自动重推）',{exact:true}).waitFor();
+  await settings.getByRole('button',{name:'提示音开',exact:true}).click();
+  await settings.getByRole('button',{name:'静音',exact:true}).waitFor();
+  await settings.getByRole('button',{name:'测试推送',exact:true}).click();
+  await settings.getByText('测试通知已发送',{exact:true}).waitFor();
+  await page.mouse.click(8,8);
+  await settings.waitFor({state:'hidden'});
+  assert.equal(await footer.count(),0);
+  result.checks.push('普通采集区收纳，玉兔打开完整设置，可调整静默开关与间隔、推送开关与重推间隔、提示音及测试推送，点击罩层关闭');
+
+  await chooseGuide('切换到专业模式',/^切换到专业模式/);
+  await footer.getByLabel('流量待关注覆盖',{exact:true}).waitFor();
+  await chooseGuide('切回普通模式',/^切回普通模式/);
+  assert.equal(await footer.count(),0);
+  await chooseGuide('商品状态',/^商品状态/);
+  await page.getByLabel('平台类目筛选',{exact:true}).waitFor();
+  await openGuide();
+  await guideSearch.fill('针织围巾');
+  await guideOption(/^SPU 11100000001 · 冬日针织围巾/).waitFor();
+  await guideSearch.fill('00000003');
+  await guideOption(/^SPU 11100000003/).waitFor();
+  await guideSearch.press('Enter');
+  const located=page.locator('#patrol-traffic [data-guide-highlight]').filter({hasText:'SPU 11100000003'});
+  await located.waitFor();
+  assert.equal(await located.evaluate(el=>el===document.activeElement),true);
+  await located.waitFor({state:'detached'});
+  await chooseGuide('订单',/^取消订单/);
+  await panel.locator('[data-guide-highlight]').filter({hasText:'取消订单'}).waitFor();
+  await chooseGuide('刷新巡店预警',/^刷新巡店预警/);
+  await page.locator('.rabbit-command-feedback').filter({hasText:'已重新读取本地库'}).waitFor();
+  await chooseGuide('静默采集',/^立即一键静默采集/);
+  await page.locator('.rabbit-command-feedback').filter({hasText:'已下发后台静默同步'}).waitFor();
+  assert.equal(result.writes.filter(write=>write.path==='/api/collector/collect-now').length,2);
+  result.checks.push('Ctrl+K 支持中文商品标题与 SPU 数字搜索、维护跨页返回并定位流量条目、定位订单、切换模式、刷新和静默采集');
+
+  await page.evaluate(()=>localStorage.setItem('mingyue.theme.v1',JSON.stringify({preset:'celadon-soft',brightness:92,warmth:24,ornamentOpacity:83})));
+  await chooseGuide('松烟夜月',/^松烟夜月/);
+  assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem('mingyue.theme.v1'))),
+   {preset:'ink-night',brightness:92,warmth:24,ornamentOpacity:83});
+  await page.locator('[data-boat-lantern="on"]').waitFor();
+  await applyScreenshotPreset('ink-night');
+  await page.locator('.rabbit-command-feedback').waitFor({state:'detached'});
+  await openGuide();
+  await shot('rabbit-guide-open-ink-night');
+  await page.keyboard.press('Escape');
+  await chooseGuide('青岚护眼',/^青岚护眼/);
+  await chooseGuide('微雪',/^微雪轻拂/);
+  await page.locator('.mingyue-snowfall[data-snow-particles="65"]').waitFor();
+  await chooseGuide('静雪',/^静雪素赏/);
+  await page.locator('.mingyue-snowfall[data-snow-particles="18"]').waitFor();
+  assert.equal(await page.evaluate(()=>localStorage.getItem('mingyue.snow.density.v1')),'calm');
+  await chooseGuide('漫雪',/^漫雪纷飞/);
+  await page.locator('.mingyue-snowfall[data-snow-particles="169"]').waitFor();
+  await chooseGuide('朗月清辉',/^朗月清辉/);
+  assert.equal(await lamp.getAttribute('data-moonlight'),'true');
+  await chooseGuide('暖烛柔光',/^暖烛柔光/);
+  assert.equal(await lamp.getAttribute('data-moonlight'),'false');
+  await chooseGuide('小船',/^点亮 \/ 熄灭寒江雪舟渔灯/);
+  await page.locator('[data-boat-lantern="on"]').waitFor();
+  await chooseGuide('小船',/^点亮 \/ 熄灭寒江雪舟渔灯/);
+  await page.locator('[data-boat-lantern="off"]').waitFor();
+  result.checks.push('主题切换保留护眼微调，三档雪量实时变化并保存，两档月灯与雪舟渔灯均可从向导切换');
+
   const mixedShopItems=items;
   const mixedHealthItems=healthItems;
   const mixedTrafficItems=trafficItems;
@@ -320,6 +470,11 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
    await page.locator('#patrol-'+id).getByRole('button',{name:'收起查看',exact:true}).click();
   }
   await zen.waitFor();
+  await chooseGuide('取消订单',/^取消订单/);
+  await panel.locator('[data-guide-highlight]').filter({hasText:'取消订单'}).waitFor();
+  await panel.getByRole('button',{name:'收起无红点',exact:true}).click();
+  await zen.waitFor();
+  await lamp.getByText('清平赏雪',{exact:true}).waitFor();
   await applyScreenshotPreset('celadon-soft');
   result.checks.push('三类全清默认赏雪，展开巡店明细打开三栏，收起后恢复清平留白');
 
@@ -344,13 +499,17 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   assert.equal(await boat.getAttribute('data-boat-hover'),'false');
   const branchBox=await branch.boundingBox();
   await page.mouse.move(branchBox.x+branchBox.width*.60,branchBox.y+branchBox.height*.85);
-  await page.locator('body.scenery-hover').waitFor();
+  await page.locator('body.scenery-sky-cursor').waitFor();
+  assert.match(await page.locator('body').evaluate(body=>getComputedStyle(body).cursor),/^url\("data:image\/svg\+xml,.*4 10, auto$/);
   await page.mouse.down();
   await page.mouse.up();
   await page.locator('[data-branch-shaken="true"]').waitFor();
   const bursts=await page.evaluate(()=>window.__snowBursts);
   assert(bursts.some(burst=>burst.petals===0&&burst.flakes>0));
   assert(bursts.some(burst=>burst.petals>=10&&burst.petals<=14&&burst.flakes>=18&&burst.flakes<=24));
+  const colors=await page.evaluate(()=>[...window.__snowColors]);
+  for(const color of ['#fffdf7','#efe0a8','#cbb26e','#fff9e2','#e3c679','rgba(232,208,142,.48)'])assert(colors.includes(color),color);
+  assert(!colors.some(color=>['#d97868','#b54a42','#863a40','rgba(233,147,153,.65)'].includes(color)));
   await page.waitForFunction(()=>Number(getComputedStyle(document.querySelector('[data-scenery-ripple]')).opacity)>.32);
   await shot('patrol-zen-all-clear');
   await page.mouse.click(1310,490);
@@ -369,6 +528,57 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   assert.equal(await cranes.count(),initialCraneCount);
   result.checks.push('背景点击点亮雪舟并撑行、空白江面起波、梅枝摇落梅雪、天空至多两只孤鹤，前景点击无误触');
 
+  await page.evaluate(()=>document.getSelection().removeAllRanges());
+  await page.mouse.move(1220,485);
+  await page.mouse.move(1440,485,{steps:16});
+  await page.locator('[data-scenery-crane="pointer"]').waitFor();
+  await page.mouse.move(1220,485,{steps:16});
+  assert.equal(await page.locator('[data-scenery-crane="pointer"]').count(),1);
+  const refreshControl=overview.getByRole('button',{name:'刷新预警',exact:true});
+  await refreshControl.hover();
+  assert.equal(await page.locator('body.scenery-sky-cursor').count(),0);
+  assert.doesNotMatch(await refreshControl.evaluate(button=>getComputedStyle(button).cursor),/data:image/);
+  await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+  await page.clock.fastForward(75_001);
+  await page.locator('[data-scenery-crane="ambient"]').waitFor();
+  assert((await cranes.count())<=2);
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await page.locator('[data-scenery-crane="ambient"]').waitFor({state:'detached'});
+  await page.clock.fastForward(75_001);
+  await page.mouse.move(1440,485,{steps:16});
+  assert.equal(await page.locator('[data-scenery-crane="ambient"],[data-scenery-crane="pointer"]').count(),0);
+  await page.emulateMedia({reducedMotion:'no-preference'});
+  result.checks.push('白黄梅瓣与暖金雪晕取色正确，前景恢复原指针，空白滑行唤鹤有冷却，定时自然飞鹤尊重减少动态');
+
+  await applyScreenshotPreset('celadon-soft');
+  assert.equal(await footer.count(),0);
+  heartbeatAt=await page.evaluate(()=>new Date().toISOString());
+  await pollHeartbeat();
+  await waitHeartbeat('online','店铺已连接 · 心跳正常');
+  const cleanBranch=await branch.boundingBox();
+  const petalOrigin={x:cleanBranch.x+cleanBranch.width*.60,y:cleanBranch.y+cleanBranch.height*.85};
+  await page.mouse.click(petalOrigin.x,petalOrigin.y);
+  await page.locator('[data-branch-shaken="true"]').waitFor();
+  await page.clock.runFor(680);
+  const warmPixels=await snow.evaluate((canvas,origin)=>{
+   const ratio=canvas.width/canvas.clientWidth;
+   const context=canvas.getContext('2d');
+   const {data}=context.getImageData((origin.x-150)*ratio,(origin.y-15)*ratio,220*ratio,100*ratio);
+   let count=0;
+   for(let index=0;index<data.length;index+=4){
+    const [red,green,blue,alpha]=data.subarray(index,index+4);
+    if(alpha>=85&&red>=185&&red-green>=3&&green-blue>=10)count++;
+   }
+   return count;
+  },petalOrigin);
+  assert(warmPixels>20,`expected visibly rendered ivory/gold petals, saw ${warmPixels} warm pixels`);
+  await shot('patrol-simple-clean');
+  await page.getByRole('button',{name:'专业模式',exact:true}).click();
+  await footer.getByLabel('流量待关注覆盖',{exact:true}).waitFor();
+  await footer.scrollIntoViewIfNeeded();
+  await shot('patrol-professional-mode');
+  await page.getByRole('button',{name:'普通模式',exact:true}).click();
+
   items=mixedShopItems;
   healthItems=mixedHealthItems;
   trafficItems=mixedTrafficItems;
@@ -379,8 +589,15 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
   await page.waitForFunction(()=>getComputedStyle(document.querySelector('main')).marginLeft==='0px');
   for(const preset of presets){
    await page.evaluate(value=>document.documentElement.dataset.mingyuePreset=value,preset);
-   assert.equal(await lamp.isVisible(),false);
+   assert.equal(await lamp.isVisible(),true);
    assert.equal(await badge.isVisible(),true);
+   await openGuide();
+   await noHorizontalOverflow();
+   await guideOption(/^采集与通知设置/).click();
+   await settings.getByLabel('流量待关注覆盖',{exact:true}).waitFor();
+   await noHorizontalOverflow();
+   await page.keyboard.press('Escape');
+   await settings.waitFor({state:'hidden'});
    await noHorizontalOverflow();
   }
 
@@ -414,7 +631,14 @@ const snapshot=mall=>({mallId:mall,generatedAt:captured,sources,health:{items:he
 
   await page.emulateMedia({reducedMotion:'reduce'});
   await page.waitForFunction(()=>getComputedStyle(document.querySelector('.ornament-flurries')).display==='none');
-  await page.locator('.mingyue-snowfall[data-snow-particles="18"]').waitFor();
+  try{
+   await page.locator('.mingyue-snowfall[data-snow-particles="18"]').waitFor();
+  }catch(error){
+   const winter=await snow.evaluate(canvas=>({hidden:document.hidden,
+    reduced:matchMedia('(prefers-reduced-motion: reduce)').matches,
+    count:canvas.dataset.snowParticles,display:getComputedStyle(canvas).display}));
+   throw Error(`减少动态时绘制状态 ${JSON.stringify(winter)}`,{cause:error});
+  }
   const staticSnow=await snow.evaluate(canvas=>canvas.toDataURL());
   await page.clock.runFor(200);
   assert.equal(await snow.evaluate(canvas=>canvas.toDataURL()),staticSnow);

@@ -1,5 +1,5 @@
 'use client';
-import { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'react';
 import {
   PackageCheck,
   Settings2,
@@ -20,7 +20,7 @@ import Catalog from './catalog';
 import Traffic from './traffic';
 import Collector from './collector';
 import Daily from './daily';
-import Patrol from './patrol';
+import Patrol, {type PatrolGuideActions, type PatrolGuideEntry, type PatrolSummary} from './patrol';
 import ImageStudio from './image-studio';
 import FileTools from './file-tools';
 import MoreTools from './more-tools';
@@ -32,14 +32,16 @@ import FeatureCenter from './feature-center';
 import ProductStatus from './product-status';
 import TrafficAccelerator from './traffic-accelerator';
 import SilentCollectorBar from './silent-collector-bar';
-import MingyueSnowfall from './mingyue-snowfall';
+import MingyueSnowfall, {type SnowDensity} from './mingyue-snowfall';
 import MingyueScenery from './mingyue-scenery';
+import {RabbitGuide, RabbitStage} from './mingyue-rabbit';
 import { WorkbenchModeProvider, WorkbenchModeSwitch, useWorkbenchMode } from './workbench-mode';
 import {BatchSelectionTools, useBatchSelection} from './batch-selection';
 import { sections, tools as nav, sectionForTab } from './workbench-navigation';
 import { applyMingyueTheme, loadSavedMingyueTheme } from './mingyue-theme-sync';
 import workbenchRelease from '../workbench-release.json';
 type Row = Record<string, any>;
+const SNOW_DENSITY_KEY = 'mingyue.snow.density.v1';
 const HEARTBEAT_EXPIRY_MS = 90_000;
 const sectionIcons = { patrol: ListChecks, maintenance: Settings2, launch: PackageCheck };
 const fields: Record<string, string> = {
@@ -141,7 +143,11 @@ function WorkbenchContent() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [studioOnline, setStudioOnline] = useState<boolean | null>(null);
   const [clockText, setClockText] = useState('');
-  const [shopAlertCount, setShopAlertCount] = useState(0);
+  const [patrolSummary, setPatrolSummary] = useState<PatrolSummary | null>(null);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [guideTarget, setGuideTarget] = useState<{mallId: string; entry: PatrolGuideEntry} | null>(null);
+  const patrolGuide = useRef<PatrolGuideActions>(null);
   const sectionNavRef = useRef<HTMLElement>(null);
   const toolNavRef = useRef<HTMLElement>(null);
   const [sectionPill, setSectionPill] = useState({ top: 0, height: 0 });
@@ -198,7 +204,7 @@ function WorkbenchContent() {
     if (ro && sectionNavRef.current) ro.observe(sectionNavRef.current);
     if (ro && toolNavRef.current) ro.observe(toolNavRef.current);
     return () => ro?.disconnect();
-  }, [sectionId, tab, shopAlertCount]);
+  }, [sectionId, tab, patrolSummary?.shopPending]);
   useEffect(() => {
     const updateClock = () => {
       try {
@@ -253,13 +259,29 @@ function WorkbenchContent() {
     [scopeMode, setScopeMode] = useState<'browser' | 'all'>('browser');
   const [heartbeatNow, setHeartbeatNow] = useState(Date.now);
   const [moonlight, setMoonlight] = useState(false);
-  const [moonlightRipple, setMoonlightRipple] = useState(0);
+  const [snowDensity, setSnowDensity] = useState<SnowDensity>('medium');
+  const currentPatrol = patrolSummary?.mallId === scopeMall ? patrolSummary : null;
+  const shopAlertCount = currentPatrol?.shopPending ?? 0;
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(SNOW_DENSITY_KEY);
+      if (saved === 'light' || saved === 'medium' || saved === 'calm') setSnowDensity(saved);
+    } catch {}
+  }, []);
+  function chooseSnowDensity(next: SnowDensity) {
+    setSnowDensity(next);
+    try { localStorage.setItem(SNOW_DENSITY_KEY, next); } catch {}
+  }
   const scopeModeRef = useRef<'browser' | 'all'>('browser');
   function toggleScope() {
     const next = scopeModeRef.current === 'browser' ? 'all' : 'browser';
     scopeModeRef.current = next;
     setScopeMode(next);
     setScopeMall(next === 'all' ? '' : browserContext.mall_id || '');
+  }
+  function openCollectorSettings() {
+    if (scopeMode === 'all' && browserContext.mall_id) toggleScope();
+    setSettingsOpen(true);
   }
   async function restartWorkbench() {
     if (
@@ -518,6 +540,17 @@ function WorkbenchContent() {
     (state?.entries || []).filter((r: Row) => r.kind === kind);
   const products: Row[] = state?.products || [],
     scopes: Row[] = state?.scopes || [];
+  const spuTitles = useMemo(() => {
+    const titles = new Map<string, string>();
+    if (scopeMall && browserContext.store_name) {
+      for (const row of state?.products || []) {
+        if (row.level === 'SPU' && row.shop === browserContext.store_name && row.product_id && row.title) {
+          titles.set(String(row.product_id), String(row.title));
+        }
+      }
+    }
+    return titles;
+  }, [state?.products, scopeMall, browserContext.store_name]);
   const shown = products.filter((r) =>
     `${r.title} ${r.product_id}`.toLowerCase().includes(search.toLowerCase()),
   );
@@ -605,8 +638,18 @@ function WorkbenchContent() {
           decoding="async"
         />
         <MingyueScenery paused={isStudioPage} />
-        <MingyueSnowfall paused={isStudioPage} />
+        <MingyueSnowfall paused={isStudioPage} density={snowDensity} />
       </div>
+      <RabbitGuide open={guideOpen} onOpenChange={setGuideOpen} summary={currentPatrol}
+        storeName={browserContext.store_name || scopeMall} authPaused={authPaused} moonlight={moonlight} density={snowDensity}
+        onSettings={openCollectorSettings} onNavigate={setTab} onLocate={entry => {
+          setGuideTarget({mallId: scopeMall, entry: {...entry}});
+          setTab('patrol');
+        }}
+        onTheme={preset => applyMingyueTheme({...loadSavedMingyueTheme(), preset})}
+        onDensity={chooseSnowDensity} onMoonlight={setMoonlight}
+        onCollect={() => patrolGuide.current?.collect() ?? Promise.resolve('巡店正在加载，请稍后重试。')}
+        onRefresh={() => patrolGuide.current?.refresh() ?? Promise.resolve('巡店正在加载，请稍后重试。')} />
       <div
         className={
           'shell ' +
@@ -663,30 +706,8 @@ function WorkbenchContent() {
               </button>
             ))}
           </nav>
-          <div className="sidebar-ornament">
-            <button
-              type="button"
-              className="sidebar-ornament-stage"
-              aria-label="切换玉兔月灯的朗月清辉"
-              aria-pressed={moonlight}
-              title={moonlight ? '朗月清辉 · 点击切换暖烛柔光' : '暖烛柔光 · 点击切换朗月清辉'}
-              onClick={() => {
-                setMoonlight((current) => !current);
-                setMoonlightRipple((current) => current + 1);
-              }}
-            >
-              <span className="sidebar-ornament-scene" aria-hidden="true">
-                <span className="ornament-moon-halo" />
-                <img src="/assets/mingyue/ornament-jade-rabbit.png" alt="" decoding="async" />
-                <span className="ornament-candle-aura" />
-                <span className="ornament-candle-flame-glow" />
-                <span className="ornament-embers"><i /><i /><i /><i /><i /></span>
-                <span className="ornament-flurries"><i /><i /><i /><i /></span>
-                {moonlightRipple > 0 && <span key={moonlightRipple} className="ornament-moon-ripple" />}
-              </span>
-              <span className="sidebar-ornament-shelf" aria-hidden="true" />
-            </button>
-          </div>
+          <RabbitStage open={guideOpen} onOpen={() => setGuideOpen(true)} moonlight={moonlight}
+            summary={currentPatrol} authPaused={authPaused} />
           <div className="sidebottom">
             <div className="sidebottom-row">
               <span className="sidebottom-status">
@@ -796,7 +817,7 @@ function WorkbenchContent() {
                   {scopeMode === 'browser' ? '查看全部店铺' : '回到当前浏览器店铺'}
                 </Button>
               </div>
-              {tab !== 'patrol' && <SilentCollectorBar
+              {professional && tab !== 'patrol' && !settingsOpen && <SilentCollectorBar
                 mallId={scopeMall || browserContext.mall_id || ''}
                 storeName={browserContext.store_name || ''}
                 clientId={browserContext.client_id || ''}
@@ -816,7 +837,12 @@ function WorkbenchContent() {
             />}
             active={tab === 'patrol'}
             onOpen={() => setTab('patrol')}
-            onShopAlertCount={setShopAlertCount}
+            onPatrolSummary={setPatrolSummary}
+            settingsOpen={settingsOpen}
+            onCloseSettings={() => setSettingsOpen(false)}
+            guideActions={patrolGuide}
+            guideTarget={guideTarget?.mallId === scopeMall ? guideTarget.entry : null}
+            spuTitles={spuTitles}
           />
           <div key={tab} className="view-stage">
         {tab === 'analysis' && (
