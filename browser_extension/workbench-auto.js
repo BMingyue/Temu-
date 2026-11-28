@@ -27,7 +27,7 @@ async function wbWithKeepAlive(fn){
 }
 const WB_SILENT_TABS_KEY='workbench.silentTabs.v1';
 const WB_SILENT_PARAMS=['wb_product_status','wb_auto_flow','wb_accelerator_status','wb_daily_audit','wb_schedule'];
-const wbLiveSilentTabs=new Set();
+const wbLiveSilentTabs=new Map();
 let wbSilentTabQueue=Promise.resolve();
 let wbSilentCleanupNeeded=false;
 function wbSilentSerial(operation){
@@ -39,13 +39,18 @@ async function wbSilentRegistry(){
  const entries=(await chrome.storage.local.get(WB_SILENT_TABS_KEY))[WB_SILENT_TABS_KEY];
  return Array.isArray(entries)?entries:[];
 }
-async function wbRemoveOwnedTab(tabId,expectedParam,expectedMarker){
+const wbSilentTabId=entry=>typeof entry==='number'?entry:entry?.tabId;
+async function wbRemoveOwnedTab(tabId,expectedParam,expectedMarker,{sourceOrigin,sourceTabId,mall,suppressAuthTrip}={}){
  let tab;
  try{tab=await chrome.tabs.get(tabId)}
  catch(error){if(/no tab with id|invalid tab id/i.test(String(error?.message||error)))return;throw error}
  if(!tab)return;
- const authUrl=[tab.pendingUrl,tab.url].find(value=>globalThis.wbAuthUrl?.(value));
- if(authUrl)await wbTripAuthPause(WB_AUTH_REQUIRED,authUrl).catch(()=>{});
+ const authUrl=wbTabAuthUrl(tab,sourceOrigin);
+ if(authUrl){
+  const redirect=wbCrossOriginAuthError(authUrl,sourceOrigin);
+  if(!redirect)await wbTripAuthPause(WB_AUTH_REQUIRED,authUrl).catch(()=>{});
+  else if(!suppressAuthTrip&&!(await wbAutoRead()).authPaused)await wbResolveCrossOriginAuth(redirect,{id:sourceTabId},mall);
+ }
  let keep=false;
  try{
   const url=new URL(tab.url);
@@ -60,9 +65,10 @@ async function wbRemoveOwnedTab(tabId,expectedParam,expectedMarker){
 async function wbSweepSilentTabs(entries){
  const remaining=[];
  for(const entry of entries){
-  if(wbLiveSilentTabs.has(entry)){remaining.push(entry);continue}
+  const tabId=wbSilentTabId(entry);
+  if(wbLiveSilentTabs.has(tabId)){remaining.push(entry);continue}
   try{
-   if(typeof entry==='number')await wbRemoveOwnedTab(entry);
+   if(tabId!=null)await wbRemoveOwnedTab(tabId,undefined,undefined,typeof entry==='object'?entry:undefined);
    else if(entry?.pendingUrl){
     const tabs=await chrome.tabs.query({});
     for(const tab of tabs){
@@ -81,7 +87,7 @@ async function wbCleanSilentOrphanTabs(){
   catch(error){wbSilentCleanupNeeded=true;throw error}
  });
 }
-async function wbCreateSilentTab(url,{prepare}={}){
+async function wbCreateSilentTab(url,{prepare,sourceOrigin,sourceTabId,mall}={}){
  return wbSilentSerial(async()=>{
   await wbRequireAuthAvailable();
   // Stage at a unique blank page until its ID is durable. The reservation
@@ -95,8 +101,10 @@ async function wbCreateSilentTab(url,{prepare}={}){
   try{
    await wbRequireAuthAvailable();
    created=await chrome.tabs.create({url:pendingUrl,active:false});
-   wbLiveSilentTabs.add(created.id);
-   await chrome.storage.local.set({[WB_SILENT_TABS_KEY]:[created.id]});
+   const source={sourceOrigin,sourceTabId,mall};
+   wbLiveSilentTabs.set(created.id,source);
+   const entry=sourceOrigin?{tabId:created.id,...source}:created.id;
+   await chrome.storage.local.set({[WB_SILENT_TABS_KEY]:[entry]});
    await prepare?.(created);
    await wbRequireAuthAvailable();
    try{await chrome.tabs.update(created.id,{muted:true,autoDiscardable:false})}catch{}
@@ -105,9 +113,10 @@ async function wbCreateSilentTab(url,{prepare}={}){
    return {...created,...updated};
   }catch(error){
    if(created){
+    const source=wbLiveSilentTabs.get(created.id);
     wbLiveSilentTabs.delete(created.id);
     try{
-     await wbRemoveOwnedTab(created.id);
+     await wbRemoveOwnedTab(created.id,undefined,undefined,source);
      await chrome.storage.local.set({[WB_SILENT_TABS_KEY]:[]});
     }catch{wbSilentCleanupNeeded=true}
    }else wbSilentCleanupNeeded=true;
@@ -115,17 +124,25 @@ async function wbCreateSilentTab(url,{prepare}={}){
   }
  });
 }
-async function wbCloseSilentTab(tabId,expectedParam,expectedMarker){
+async function wbCloseSilentTab(tabId,expectedParam,expectedMarker,{suppressAuthTrip=false}={}){
  return wbSilentSerial(async()=>{
-  const live=wbLiveSilentTabs.has(tabId);
+  const live=wbLiveSilentTabs.get(tabId);
   let entries=[];
   try{entries=await wbSilentRegistry()}
   catch{wbSilentCleanupNeeded=true}
-  if(!live&&!entries.includes(tabId))return;
+  const entry=entries.find(value=>wbSilentTabId(value)===tabId);
+  if(!live&&entry==null)return;
+  const options={...(typeof entry==='object'?entry:live),suppressAuthTrip:suppressAuthTrip||entry?.suppressAuthTrip};
   try{
-   await wbRemoveOwnedTab(tabId,expectedParam,expectedMarker);
-   if(entries.includes(tabId))await chrome.storage.local.set({[WB_SILENT_TABS_KEY]:entries.filter(id=>id!==tabId)});
-  }catch{wbSilentCleanupNeeded=true} // Keep the durable ID for the next cleanup.
+   await wbRemoveOwnedTab(tabId,expectedParam,expectedMarker,options);
+   if(entry!=null)await chrome.storage.local.set({[WB_SILENT_TABS_KEY]:entries.filter(value=>value!==entry)});
+  }catch{
+   wbSilentCleanupNeeded=true;
+   if(entry!=null&&options.suppressAuthTrip){
+    const remaining=entries.map(value=>value===entry?{tabId,...options}:value);
+    await chrome.storage.local.set({[WB_SILENT_TABS_KEY]:remaining}).catch(()=>{});
+   }
+  }
   finally{wbLiveSilentTabs.delete(tabId)}
  });
 }
@@ -136,6 +153,7 @@ globalThis.wbCreateSilentTab=wbCreateSilentTab;
 globalThis.wbCloseSilentTab=wbCloseSilentTab;
 globalThis.wbCleanSilentOrphanTabs=wbCleanSilentOrphanTabs;
 globalThis.wbOwnsSilentTab=tabId=>wbLiveSilentTabs.has(tabId);
+globalThis.wbSilentTabSourceOrigin=tabId=>wbLiveSilentTabs.get(tabId)?.sourceOrigin;
 const wbAutoDay=()=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date());
 async function wbAutoRead(){const {leaseUntil,...state}=(await chrome.storage.local.get(WB_AUTO_KEY))[WB_AUTO_KEY]||{enabled:true,scopes:{}};return state}
 let wbAutoWriteQueue=Promise.resolve();
@@ -150,6 +168,7 @@ function wbAutoWrite(patch){
 }
 globalThis.wbAutoRead=wbAutoRead;
 const WB_AUTH_REQUIRED='账号已掉线，请先重新登录商家后台';
+const WB_SELLER_NOT_READY='当前商家后台页面正在加载或尚未就绪，请稍候重试';
 const wbAuthBackoffReset={retryAt:0,productRetryAt:0,acceleratorRetryAt:0,flowFailures:0,productFailures:0,acceleratorFailures:0,error:'',productError:'',acceleratorError:''};
 let wbAuthPausePending=0;
 function wbAuthError(url=''){
@@ -173,28 +192,56 @@ async function wbClearAuthPause(){
  }:null);
 }
 async function wbPauseOnAuthError(error,url=''){
+ if(error?.crossOriginAuth===true)return false;
  if(!globalThis.wbIsAuthExpiredError?.(error)&&error?.authExpired!==true)return false;
  const reason=error?.message||error?.error||error?.errorMsg||WB_AUTH_REQUIRED;
  await wbTripAuthPause(reason,error?.authUrl||(globalThis.wbAuthUrl?.(url)?url:''));
  return true;
 }
+function wbTabAuthUrl(tab,sourceOrigin){
+ const urls=[tab?.pendingUrl,tab?.url].filter(value=>globalThis.wbAuthUrl?.(value));
+ return (sourceOrigin&&urls.find(url=>new URL(url).origin===sourceOrigin))||urls[0];
+}
+function wbCrossOriginAuthError(authUrl,sourceOrigin){
+ if(!authUrl||!sourceOrigin)return null;
+ const authOrigin=new URL(authUrl).origin;
+ if(authOrigin===sourceOrigin)return null;
+ return Object.assign(Error('另一站点会话尚未同步'),{crossOriginAuth:true,authUrl,authOrigin});
+}
+async function wbResolveCrossOriginAuth(error,sourceTab,mall){
+ globalThis.wbIdentityCacheClear?.(sourceTab?.id);
+ const current=sourceTab?.id==null?null:await chrome.tabs.get(sourceTab.id).catch(()=>null);
+ if(current&&!wbTabAuthUrl(current)&&wbSellerUrl(current.url)){
+  const identity=await wbSellerIdentity(current,{verifiedOnly:true}).catch(()=>null);
+  const latest=await chrome.tabs.get(current.id).catch(()=>null);
+  if(identity?.success===true&&wbSameReadyTab(current,latest)){
+   if(String(identity.current_mall_id)!==mall)return '当前商家后台已切换店铺，本轮同步已停止';
+   return `另一站点（${error.authOrigin}）会话尚未同步，请先在浏览器打开确认一次该站点页面；当前主站在线，已暂缓本项自动同步`;
+  }
+ }
+ await wbTripAuthPause(WB_AUTH_REQUIRED,error.authUrl);
+ return '';
+}
 async function wbCheckTabAuth(tab){
- const url=[tab?.pendingUrl,tab?.url].find(value=>globalThis.wbAuthUrl?.(value));
+ const sourceOrigin=wbLiveSilentTabs.get(tab?.id)?.sourceOrigin;
+ const url=wbTabAuthUrl(tab,sourceOrigin);
  if(!url)return;
+ const redirect=wbCrossOriginAuthError(url,sourceOrigin);
+ if(redirect)throw redirect;
  const error=wbAuthError(url);
  await wbPauseOnAuthError(error);
  throw error;
 }
 async function wbCollectionIdentity(tab,force=false){
  await wbCheckTabAuth(tab);
- if(force&&tab?.status&&tab.status!=='complete')return null;
+ if(tab?.status&&tab.status!=='complete')return null;
  const identity=await wbSellerIdentity(tab,{verifiedOnly:force});
  if(identity.authExpired){
   const error=wbAuthError();
   await wbPauseOnAuthError(error);
   throw error;
  }
- if(force&&(identity.success===false||!/^\d+$/.test(String(identity.current_mall_id||''))))return null;
+ if(identity.success===false||!/^\d+$/.test(String(identity.current_mall_id||'')))return null;
  if(force&&(await wbAutoRead()).authPaused){
   const current=await chrome.tabs.get(tab.id).catch(()=>null);
   if(!wbSameReadyTab(tab,current))return null;
@@ -257,7 +304,7 @@ async function wbFlowTarget(source,mall,name){
  for(const candidate of candidates){
   try{
    const identity=await wbCollectionIdentity(candidate);
-   if(String(identity.current_mall_id||'')!==mall)continue;
+   if(String(identity?.current_mall_id||'')!==mall)continue;
    const checked=await wbProductGuard(candidate.id,mall,name);
    if(wbUsFlowCandidate(checked))return checked;
   }catch(error){if(await wbPauseOnAuthError(error))throw error}
@@ -270,19 +317,26 @@ async function wbAutoTick(tab,force=false,expectedMall=""){
  await globalThis.wbTrafficReady?.catch?.(()=>{});
  if(wbAutoRunning||globalThis.wbTrafficActive)return wbAutoRead();
  wbAutoRunning=true;
- let flowTab=null,flowMarker='',flowScope='';
+ let flowTab=null,flowMarker='',flowScope='',mall='',suppressAuthTrip=false;
  return wbWithKeepAlive(async()=>{
  try{
   let state=await wbAutoRead();
   if(!force&&(state.authPaused||!state.enabled))return state;
   await wbCheckTabAuth(tab);
-  if(!tab?.id||!wbSellerUrl(tab.url))return force?{...state,error:WB_AUTH_REQUIRED,message:WB_AUTH_REQUIRED}:state;
+  if(!tab?.id||!wbSellerUrl(tab.url)){
+   const message=state.authPaused?WB_AUTH_REQUIRED:WB_SELLER_NOT_READY;
+   return force?{...state,error:message,message}:state;
+  }
   const identity=await wbCollectionIdentity(tab,force);
-  if(!identity)return {...state,error:WB_AUTH_REQUIRED,message:WB_AUTH_REQUIRED};
+  if(!identity){
+   state=await wbAutoRead();
+   const message=state.authPaused?WB_AUTH_REQUIRED:WB_SELLER_NOT_READY;
+   return {...state,error:message,message};
+  }
   const manual=(await chrome.storage.local.get('temuCollectorState.v2'))['temuCollectorState.v2'];
   if(wbManualTaskBusy(manual)){await wbAutoWrite({message:'手动采集正在运行，自动更新等待中'});return wbAutoRead()}
   await wbAutoWrite({message:'正在识别当前店铺'});
-  const mall=String(identity.current_mall_id||'');
+  mall=String(identity.current_mall_id||'');
   const shop=identity.shops?.find(s=>String(s.mall_id)===mall)||{mall_id:mall,name:identity.store_name||''};
   if(!/^\d+$/.test(mall))throw Error('无法确认当前店铺，请先完成商家后台登录');
   if(expectedMall&&mall!==expectedMall)throw Error('当前浏览器店铺与工作台选择不同，请打开所选店铺后再同步');
@@ -300,8 +354,9 @@ async function wbAutoTick(tab,force=false,expectedMall=""){
    await wbProductGuard(tab.id,mall,shop.name);
    flowMarker=crypto.randomUUID();
    const url=new URL('/main/flux-analysis',target.url);url.searchParams.set('wb_auto_flow',flowMarker);
-   target=await wbCreateSilentTab(url.href);flowTab=target.id;
-   await wbProductWait(flowTab,url.href);
+   const sourceOrigin=new URL(tab.url).origin;
+   target=await wbCreateSilentTab(url.href,{sourceOrigin,sourceTabId:tab.id,mall});flowTab=target.id;
+   await wbProductWait(flowTab,url.href,{sourceOrigin});
   }
   const guardTarget=async()=>{
    const checked=await wbProductGuard(target.id,mall,shop.name);
@@ -314,6 +369,7 @@ async function wbAutoTick(tab,force=false,expectedMall=""){
    const currentManual=(await chrome.storage.local.get('temuCollectorState.v2'))['temuCollectorState.v2'];
    if(wbManualTaskBusy(currentManual))throw Error('手动采集已开始，自动更新让路');
    const before=await wbCollectionIdentity(tab);
+   if(!before)throw Error(WB_SELLER_NOT_READY);
    if(String(before.current_mall_id)!==mall)throw Error('店铺已切换，本轮停止以避免数据混入');
    await wbProductGuard(tab.id,mall,shop.name);
    await guardTarget();
@@ -322,6 +378,7 @@ async function wbAutoTick(tab,force=false,expectedMall=""){
    catch(error){if(error?.errorCode!=='FLOW_EMPTY_SUMMARY')throw error;empty=true}
    await guardTarget();
    const after=await wbCollectionIdentity(tab);
+   if(!after)throw Error(WB_SELLER_NOT_READY);
    if(String(after.current_mall_id)!==mall)throw Error('采集中店铺发生变化，本批不保存');
    await wbProductGuard(tab.id,mall,shop.name);
    if(empty){
@@ -348,14 +405,19 @@ async function wbAutoTick(tab,force=false,expectedMall=""){
    await wbAutoWrite({scopes:{...state.scopes,[key]:{...state.scopes?.[key],updatedAt:finishedStamp,day:full&&!emptyDimensions.length?wbAutoDay():last.day,emptyDimensions}},retryAt:0,flowFailures:0,retryScope:key,error:warning,message:warning?`${shop.name}：已静默更新 ${validDimensions.length}/${dimensions.length} 个流量范围；${warning}`:`${shop.name}：流量已静默同步`,finishedAt:finishedStamp,flowFinishedAt:finishedStamp});
 
  }catch(e){
-  if(await wbPauseOnAuthError(e,tab?.url))return {...await wbAutoRead(),error:WB_AUTH_REQUIRED,message:WB_AUTH_REQUIRED};
+  let message=String(e.message||e);
+  if(e?.crossOriginAuth===true){
+   message=await wbResolveCrossOriginAuth(e,tab,mall);
+   suppressAuthTrip=Boolean(message);
+  }
+  if(!message||await wbPauseOnAuthError(e,tab?.url))return {...await wbAutoRead(),error:WB_AUTH_REQUIRED,message:WB_AUTH_REQUIRED};
   const prev=await wbAutoRead();
   const failures=Number(prev.flowFailures||0)+1;
   const delay=wbRetryBackoffMs(failures);
-  await wbAutoWrite({flowFailures:failures,retryAt:Date.now()+delay,retryScope:flowScope,error:String(e.message||e),message:`流量自动采集暂缓，${Math.round(delay/60000)} 分钟后自动重试`});
+  await wbAutoWrite({flowFailures:failures,retryAt:Date.now()+delay,retryScope:flowScope,error:message,message:`流量自动采集暂缓，${Math.round(delay/60000)} 分钟后自动重试`});
  }
  finally{
-  try{if(flowTab!=null)await wbCloseSilentTab(flowTab,'wb_auto_flow',flowMarker)}
+  try{if(flowTab!=null)await wbCloseSilentTab(flowTab,'wb_auto_flow',flowMarker,{suppressAuthTrip})}
   finally{wbAutoRunning=false}
  }
  return wbAutoRead();
@@ -378,7 +440,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
    const tab=sender.tab;
    if(wbProductHelper(tab))throw Error('请在当前店铺卖家页点击更新加速器');
    const identity=await wbCollectionIdentity(tab,true);
-   if(!identity)throw Error(WB_AUTH_REQUIRED);
+   if(!identity)throw Error((await wbAutoRead()).authPaused?WB_AUTH_REQUIRED:WB_SELLER_NOT_READY);
    const mall=String(identity.current_mall_id||'');
    const browser=await wbBrowserIdentity();
    const body={mall_id:mall,task_type:'accelerator_status',client_id:browser.client_id};
@@ -525,7 +587,7 @@ async function wbApplyAutoPolicy(policy){
 }
 let wbAuthHeartbeatInFlight=null,wbLastAuthHeartbeat='';
 let wbLastAuthHeartbeatAt=0;
-async function wbReportAuthPause(status){
+async function wbReportAuthPause(status,{probe=true}={}){
  const heartbeat=String(status.authPausedAt||'');
  if(wbAuthHeartbeatInFlight)return wbAuthHeartbeatInFlight;
  if(heartbeat===wbLastAuthHeartbeat&&Date.now()-wbLastAuthHeartbeatAt<60000)return;
@@ -539,7 +601,7 @@ async function wbReportAuthPause(status){
    claim:false,blocked_reason:WB_AUTH_REQUIRED,message:WB_AUTH_REQUIRED,
    auto_state:await wbControlAutoState(status,mall),
   });
-  if(await wbApplyAutoPolicy(response.auto_policy))await wbTryAuthResume();
+  if(await wbApplyAutoPolicy(response.auto_policy)&&probe)await wbTryAuthResume();
  })().finally(()=>{wbAuthHeartbeatInFlight=null});
  return wbAuthHeartbeatInFlight;
 }
@@ -562,6 +624,7 @@ async function wbRunFullSilentSync(tab,mall,onProgress){
   message:errors.length?`部分完成（${parts.join('，')}）；异常：${errors.join('；')}`:'全量静默同步已完成（商品＋活动＋加速器＋流量）',
  };
 }
+let wbControlAuthProbe=null;
 async function wbControlPoll(tab){
  let status=await wbAutoRead();
  if(!status.authPaused&&globalThis.wbAuthUrl?.(tab?.url)&&!wbProductHelper(tab)){
@@ -569,8 +632,27 @@ async function wbControlPoll(tab){
   status=await wbAutoRead();
  }
  if(status.authPaused){
-  await wbReportAuthPause(status).catch(()=>{});
-  return {pending:false,skipped:true};
+  if(wbSellerUrl(tab?.url)&&!wbProductHelper(tab)&&tab.status==='complete'&&!globalThis.wbAuthUrl?.(tab.pendingUrl)){
+   const cookie=await wbSellerMallCookie(tab);
+   const now=Date.now();
+   const newProbeWindow=!wbControlAuthProbe||wbControlAuthProbe.pausedAt!==status.authPausedAt||now-wbControlAuthProbe.at>=10000;
+   if(newProbeWindow){
+    wbControlAuthProbe={pausedAt:status.authPausedAt,at:now,cookies:new Set()};
+   }
+   const {cookies}=wbControlAuthProbe;
+   const switchedMall=cookie&&cookie!==String(status.lastSellerMallId||'')&&!cookies.has(cookie);
+   if(newProbeWindow||switchedMall){
+    wbControlAuthProbe.at=now;
+    cookies.add(cookie);
+    const recovered=await wbTryAuthResume([tab]);
+    if(recovered&&wbAuthHeartbeatInFlight)await wbAuthHeartbeatInFlight.catch(()=>{});
+   }
+   status=await wbAutoRead();
+  }
+  if(status.authPaused){
+   await wbReportAuthPause(status,{probe:false}).catch(()=>{});
+   return {pending:false,skipped:true};
+  }
  }
  if(!wbSellerUrl(tab?.url)||wbProductHelper(tab))return {pending:false,skipped:true};
  if(wbControlPollInFlight)return wbControlPollInFlight;
@@ -583,6 +665,7 @@ async function wbControlPoll(tab){
    const manual=(await chrome.storage.local.get('temuCollectorState.v2'))['temuCollectorState.v2'];
    const blocked=globalThis.wbTrafficActive?'流量加速器正在运行，请先暂停或停止加速任务':wbManualTaskBusy(manual)?'手动采集仍在运行，请先在采集面板停止任务':wbAutoRunning?'静默采集正在执行：'+(status.message||'正在读取当前店铺')+'；本次请求已排队，当前阶段结束后优先领取':'';
    const identity=await wbCollectionIdentity(tab);
+   if(!identity)return {pending:false,skipped:true};
    const mall=String(identity.current_mall_id||''),shop=identity.shops?.find(s=>String(s.mall_id)===mall)||{name:identity.store_name||''};
    const browser=await wbBrowserIdentity();
    const name=String(shop?.name||'');

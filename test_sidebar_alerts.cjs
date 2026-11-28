@@ -35,7 +35,8 @@ const fixtures=[
 
 test('sidebar scanner on isolated real DOM fixtures; no platform requests or clicks',async()=>{
  const browser=await chromium.launch({executablePath,headless:true});
- const evidence=path.resolve('data/verification/20261112-sidebar-patrol');fs.mkdirSync(evidence,{recursive:true});
+ const evidence=path.resolve(process.env.WB_TEST_SIDEBAR_EVIDENCE||'data/verification/20261112-sidebar-patrol');
+ fs.mkdirSync(evidence,{recursive:true});
  const result={checks:[],clicks:0,requests:[],errors:[]};
  try{
   const context=await browser.newContext();await context.addCookies([{name:'mallid',value:'123',domain:'agentseller.temu.com',path:'/',secure:true}]);

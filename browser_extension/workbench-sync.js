@@ -17,6 +17,7 @@ function wbAuthUrl(value){
 }
 function wbSellerUrl(value){return /^https:\/\/agentseller(?:-us)?\.temu\.com\//i.test(String(value||''))&&!wbAuthUrl(value)}
 function wbIsAuthExpiredError(value){
+ if(value?.crossOriginAuth===true)return false;
  if(value?.authExpired===true||Number(value?.errorCode??value?.error_code)===40001)return true;
  const message=typeof value==='string'?value:[value?.message,value?.error,value?.errorMsg,value?.error_msg,value?.technicalInfo].filter(Boolean).join(' ');
  return /未登录|登录已失效|登录状态|登录.*(?:失效|过期|无效)|invalid login state|not logged|login.*expired|\b40001\b|authentication/i.test(message);
@@ -31,6 +32,12 @@ async function wbBrowserIdentity(){
 }
 const wbIdentityCache=new Map();
 globalThis.wbIdentityCacheClear=(tabId)=>tabId==null?wbIdentityCache.clear():wbIdentityCache.delete(tabId);
+async function wbSellerMallCookie(tab){
+ try{
+  const cookie=await chrome.cookies?.get?.({url:new URL(tab.url).origin+'/',name:'mallid'});
+  return String(cookie?.value||'');
+ }catch{return ''}
+}
 async function wbSellerIdentity(tab,{verifiedOnly=false}={}){
  const empty={success:false,current_mall_id:'',store_name:'',shops:[]};
  const expired=()=>{
@@ -40,15 +47,9 @@ async function wbSellerIdentity(tab,{verifiedOnly=false}={}){
  if(wbAuthUrl(tab?.url))return expired();
  if(tab?.id==null||!wbSellerUrl(tab.url))return empty;
 
- const readCookie=async()=>{
-  try{
-   const cookie=await chrome.cookies?.get?.({url:new URL(tab.url).origin+'/',name:'mallid'});
-   return String(cookie?.value||'');
-  }catch{return ''}
- };
  const cached=wbIdentityCache.get(tab.id);
  if(!verifiedOnly&&cached?.url===tab.url&&Date.now()-cached.at<12000&&
-    await readCookie()===cached.value.current_mall_id)return cached.value;
+    await wbSellerMallCookie(tab)===cached.value.current_mall_id)return cached.value;
 
  let info;
  try{info=await chrome.tabs.sendMessage(tab.id,{type:'TEMU_COLLECT',tabId:tab.id,command:'USER_INFO',payload:{},timeout:15000})}
@@ -58,7 +59,7 @@ async function wbSellerIdentity(tab,{verifiedOnly=false}={}){
  let mall=String(info?.current_mall_id||'');
  const verified=info?.success===true&&/^\d+$/.test(mall);
  if(verifiedOnly&&!verified)return empty;
- if(!/^\d+$/.test(mall))mall=await readCookie();
+ if(!/^\d+$/.test(mall))mall=await wbSellerMallCookie(tab);
  if(!/^\d+$/.test(mall))return empty;
  const shops=Array.isArray(info?.shops)?info.shops:[];
  let store=String(shops.find(s=>String(s.mall_id)===mall)?.name||'');

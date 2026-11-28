@@ -103,7 +103,12 @@ chrome.tabs.onUpdated.addListener((tabId, change) => {
     globalThis.wbIdentityCacheClear?.(tabId);
   }
   if (globalThis.wbAuthUrl?.(change.url)) {
-    if(globalThis.wbOwnsSilentTab?.(tabId))globalThis.wbCheckTabAuth({url:change.url}).catch(()=>{});
+    if (globalThis.wbOwnsSilentTab?.(tabId)) {
+      const sourceOrigin = globalThis.wbSilentTabSourceOrigin?.(tabId);
+      if (!sourceOrigin || new URL(change.url).origin === sourceOrigin) {
+        globalThis.wbCheckTabAuth({id:tabId,url:change.url}).catch(()=>{});
+      }
+    }
     globalThis.wbfScheduleTabLost?.(tabId,change.url).catch(()=>{});
   }
 });
