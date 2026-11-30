@@ -10,7 +10,10 @@ const now = new Date().toISOString();
 const testUrl = new URL(process.env.WORKBENCH_TEST_BASE_URL || 'http://127.0.0.1:5173/?client_id=ui&mall_id=111&browser=Chrome');
 const result = { at: now, mode: 'isolated headless browser; every API response mocked; every write blocked', checks: [], writes: [], errors: [], external: [] };
 
+const performed = [];
+let handleAction;
 const clients = { ui: { client_id: 'ui', browser: 'Chrome', mall_id: '111', store_name: '验收店铺', at: now, version: '0.21.0' } };
+clients.second = {client_id:'second-client',browser:'Edge',mall_id:'222',store_name:'另一家店',at:now,version:'0.24.0',online:true};
 const control = {
   clients,
   commands: [],
@@ -21,6 +24,7 @@ const control = {
 };
 const state = { products: [], scopes: [], entries: [], rules: {}, coverage: {}, catalog: [], collections: [], traffic: [], traffic_captures: [] };
 const collector = { shops: [{ mall_id: '111', name: '验收店铺' }], records: {}, receipts: [], counts: {} };
+collector.shops.push({mall_id:'222',name:'另一家店'});
 const productState = { mallId: '111', products: [], trash: [], pending: [], categoryConfig: { rules: [], revision: 1 }, counts: { onSale: 0, notOnSale: 0, unknown: 0, skus: 0, enrolled: 0 }, sources: { products: { captured: now, stale: false }, activities: { captured: now, stale: false }, accelerators: { captured: now } }, categoryCoverage: { matched: 0, missing: 0, conflicts: 0 } };
 const studioOffline = { online: false, base_url: 'http://127.0.0.1:18030', port: 18030, can_start: true, studio_dir: '/mock/automated-image-pure' };
 const reviewSku = {sku_id:'90123456789012345',spec:'60.21×39.86cm',site:'美国站',adjustCount:7,originalCents:7500,
@@ -51,13 +55,18 @@ const priceReviewState = {ok:true,mall_id:'111',counts:{activity_eligible:0,bare
       result.external.push(url.href);
       return route.abort('blockedbyclient');
     }
+    if (req.method()==='POST' && handleAction && ['/api/collector/collect-now','/api/collector/cancel','/api/collector/retry'].includes(p)) {
+      const action = {path:p, body:req.postDataJSON(), marker:req.headers()['x-workbench']};
+      performed.push(action);
+      return route.fulfill({json:handleAction(action)});
+    }
     if (req.method() !== 'GET') { result.writes.push({ path: p, method: req.method() }); return route.abort('blockedbyclient'); }
     let data = {};
     if (p === '/api/state') data = state;
     else if (p === '/api/health') data = { ok: true, version };
     else if (p === '/api/collector/control') data = control;
     else if (p === '/api/collector/state') data = collector;
-    else if (p === '/api/features/product-status') data = productState;
+    else if (p === '/api/features/product-status') data = {...productState, mallId:url.searchParams.get('mall_id')};
     else if (p === '/api/image-studio/status') data = studioOffline;
     else if (p === '/api/price-review/state') data = {...priceReviewState, mall_id:url.searchParams.get('mall_id') || ''};
     else if (p === '/api/patrol/state') data = { mallId: '111', health: { items: [], unclearedCount: 0 }, trafficAttention: { items: [], available: true }, window: { active: false, slot: '', date: '2026-11-26' }, forceModal: false };
@@ -118,7 +127,7 @@ const priceReviewState = {ok:true,mall_id:'111',counts:{activity_eligible:0,bare
     await page.getByRole('navigation', { name: '工作板块', exact: true }).getByRole('button', { name: '维护', exact: true }).click();
     await page.getByLabel('平台类目筛选', { exact: true }).waitFor();
     const storeContext = page.getByLabel('当前店铺与静默采集', { exact: true });
-    assert(await storeContext.getByRole('button', { name: '切换本机店铺', exact: true }).isVisible());
+    await storeContext.getByRole('button', { name: /^切换本机店铺/ }).waitFor();
     assert.equal(await storeContext.getByLabel('静默自动采集控制台', { exact: true }).count(), 0);
     const settings = page.getByRole('dialog', { name: '采集与通知设置', exact: true });
     await page.keyboard.press('Meta+k');
@@ -151,6 +160,70 @@ const priceReviewState = {ok:true,mall_id:'111',counts:{activity_eligible:0,bare
     assert.equal(await collectorSummary.locator('.stat').count(), 5);
     result.checks.push('采集中心普通3卡并保留实时进度，连接诊断/历史仅专业');
 
+    await mode(false);
+    await page.getByRole('navigation',{name:'板块工具',exact:true}).getByRole('button',{name:'商品状态',exact:true}).click();
+    await page.getByLabel('商品状态店铺',{exact:true}).selectOption('222');
+    await page.evaluate(() => {
+      window.collectorWakes = [];
+      window.addEventListener('message', event => {
+        if (event.origin===location.origin && event.source===window && event.data?.command==='WORKBENCH_WAKE_COLLECTOR') {
+          window.collectorWakes.push(event.data.id);
+        }
+      });
+    });
+    function setCommand(command) {
+      control.commands = [command];
+      const run = {...command,command_id:command.id,taskMode:command.kind};
+      control.task_runs = [run];
+      control.active_tasks = command.status==='running' ? [run] : [];
+    }
+    const progress = {
+      percent:37,stage_key:'activities',stage_label:'当前活动报名',stage_index:2,stage_total:2,
+      current:4,total:7,unit:'页',items_collected:200,items_total:349,elapsed_sec:12,eta_sec:20,
+      stages:[{key:'products',label:'在售商品',status:'finished'},
+        {key:'activities',label:'当前活动报名',status:'running'}],failed_stages:[],
+    };
+    const command = {id:'command-ui',kind:'product_status',mall_id:'222',store_name:'另一家店',status:'running',progress_state:progress};
+    handleAction = action => {
+      if (action.path.endsWith('collect-now')) {
+        if (action.body.task_type==='product_status') setCommand(command);
+        else setCommand({...command,kind:action.body.task_type,mall_id:action.body.mall_id,status:'finished'});
+      } else if (action.path.endsWith('retry')) {
+        setCommand({...command,id:'retry-ui',status:'running',progress_state:{...progress,stage_total:1,stage_index:1,
+          stages:[{key:'activities',label:'当前活动报名',status:'running'}]}});
+      } else if (action.path.endsWith('cancel')) {
+        setCommand({...control.commands[0],cancel_requested:true});
+      }
+      return {command_id:control.commands[0].id,message:'已受理'};
+    };
+    const getCard = page.getByRole('region',{name:'采集进度',exact:true});
+    await page.getByRole('button',{name:'立即更新商品＋活动',exact:true}).click();
+    await getCard.getByRole('progressbar').waitFor();
+    assert.equal(await getCard.getByRole('progressbar').getAttribute('aria-valuenow'),'37');
+    assert.match(await getCard.innerText(),/第 2\/2 步 · 当前活动报名 · 第 4\/7 页（200\/349 条）/);
+    assert.match(await getCard.innerText(),/已用 12 秒 · 预计剩余 20 秒/);
+    assert.deepEqual(performed[0].body,{mall_id:'222',task_type:'product_status',client_id:'second-client'});
+    setCommand({...command,status:'partial',progress_state:{...progress,failed_stages:['activities'],
+      stages:[progress.stages[0],{...progress.stages[1],status:'failed',error:'活动第 5 页响应超时'}]}});
+    await getCard.getByText('当前活动报名 · 活动第 5 页响应超时',{exact:true}).waitFor({timeout:4000});
+    await getCard.getByRole('button',{name:'重试失败步骤',exact:true}).click();
+    await getCard.getByRole('button',{name:'取消任务',exact:true}).click();
+    await getCard.getByRole('button',{name:'正在取消…',exact:true}).waitFor();
+    assert(await getCard.getByRole('button',{name:'正在取消…',exact:true}).isDisabled());
+    assert.deepEqual(performed.slice(1,3).map(action=>action.body),[{command_id:'command-ui'},{command_id:'retry-ui'}]);
+    setCommand({...control.commands[0],status:'cancelled'});
+    await getCard.getByText('另一家店 · 已取消',{exact:true}).waitFor({timeout:4000});
+    await page.getByRole('button',{name:'更新加速器状态',exact:true}).click();
+    await getCard.getByText('另一家店 · 同步完成',{exact:true}).waitFor();
+    assert.equal(performed[3].body.task_type,'accelerator_status');
+    await mode(true);
+    await storeContext.getByRole('button',{name:'一键静默全量同步',exact:true}).click();
+    await page.waitForFunction(() => window.collectorWakes.length===5);
+    assert.equal(new Set(await page.evaluate(()=>window.collectorWakes)).size, 5);
+    assert.deepEqual(performed[4].body,{mall_id:'111',client_id:'ui',task_type:'full_sync'});
+    assert(performed.every(action=>action.marker==='local'));
+    handleAction = undefined;
+    result.checks.push('商品、加速器、全量及取消重试五个入口在隔离接口上唤醒；跨店选择仅发送所选店铺，显示阶段计数与 ETA，运行时轮询可见部分失败和取消。');
     await mode(false);
     await openStudio();
     await page.screenshot({ path: path.join(evidence, 'studio-simple-desktop.png'), fullPage: true });

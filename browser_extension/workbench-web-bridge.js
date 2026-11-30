@@ -3,7 +3,7 @@
   'use strict';
   const ORIGIN = 'http://127.0.0.1:5173';
   if (location.origin !== ORIGIN) return;
-  const VERSION = 'local_web_bridge_v2';
+  const VERSION = 'local_web_bridge_v2_wake';
   const ATTRIBUTE = 'data-temu-workbench-bridge-instance';
   const THEME_KEY = 'mingyue.theme.v1';
   const runtime = chrome.runtime;
@@ -48,7 +48,7 @@
       pushTheme(changes[THEME_KEY].newValue);
     }
   };
-  const commands = new Set(['WORKBENCH_PING','WORKBENCH_OPEN_TRAFFIC_ACCELERATOR']);
+  const commands = new Set(['WORKBENCH_PING','WORKBENCH_OPEN_TRAFFIC_ACCELERATOR','WORKBENCH_WAKE_COLLECTOR']);
   const receive = async event => {
     const data = event.data;
     if (!active() || event.source !== window || event.origin !== ORIGIN || data?.source !== 'temu-workbench-web' || typeof data.id !== 'string' || !data.id || data.id.length > 100 || !commands.has(data.command)) return;

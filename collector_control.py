@@ -1,5 +1,5 @@
 """Local collector commands and per-browser extension heartbeats."""
-import json,re,uuid,threading,os,tempfile
+import json,re,uuid,threading,os,tempfile,math,sqlite3,time
 from datetime import datetime,timezone
 from pathlib import Path
 LOCK=threading.RLock()
@@ -16,7 +16,13 @@ def _atomic_write(path, content):
    stream.flush()
    os.fsync(stream.fileno())
    stream.close()
-   temporary.replace(path)
+   for attempt in range(6):
+    try:
+     temporary.replace(path)
+     break
+    except PermissionError:
+     if attempt==5:raise
+     time.sleep(0.015*(2**attempt))
   finally:
    stream.close()
    temporary.unlink(missing_ok=True)
@@ -68,37 +74,175 @@ def _load(path):
  _atomic_write(path,_encode(state))
  return state
 
+STAGE_LABELS = {
+    'products': '在售商品', 'activities': '当前活动报名', 'accelerators': '加速器状态',
+    'flow': '店铺流量', 'daily_audit': '每日必做巡检',
+}
+TASK_STAGES = {
+    'product_status': ['products', 'activities'], 'accelerator_status': ['accelerators'],
+    'full_sync': ['products', 'activities', 'accelerators', 'flow'],
+    'flow': ['flow'], 'daily_audit': ['daily_audit'],
+}
+MIN_VERSION = {'product_status': (0,19,2), 'accelerator_status': (0,20,10),
+               'full_sync': (0,21,0), 'daily_audit': (0,18,3)}
+LIVE = {'queued', 'running'}
+TERMINAL = {'finished', 'partial', 'cancelled', 'failed'}
+
+
+def age_seconds(timestamp):
+    try:
+        return (datetime.now(timezone.utc) - datetime.fromisoformat(timestamp)).total_seconds()
+    except (TypeError, ValueError, OverflowError):
+        return math.inf
+
+
+def initial_progress(keys):
+    return {
+        'percent': 0, 'stage_index': 0, 'stage_total': len(keys), 'stage_key': '', 'stage_label': '',
+        'current': 0, 'total': 0, 'unit': '', 'items_collected': 0, 'items_total': 0,
+        'elapsed_sec': 0, 'eta_sec': None, 'stages': [
+            {'key': key, 'label': STAGE_LABELS[key], 'status': 'pending', 'summary': '',
+             'duration_sec': 0, 'error': ''} for key in keys
+        ], 'failed_stages': [], 'cancel_requested': False,
+    }
+
+
+def command_progress(command):
+    if 'progress_state' not in command:
+        keys = command.get('stages') or TASK_STAGES.get(command.get('kind'), [])
+        command['progress_state'] = initial_progress(keys)
+    return command['progress_state']
+
+
+def apply_progress(command, body):
+    progress = command_progress(command)
+    value = body.get('progress_state')
+    incoming = value if isinstance(value, dict) else {}
+    allowed = {stage['key']: stage for stage in progress['stages']}
+    for field in ('current', 'total', 'items_collected', 'items_total', 'elapsed_sec', 'eta_sec', 'percent'):
+        number = incoming.get(field)
+        if type(number) in (int, float) and math.isfinite(number):
+            progress[field] = max(0, min(100, number) if field == 'percent' else number)
+        elif field == 'eta_sec' and field in incoming and number is None:
+            progress[field] = None
+    key = incoming.get('stage_key')
+    if isinstance(key, str) and key in allowed:
+        progress.update(stage_key=key, stage_label=STAGE_LABELS[key], stage_index=list(allowed).index(key)+1)
+    if isinstance(incoming.get('unit'), str):
+        progress['unit'] = incoming['unit'][:24]
+    stages = incoming.get('stages')
+    for item in stages if isinstance(stages, list) else []:
+        if not isinstance(item, dict) or not isinstance(item.get('key'), str) or item['key'] not in allowed:
+            continue
+        stage = allowed[item['key']]
+        if item.get('status') in ('pending','queued','running','finished','done','success','completed','failed','cancelled','skipped'):
+            stage['status'] = item['status']
+        for field in ('summary', 'error'):
+            if field in item:
+                stage[field] = str(item[field] or '')[:500]
+        duration = item.get('duration_sec')
+        if type(duration) in (int, float) and math.isfinite(duration):
+            stage['duration_sec'] = max(0, duration)
+    failed = body.get('failed_stages', incoming.get('failed_stages', progress['failed_stages']))
+    progress['failed_stages'] = [key for key, stage in allowed.items()
+                                 if stage['status'] == 'failed' or (isinstance(failed,list) and key in failed)]
+    progress['cancel_requested'] = bool(command.get('cancel_requested'))
+    command['failed_stages'] = progress['failed_stages']
+
+
+def finish(command, status, message):
+    progress = command_progress(command)
+    if status == 'finished':
+        progress.update(percent=100, eta_sec=0, failed_stages=[])
+        for stage in progress['stages']:
+            stage['status'] = 'finished'
+    elif status == 'cancelled':
+        for stage in progress['stages']:
+            if stage['status'] in ('running','pending','queued'):
+                stage['status'] = 'cancelled'
+    elif status in ('failed', 'partial'):
+        for stage in progress['stages']:
+            if stage['key'] in progress['failed_stages'] or stage['status'] == 'running':
+                stage.update(status='failed', error=stage['error'] or message)
+        # Older extensions cannot prove which steps succeeded. Retrying their whole kind is safest.
+        progress['failed_stages'] = [s['key'] for s in progress['stages'] if s['status']=='failed']
+    command.update(status=status, finished=now(), message=message, failed_stages=progress['failed_stages'])
+
+
+def command_run(command, state):
+    client_id = command.get('claimed_by') or command.get('target_client','')
+    client = state['clients'].get(client_id, {})
+    progress = command_progress(command)
+    return {
+        'id': command['id'], 'command_id': command['id'], 'mall_id': command['mall_id'],
+        'client_id': client_id, 'browser': command.get('claimed_browser') or client.get('browser',''),
+        'scheduled': command.get('scheduled') is True,
+        'store_name': command.get('store_name',''), 'taskMode': command.get('kind'), 'kind': command.get('kind'),
+        'created_at': command['created'], 'startedAt': command.get('started'), 'endedAt': command.get('finished'),
+        'updated_at': command.get('finished') or command.get('updated_at') or command.get('started') or command['created'],
+        'status': command['status'], 'message': command.get('message',''), 'progress': progress['percent'],
+        'progress_state': progress, 'cancel_requested': progress['cancel_requested'], 'failed_stages': progress['failed_stages'],
+    }
+
+
+def update_runs(state):
+    # Merge by command ID so progress, retries of a final receipt, and legacy control files never double-count a run.
+    runs = {run['id']: run for run in state['task_runs'] if run.get('id')}
+    for command in state['commands']:
+        runs[command['id']] = command_run(command, state)
+    ordered = sorted(runs.values(), key=lambda run: str(run.get('updated_at','')), reverse=True)
+    state['task_runs'] = [run for index, run in enumerate(ordered) if index < 200 or run.get('status') in LIVE]
+
+
+def status_counts(records):
+    counts = dict.fromkeys(('queued','running','finished','partial','cancelled','failed'), 0)
+    for rec in records:
+        status = {'done':'finished','paused':'running'}.get(rec.get('status'),rec.get('status','failed'))
+        counts[status] = counts.get(status, 0) + 1
+    return counts
+
+
 def read(data):
- p=Path(data)/'collector-control.json'
- with LOCK:
-  s=_load(p)
- for c in s['commands']:
-  if c['status'] in ('queued','running') and (datetime.now(timezone.utc)-datetime.fromisoformat(c.get('started',c['created']))).total_seconds()>1800:c.update(status='failed',message='等待或执行超过 30 分钟，请检查插件并重新同步')
- statuses={'queued':0,'running':0,'finished':0,'failed':0}
- for command in s['commands']:
-  statuses[command.get('status','failed')]=statuses.get(command.get('status','failed'),0)+1
- active=[]
- for client in s['clients'].values():
-  task=client.get('task_state') or {}
-  if task.get('status') in ('running','paused','failed'):
-   active.append({'client_id':client.get('client_id'),'browser':client.get('browser'),'mall_id':client.get('mall_id'),'store_name':client.get('store_name'),'at':client.get('at'),**task})
- s['summary']={**statuses,'total':len(s['commands']),'active_clients':len(active)}
- task_statuses={'queued':0,'running':0,'finished':0,'failed':0}
- for task in s['task_runs']:
-  status='finished' if task.get('status') in ('done','finished') else task.get('status','failed')
-  if status=='paused':status='running'
-  task_statuses[status]=task_statuses.get(status,0)+1
- s['task_summary']={**task_statuses,'total':len(s['task_runs']),'active_clients':len(active)}
- s['active_tasks']=active
- return s
+    with LOCK:
+        state = _load(Path(data) / 'collector-control.json')
+        for key, client in list(state['clients'].items()):
+            age = age_seconds(client.get('at'))
+            if age > 7 * 86400:
+                del state['clients'][key]
+            else:
+                client['online'] = age <= 120
+        for command in state['commands']:
+            stamp = command.get('updated_at') if command['status']=='running' else None
+            if command['status'] in LIVE and age_seconds(stamp or command.get('started') or command['created']) > 1800:
+                finish(command, 'failed', '等待或执行超过 30 分钟，请检查插件并重新同步')
+            if command['status'] == 'queued' and command.get('target_client'):
+                target = state['clients'].get(command['target_client'], {})
+                if not target.get('online') or target.get('mall_id') != command['mall_id']:
+                    command['target_client'] = ''
+        update_runs(state)
+        active = [run for run in state['task_runs'] if run.get('command_id') and run['status']=='running']
+        for client in state['clients'].values():
+            task = client.get('task_state') or {}
+            if client['online'] and task.get('status') in ('running','paused'):
+                active.append({key: client.get(key) for key in ('client_id','browser','mall_id','store_name','at')} | task)
+        state['active_tasks'] = active
+        active_clients = len({run.get('client_id') for run in active})
+        state['summary'] = dict(status_counts(state['commands']), total=len(state['commands']), active_clients=active_clients)
+        state['task_summary'] = dict(status_counts(state['task_runs']), total=len(state['task_runs']), active_clients=active_clients)
+        return state
+
+
 def write(data,state):
- p=Path(data)/'collector-control.json'
- with LOCK:
-  if p.exists():
-   previous=p.read_bytes()
-   _decode(previous)
-   _atomic_write(p.with_suffix('.bak'),previous)
-  _atomic_write(p,_encode(state))
+    path = Path(data) / 'collector-control.json'
+    with LOCK:
+        update_runs(state)
+        persisted = {key:value for key,value in state.items() if key not in ('active_tasks','summary','task_summary')}
+        if path.exists():
+            previous = path.read_bytes()
+            _decode(previous)
+            _atomic_write(path.with_suffix('.bak'),previous)
+        _atomic_write(path,_encode(persisted))
+
 def set_auto_policy(data,body):
  with LOCK:
   s=read(data)
@@ -140,65 +284,248 @@ def _policy_for(state,client,mall=''):
  if mall and f'mall:{mall}' in policies:return policies[f'mall:{mall}']
  return policies.get('default') or {'enabled':True,'interval_minutes':60,'silent_mode':True,'revision':1}
 
-def request(data,body):
- with LOCK:
-  s=read(data)
-  mall=str(body.get('mall_id','')).strip()
-  kind=str(body.get('task_type') or 'flow').strip()
-  client=str(body.get('client_id','')).strip()
-  if not re.fullmatch(r'\d+',mall):raise ValueError('请选择有效店铺后再采集')
-  if kind not in ('flow','daily_audit','product_status','accelerator_status','full_sync'):raise ValueError('不支持的采集任务')
-  if kind=='accelerator_status' and client and client in s['clients'] and not version_at_least(s['clients'][client].get('version'),(0,20,10)):raise ValueError('请先将当前浏览器的采集助手重新加载到 0.20.10，再更新全部在售商品的加速器状态')
-  if kind=='full_sync' and client and client in s['clients'] and not version_at_least(s['clients'][client].get('version'),(0,21,0)):raise ValueError('请先在浏览器扩展管理页重新加载统一助手到 0.21.0，再运行一键全量静默同步')
-  if kind=='product_status' and client and client in s['clients'] and not version_at_least(s['clients'][client].get('version'),(0,19,2)):raise ValueError('请先将当前浏览器的采集助手重新加载到 0.19.2，再更新商品状态')
-  if client and not re.fullmatch(r'[A-Za-z0-9_-]{8,80}',client):raise ValueError('浏览器标识无效')
-  if kind=='daily_audit' and client and client in s['clients'] and not version_at_least(s['clients'][client].get('version'),(0,18,3)):raise ValueError('当前浏览器的 Temu 数据采集助手需要重新加载到 0.18.3 后才能运行每日必做')
-  if any(c['status'] in ('queued','running') and c.get('mall_id')==mall for c in s['commands']):return {'message':'这家店已有采集请求等待或执行中，请查看记录'}
-  labels={'accelerator_status':'加速器状态采集','product_status':'商品状态采集','daily_audit':'每日必做巡检','full_sync':'全量静默同步（商品＋活动＋加速器＋流量）','flow':'流量采集'}
-  label=labels[kind]
-  s['commands'].insert(0,{'id':uuid.uuid4().hex,'kind':kind,'mall_id':mall,'target_client':client,'created':now(),'status':'queued','message':f'等待登录这家店的浏览器插件领取{label}；其他店铺不会领取'})
-  s['commands']=s['commands'][:30];write(data,s);return {'message':'已请求立即采集（后台静默执行）；插件约 5 秒内响应','command_id':s['commands'][0]['id']}
-def bridge(data,body):
- with LOCK:
-  s=read(data)
-  client=str(body.get('client_id','')).strip();mall=str(body.get('mall_id','')).strip()
-  browser=str(body.get('browser',''))[:30];store=str(body.get('store_name',''))[:120]
-  if client and re.fullmatch(r'[A-Za-z0-9_-]{8,80}',client):
-   previous=s['clients'].get(client,{})
-   task=body.get('task_state') if isinstance(body.get('task_state'),dict) else previous.get('task_state',{})
-   safe_task={key:task.get(key) for key in ['status','taskMode','phase','message','progress','eta','startedAt','endedAt','stats'] if key in task}
-   auto=body.get('auto_state') if isinstance(body.get('auto_state'),dict) else previous.get('auto_state',{})
-   safe_auto={key:auto.get(key) for key in ['enabled','interval_minutes','silent_mode','policy_revision','product_error','flow_error','flow_finished_at','flow_retry_at','product_finished_at','product_retry_at','accelerator_error','accelerator_finished_at','accelerator_retry_at','sidebar_checked_at','sidebar_error','sidebar_probe','last_auto_stage','auth_paused','auth_paused_at','auth_reason'] if key in auto}
-   s['clients'][client]={'client_id':client,'browser':browser,'mall_id':mall if re.fullmatch(r'\d+',mall) else '',
-                         'store_name':store,'version':str(body.get('version','')),'message':str(body.get('message',''))[:500],'at':now(),'task_state':safe_task,'auto_state':safe_auto}
-   if safe_task.get('status') and safe_task.get('startedAt'):
-    run_id=f"{client}:{safe_task.get('taskMode','unknown')}:{safe_task['startedAt']}"
-    record=next((item for item in s['task_runs'] if item.get('id')==run_id),None)
-    update={'id':run_id,'client_id':client,'browser':browser,'mall_id':mall if re.fullmatch(r'\d+',mall) else '',
-            'store_name':store,'updated_at':now(),**safe_task}
-    if record:record.update(update)
-    else:s['task_runs'].insert(0,{'created_at':now(),**update})
-    s['task_runs']=sorted(s['task_runs'],key=lambda item:str(item.get('updated_at','')),reverse=True)[:200]
-  s['heartbeat']={'at':now(),'version':str(body.get('version','')),'message':str(body.get('message',''))[:500],
-                  'client_id':client,'browser':browser,'mall_id':mall,'store_name':store}
-  if body.get('finished_id'):
-   for c in s['commands']:
-    if c['id']==body['finished_id'] and c['status']=='running' and (not c.get('claimed_by') or c.get('claimed_by')==client):c.update(status='failed' if body.get('error') else 'finished',finished=now(),message=str(body.get('error') or body.get('message') or '采集完成')[:500])
-  if body.get('progress_id'):
-   for c in s['commands']:
-    if c['id']==body['progress_id'] and c['status']=='running' and c.get('claimed_by')==client:
-     c.update(message=str(body.get('message') or '采集中')[:500],updated_at=now())
-  if body.get('blocked_reason') and not body.get('claim'):
-   for c in s['commands']:
-    if c['status']=='queued' and c.get('mall_id')==mall and (not c.get('target_client') or c['target_client']==client):
-     c.update(message=str(body['blocked_reason'])[:500],updated_at=now())
-  command=None
-  if body.get('claim') and client and re.fullmatch(r'\d+',mall):
-   for c in s['commands']:
-    compatible=(c.get('kind')!='accelerator_status' or version_at_least(body.get('version'),(0,20,10))) and (c.get('kind')!='full_sync' or version_at_least(body.get('version'),(0,21,0))) and (c.get('kind')!='daily_audit' or version_at_least(body.get('version'),(0,18,3))) and (c.get('kind')!='product_status' or version_at_least(body.get('version'),(0,19,2)))
-    if c['status']=='queued' and compatible and c.get('mall_id')==mall and (not c.get('target_client') or c.get('target_client')==client):
-     labels={'accelerator_status':'加速器状态采集','product_status':'商品状态采集','daily_audit':'每日必做巡检','full_sync':'全量静默同步','flow':'流量采集'}
-     label=labels.get(c.get('kind'),'流量采集')
-     c.update(status='running',started=now(),claimed_by=client,claimed_browser=browser,message=f'{browser or "浏览器"} 已领取{label}，正在静默检查 {store or mall}');command=dict(c);break
-  pending=any(c['status'] in ('queued','running') and c.get('mall_id')==mall and (not c.get('target_client') or c['target_client']==client) for c in s['commands'])
-  write(data,s);return {'command':command,'pending':pending,'auto_policy':_policy_for(s,client,mall)}
+
+def requested_stages(kind, requested):
+    if requested is None:
+        return TASK_STAGES[kind].copy()
+    if not isinstance(requested, list) or not requested or any(key not in TASK_STAGES[kind] for key in requested):
+        raise ValueError('采集步骤与任务类型不匹配')
+    return [key for key in TASK_STAGES[kind] if key in requested]
+
+
+def compatible(command, version):
+    minimum = (0,24,0) if command.get('stages') else MIN_VERSION.get(command['kind'])
+    return not minimum or version_at_least(version, minimum)
+
+
+def request(data, body):
+    with LOCK:
+        state = read(data)
+        mall = str(body.get('mall_id') or '').strip()
+        client_id = str(body.get('client_id') or '').strip()
+        kind = str(body.get('task_type') or 'flow').strip()
+        if not re.fullmatch('[0-9]+', mall):
+            raise ValueError('请选择有效店铺后再采集')
+        if kind not in TASK_STAGES:
+            raise ValueError('不支持的采集任务')
+        keys = requested_stages(kind, body.get('stages'))
+        if client_id and not re.fullmatch('[A-Za-z0-9_-]{8,80}', client_id):
+            raise ValueError('浏览器标识无效')
+        target = state['clients'].get(client_id, {})
+        if not target.get('online') or target.get('mall_id') != mall:
+            client_id = ''
+        command = {
+            'id': uuid.uuid4().hex, 'kind': kind, 'mall_id': mall, 'target_client': client_id,
+            'created': now(), 'status': 'queued', 'cancel_requested': False, 'failed_stages': [],
+            'progress_state': initial_progress(keys), 'message': '等待登录这家店的浏览器插件领取采集任务',
+        }
+        if body.get('stages') is not None:
+            command['stages'] = keys
+        if client_id and not compatible(command, target.get('version')):
+            minimum = (0,24,0) if command.get('stages') else MIN_VERSION[kind]
+            raise ValueError('请将当前浏览器的采集助手重新加载到 ' + '.'.join(map(str, minimum)))
+        # A manual request arriving during a scheduled stage gets its own queue
+        # entry. The owning browser will check this queue before the next stage.
+        existing = next((c for c in state['commands'] if not c.get('scheduled')
+                         and c['status'] in LIVE and c['mall_id']==mall), None)
+        if existing:
+            return {'command_id': existing['id'], 'status': existing['status'], 'message': '这家店已有采集请求等待或执行中，请查看记录'}
+        state['commands'].insert(0, command)
+        state['commands'] = [item for index,item in enumerate(state['commands']) if index < 30 or item['status'] in LIVE]
+        write(data, state)
+        return {'command_id': command['id'], 'status': 'queued', 'message': '已请求立即采集，等待同店插件领取'}
+
+
+def cancel(data, body):
+    with LOCK:
+        state = read(data)
+        command_id = body.get('command_id')
+        mall = str(body.get('mall_id') or '').strip()
+        if not command_id and not re.fullmatch('[0-9]+', mall):
+            raise ValueError('请指定要取消的任务或店铺')
+        command = next((item for item in state['commands']
+                        if (not mall or item['mall_id']==mall)
+                        and (item['id']==command_id if command_id else item['status'] in LIVE)), None)
+        if not command:
+            raise ValueError('找不到指定采集任务')
+        if command['status'] in LIVE:
+            command['cancel_requested'] = command_progress(command)['cancel_requested'] = True
+            if command['status']=='queued':
+                finish(command, 'cancelled', '已取消排队中的采集任务')
+            else:
+                command.update(message='已请求取消，正在等待插件停止采集', updated_at=now())
+            write(data, state)
+        return {'command_id':command['id'], 'status':command['status'], 'message':command['message'],
+                'cancel_requested':bool(command.get('cancel_requested'))}
+
+
+def retry(data, body):
+    with LOCK:
+        state = read(data)
+        command = next((run for run in state['task_runs'] if run.get('command_id')==body.get('command_id') and run.get('command_id')), None)
+        if not command:
+            raise ValueError('找不到要重试的采集任务')
+        if command['status'] not in TERMINAL:
+            raise ValueError('请先等待当前采集任务结束')
+        return request(data, {'mall_id': command['mall_id'], 'task_type': command['kind'],
+                              'client_id': command['client_id'], 'stages': command.get('failed_stages') or None})
+
+
+TASK_FIELDS = ('status','taskMode','phase','message','progress','eta','startedAt','endedAt','stats')
+AUTO_FIELDS = ('enabled','interval_minutes','silent_mode','policy_revision','product_error','flow_error',
+               'flow_finished_at','flow_retry_at','product_finished_at','product_retry_at','accelerator_error',
+               'accelerator_finished_at','accelerator_retry_at','sidebar_checked_at','sidebar_error',
+               'sidebar_probe','last_auto_stage','auth_paused','auth_paused_at','auth_reason')
+
+
+def known_store(data, state, mall):
+    if not mall:
+        return ''
+    for client in state['clients'].values():
+        if client.get('mall_id') == mall and client.get('store_name'):
+            return client['store_name']
+    path = Path(data) / 'workbench.sqlite3'
+    if not path.is_file():
+        return ''
+    try:
+        db = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=0.05)
+        try:
+            row = db.execute('SELECT name FROM collector_shops WHERE mall_id=?', (mall,)).fetchone()
+            return (row[0] or '') if row else ''
+        finally:
+            db.close()
+    except sqlite3.OperationalError:
+        # Pairing can precede schema creation. A heartbeat must also survive a temporarily busy DB.
+        return ''
+
+
+def update_client(state, body, identity):
+    client_id = identity['client_id']
+    previous = state['clients'].get(client_id, {})
+    same_store = previous.get('mall_id') == identity['mall_id']
+    task = dict(previous.get('task_state') or {}) if same_store else {}
+    auto = dict(previous.get('auto_state') or {}) if same_store else {}
+    if isinstance(body.get('task_state'),dict):
+        task = {key:body['task_state'][key] for key in TASK_FIELDS if key in body['task_state']}
+    if isinstance(body.get('auto_state'),dict):
+        auto = {key:body['auto_state'][key] for key in AUTO_FIELDS if key in body['auto_state']}
+    # Daily audit also emits legacy task_state events. The enclosing command owns the run in this case.
+    commanded = any(c['status']=='running' and c.get('claimed_by')==client_id and c['mall_id']==identity['mall_id']
+                    and c['kind']==task.get('taskMode') for c in state['commands'])
+    client = {**identity, 'task_state': {} if commanded else task, 'auto_state': auto, 'online':True}
+    state['clients'][client_id] = client
+    if not commanded and isinstance(body.get('task_state'),dict) and task.get('status') and task.get('startedAt'):
+        run_id = f"{client_id}:{task.get('taskMode','unknown')}:{task['startedAt']}"
+        run = next((run for run in state['task_runs'] if run.get('id')==run_id), None)
+        if run is None:
+            run = {'id':run_id, 'created_at':identity['at']}
+            state['task_runs'].append(run)
+        run.update(**identity, updated_at=identity['at'])
+        run.update(task)
+    return client
+
+
+def scheduled_command(state, identity, client, stages):
+    """Register only locally due work, atomically with the authenticated claim."""
+    mall = identity['mall_id']
+    policy = _policy_for(state, identity['client_id'], mall)
+    auto = client['auto_state']
+    if (not mall or not version_at_least(identity['version'], (0,24,0))
+            or auto.get('auth_paused') or not auto.get('enabled') or not policy.get('enabled')
+            or auto.get('policy_revision') != policy.get('revision')):
+        return None
+    if any(item['mall_id']==mall and item['status'] in LIVE for item in state['commands']):
+        return None
+    if not isinstance(stages, list) or not stages or not all(isinstance(key,str) for key in stages):
+        return None
+    kind = next((kind for kind in ('product_status','accelerator_status','flow')
+                 if all(key in TASK_STAGES[kind] for key in stages)), None)
+    if not kind:
+        return None
+    due = requested_stages(kind, stages)
+    # Separate Chrome/Edge profiles have independent local schedules. A recent
+    # successful stage (or explicit cancellation) applies to the whole shop.
+    interval = policy.get('interval_minutes', 60) * 60
+    for run in state['task_runs']:
+        if run.get('mall_id')!=mall or not run.get('command_id') or run['status'] not in TERMINAL:
+            continue
+        age = age_seconds(run.get('endedAt'))
+        for stage in run.get('progress_state', {}).get('stages', []):
+            key = stage['key']
+            if key not in due:
+                continue
+            completed = stage['status']=='finished' or run['status']=='cancelled'
+            if age < (interval if completed else 180):
+                due.remove(key)
+    if not due:
+        return None
+    command = {
+        'id':uuid.uuid4().hex, 'kind':kind, 'mall_id':mall, 'target_client':identity['client_id'],
+        'created':identity['at'], 'status':'queued', 'scheduled':True, 'stages':due,
+        'cancel_requested':False, 'failed_stages':[], 'progress_state':initial_progress(due),
+    }
+    state['commands'].insert(0, command)
+    state['commands'] = [item for index,item in enumerate(state['commands']) if index < 30 or item['status'] in LIVE]
+    return command
+
+
+def claim_command(command, identity):
+    command.update(status='running', started=identity['at'], updated_at=identity['at'],
+                   claimed_by=identity['client_id'], claimed_browser=identity['browser'],
+                   store_name=identity['store_name'],
+                   message=f'{identity["browser"] or "浏览器"} 已领取采集任务，正在静默检查 {identity["store_name"] or identity["mall_id"]}')
+
+
+def bridge(data, body):
+    with LOCK:
+        state = read(data)
+        client_id = str(body.get('client_id') or '').strip()
+        if not re.fullmatch('[A-Za-z0-9_-]{8,80}', client_id):
+            return {'command':None, 'pending':False, 'cancel_requested':False, 'auto_policy':_policy_for(state,'')}
+        mall = str(body.get('mall_id') or '').strip()
+        if not re.fullmatch('[0-9]+', mall):
+            mall = ''
+        browser = str(body.get('browser') or '')[:30]
+        store = str(body.get('store_name') or '').strip()[:120] or known_store(data, state, mall)
+        message = str(body.get('message') or '')[:500]
+        identity = {'client_id':client_id, 'mall_id':mall, 'browser':browser, 'store_name':store,
+                    'version':str(body.get('version') or ''), 'message':message, 'at':now()}
+        client = update_client(state, body, identity)
+        state['heartbeat'] = identity
+        command = None
+        cancel_requested = False
+        for item in state['commands']:
+            if item['mall_id']!=mall:
+                continue
+            if item['status']=='running' and item.get('claimed_by')==client_id:
+                if item['id']==body.get('finished_id'):
+                    status = body.get('status')
+                    if status not in TERMINAL:
+                        status = 'failed' if body.get('error') else 'finished'
+                    apply_progress(item, body)
+                    finish(item, status, str(body.get('error') or message or '采集完成')[:500])
+                elif item['id']==body.get('progress_id'):
+                    apply_progress(item, body)
+                    item.update(message=message or item['message'], updated_at=identity['at'])
+                if item['status']=='running':
+                    cancel_requested = bool(item.get('cancel_requested'))
+            if item['status']!='queued' or (item.get('target_client') and item['target_client']!=client_id):
+                continue
+            if not compatible(item, identity['version']):
+                continue
+            if body.get('blocked_reason') and not body.get('claim'):
+                item.update(message=str(body['blocked_reason'])[:500], updated_at=identity['at'])
+            elif (body.get('claim') and command is None and not client['auto_state'].get('auth_paused')
+                  and not any(other['status']=='running' and other['mall_id']==mall for other in state['commands'])):
+                claim_command(item, identity)
+                command = item
+        if command is None and body.get('claim') is True and not body.get('blocked_reason') and body.get('scheduled_stages'):
+            command = scheduled_command(state, identity, client, body['scheduled_stages'])
+            if command:
+                claim_command(command, identity)
+        pending = any(item['status'] in LIVE and item['mall_id']==mall and compatible(item,identity['version'])
+                      and (not item.get('target_client') or item['target_client']==client_id)
+                      and (not item.get('claimed_by') or item['claimed_by']==client_id) for item in state['commands'])
+        write(data, state)
+        return {'command':command, 'pending':pending, 'cancel_requested':cancel_requested, 'supports_schedule':True,
+                'auto_policy':_policy_for(state,client_id,mall)}

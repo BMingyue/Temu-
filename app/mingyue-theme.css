@@ -2004,6 +2004,32 @@ textarea,
   border-color: var(--border) !important;
 }
 
+.collector-progress-card {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--moon-porcelain-soft);
+  color: var(--ink-deep);
+  overflow-wrap: anywhere;
+}
+.silent-collector-bar > .collector-progress-card { flex: 1 1 100%; order: 2; }
+.collector-progress-heading, .collector-stage-list { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.collector-progress-heading { justify-content: space-between; font-variant-numeric: tabular-nums; }
+.collector-progress-card .task-progress { background: var(--border); }
+.collector-progress-card .task-progress i { background: linear-gradient(90deg,var(--celadon),var(--jade-green)); }
+.collector-progress-card .tag[data-stage-status="running"] { color: var(--patrol-amber); background: var(--moon-gold-soft); }
+.collector-progress-card .tag[data-stage-status="running"] > span:first-child { animation: pulseStage 1.2s ease-in-out infinite alternate; }
+.collector-progress-card p, .collector-progress-card small { margin: 0; color: var(--ink-secondary); }
+.collector-progress-card p[role="alert"] { color: var(--cinnabar); }
+.collector-progress-card button { justify-self: start; }
+@keyframes pulseStage { to { opacity: .38; } }
+@media (prefers-reduced-motion: reduce) {
+  .collector-progress-card * { animation: none !important; transition: none !important; }
+}
+
 .scb-switch {
   background: var(--moon-porcelain-soft) !important;
   border-color: var(--border-strong) !important;

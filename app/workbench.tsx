@@ -41,7 +41,7 @@ import { applyMingyueTheme, loadSavedMingyueTheme } from './mingyue-theme-sync';
 import workbenchRelease from '../workbench-release.json';
 type Row = Record<string, any>;
 const SNOW_DENSITY_KEY = 'mingyue.snow.density.v1';
-const HEARTBEAT_EXPIRY_MS = 90_000;
+const HEARTBEAT_EXPIRY_MS = 120_000;
 type ShopClient = {
   client_id: string;
   mall_id?: string;
@@ -62,8 +62,8 @@ const heartbeatLabels = {
   offline: '未连接店铺 · 无心跳',
 };
 function heartbeatStatus(client: ShopContext | undefined, now: number): keyof typeof heartbeatLabels {
-  if (client?.auto_state?.auth_paused === true) return 'paused';
-  return now - Date.parse(client?.at || '') < HEARTBEAT_EXPIRY_MS ? 'online' : 'offline';
+  if (client?.auto_state?.auth_paused) return 'paused';
+  return now - Date.parse(client?.at || '') <= HEARTBEAT_EXPIRY_MS ? 'online' : 'offline';
 }
 function currentBrowser() {
   const agent = navigator.userAgent;
@@ -304,10 +304,15 @@ function WorkbenchContent() {
   }
   const selectedClient = selectedShop?.kind === 'client' ? clients[selectedShop.client_id] : undefined;
   const selectedClientMatches = selectedShop?.kind === 'client' && selectedClient?.mall_id === selectedShop.mall_id;
+  const selectedMall = selectedShop?.kind === 'all' ? '' : selectedShop?.mall_id || homeClient?.mall_id;
+  const preferredContext = selectedShop ? (selectedClientMatches ? selectedClient : undefined) : homeClient;
+  const onlineForSelectedMall = browserShops
+    .filter(client => client.mall_id === selectedMall && heartbeatStatus(client, heartbeatNow) === 'online')
+    .sort((a,b) => Date.parse(b.at || '') - Date.parse(a.at || ''))[0];
   const activeShopContext: ShopContext = selectedShop?.kind === 'all' ? {}
-    : selectedShop && !selectedClientMatches
-      ? {mall_id: selectedShop.mall_id, store_name: shopNames.get(selectedShop.mall_id) || selectedShop.store_name, browser: '本地记录'}
-      : (selectedClientMatches ? selectedClient : homeClient) || {};
+    : onlineForSelectedMall && heartbeatStatus(preferredContext || undefined, heartbeatNow) !== 'online'
+      ? onlineForSelectedMall
+      : preferredContext || {mall_id:selectedMall, store_name:shopNames.get(selectedMall || '') || selectedShop?.store_name, browser:'本地记录'};
   const scopeMall = activeShopContext.mall_id || '';
   const scopeClientId = activeShopContext.client_id || '';
   const storeName = activeShopContext.store_name || shopNames.get(scopeMall) || '';
@@ -317,8 +322,8 @@ function WorkbenchContent() {
   const browserMallIds = new Set(browserShops.map(client => client.mall_id));
   const localShops = storedShops.filter(shop => !browserMallIds.has(shop.mall_id));
   browserShops.sort((left, right) =>
-    Number(right.client_id === homeClient?.client_id) - Number(left.client_id === homeClient?.client_id)
-    || Number(heartbeatStatus(right, heartbeatNow) === 'online') - Number(heartbeatStatus(left, heartbeatNow) === 'online')
+    Number(heartbeatStatus(right, heartbeatNow) === 'online') - Number(heartbeatStatus(left, heartbeatNow) === 'online')
+    || Number(right.client_id === homeClient?.client_id) - Number(left.client_id === homeClient?.client_id)
     || (right.at || '').localeCompare(left.at || ''),
   );
   function chooseShop(shop: SelectedShop | null) {
@@ -500,7 +505,7 @@ function WorkbenchContent() {
     const sameBrowserSaved = saved?.browser === browser ? saved : null;
     let fallback = fromQuery || sameBrowserSaved;
     if (fromQuery && sameBrowserSaved?.client_id === fromQuery.client_id) {
-      fallback = { ...fromQuery, mall_id: sameBrowserSaved.mall_id || fromQuery.mall_id, store_name: sameBrowserSaved.store_name || fromQuery.store_name };
+      fallback = { ...fromQuery, mall_id: fromQuery.mall_id || sameBrowserSaved.mall_id, store_name: fromQuery.store_name || (fromQuery.mall_id === sameBrowserSaved.mall_id ? sameBrowserSaved.store_name : '') };
     }
     let client = String(fallback?.client_id || '');
     if (fallback) setHomeClient(fallback);
@@ -520,11 +525,16 @@ function WorkbenchContent() {
       // from the current browser can replace a stale or missing binding.
       if (heartbeatStatus(live, now) === 'offline') {
         const candidates = Object.values(connected)
-          .filter(item => item.client_id && item.browser === browser && heartbeatStatus(item, now) === 'online');
+          .filter(item => item.client_id && item.browser === browser && heartbeatStatus(item, now) === 'online' &&
+            (!fallback?.mall_id || item.mall_id === fallback.mall_id));
         if (candidates.length === 1) live = candidates[0];
       }
       if (!live) return;
+      if (live.mall_id && !live.store_name && fallback?.mall_id === live.mall_id) {
+        live = {...live, store_name:fallback.store_name};
+      }
       client = live.client_id;
+      fallback = live;
       setHomeClient(live);
       try {
         localStorage.setItem(storageKey, JSON.stringify({client_id: client, browser, mall_id: live.mall_id, store_name: live.store_name}));
@@ -715,7 +725,7 @@ function WorkbenchContent() {
     ? '检测到 Temu 登录失效，请重新登录商家后台'
     : heartbeat === 'online'
       ? `已收到浏览器助手心跳 · 最近 ${heartbeatTime}（${Math.max(0, Math.floor(heartbeatAge / 1000))} 秒前）${activeShopContext.version ? ` · ${activeShopContext.version}` : ''}`
-      : `超过 90 秒未收到浏览器助手心跳，请确认 Temu 商家后台已打开且扩展正常运行${heartbeatTime ? ` · 上次 ${heartbeatTime}` : ''}`;
+      : `超过 120 秒未收到浏览器助手心跳，请确认 Temu 商家后台已打开且扩展正常运行${heartbeatTime ? ` · 上次 ${heartbeatTime}` : ''}`;
   const displayShop = selectedShop?.kind === 'all' ? '全部店铺汇总' : storeName || scopeMall || '等待识别店铺';
   const collectorBar = scopeClientId && scopeMall && heartbeat !== 'offline' ? <SilentCollectorBar
     key={scopeKey} mallId={scopeMall} storeName={storeName} clientId={scopeClientId}

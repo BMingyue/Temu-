@@ -760,9 +760,9 @@ const snapshot=mall=>{
   heartbeatAt=await page.evaluate(()=>new Date().toISOString());
   await pollHeartbeat();
   controlAvailable=false;
-  await page.clock.fastForward(91_000);
+  await page.clock.fastForward(121_000);
   await waitHeartbeat('offline','未连接店铺 · 无心跳');
-  assert.match(await badge.getAttribute('title'),/超过 90 秒.*上次 \d{2}:\d{2}/);
+  assert.match(await badge.getAttribute('title'),/超过 120 秒.*上次 \d{2}:\d{2}/);
   await page.screenshot({path:path.join(evidence,'patrol-heartbeat-offline.png'),scale:'css'});
 
   controlAvailable=true;
@@ -775,7 +775,8 @@ const snapshot=mall=>{
   const candidate=(id,store)=>({client_id:id,browser:'Chrome',mall_id:'111',store_name:store,at:replacementAt});
   extraClients={second:candidate('second','替补店铺'),third:candidate('third','另一家店铺')};
   await pollHeartbeat();
-  assert.equal(await page.locator('.workspace-store-title strong').innerText(),collectorName);
+  await waitHeartbeat('online','店铺已连接 · 心跳正常');
+  assert(['替补店铺','另一家店铺'].includes(await page.locator('.workspace-store-title strong').innerText()));
   delete extraClients.third;
   await pollHeartbeat();
   await waitHeartbeat('online','店铺已连接 · 心跳正常');

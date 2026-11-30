@@ -31,8 +31,9 @@ function wbAuditWaitForTab(tabId,timeout=30000){
   chrome.tabs.get(tabId).then(check).catch(done);
  });
 }
-async function wbAuditScanConsultations(tabId){
- const results=await chrome.scripting.executeScript({target:{tabId,allFrames:true},func:()=>{
+async function wbAuditScanConsultations(tabId,worker){
+ const results=await chrome.scripting.executeScript({target:{tabId,allFrames:true},args:[worker.origin,worker.mall],func:(origin,mall)=>{
+  if(location.origin!==origin || (document.cookie.match(/(?:^|;\s*)mallid=([^;]+)/)||[])[1]!==mall)return null;
   const visible=(element)=>{const rect=element.getBoundingClientRect(),style=getComputedStyle(element);return rect.width>0&&rect.height>0&&style.display!=='none'&&style.visibility!=='hidden'};
   const body=String(document.body?.innerText||'').replace(/\s+/g,' ').trim();
   const signals=[];let unread=0,hasDot=false;
@@ -59,8 +60,9 @@ async function wbAuditScanConsultations(tabId){
  const message=definitive.length?(has?(unread?`检测到 ${unread} 条未回复/未读提示`:'检测到未回复提示红点，请进入咨询页处理'):'页面明确显示没有未回复咨询'):(recognized.length?'已打开消费者咨询页，但未找到可可靠判定的未回复状态，请人工核对':'咨询页面结构未识别，请点击来源链接人工核对');
  return {status:definitive.length?'finished':'partial',has_unreplied:definitive.length?has:null,unreplied_count:unread||null,indicator_only:has&&!unread,page_recognized:Boolean(recognized.length),authenticated:values.some(item=>item.authenticated),message};
 }
-async function wbAuditScanServiceAlerts(tabId){
- const results=await chrome.scripting.executeScript({target:{tabId,allFrames:true},func:()=>{
+async function wbAuditScanServiceAlerts(tabId,worker){
+ const results=await chrome.scripting.executeScript({target:{tabId,allFrames:true},args:[worker.origin,worker.mall],func:(origin,mall)=>{
+  if(location.origin!==origin || (document.cookie.match(/(?:^|;\s*)mallid=([^;]+)/)||[])[1]!==mall)return null;
   const visible=(element)=>{const rect=element.getBoundingClientRect(),style=getComputedStyle(element);return rect.width>0&&rect.height>0&&style.display!=='none'&&style.visibility!=='hidden'};
   const clean=(value)=>String(value||'').replace(/\s+/g,' ').trim();
   const definitions=[
@@ -110,8 +112,10 @@ function wbAuditMergeServiceAlerts(consultations,serviceAlerts){
  const message=serviceAlerts.has_attention?(attentionCount?`客服中心有 ${attentionCount} 个待处理提醒：${labels.join('、')}`:`客服中心显示待处理红点：${labels.join('、')}`):consultations.message;
  return {...consultations,status:serviceAlerts.has_attention?'finished':consultations.status,has_attention:hasAttention,attention_count:attentionCount||null,attention_items:sidebarItems,sidebar_recognized:serviceAlerts.page_recognized===true,attention_url:sidebarItems[0]?.url||null,message};
 }
-async function wbAuditScanOrders(tabId){
- const results=await chrome.scripting.executeScript({target:{tabId,allFrames:true},func:async()=>{
+async function wbAuditScanOrders(tabId,worker){
+ const results=await chrome.scripting.executeScript({target:{tabId,allFrames:true},args:[worker.origin,worker.mall],func:async(origin,mall)=>{
+  const sameShop=()=>location.origin===origin && (document.cookie.match(/(?:^|;\s*)mallid=([^;]+)/)||[])[1]===mall;
+  if(!sameShop())return null;
   const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   const visible=(element)=>{const rect=element.getBoundingClientRect(),style=getComputedStyle(element);return rect.width>0&&rect.height>0&&style.display!=='none'&&style.visibility!=='hidden'};
   const text=()=>String(document.body?.innerText||'').replace(/\s+/g,' ').trim();
@@ -119,6 +123,7 @@ async function wbAuditScanOrders(tabId){
   const shipped=[...document.querySelectorAll('button,[role="tab"],div,span')].filter(node=>visible(node)&&/^已发货(?:\s*[（(]?\d+\+?[）)]?)?$/.test(String(node.innerText||node.textContent||'').replace(/\s+/g,' ').trim())).sort((a,b)=>a.getBoundingClientRect().width*a.getBoundingClientRect().height-b.getBoundingClientRect().width*b.getBoundingClientRect().height)[0];
   const cancelled=count('已取消'),exception=count('物流信息异常');
   if(shipped){shipped.click();await wait(2500)}
+  if(!sameShop())return null;
   const body=text(),dates=[...body.matchAll(/实际发货时间\s*[：:]\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})/g)].map(match=>match[1]);
   const overdue=dates.filter(value=>Date.now()-new Date(value.replace(' ','T')+'+08:00').getTime()>=72*3600000).length;
   return {page_recognized:/订单列表|待发货|已发货|已签收|已取消/.test(body),cancelled_visible_count:cancelled,logistics_exception_visible_count:exception,visible_actual_ship_times:dates.length,visible_overdue_count:overdue};
@@ -128,57 +133,87 @@ async function wbAuditScanOrders(tabId){
  const max=key=>{const nums=values.map(item=>item[key]).filter(value=>typeof value==='number');return nums.length?Math.max(...nums):null};
  return {status:'finished',cancelled_visible_count:max('cancelled_visible_count'),logistics_exception_visible_count:max('logistics_exception_visible_count'),visible_actual_ship_times:max('visible_actual_ship_times')||0,visible_overdue_count:max('visible_overdue_count')||0,message:'订单页面徽标与接口结果已交叉核对'};
 }
-async function wbAuditBackgroundPages(tab){
- const origin=new URL(tab.url).origin;
- const marker=crypto.randomUUID();
- const urlFor=path=>origin+path+'?wb_daily_audit='+marker;
- let temporary=null,consultations={status:'partial',has_unreplied:null,unreplied_count:null,page_recognized:false,message:'消费者咨询页面未完成自动核对'},orderPage={status:'partial',message:'订单页面徽标未完成自动核对'};
- const serviceAlerts=await wbAuditScanServiceAlerts(tab.id).catch(()=>({page_recognized:false,has_attention:false,attention_count:null,items:[]}));
+async function wbAuditNavigate(run,path){
+ const worker=run.worker;
+ await wbCheckWorker(worker,run);
+ const url=new URL(path,worker.origin);
+ url.searchParams.set(worker.param,worker.marker);
+ await chrome.tabs.update(worker.id,{url:url.href,active:false});
+ await wbProductWait(worker.id,url.href,{sourceOrigin:worker.origin});
+ return wbAuditVerifyPage(worker,run);
+}
+
+async function wbAuditVerifyPage(worker,run){
+ const tab=await wbCheckWorker(worker,run);
+ const identity=await wbCollectionIdentity(tab,true);
+ if(String(identity?.current_mall_id || '')!==worker.mall)throw Error('巡检页面身份与目标店铺不匹配，本批未保存');
+ return wbCheckWorker(worker,run);
+}
+async function wbAuditBackgroundPages(tab,run){
+ const serviceAlerts=await wbAuditScanServiceAlerts(tab.id,run.worker).catch(()=>({page_recognized:false,has_attention:false,attention_count:null,items:[]}));
+ let consultations={status:'partial',has_unreplied:null,unreplied_count:null,message:'消费者咨询页面未完成自动核对'};
+ let orderPage={status:'partial',message:'订单页面徽标未完成自动核对'};
  try{
-  temporary=await wbCreateSilentTab(urlFor('/chat-app/index'));
-  await wbAuditWaitForTab(temporary.id);await new Promise(resolve=>setTimeout(resolve,4500));
-  await wbCheckTabAuth(await chrome.tabs.get(temporary.id));
-  try{consultations=await wbAuditScanConsultations(temporary.id)}catch(error){consultations.message=String(error?.message||error)}
-  await wbCheckTabAuth(await chrome.tabs.get(temporary.id));
-  await chrome.tabs.update(temporary.id,{url:urlFor('/mmsos/orders.html'),active:false});
-  await wbAuditWaitForTab(temporary.id);await new Promise(resolve=>setTimeout(resolve,4500));
-  await wbCheckTabAuth(await chrome.tabs.get(temporary.id));
-  orderPage=await wbAuditScanOrders(temporary.id);
+  for(const [path,scan] of [['/chat-app/index',wbAuditScanConsultations],['/mmsos/orders.html',wbAuditScanOrders]]){
+   await wbAuditNavigate(run,path);
+   await new Promise(resolve=>setTimeout(resolve,4500));
+   await wbCheckWorker(run.worker,run);
+   const result=await scan(tab.id,run.worker);
+   await wbCheckWorker(run.worker,run);
+   if(scan===wbAuditScanConsultations)consultations=result;
+   else orderPage=result;
+  }
  }catch(error){
-  if(await wbPauseOnAuthError(error))throw error;
+  run.checkCancelled?.();
+  if(wbScopeMismatch(error) || await wbPauseOnAuthError(error))throw error;
   if(!serviceAlerts.has_attention)consultations.message=String(error?.message||error);
- }finally{if(temporary?.id!=null)await wbCloseSilentTab(temporary.id,'wb_daily_audit',marker)}
+ }
  return {consultations:wbAuditMergeServiceAlerts(consultations,serviceAlerts),orderPage};
 }
-async function wbRunDailyAudit(tab,command,context){
+async function wbRunDailyAudit(tab,command,context,onProgress,run){
  if(wbDailyAuditRunning)throw new Error('每日必做巡检已经在运行');
  wbDailyAuditRunning=true;
+ const ownContext=!run;
+ run=run || {};
  const steps=[],warnings=[];const startedAt=new Date().toISOString();
  const report=async(phase,message,current,total)=>{
   await chrome.storage.local.set({[WB_DAILY_AUDIT_STATE]:{status:'running',phase,message,current,total,startedAt,mall_id:context.mall_id,store_name:context.store_name}});
+  if(onProgress){
+   await onProgress(message,{current:current-1,total,unit:'步'});
+   run.checkCancelled?.();
+   return;
+  }
   await wbControlPost({...context,message,task_state:{status:'running',taskMode:'daily_audit',phase,message,progress:{current,total},startedAt}}).catch(()=>{});
  };
  try{
-  const identity=await wbCollectionIdentity(tab,true);
+  const identity=run.identity || await wbCollectionIdentity(tab,true);
   if(!identity)throw Error(WB_AUTH_REQUIRED);
   const mall=String(identity.current_mall_id||'');
-  if(mall!==String(command.mall_id||''))throw new Error('当前浏览器店铺与每日巡检目标不一致');
+  if(!/^\d+$/.test(mall) || mall!==String(command.mall_id||'') || mall!==String(context.mall_id||''))throw new Error('当前浏览器店铺与每日巡检目标不一致');
+  const worker=await wbStageWorker(run,new URL(tab.url).origin,'/main/flux-analysis','wb_daily_audit',mall,tab);
+  tab=await wbAuditVerifyPage(worker,run);
   await report('traffic','正在读取实时与近1日流量',1,5);
   const flow=await wbAutoCall(tab.id,'FLOW',{dimensions:[0,1],mallId:mall,requestHeaders:{mallid:mall}});
+  await wbCheckWorker(worker,run);
+  if(flow.sourceMallId!==mall)throw Error('流量报文店铺不匹配');
   if(flow.items?.length!==2)throw new Error('实时与近1日流量未完整返回');
-  await wbEnqueue({method:'POST',path:'/api/client/flow-overviews',body:{mall_id:mall,store_name:context.store_name,items:flow.items}});
   const realtime=flow.items.find(item=>Number(item.time_dimension)===0),oneDay=flow.items.find(item=>Number(item.time_dimension)===1);
+  if(!realtime || !oneDay)throw Error('巡检流量维度与目标不一致');
   const traffic={status:'finished',realtime:wbAuditFlowSummary(realtime),one_day:wbAuditFlowSummary(oneDay),message:'实时数据已包含平台“较前1日”对比，近1日数据单独保存'};
   steps.push({id:'traffic',label:'流量分析',status:'finished',message:traffic.message});
 
   await report('orders','正在检查取消、物流异常与发货超过3天',2,5);
+  tab=await wbAuditNavigate(run,'/mmsos/orders.html');
   const orderResult=await wbAutoCall(tab.id,'ORDER_AUDIT',{startDate:wbAuditDay(-30),endDate:wbAuditDay(0),thresholdHours:72,mallId:mall,requestHeaders:{mallid:mall}});
+  await wbCheckWorker(worker,run);
   if(orderResult.success!==true)throw new Error(orderResult.error||'订单巡检未完成');
+  if(orderResult.sourceMallId!==mall)throw Error('订单巡检报文店铺不匹配，本批未保存');
 
   await report('pages','正在后台核对消费者咨询和订单页面徽标',3,5);
   let pageAudit={consultations:{status:'partial',has_unreplied:null,unreplied_count:null,message:'消费者咨询页面未完成自动核对'},orderPage:{status:'partial',message:'订单页面徽标未完成自动核对'}};
-  try{pageAudit=await wbAuditBackgroundPages(tab)}catch(error){
-   if(wbIsAuthExpiredError(error))throw error;
+  try{pageAudit=await wbAuditBackgroundPages(tab,run)}catch(error){
+   run.checkCancelled?.();
+   if(wbScopeMismatch(error) || wbIsAuthExpiredError(error))throw error;
    warnings.push(String(error?.message||error));
   }
   if(pageAudit.consultations.status!=='finished')warnings.push(pageAudit.consultations.message);
@@ -203,17 +238,24 @@ async function wbRunDailyAudit(tab,command,context){
   steps.push({id:'overdue',label:'发货超过3天',status:'finished',message:`检测到 ${orders.overdue_shipment_count} 个实际发货已满72小时的订单`});
   steps.push({id:'consultations',label:'客服中心提醒',status:pageAudit.consultations.has_attention?'action_required':pageAudit.consultations.status,message:pageAudit.consultations.message});
   const audit={date:wbAuditDay(),captured_at:new Date().toISOString(),status:warnings.length?'partial':'finished',traffic,consultations:pageAudit.consultations,orders,steps,warnings,source_urls:{traffic:new URL('/main/flux-analysis',tab.url).href,consultations:new URL('/chat-app/index',tab.url).href,customer_service:pageAudit.consultations.attention_url||new URL('/chat-app/index',tab.url).href,orders:new URL('/mmsos/orders.html',tab.url).href}};
-  await wbEnqueue({method:'POST',path:'/api/client/daily-audits',body:{mall_id:mall,store_name:context.store_name,rows:[audit]}});
+  await wbCheckWorker(worker,run);
+  const source={mall_id:mall,source_mall_id:mall,store_name:context.store_name};
+  await wbEnqueue({method:'POST',path:'/api/client/flow-overviews',body:{...source,items:flow.items}});
+  run.checkCancelled?.();
+  await wbEnqueue({method:'POST',path:'/api/client/daily-audits',body:{...source,rows:[audit]}});
   const sync=await wbFlush();
+  if(sync.pending)throw Error('每日巡检已暂存，待补传 '+sync.pending+' 批');
   const finishedAt=new Date().toISOString(),message=warnings.length?'每日巡检已完成，部分页面需要人工复核':'每日必做巡检已全部完成';
   await chrome.storage.local.set({[WB_DAILY_AUDIT_STATE]:{status:audit.status,phase:'done',message,startedAt,finishedAt,mall_id:mall,store_name:context.store_name,warnings}});
-  await wbControlPost({...context,message,task_state:{status:'finished',taskMode:'daily_audit',phase:'done',message,progress:{current:5,total:5},startedAt,endedAt:finishedAt,stats:{warnings:warnings.length,pending:Number(sync.pending||0)}}}).catch(()=>{});
+  if(!onProgress)await wbControlPost({...context,message,task_state:{status:'finished',taskMode:'daily_audit',phase:'done',message,progress:{current:5,total:5},startedAt,endedAt:finishedAt,stats:{warnings:warnings.length,pending:Number(sync.pending||0)}}}).catch(()=>{});
   return {error:'',message,finishedAt,audit};
  }catch(error){
   const message=String(error?.message||error),endedAt=new Date().toISOString();
-  await chrome.storage.local.set({[WB_DAILY_AUDIT_STATE]:{status:'failed',phase:'failed',message,startedAt,endedAt,mall_id:context.mall_id,store_name:context.store_name}});
-  await wbControlPost({...context,message,task_state:{status:'failed',taskMode:'daily_audit',phase:'failed',message,startedAt,endedAt}}).catch(()=>{});
-  return {error:message,message,finishedAt:endedAt};
- }finally{wbDailyAuditRunning=false}
+  let terminal='failed';
+  try{run.checkCancelled?.()}catch{terminal='cancelled'}
+  await chrome.storage.local.set({[WB_DAILY_AUDIT_STATE]:{status:terminal,phase:terminal,message,startedAt,endedAt,mall_id:context.mall_id,store_name:context.store_name}});
+  if(!onProgress)await wbControlPost({...context,message,task_state:{status:terminal,taskMode:'daily_audit',phase:terminal,message,startedAt,endedAt}}).catch(()=>{});
+  return {error:message,message,finishedAt:endedAt,scopeMismatch:wbScopeMismatch(error)};
+ }finally{try{if(ownContext)await wbReleaseStageWorker(run)}finally{wbDailyAuditRunning=false}}
 }
 globalThis.wbRunDailyAudit=wbRunDailyAudit;

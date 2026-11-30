@@ -6,7 +6,7 @@ const WB_PREFIX='workbench.outbox.v1.';
 const WB_CLIENT_KEY='workbench.browser.identity.v1';
 let wbQueueLock=Promise.resolve(),wbFlushLock=null;
 const wbSerial=fn=>{const task=wbQueueLock.then(fn);wbQueueLock=task.catch(()=>{});return task};
-function wbBrowserName(){return /Edg\//.test(navigator.userAgent)?'Edge':/Chrome\//.test(navigator.userAgent)?'Chrome':'Chromium'}
+function wbBrowserName(){return /Edg\//.test(navigator.userAgent)?'Edge':/Chrome\//.test(navigator.userAgent)?'Chrome':/Firefox\//.test(navigator.userAgent)?'Firefox':'Chromium'}
 function wbAuthUrl(value){
  try{
   const url=new URL(value);
@@ -34,7 +34,15 @@ const wbIdentityCache=new Map();
 globalThis.wbIdentityCacheClear=(tabId)=>tabId==null?wbIdentityCache.clear():wbIdentityCache.delete(tabId);
 async function wbSellerMallCookie(tab){
  try{
-  const cookie=await chrome.cookies?.get?.({url:new URL(tab.url).origin+'/',name:'mallid'});
+  const options={url:tab.url,name:'mallid'};
+  if(tab.cookieStoreId)options.storeId=tab.cookieStoreId;
+  else if(tab.incognito){
+   const stores=await chrome.cookies.getAllCookieStores();
+   const store=stores.find(item=>item.tabIds.includes(tab.id));
+   if(!store)return '';
+   options.storeId=store.id;
+  }
+  const cookie=await chrome.cookies?.get?.(options);
   return String(cookie?.value||'');
  }catch{return ''}
 }
@@ -59,7 +67,9 @@ async function wbSellerIdentity(tab,{verifiedOnly=false}={}){
  let mall=String(info?.current_mall_id||'');
  const verified=info?.success===true&&/^\d+$/.test(mall);
  if(verifiedOnly&&!verified)return empty;
- if(!/^\d+$/.test(mall))mall=await wbSellerMallCookie(tab);
+ const cookieMall=await wbSellerMallCookie(tab);
+ if(verified && cookieMall && cookieMall!==mall)return {...empty,scopeMismatch:true};
+ if(!/^\d+$/.test(mall))mall=cookieMall;
  if(!/^\d+$/.test(mall))return empty;
  const shops=Array.isArray(info?.shops)?info.shops:[];
  let store=String(shops.find(s=>String(s.mall_id)===mall)?.name||'');
@@ -117,7 +127,7 @@ async function wbFlush(){
   const pending=Object.entries(all).filter(([key])=>key.startsWith(WB_PREFIX)).sort((a,b)=>a[1].observed_at.localeCompare(b[1].observed_at));
   for(const [key,payload] of pending){
    try{
-    const r=await wbBridgeFetch(WORKBENCH_CONFIG.api+'/api/bridge/collector',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:AbortSignal.timeout(4000)});
+    const r=await wbBridgeFetch(WORKBENCH_CONFIG.api+'/api/bridge/collector',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:AbortSignal.timeout(30000)});
     const receipt=await r.json();if(!r.ok)throw Error(receipt.error||'本地写入失败');
     if(receipt.id!==payload.id)throw Error('本地回执不匹配，已保留待传数据');
     await wbSerial(()=>chrome.storage.local.remove(key));

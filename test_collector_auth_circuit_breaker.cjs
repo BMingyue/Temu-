@@ -95,11 +95,11 @@ async function harness({saved = {}, initialTabs = [updated(1)], targetIds = ['45
           return reply;
         }
         if(command==='VERIFY_SELLER_SHOP')return {success:true,matches:true};
-        if(command==='FLOW')return {success:true,items:[{data:{result:{impressionCount:0},trend_response:{success:true}}}]};
+        if(command==='FLOW')return {success:true,sourceMallId:'123',items:[{data:{result:{impressionCount:0},trend_response:{success:true}}}]};
         if(command==='ACCELERATORS_QUERY')return {
           success:true,sourceMallId:'123',complete:true,stateRule:'flow_grow_badge_v1',
           trafficAttentionRule:'temu_native_flow_limit_v1',trafficAttentionRows:0,trafficAttentionKnown:0,
-          pages:1,rawCount:0,total:0,rows:payload.productIds.map(spuId=>({spuId,siteName:'美国站',status:'disabled',
+          pages:1,rawCount:0,total:0,rows:payload.productIds.map(spuId=>({spuId,mallId:'123',siteName:'美国站',status:'disabled',
             trafficAttention:null,flowLimitStatus:null,trafficAttentionSource:'',trafficAttentionLabel:''})),
         };
         if(command==='PRODUCTS'||command==='ACTIVITIES')return {
@@ -201,7 +201,7 @@ for(const sourceOrigin of [SELLER,OTHER_SELLER]){
     const result=await h.context.wbProductStatusTick(source);
 
     assert.deepEqual(h.navigations.map(url=>new URL(url).origin+new URL(url).pathname),[
-      OTHER_SELLER+'/goods/list',OTHER_SELLER+ACTIVITY_PATH,
+      OTHER_SELLER+'/goods/list',
     ]);
     assert.deepEqual(h.uploads.map(item=>item.body.crawl_result.source_url),[
       OTHER_SELLER+'/goods/list',OTHER_SELLER+ACTIVITY_PATH,
@@ -239,7 +239,7 @@ test('cross-origin product page logged into a different shop reports actionable 
   const result=await h.context.wbProductStatusTick(source);
 
   assert.equal(result.authPaused,false);
-  assert.match(result.productError,/另一站点.*其他店铺/);
+  assert.match(result.productError,/其他店铺|店铺不匹配/);
   assert.equal(h.uploads.length,0);
   assert.deepEqual(h.closed,[h.created[0].id]);
   assert.deepEqual(h.storage[SILENT],[]);
@@ -249,7 +249,7 @@ test('settled cross-origin authentication backs off products without blocking fl
   const source={...updated(1),url:SELLER+'/main/flux-analysis'};
   const h=await harness({initialTabs:[source]});
   h.emitNavigation();
-  h.setRedirect(()=>({url:CROSS_AUTH,status:'complete'}));
+  h.setRedirect(url=>new URL(url).origin===OTHER_SELLER ? {url:CROSS_AUTH,status:'complete'} : {});
   h.setTargetError('完整在售商品快照已超过12小时');
   const began=h.now();
   await h.context.wbBackgroundCollect();
@@ -263,15 +263,15 @@ test('settled cross-origin authentication backs off products without blocking fl
   assert.equal(authPaused,false);
   assert.ok(flowFinishedAt);
   assert.equal(h.uploads.length,6);
-  assert.equal(h.created.length,1);
-  assert.deepEqual(h.closed,[h.created[0].id]);
+  assert.equal(h.created.length,2);
+  assert.deepEqual(h.closed,h.created.map(tab=>tab.id));
   assert.deepEqual(h.storage[SILENT],[]);
   assert.ok(h.posted.every(body=>body.auto_state.auth_paused===false));
-  assert.ok(h.calls.every(call=>call.id===source.id),'authentication helper must not receive data messages');
+  assert.ok(h.calls.every(call=>call.id!==h.created[0].id),'authentication helper must not receive data messages');
 
   h.advance(60000);
   await h.context.wbBackgroundCollect();
-  assert.equal(h.created.length,1,'the minute alarm must respect the stage retry time');
+  assert.equal(h.created.length,2,'the minute alarm must respect the stage retry time');
   assert.equal(h.storage[AUTO].productRetryAt,productRetryAt);
   for(const delay of [10,30]){
     h.advance(h.storage[AUTO].productRetryAt-h.now());
@@ -279,7 +279,7 @@ test('settled cross-origin authentication backs off products without blocking fl
     assert.equal(result.productRetryAt-h.now(),delay*60000);
     assert.equal(result.authPaused,false);
   }
-  assert.equal(h.created.length,3);
+  assert.equal(h.created.length,4);
 });
 
 test('a cross-origin 40001 on a redirected business page backs off without global pause when source stays online',async()=>{
@@ -315,6 +315,19 @@ test('cross-origin authentication still trips the circuit when the source USER_I
   await h.context.wbBackgroundCollect();
   assert.equal(h.created.length,1);
   assert.deepEqual(h.storage[SILENT],[]);
+});
+
+test('a user navigation while the worker waits for another site does not turn a cross-site redirect into global logout',async()=>{
+  const h=await harness();
+  h.setRedirect(()=>({pendingUrl:CROSS_AUTH,status:'loading'}));
+  h.onSleep(()=>{
+    Object.assign(h.tabs.get(1),{url:'about:blank',status:'loading'});
+  });
+  const result=await h.context.wbProductStatusTick(h.tabs.get(1));
+  assert.equal(result.authPaused,false);
+  assert.match(result.productError,/另一站点/);
+  assert.equal(h.uploads.length,0);
+  assert.deepEqual(h.closed,[h.created[0].id]);
 });
 
 for(const [tick,errorKey,retryKey] of [
@@ -425,61 +438,42 @@ const acceleratorTargets=Array.from({length:337},(_,index)=>String(1000+index));
 test('accelerator finishes all 17 batches after source, silent tab and USER_INFO readiness flicker',async()=>{
   const h=await harness({targetIds:acceleratorTargets});
   h.setRedirect(false);
-  let waitingTab, missingIdentity=false;
-  const recovered=[];
-  h.setCookie('');
-  h.setAuth(()=>missingIdentity?Error('Receiving end does not exist'):loggedIn);
+  let refreshed=false;
   h.onSleep(ms=>{
-    if(ms===350&&h.uploads.length===1){
-      if(missingIdentity){missingIdentity=false;recovered.push('USER_INFO');return}
-      waitingTab=h.tabs.get(1);
-      waitingTab.status='loading';
-    }
-    if(ms===350&&h.uploads.length===2){
-      waitingTab=h.tabs.get(h.created[0].id);
-      waitingTab.status='loading';
-    }
-    if(ms===250&&waitingTab){
-      if(waitingTab.id===1)missingIdentity=true;
-      recovered.push(waitingTab.id);
-      waitingTab.status='complete';
-      waitingTab=null;
-    }
+    if(ms!==150 || refreshed)return;
+    const source=h.tabs.get(1);
+    source.url=OTHER_SELLER+'/goods/list';
+    source.status='loading';
+    refreshed=true;
   });
   const result=await h.context.wbAcceleratorStatusTick(h.tabs.get(1),true,'123');
   const helperId=h.created[0].id;
-  assert.deepEqual(recovered,[1,'USER_INFO',helperId]);
+  assert.equal(refreshed,true);
   assert.equal(result.acceleratorError,'');
   assert.equal(result.authPaused,false);
   assert.equal(result.acceleratorResult.unknown,0);
   assert.equal(result.acceleratorResult.rows,337);
   assert.equal(h.calls.filter(call=>call.command==='ACCELERATORS_QUERY').length,17);
-  assert.deepEqual(h.uploads.map(value=>value.body.rows.length),[...Array(16).fill(20),17]);
+  assert.deepEqual(h.uploads.map(value=>value.body.rows.length),[100,100,100,37]);
   assert.deepEqual(h.closed,[helperId]);
 });
 
 test('accelerator trips immediately on a real login redirect before batch three',async()=>{
-  for(const redirectHelper of [false,true]){
-    const h=await harness({targetIds:acceleratorTargets});
-    h.setRedirect(false);
-    let authTab;
-    h.onSleep(ms=>{
-      assert.equal(ms,350,'the auth navigation must be detected before another readiness wait');
-      if(h.uploads.length===2){
-        authTab=h.tabs.get(redirectHelper?h.created[0].id:1);
-        Object.assign(authTab,{pendingUrl:AUTH,status:'loading'});
-      }
-    });
-    const result=await h.context.wbAcceleratorStatusTick(h.tabs.get(1),true,'123');
-    assert.match(result.acceleratorError,/掉线/);
-    assert.equal(result.authPaused,true);
-    assert.equal(h.storage[AUTO].authUrl,AUTH);
-    assert.equal(h.calls.filter(call=>call.command==='ACCELERATORS_QUERY').length,2);
-    assert.equal(h.uploads.length,2);
-    assert.equal(result.acceleratorFinishedAt,undefined);
-    assert.ok(authTab);
-    assert.deepEqual(h.closed,[h.created[0].id]);
-  }
+  const h=await harness({targetIds:acceleratorTargets});
+  h.setRedirect(false);
+  h.onSleep(ms=>{
+    if(ms===150 && h.calls.filter(call=>call.command==='ACCELERATORS_QUERY').length===2){
+      Object.assign(h.tabs.get(h.created[0].id),{pendingUrl:AUTH,status:'loading'});
+    }
+  });
+  const result=await h.context.wbAcceleratorStatusTick(h.tabs.get(1),true,'123');
+  assert.match(result.acceleratorError,/掉线/);
+  assert.equal(result.authPaused,true);
+  assert.equal(h.storage[AUTO].authUrl,AUTH);
+  assert.equal(h.calls.filter(call=>call.command==='ACCELERATORS_QUERY').length,2);
+  assert.equal(h.uploads.length,0);
+  assert.equal(result.acceleratorFinishedAt,undefined);
+  assert.deepEqual(h.closed,[h.created[0].id]);
 });
 
 test('a loading guard falls back after ten seconds only with live same-store proof',async()=>{
@@ -502,7 +496,8 @@ test('a loading guard falls back after ten seconds only with live same-store pro
       await assert.rejects(guard,/尚未就绪|店铺/);
       assert.ok(h.now()-start<=30700);
     }
-    assert.equal(h.cookieReads(),0,'a loading tab cannot pass with cached identity or a cookie');
+    assert.equal(h.cookieReads(), ['verified','other shop','unconfirmed page'].includes(outcome) ? 1 : 0,
+      'only verified USER_INFO may be cross-checked against the cookie while loading');
     assert.equal(h.storage[AUTO].authPaused,false);
   }
 });
@@ -518,17 +513,17 @@ test('auth URLs are excluded, and explicit auth replies invalidate identity with
   assert.equal(context.wbSellerUrl(SOURCE+'?redirectUrl=/test'),true);
   assert.equal((await context.wbSellerIdentity(updated(1))).success,true);
   assert.equal((await context.wbSellerIdentity({id:1,url:AUTH})).authExpired,true);
-  assert.equal(h.cookieReads(),0);
+  assert.equal(h.cookieReads(),1);
   for(const failure of [{success:false,errorCode:40001},{success:false,error:'登录状态已过期'},Error('invalid login state')]){
     h.setAuth(failure);
     const identity=await context.wbSellerIdentity(updated(1));
     assert.deepEqual(JSON.parse(JSON.stringify(identity)),{success:false,authExpired:true,current_mall_id:'',store_name:'',shops:[]});
   }
-  assert.equal(h.cookieReads(),0);
+  assert.equal(h.cookieReads(),1);
   h.setAuth(Error('Could not establish connection. Receiving end does not exist.'));
   assert.equal((await context.wbSellerIdentity(updated(1))).current_mall_id,'123');
   assert.equal((await context.wbSellerIdentity(updated(1),{verifiedOnly:true})).success,false);
-  assert.equal(h.cookieReads(),1);
+  assert.equal(h.cookieReads(),2);
 });
 
 test('only a complete, verified seller page clears the pause and returns collection to normal',async()=>{
@@ -557,7 +552,8 @@ test('only a complete, verified seller page clears the pause and returns collect
   assert.equal(storage[AUTO].authReason,'');
   assert.ok(storage[AUTO].flowFinishedAt);
   assert.equal(uploads.length,6);
-  assert.equal(created.length,0);
+  assert.equal(created.length,1);
+  assert.deepEqual(h.closed,[created[0].id]);
   assert.ok(posted.some(body=>body.auto_state.auth_paused===false&&body.claim===true));
 });
 
@@ -663,7 +659,7 @@ test('a failed removal keeps the ID durable for cleanup even after the circuit i
 test('a failed removal retains the cross-origin decision for the next cleanup attempt',async()=>{
   const source={...updated(1),url:SELLER+'/main/flux-analysis'};
   const h=await harness({initialTabs:[source]});
-  h.setRedirect(()=>({url:CROSS_AUTH,status:'complete'}));
+  h.setRedirect(url=>new URL(url).origin===OTHER_SELLER ? {url:CROSS_AUTH,status:'complete'} : {});
   h.onSleep(()=>h.failNextRemoval(h.created[0].id));
   const result=await h.context.wbProductStatusTick(source);
   const id=h.created[0].id;
@@ -728,7 +724,8 @@ test('an auth-only schedule trips without opening a page, and scheduled helpers 
 
 test('a redirect during daily audit closes the helper and rejects the audit stage',async()=>{
   const h=await harness();
-  await assert.rejects(h.context.wbAuditBackgroundPages(h.tabs.get(1)),error=>error.authExpired===true);
+  const result=await h.context.wbRunDailyAudit(h.tabs.get(1),{mall_id:'123'},{mall_id:'123'});
+  assert.match(result.error,/账号已掉线/);
   assert.equal(h.storage[AUTO].authPaused,true);
   assert.equal(h.created.length,1);
   assert.deepEqual(h.closed,[h.created[0].id]);

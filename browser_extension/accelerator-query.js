@@ -137,7 +137,7 @@
         "本批同店美国站完整“流量加速中”集合已核对；商品不在集合，按用户确认的标志规则判为未开启";
       diagnostics.push({spuId:productId,code:enabled?"badge_present":"badge_absent",message});
       const code=attention.get(productId)??null;
-      return {spuId:productId,skcId:"",skuId:"",siteId:US_SITE,siteName:"美国站",status:enabled?"enabled":"disabled",
+      return {mallId:mall,spuId:productId,skcId:"",skuId:"",siteId:US_SITE,siteName:"美国站",status:enabled?"enabled":"disabled",
         sourceUrl:ORIGIN+PATH,evidence:message,
         ...(payload.includeTrafficAttention===true?{trafficAttention:code===null?null:code===2,flowLimitStatus:code,
           trafficAttentionSource:code===null?"":ATTENTION_RULE,trafficAttentionLabel:code===null?"":ATTENTION_LABELS[code]}:{})};

@@ -3,7 +3,7 @@ Unknown time-dimension and currency semantics remain explicit rather than guesse
 """
 import json,re,math,hashlib
 from urllib.parse import urlparse
-from datetime import datetime,timezone,date
+from datetime import datetime,timezone,date,timedelta
 
 PATHS={
  '/api/client/shop-alerts':('shop_alerts','rows'),
@@ -102,13 +102,71 @@ def key_for(kind,row):
  identifiers={'products':['spuId','skcId','skuId'],'activities':['enrollId','skuId','siteId'],'orders':['parentOrderSn','orderSn','skuId'],'returns':['afterSalesSn','productSkuId'],'shipping':['parent_order_sn','package_sn','tracking_no'],'ads':['date'],'flow':['time_dimension'],'daily':['date'],'accelerators':['spuId','siteName','skuId'],'shop_alerts':['kind']}[kind]
  return json.dumps([str(row.get(k,'')) for k in identifiers],ensure_ascii=False)
 
+# Keep the four-column archive format used by older workbenches. The expression
+# index lets both legacy and current payloads participate without rewriting JSON.
+ARCHIVE_MALL_SQL = "CASE WHEN json_valid(body) THEN trim(CAST(json_extract(body,'$.mall_id') AS TEXT)) END"
+RECEIPT_MALL_SQL = "CAST(json_extract(payload,'$.mall_id') AS TEXT)"
+RECEIPT_DATASET_SQL = "json_extract(payload,'$.dataset')"
+TIME_RETAINED_PATHS = ('/api/client/flow-overviews', '/api/client/daily-audits')
+
+
+def archive_candidates(path, cutoff, mall=None):
+    """Return a rowid query shared by online pruning and offline maintenance."""
+    if path not in PATHS:
+        raise ValueError('未知归档路径')
+    if path in TIME_RETAINED_PATHS:
+        # Ingest normalizes to UTC. The extra day also covers legacy UTC offsets.
+        candidates = """SELECT rowid FROM collector_payloads
+            WHERE source_path=? AND observed_at<? AND julianday(observed_at)<julianday(?)"""
+        upper_bound = datetime.fromisoformat(cutoff) + timedelta(days=1)
+        params = (path, upper_bound.date().isoformat() + 'T23:59:59', cutoff)
+    else:
+        keep = 1 if path == '/api/client/shop-alerts' else 10
+        if mall is None:
+            candidates = f"""SELECT archive_rowid FROM (
+                SELECT rowid AS archive_rowid, {ARCHIVE_MALL_SQL} AS shop,
+                       row_number() OVER (PARTITION BY {ARCHIVE_MALL_SQL}
+                                          ORDER BY observed_at DESC, id DESC) AS position
+                FROM collector_payloads WHERE source_path=?
+            ) WHERE length(shop) BETWEEN 1 AND 40 AND shop NOT GLOB '*[^0-9]*'
+                AND position>?"""
+            params = (path, keep)
+        else:
+            candidates = f"""SELECT rowid FROM collector_payloads
+                WHERE source_path=? AND {ARCHIVE_MALL_SQL}=?
+                ORDER BY observed_at DESC, id DESC LIMIT -1 OFFSET ?"""
+            params = (path, mall, keep)
+    # Filter *after* ranking. A protected old batch is additional to the
+    # most recent ten. Some legacy IDs occur at multiple observation times.
+    return (f"""SELECT archive.rowid FROM collector_payloads AS archive
+                WHERE archive.rowid IN ({candidates})
+                AND NOT EXISTS (SELECT 1 FROM collector_snapshots AS snapshot
+                                WHERE snapshot.batch_id=archive.id)""", params)
+
+
+def prune_archive(db, path, mall):
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=35)).isoformat()
+    # Expire both traffic sources, including stores that have stopped uploading.
+    paths = TIME_RETAINED_PATHS if path in TIME_RETAINED_PATHS else (path, *TIME_RETAINED_PATHS)
+    for source in paths:
+        query, params = archive_candidates(source, cutoff, mall)
+        db.execute(f'DELETE FROM collector_payloads WHERE rowid IN ({query})', params)
+
+
 def init(db):
  db.executescript('''CREATE TABLE IF NOT EXISTS collector_records(dataset TEXT,mall_id TEXT,item_key TEXT,payload TEXT,captured TEXT,PRIMARY KEY(dataset,mall_id,item_key));
  CREATE TABLE IF NOT EXISTS collector_receipts(id TEXT PRIMARY KEY,observed_at TEXT,payload TEXT);
  CREATE TABLE IF NOT EXISTS collector_payloads(id TEXT,observed_at TEXT,source_path TEXT,body TEXT,PRIMARY KEY(id,observed_at));
  CREATE TABLE IF NOT EXISTS collector_shops(mall_id TEXT PRIMARY KEY,name TEXT,captured TEXT);
  CREATE TABLE IF NOT EXISTS collector_snapshots(dataset TEXT,mall_id TEXT,batch_id TEXT,captured TEXT,row_count INTEGER,source_total INTEGER,payload TEXT,PRIMARY KEY(dataset,mall_id));
- CREATE TABLE IF NOT EXISTS collector_current_items(dataset TEXT,mall_id TEXT,item_key TEXT,batch_id TEXT,captured TEXT,PRIMARY KEY(dataset,mall_id,item_key));''')
+ CREATE TABLE IF NOT EXISTS collector_current_items(dataset TEXT,mall_id TEXT,item_key TEXT,batch_id TEXT,captured TEXT,PRIMARY KEY(dataset,mall_id,item_key));
+ CREATE INDEX IF NOT EXISTS collector_payloads_path_obs ON collector_payloads(source_path, observed_at DESC);
+ CREATE INDEX IF NOT EXISTS collector_receipts_obs ON collector_receipts(observed_at DESC);
+ CREATE INDEX IF NOT EXISTS collector_snapshots_batch ON collector_snapshots(batch_id);''')
+ db.execute(f'''CREATE INDEX IF NOT EXISTS collector_payloads_shop_obs
+                ON collector_payloads(source_path, {ARCHIVE_MALL_SQL}, observed_at DESC, id DESC)''')
+ db.execute(f'''CREATE INDEX IF NOT EXISTS collector_receipts_shop_dataset_obs
+                ON collector_receipts({RECEIPT_MALL_SQL}, {RECEIPT_DATASET_SQL}, observed_at DESC, id DESC)''')
  bootstrap_current_snapshots(db)
 
 def current_activity_scope(rows,source_meta):
@@ -172,6 +230,26 @@ def record_attempt(connect,status,message):
  with connect() as db:
   db.execute("INSERT OR REPLACE INTO settings VALUES('collector_last_attempt',?)",(json.dumps({'at':datetime.now(timezone.utc).isoformat(),'status':status,'message':str(message)[:240]},ensure_ascii=False),))
 
+
+def existing_records(db, kind, mall, keys):
+    # Use fewer than 999 bound parameters, including dataset and shop. Most
+    # datasets only compare timestamps. Sidebar transitions also need payloads.
+    fields = 'item_key,captured,payload' if kind == 'shop_alerts' else 'item_key,captured'
+    existing = {}
+    for offset in range(0, len(keys), 500):
+        chunk = keys[offset:offset + 500]
+        parameters = ','.join('?' for _ in chunk)
+        rows = db.execute(f'''SELECT {fields} FROM collector_records
+            WHERE dataset=? AND mall_id=? AND item_key IN ({parameters})''', (kind, mall, *chunk))
+        existing.update((row['item_key'], row) for row in rows)
+    return existing
+
+
+def check_mall_fields(value, mall):
+    for field in ('mallId', 'mall_id', 'sourceMallId', 'source_mall_id'):
+        if field in value and str(value[field]).strip() != mall:
+            raise ValueError('采集来源店铺与目标店铺不一致')
+
 def ingest(envelope,connect):
  if not isinstance(envelope,dict) or envelope.get('path') not in PATHS:raise ValueError('不支持的采集结果类型')
  cid=envelope.get('id','')
@@ -180,40 +258,47 @@ def ingest(envelope,connect):
  body=sanitize(envelope.get('body'))
  if not isinstance(body,dict):raise ValueError('采集载荷为空')
  kind,array=PATHS[envelope['path']]
+ mall=str(body.get('mall_id','')).strip()
+ if not re.fullmatch(r'[0-9]{1,40}',mall):raise ValueError('店铺 ID 无效')
+ check_mall_fields(body,mall)
+ rows=body.get(array)
+ if not isinstance(rows,list) or len(rows)>100000:raise ValueError('记录列表格式或大小无效')
+ for row in rows:
+  if not isinstance(row,dict):raise ValueError('记录必须是对象')
+  check_mall_fields(row,mall)
  if kind=='shop_alerts':
   body={k:v for k,v in body.items() if k in ('mall_id','source_mall_id','store_name','collector_browser','collector_client_id','rows')}
   if isinstance(body.get('rows'),list):body['rows']=[{k:v for k,v in row.items() if k in FIELDS[kind]} if isinstance(row,dict) else row for row in body['rows']]
  fingerprint=hashlib.sha256(json.dumps([envelope['path'],body],sort_keys=True,ensure_ascii=False,allow_nan=False).encode()).hexdigest()
- mall=str(body.get('mall_id','')).strip()
- if not re.fullmatch(r'\d{1,40}',mall):raise ValueError('店铺 ID 无效')
  rows=body.get(array)
- if not isinstance(rows,list) or len(rows)>100000:raise ValueError('记录列表格式或大小无效')
  normalized={}
  for row in rows:
-  if not isinstance(row,dict):raise ValueError('记录必须是对象')
   row={k:v for k,v in row.items() if k in FIELDS[kind]}
   key=key_for(kind,row)
   if key in normalized and normalized[key]!=row:raise ValueError('同批记录有冲突的重复标识')
   normalized[key]=row
  source_meta=body.get('crawl_result',{}) if isinstance(body.get('crawl_result'),dict) else {}
  if kind=='shop_alerts' and str(body.get('source_mall_id') or '')!=mall:raise ValueError('店铺提醒来源店铺未确认')
- for source_mall in (body.get('source_mall_id'),source_meta.get('source_mall_id')):
-  if source_mall is not None and str(source_mall)!=mall:raise ValueError('采集来源店铺与目标店铺不一致')
+ check_mall_fields(source_meta,mall)
  is_complete=complete_snapshot(kind,list(normalized.values()),source_meta)
  if kind=='activities' and source_meta.get('enrollment_scope')=='current' and not is_complete:raise ValueError('当前活动筛选或分页未确认完整，保留上次状态')
  receipt={'id':cid,'fingerprint':fingerprint,'dataset':kind,'label':LABELS[kind],'mall_id':mall,'shop':str(body.get('store_name',''))[:200], 'browser':str(body.get('collector_browser',''))[:40],'client_id':str(body.get('collector_client_id',''))[:80],'observed_at':observed,'rows':len(normalized),'source_path':envelope['path'],'start_date':body.get('start_date'),'end_date':body.get('end_date'),'coverage':'完整当前快照' if is_complete else '采集器本批结果，未确认全量','source_meta':source_meta,'source_total':body.get('total_count')}
  with connect() as db:
+  # Serialize duplicate detection, the stale comparison, snapshot promotion
+  # and pruning with concurrent uploads of the same shop or batch.
+  if not db.in_transaction:db.execute('BEGIN IMMEDIATE')
   old=db.execute('SELECT observed_at,payload FROM collector_receipts WHERE id=?',(cid,)).fetchone()
   if old and json.loads(old['payload']).get('fingerprint')!=fingerprint:raise ValueError('同一同步批次 ID 对应了不同数据')
   if old and old['observed_at']==observed:return {**json.loads(old['payload']),'duplicate':True}
-  # Keep each sanitized source batch for future date/unit verification and history.
   db.execute('INSERT OR IGNORE INTO collector_payloads VALUES(?,?,?,?)',(cid,observed,envelope['path'],json.dumps(body,ensure_ascii=False,allow_nan=False)))
   stale=0
   unrecognized_page_skipped=0
   unrecognized_sidebar=(kind=='shop_alerts' and bool(normalized) and
    all(row.get('status')=='unknown' and row.get('evidence') in ('not_visible','group_badge') for row in normalized.values()))
+  existing=existing_records(db,kind,mall,list(normalized))
+  updates=[]
   for key,row in normalized.items():
-   current=db.execute('SELECT captured,payload FROM collector_records WHERE dataset=? AND mall_id=? AND item_key=?',(kind,mall,key)).fetchone()
+   current=existing.get(key)
    if current and current['captured']>observed:stale+=1;continue
    if kind=='shop_alerts':
     previous=json.loads(current['payload']) if current else {}
@@ -228,7 +313,8 @@ def ingest(envelope,connect):
     # observations of the same dot preserve a local acknowledgement.
     increased=(type(row.get('count')) is int and type(previous.get('count')) is int and row['count']>previous['count'])
     row['episodeStartedAt']=(previous.get('episodeStartedAt') or observed) if row['status']=='attention' and previous.get('status')=='attention' and not increased else observed if row['status']=='attention' else ''
-   db.execute('INSERT OR REPLACE INTO collector_records VALUES(?,?,?,?,?)',(kind,mall,key,json.dumps(row,ensure_ascii=False),observed))
+   updates.append((kind,mall,key,json.dumps(row,ensure_ascii=False),observed))
+  db.executemany('INSERT OR REPLACE INTO collector_records VALUES(?,?,?,?,?)',updates)
   promoted=False
   if is_complete:
    active=db.execute('SELECT captured FROM collector_snapshots WHERE dataset=? AND mall_id=?',(kind,mall)).fetchone()
@@ -244,7 +330,9 @@ def ingest(envelope,connect):
   if kind=='shop_alerts':receipt['unrecognized_page_rows_skipped']=unrecognized_page_skipped
   receipt['current_snapshot']=promoted
   receipt['message']=f'已接收 {len(normalized)} 条{LABELS[kind]}，旧版本跳过 {stale} 条'+('；已设为当前完整快照' if promoted else '')
-  db.execute('INSERT OR REPLACE INTO collector_receipts VALUES(?,?,?)',(cid,observed,json.dumps(receipt,ensure_ascii=False)))
+  if not old or old['observed_at']<=observed:
+   db.execute('INSERT OR REPLACE INTO collector_receipts VALUES(?,?,?)',(cid,observed,json.dumps(receipt,ensure_ascii=False)))
+  prune_archive(db,envelope['path'],mall)
  return receipt
 
 FLOW_METRICS=('impressionCount','clickCount','orderPayOrderNum','orderPayGoodsNum','clickImpressionRate','clickOrderRatio','orderPayImpressionRate')

@@ -12,14 +12,23 @@ function harness(options={}){
   wbSellerIdentity:async()=>({current_mall_id:'123',store_name:'shop'}),wbProductGuard:async()=>tab,
   wbEnqueue:async message=>uploads.push(message),wbFlush:async()=>{flushes++;return {pending:options.pending||0};}};
  vm.createContext(context);vm.runInContext(source+';globalThis.tick=wbAutoTick;globalThis.call=wbAutoCall;globalThis.today=wbAutoDay;',context);
+ require('./test_fixtures/collector-worker.cjs').installFlowTab(context,'https://agentseller-us.temu.com');
  if(!options.realCall)context.wbAutoCall=async(id,command,payload)=>{
   const dimension=payload.dimensions[0];requested.push(dimension);
   const code=options.errors?.[dimension];
   if(code){const error=Error('synthetic '+code);error.errorCode=code;throw error;}
-  return {items:[{time_dimension:dimension,data:{result:{impressionCount:0},trend_response:{success:true}}}]};
+  return {sourceMallId:'123',items:[{time_dimension:dimension,data:{result:{impressionCount:0},trend_response:{success:true}}}]};
  };
- return {run:()=>context.tick(tab,false,'123'),context,read:()=>state,requested,uploads,flushes:()=>flushes};
+ return {run:()=>context.tick(tab,false,'123'),scheduled:()=>context.tick(tab,true,'123',async()=>{},{scheduled:true}),
+   context,read:()=>state,requested,uploads,flushes:()=>flushes};
 }
+test('scheduled command records only real-time flow after all dimensions already completed today',async()=>{
+ const h=harness();
+ h.read().scopes[scope].day=h.context.today();
+ await h.scheduled();
+ assert.deepEqual(h.requested,[0]);
+ assert.equal(h.uploads.length,1);
+});
 test('week empty preserves earlier ranges, still collects month, and records partial scope without a complete day',async()=>{
  const h=harness({errors:{2:'FLOW_EMPTY_SUMMARY'}});await h.run();
  assert.deepEqual(h.requested,[0,1,4,5,2,3]);

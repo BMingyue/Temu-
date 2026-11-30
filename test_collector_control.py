@@ -113,6 +113,8 @@ class CollectorControlIsolationTests(unittest.TestCase):
 
     def test_pending_signal_is_scoped_and_clears_after_finish(self):
         client={**self.client('chromeclient1','10001','Chrome'),'version':'0.20.10'}
+        # An explicitly targeted online browser keeps its exclusive claim.
+        collector_control.bridge(self.data, {**client, 'claim': False})
         requested=collector_control.request(self.data,{'mall_id':'10001','client_id':'chromeclient1','task_type':'accelerator_status'})
         self.assertTrue(requested['command_id'])
         self.assertTrue(collector_control.bridge(self.data,{**client,'claim':False})['pending'])

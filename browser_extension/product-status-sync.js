@@ -76,13 +76,14 @@ async function wbProductWait(tabId, expectedUrl, {sourceOrigin, allowSellerOrigi
   }
   throw Error("商品同步页面尚未就绪");
 }
-async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onProgress=async()=>{}) {
+async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onProgress=async()=>{}, stageContext) {
+  const context=stageContext || {};
   const initial=await wbAutoRead();
   if (initial.authPaused&&!force) return initial;
   await globalThis.wbTrafficReady?.catch?.(()=>{});
   if (wbAutoRunning || globalThis.wbTrafficActive || wbProductHelper(sourceTab)) return {error:"已有采集任务或缺少当前店铺页面"};
   wbAutoRunning = true;
-  let ownTabId = null, ownMarker = "", scopeKey = "", attemptMall = expectedMall, suppressAuthTrip = false;
+  let scopeKey = "", attemptMall = expectedMall, suppressAuthTrip = false;
   const report = async message => {
     await wbAutoWrite({message});
     await onProgress(message).catch(()=>{});
@@ -91,9 +92,9 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
   try {
     let state = await wbAutoRead();
     if (!force && (state.authPaused || !state.enabled || Date.now() < Number(state.productRetryAt || 0))) return state;
-    sourceTab = await wbPrepareManualSourceTab(sourceTab,force,state);
+    if(!context.identity)sourceTab = await wbPrepareManualSourceTab(sourceTab,force,state);
     if (!wbSellerUrl(sourceTab?.url)&&!force)return state;
-    const identity = await wbCollectionIdentity(sourceTab,force);
+    const identity = context.identity || await wbCollectionIdentity(sourceTab,force);
     if (!identity) {
       state = await wbAutoRead();
       const message = state.authPaused ? WB_AUTH_REQUIRED : WB_SELLER_NOT_READY;
@@ -104,36 +105,48 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
     const mall = String(identity.current_mall_id || "");
     attemptMall = mall;
     if (!/^\d+$/.test(mall) || (expectedMall && expectedMall !== mall)) throw Error("商品同步店铺与工作台选择不一致");
-    await wbProductGuard(sourceTab.id,mall,identity.store_name || "");
     scopeKey = new URL(sourceTab.url).hostname + ":" + mall;
     const interval = typeof globalThis.wbAutoIntervalMs === "function" ? globalThis.wbAutoIntervalMs(state) : WB_PRODUCT_INTERVAL;
     if (!force && Date.now() - Number(state.scopes?.[scopeKey]?.productUpdatedAt || 0) < interval) return state;
-    ownMarker = crypto.randomUUID();
     const sourceOrigin = wbSellerUrl(sourceTab?.url) ? new URL(sourceTab.url).origin : "https://agentseller.temu.com";
     // Temu serves on-sale catalog (/visage-agent-seller/product/skc/pageQuery)
     // and enrollment log (/api/kiana/gamblers/marketing/enroll/list) on agentseller.temu.com.
     const origin = "https://agentseller.temu.com";
-    const urlFor = path => origin + path + "?wb_product_status=" + ownMarker;
-    const created = await wbCreateSilentTab(urlFor("/goods/list"),{sourceOrigin,sourceTabId:sourceTab.id,mall});
-    ownTabId = created.id;
+    const worker=await wbStageWorker(context,origin,"/goods/list","wb_product_status",mall,sourceTab);
+    const ownTabId=worker.id;
+    const urlFor=path=>origin+path+"?wb_product_status="+worker.marker;
+    await wbProductGuard(ownTabId,mall,identity.store_name || "",{sourceOrigin});
     await wbAutoWrite({productMallId:mall,productStartedAt:Date.now(),lastAutoStage:"products",productError:"",error:""});
     const failures = [], summaries = [];
     for (const [command,path,dataset,label] of [
       ["PRODUCTS","/goods/list","products","在售商品"],
       ["ACTIVITIES","/activity/marketing-activity/log","activities","当前活动报名"]
     ]) {
+      if(context.stage && context.stage!==dataset)continue;
       try {
-        if ((await wbAutoRead()).authPaused) throw wbAuthError();
+        const latest=await wbAutoRead();
+        if (latest.authPaused) throw wbAuthError();
+        if(context.scheduled && !latest.enabled)throw Error("自动更新已暂停");
         await report("正在采集"+label+"，请保持商家后台登录");
-        if (command !== "PRODUCTS") await chrome.tabs.update(ownTabId,{url:urlFor(path),active:false});
-        const readyTab = await wbProductWait(ownTabId,urlFor(path),{sourceOrigin,crossOriginGraceMs:8000});
-        await wbProductGuard(sourceTab.id,mall,identity.store_name || "");
-        await wbProductGuard(ownTabId,mall,identity.store_name || "",{sourceOrigin});
-        const result = await wbAutoCall(ownTabId,command,{mallId:mall,requestHeaders:{mallid:mall},
+        let readyTab=await wbCheckWorker(worker,context);
+        const read=()=>wbAutoCall(ownTabId,command,{mallId:mall,requestHeaders:{mallid:mall},
           ...(dataset === "activities" ? {enrollmentScope:"current"} : {})});
-        await wbProductGuard(sourceTab.id,mall,identity.store_name || "");
-        await wbProductGuard(ownTabId,mall,identity.store_name || "",{sourceOrigin});
+        let result;
+        try{result=await read()}
+        catch(error){
+          if(dataset!=="activities" || error.crossOriginAuth || wbIsAuthExpiredError(error) ||
+             /mallid|店铺|权限|访问人数|429|繁忙|验证|取消/i.test(String(error.message)))throw error;
+          await wbCheckWorker(worker,context);
+          await chrome.tabs.update(ownTabId,{url:urlFor(path),active:false});
+          await wbProductWait(ownTabId,urlFor(path),{sourceOrigin,crossOriginGraceMs:8000});
+          readyTab=await wbCheckWorker(worker,context);
+          result=await read();
+        }
+        await wbCheckWorker(worker,context);
         if (String(result.sourceMallId || "") !== mall) throw Error("采集请求 mallid 不匹配，本批未保存");
+        if(result.rows?.some(row=>["mallId","mall_id"].some(key=>Object.hasOwn(row,key) && String(row[key])!==mall))){
+          throw Error("采集结果行店铺不匹配，本批未保存");
+        }
         if (result.complete !== true) {
           const reasons={page_limit:"达到分页安全上限",time_limit:"达到本轮采集时限",empty_page_before_total:"平台提前返回空页"};
           const count=dataset === "products" ? result.collectedSkcs : result.enrollmentCount;
@@ -142,6 +155,7 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
         }
         const meta = {source:"browser_extension",source_mall_id:mall,pages:result.pages,total:result.total,
           page_size:result.pageSize,complete:true,completion_reason:result.completionReason,source_url:new URL(readyTab.url).origin+path,
+          worker_page:new URL(readyTab.url).origin+new URL(readyTab.url).pathname,
           ...(dataset === "products" ? {sale_scope:"on_sale",collected_skc_count:result.collectedSkcs,
             category_coverage:result.categoryCoverage || null,
             category_diagnostics:result.categoryDiagnostics || null,
@@ -158,7 +172,7 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
         summaries.push(label+" "+result.total+" 条"+categorySummary);
         await report(label+"已同步（"+result.total+" 条）"+categorySummary);
       } catch (error) {
-        if (error?.crossOriginAuth === true || wbIsAuthExpiredError(error)) throw error;
+        if (error?.crossOriginAuth === true || wbIsAuthExpiredError(error) || wbScopeMismatch(error)) throw error;
         failures.push(label+"："+String(error.message || error));
         await report(label+"未完成："+String(error.message || error));
       }
@@ -166,8 +180,12 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
     if (failures.length) throw Error([...summaries,...failures].join("；"));
     state = await wbAutoRead();
     const stamp = Date.now();
-    await wbAutoWrite({scopes:{...state.scopes,[scopeKey]:{...state.scopes?.[scopeKey],productUpdatedAt:stamp}},
-      productRetryAt:0,productFailures:0,productError:"",error:"",finishedAt:stamp,productFinishedAt:stamp,
+    const scope={...state.scopes?.[scopeKey]};
+    for(const key of context.stage?[context.stage]:["products","activities"])scope[key+"UpdatedAt"]=stamp;
+    scope.productUpdatedAt=Math.min(scope.productsUpdatedAt||0,scope.activitiesUpdatedAt||0);
+    await wbAutoWrite({scopes:{...state.scopes,[scopeKey]:scope},
+      productRetryAt:0,productFailures:0,productError:"",error:"",finishedAt:stamp,
+      ...(context.stage?{[context.stage+"FinishedAt"]:stamp}:{productFinishedAt:stamp}),
       message:summaries.join("；")+"；已静默同步本地"});
   } catch (error) {
     let message = String(error.message || error);
@@ -181,8 +199,12 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
     const delay = typeof globalThis.wbRetryBackoffMs === "function" ? globalThis.wbRetryBackoffMs(failures) : WB_PRODUCT_INTERVAL;
     await wbAutoWrite({productMallId:attemptMall,productFailures:failures,productRetryAt:Date.now()+delay,productError:message,
       error:force?message:"",message:"商品状态更新未完成："+message});
+    return {...await wbAutoRead(),scopeMismatch:wbScopeMismatch(message)};
   } finally {
-    try { if (ownTabId != null) await wbCloseSilentTab(ownTabId,"wb_product_status",ownMarker,{suppressAuthTrip}); }
+    try {
+      if(context.worker)context.worker.suppressAuthTrip=suppressAuthTrip;
+      if(!stageContext || suppressAuthTrip || !context.worker?.ready)await wbReleaseStageWorker(context);
+    }
     finally { wbAutoRunning = false; }
   }
   return wbAutoRead();
@@ -192,21 +214,22 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
 
 // For every on-sale target, read membership in a complete bounded US growing set.
 // User-confirmed rule: the growing badge means enabled; its absence means disabled.
-async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", onProgress=async()=>{}) {
+async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", onProgress=async()=>{}, stageContext) {
+  const context=stageContext || {};
   const initial=await wbAutoRead();
   if (initial.authPaused&&!force) return initial;
   await globalThis.wbTrafficReady?.catch?.(()=>{});
   if (wbAutoRunning || globalThis.wbTrafficActive || wbProductHelper(sourceTab)) return {error:"已有采集任务或缺少当前店铺页面"};
   wbAutoRunning=true;
   let ownTabId=null,marker="",mall=expectedMall,suppressAuthTrip=false;
-  const report=async message=>{await wbAutoWrite({message});await Promise.resolve().then(()=>onProgress(message)).catch(()=>{})};
+  const report=async (message,counts)=>{await wbAutoWrite({message});await onProgress(message,counts)};
   const runBody=async()=>{
   try {
     let state=await wbAutoRead();
     if (!force && (state.authPaused || !state.enabled || Date.now()<Number(state.acceleratorRetryAt||0))) return state;
-    sourceTab=await wbPrepareManualSourceTab(sourceTab,force,state);
+    if(!context.identity)sourceTab=await wbPrepareManualSourceTab(sourceTab,force,state);
     if (!wbSellerUrl(sourceTab?.url)&&!force)return state;
-    const identity=await wbCollectionIdentity(sourceTab,force);
+    const identity=context.identity || await wbCollectionIdentity(sourceTab,force);
     if (!identity) {
       state=await wbAutoRead();
       const message=state.authPaused?WB_AUTH_REQUIRED:WB_SELLER_NOT_READY;
@@ -214,7 +237,8 @@ async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", 
     }
     mall=String(identity.current_mall_id||"");
     if (!/^\d+$/.test(mall) || expectedMall && expectedMall!==mall) throw Error("加速器采集店铺与工作台选择不一致");
-    await wbProductGuard(sourceTab.id,mall,identity.store_name||"");
+    const manual=(await chrome.storage.local.get("temuCollectorState.v2"))["temuCollectorState.v2"];
+    if(wbManualTaskBusy(manual))throw Error("手动采集仍在运行，请先在采集面板停止任务");
     const scopeKey="accelerators-us-catalog:"+mall;
     const interval = typeof globalThis.wbAutoIntervalMs === "function" ? globalThis.wbAutoIntervalMs(state) : WB_PRODUCT_INTERVAL;
     if (!force && Date.now()-Number(state.scopes?.[scopeKey]?.updatedAt||0)<interval) return state;
@@ -251,36 +275,36 @@ async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", 
     marker=crypto.randomUUID();
     await wbAutoWrite({acceleratorMallId:mall,acceleratorError:"",lastAutoStage:"accelerators",acceleratorStartedAt:Date.now()});
     await report("正在静默核对全部在售商品的加速器：共 "+targetIds.size+" 个，按流量加速中标志判定开关");
-    const url="https://agentseller-us.temu.com/main/flux-analysis?wb_accelerator_status="+marker;
-    const sourceOrigin=new URL(sourceTab.url).origin;
     if(targetIds.size){
-      const created=await wbCreateSilentTab(url,{sourceOrigin,sourceTabId:sourceTab.id,mall});
-      ownTabId=created.id;
-      await wbProductWait(ownTabId,url,{sourceOrigin,crossOriginGraceMs:8000});
+      const worker=await wbStageWorker(context,"https://agentseller-us.temu.com","/main/flux-analysis","wb_accelerator_status",mall,sourceTab);
+      ownTabId=worker.id;
+      marker=worker.marker;
+      await wbProductGuard(ownTabId,mall,identity.store_name||"",{sourceOrigin:new URL(sourceTab.url).origin});
     }
     const guard=async()=>{
       const current=await wbAutoRead();
       if (current.authPaused) throw wbAuthError();
-      if (!force && current.enabled===false) throw Error("自动更新已暂停");
-      await wbProductGuard(sourceTab.id,mall,identity.store_name||"");
+      if ((!force || context.scheduled) && current.enabled===false) throw Error("自动更新已暂停");
       if(ownTabId!=null){
-        const owned=await wbProductGuard(ownTabId,mall,identity.store_name||"",{sourceOrigin});
-        const currentUrl=new URL(owned.url),expected=new URL(url);
-        if (currentUrl.origin!==expected.origin || currentUrl.pathname!==expected.pathname ||
-            currentUrl.searchParams.get("wb_accelerator_status")!==marker) throw Error("加速器采集页面已变化，本轮停止");
+        const owned=await wbCheckWorker(context.worker,context);
+        if(new URL(owned.url).pathname!=="/main/flux-analysis")throw Error("加速器采集页面已变化，本轮停止");
       }
     };
     const observed=new Map();let pages=0,batches=0;
+    let pending=[];
     for(let offset=0;offset<targets.spuIds.length;offset+=20){
       await guard();
       const productIds=targets.spuIds.slice(offset,offset+20),batchIds=new Set(productIds);
-      const result=await wbAutoCall(ownTabId,"ACCELERATORS_QUERY",{mallId:mall,marker,productIds,includeTrafficAttention:true,skcIdsBySpu:Object.fromEntries(productIds.map(id=>[id,targets.skcIdsBySpu[id]]))});
+      const result=await wbAutoCall(ownTabId,"ACCELERATORS_QUERY",{mallId:mall,marker,productIds,includeTrafficAttention:true,
+        skcIdsBySpu:Object.fromEntries(productIds.map(id=>[id,targets.skcIdsBySpu[id]]))},{readyTimeout:0});
       await guard();
-      if(result.success!==true || String(result.sourceMallId||"")!==mall || result.complete!==true || result.stateRule!=="flow_grow_badge_v1" || !Array.isArray(result.rows)) throw Error("原生加速器查询未完整返回同店铺标志核对结果");
+      if(String(result.sourceMallId||"")!==mall)throw Error("原生加速器查询店铺不匹配");
+      if(result.success!==true || result.complete!==true || result.stateRule!=="flow_grow_badge_v1" || !Array.isArray(result.rows)) throw Error("原生加速器查询未完整返回同店铺标志核对结果");
       if(result.trafficAttentionRule!=="temu_native_flow_limit_v1" || !Number.isSafeInteger(result.trafficAttentionRows) || result.trafficAttentionRows<0 || result.trafficAttentionRows>productIds.length ||
           !Number.isSafeInteger(result.trafficAttentionKnown) || result.trafficAttentionKnown<0 || result.trafficAttentionKnown>result.trafficAttentionRows) throw Error("流量待关注查询器版本或覆盖证据不完整，请刷新商家后台后再更新");
       const returned=new Set(),rows=[];
       for(const row of result.rows){
+        if(String(row.mallId||"")!==mall || (row.mall_id!=null && String(row.mall_id)!==mall))throw Error("加速器商品行店铺不匹配，本批未保存");
         const id=String(row.spuId||"");
         if(!batchIds.has(id) || row.siteName!=="美国站" || returned.has(id) || !["enabled","disabled"].includes(row.status)) throw Error("加速器标志核对返回了清单外、重复、状态不明或站点不符的商品");
         if(!["trafficAttention","flowLimitStatus","trafficAttentionSource","trafficAttentionLabel"].every(field=>Object.hasOwn(row,field)))throw Error("流量待关注查询缺少原生标记字段，本批未保存");
@@ -300,21 +324,28 @@ async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", 
       if(!Number.isSafeInteger(result.rawCount) || !Number.isSafeInteger(result.total) || result.total<0 || result.total>productIds.length || result.rawCount!==result.total || enabledCount!==result.total || result.pages!==1)throw Error("加速器标志集合条数或分页证据不一致，本批未保存");
       for(const row of rows)observed.set(row.spuId,row.status);
       pages+=Number(result.pages)||1;batches++;
-      await guard();
-      await wbEnqueue({method:"POST",path:"/api/client/products/accelerators/upload",body:{
-        mall_id:mall,source_mall_id:mall,store_name:identity.store_name||"",rows,
+      pending.push(result);
+      if(pending.length===5 || observed.size===targetIds.size){
+       await wbEnqueue({method:"POST",path:"/api/client/products/accelerators/upload",body:{
+        mall_id:mall,source_mall_id:mall,store_name:identity.store_name||"",rows:pending.flatMap(batch=>batch.rows),
         crawl_result:{source:"native_flow_catalog_query",source_mall_id:mall,complete:false,scan_id:marker,
           catalog_captured:targets.catalogCaptured,target_hash:targets.targetHash,target_count:targetIds.size,
-          batch:batches,batch_target_count:productIds.length,raw_count:result.rawCount,total:result.total,pages:result.pages,detail_queries:result.detailRequests||0,diagnostics:result.diagnostics||[],
+          batch:batches,batch_target_count:pending.reduce((n,b)=>n+b.rows.length,0),
+          raw_count:pending.reduce((n,b)=>n+b.rawCount,0),total:pending.reduce((n,b)=>n+b.total,0),pages:pending.length,
+          detail_queries:pending.reduce((n,b)=>n+(b.detailRequests||0),0),diagnostics:pending.flatMap(b=>b.diagnostics||[]),
           state_rule:result.stateRule,traffic_attention_rule:result.trafficAttentionRule||null,
-          traffic_attention_rows:result.trafficAttentionRows??null,traffic_attention_known:result.trafficAttentionKnown??null,
+          traffic_attention_rows:pending.reduce((n,b)=>n+b.trafficAttentionRows,0),
+          traffic_attention_known:pending.reduce((n,b)=>n+b.trafficAttentionKnown,0),
           source_url:"https://agentseller-us.temu.com/main/flux-analysis"}
       }});
       const sync=await wbFlush();
       if(sync.pending)throw Error("加速器状态已保存在扩展，待补传 "+sync.pending+" 批");
+      pending=[];
+      }
       const enabled=[...observed.values()].filter(value=>value==="enabled").length,disabled=[...observed.values()].filter(value=>value==="disabled").length;
-      await report("全部在售加速器已查询 "+observed.size+" / "+targetIds.size+"：已开启 "+enabled+"，未开启 "+disabled+"，待确认 "+(observed.size-enabled-disabled));
-      if(offset+20<targets.spuIds.length)await new Promise(resolve=>setTimeout(resolve,350));
+      await report("全部在售加速器已查询 "+observed.size+" / "+targetIds.size+"：已开启 "+enabled+"，未开启 "+disabled+"，待确认 "+(observed.size-enabled-disabled),
+        {current:batches,total:Math.ceil(targetIds.size/20),unit:"批",items_collected:observed.size,items_total:targetIds.size});
+      if(offset+20<targets.spuIds.length)await new Promise(resolve=>setTimeout(resolve,150));
     }
     await guard();
     const currentTargets=await readTargets();
@@ -327,7 +358,7 @@ async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", 
     if(unknownIds.length)throw Error(coverage+"；平台未明确返回的商品保留待确认，不视为未开启");
     state=await wbAutoRead();const stamp=Date.now();
     await wbAutoWrite({scopes:{...state.scopes,[scopeKey]:{updatedAt:stamp}},acceleratorRetryAt:0,acceleratorFailures:0,acceleratorMallId:mall,
-      acceleratorFinishedAt:stamp,acceleratorError:"",message:"加速器已静默核对 · "+coverage+"（美国站）"});
+      acceleratorFinishedAt:stamp,acceleratorError:"",error:"",message:"加速器已静默核对 · "+coverage+"（美国站）"});
   }catch(error){
     let message=String(error.message||error);
     if (error?.crossOriginAuth === true) {
@@ -339,8 +370,12 @@ async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", 
     const failures=Number(prev.acceleratorFailures||0)+1;
     const delay=typeof globalThis.wbRetryBackoffMs==="function"?globalThis.wbRetryBackoffMs(failures):WB_PRODUCT_INTERVAL;
     await wbAutoWrite({acceleratorMallId:mall,acceleratorFailures:failures,acceleratorRetryAt:Date.now()+delay,acceleratorError:message,message:"加速器更新未完成："+message});
+    return {...await wbAutoRead(),error:message,scopeMismatch:wbScopeMismatch(message)};
   }finally{
-    try { if (ownTabId!=null) await wbCloseSilentTab(ownTabId,"wb_accelerator_status",marker,{suppressAuthTrip}); }
+    try {
+      if(context.worker)context.worker.suppressAuthTrip=suppressAuthTrip;
+      if(!stageContext || suppressAuthTrip || !context.worker?.ready)await wbReleaseStageWorker(context);
+    }
     finally { wbAutoRunning=false; }
   }
   return wbAutoRead();

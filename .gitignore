@@ -35,6 +35,7 @@
 !/maintenance/
 !/test_fixtures/
 /test_fixtures/*
+!/test_fixtures/collector-worker.cjs
 !/test_fixtures/sidebar-menus/
 !/test_fixtures/gpt-upload-20261103/
 /test_fixtures/gpt-upload-20261103/*

@@ -1,8 +1,9 @@
 'use client';
-import { useCallback, useEffect, useState } from 'react';
+import { useState } from 'react';
 import { RefreshCw, VolumeX } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 
+import CollectorProgress, {useCollectorControl, wakeCollector, mallClient} from './collector-progress';
 type Row = Record<string, any>;
 
 const stamp = (v?: string) => {
@@ -23,43 +24,14 @@ export default function SilentCollectorBar({
   clientId?: string;
   compact?: boolean;
 }) {
-  const [control, setControl] = useState<Row | null>(null);
+  const control = useCollectorControl();
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState('');
 
-  const load = useCallback(async () => {
-    try {
-      const r = await fetch('/api/collector/control', { cache: 'no-store' });
-      if (r.ok) setControl((await r.json()) as Row);
-    } catch {}
-  }, []);
-
-  useEffect(() => {
-    void load();
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void load();
-    }, 8000);
-    const onVis = () => {
-      if (!document.hidden) void load();
-    };
-    document.addEventListener('visibilitychange', onVis);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVis);
-    };
-  }, [load]);
-
   const clients: Row[] = Object.values(control?.clients || {});
-  const client =
-    (clientId && control?.clients?.[clientId]) ||
-    clients
-      .filter((c) => mallId && c.mall_id === mallId)
-      .sort((a, b) => Date.parse(b.at || '') - Date.parse(a.at || ''))[0] ||
-    clients.sort((a, b) => Date.parse(b.at || '') - Date.parse(a.at || ''))[0] ||
-    null;
-
-  const targetMall = mallId || client?.mall_id || '';
-  const activeClientId = client?.client_id || clientId || '';
+  const targetMall = mallId || clients.find(client => client.client_id === clientId)?.mall_id || '';
+  const client = mallClient(clients, targetMall, clientId);
+  const activeClientId = client?.client_id || '';
   const policies = control?.auto_policies || {};
   const policy =
     (activeClientId && policies[activeClientId]) ||
@@ -72,10 +44,11 @@ export default function SilentCollectorBar({
 
   const enabled = typeof policy.enabled === 'boolean' ? policy.enabled : autoState.enabled !== false;
   const interval = Number(policy.interval_minutes || autoState.interval_minutes || 60);
-  const online = Boolean(client?.at && Date.now() - Date.parse(client.at) < 90000);
+  const online = Boolean(client?.at && Date.now() - Date.parse(client.at) < 120000);
   const runningCmd = (control?.commands || []).find(
-    (cmd: Row) => (!targetMall || cmd.mall_id === targetMall) && ['queued', 'running'].includes(cmd.status),
+    (cmd: Row) => (targetMall && cmd.mall_id === targetMall) && ['queued', 'running'].includes(cmd.status),
   );
+  const latest = runningCmd || control?.commands?.find((cmd: Row) => cmd.mall_id === targetMall);
   const runningAuto = !authPaused && Boolean(autoState.running || runningCmd);
 
   const lastSync =
@@ -97,7 +70,7 @@ export default function SilentCollectorBar({
         headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
         body: JSON.stringify({
           mall_id: targetMall,
-          client_id: client?.client_id || clientId,
+          client_id: activeClientId,
           silent_mode: true,
           reset_backoff: true,
           ...patch,
@@ -106,7 +79,7 @@ export default function SilentCollectorBar({
       const data = (await response.json()) as Row;
       if (!response.ok) throw Error(data.error || '自动采集设置保存失败');
       setFeedback(patch.enabled === false ? '已暂停自动巡航' : '静默自动采集已生效');
-      await load();
+      wakeCollector();
     } catch (e: any) {
       setFeedback(e?.message || '设置未生效');
     } finally {
@@ -131,14 +104,14 @@ export default function SilentCollectorBar({
         headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
         body: JSON.stringify({
           mall_id: targetMall,
-          client_id: client?.client_id || clientId,
+          client_id: activeClientId,
           task_type: 'full_sync',
         }),
       });
       const data = (await response.json()) as Row;
       if (!response.ok) throw Error(data.error || '静默同步发起失败');
-      setFeedback('已下发后台全量静默同步（不抢焦点）');
-      await load();
+      setFeedback(data.message || '已下发后台全量静默同步');
+      wakeCollector();
     } catch (e: any) {
       setFeedback(e?.message || '发起失败');
     } finally {
@@ -185,6 +158,7 @@ export default function SilentCollectorBar({
         </div>
       </div>
 
+      {latest && <CollectorProgress key={latest.id} task={latest} />}
       <div className="scb-controls">
         <button
           type="button"

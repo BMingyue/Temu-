@@ -164,6 +164,12 @@
     return raw && !/^\d{3}\b/.test(raw) && !/^\s*[\[{]/.test(raw) ? raw : "Temu 数据请求失败，请刷新页面后重试";
   };
   const jsonFetch = async (url, options = {}, requestContext = {}) => {
+    const guarded = ["/visage-agent-seller/product/skc/pageQuery","/api/kiana/gamblers/marketing/enroll/list",
+      "/api/flow/analysis/overview","/api/flow/analysis/trend","/api/flow/analysis/list"].includes(url) || (url==="/kirogi/bg/mms/recentOrderList" && requestContext.label?.startsWith("每日巡检"));
+    const mall=Object.entries(options.headers || {}).find(([key])=>key.toLowerCase()==="mallid")?.[1];
+    const checkShop=()=>{
+      if(guarded && (!/^\d+$/.test(String(mall||"")) || currentMallId()!==String(mall)))throw Error("采集页面 Cookie 店铺不匹配，本批未保存");
+    };
     const retryDelays = [5000, 10000, 20000, 30000, 45000];
     const visitorRetryDelays = [30000, 60000];
     let lastError = "";
@@ -172,11 +178,27 @@
       let visitorLimited = false;
       try {
         const startedAt = performance.now();
+        checkShop();
         const response = await fetch(url, {credentials: "include", ...options});
         const text = await response.text();
         progress({stage:"network", metric:{url:String(url).split("?")[0], bytes:new TextEncoder().encode(text).length, durationMs:performance.now() - startedAt}});
         let data = null;
         try { data = JSON.parse(text); } catch {}
+        if(guarded && (Number(data?.error_code ?? data?.errorCode)===40001 || response.status===401 ||
+            /\/(?:auth|login|signin|authorize)(?:[/.?#_-]|$)/i.test(response.url||""))){
+          throw Object.assign(Error("Temu 账号未登录或登录已失效，请重新登录"),{authExpired:true,authUrl:response.url});
+        }
+        checkShop();
+        if(guarded && data){
+          const stack=[data];
+          while(stack.length){
+            const entry=stack.pop();
+            for(const [key,value] of Object.entries(entry)){
+              if(["mallId","mall_id","sourceMallId","source_mall_id"].includes(key) && String(value)!==String(mall))throw Error("接口返回的店铺不匹配，本批未保存");
+              if(value && typeof value==="object")stack.push(value);
+            }
+          }
+        }
         const errorCode = Number(data?.error_code ?? data?.errorCode);
         const errorMessage = String(data?.error_msg || data?.errorMsg || "");
         visitorLimited = response.status === 429 || /too many visitors/i.test(errorMessage);
@@ -187,6 +209,7 @@
         requestContext.lastReason = lastError;
         if (!transient || (visitorLimited ? attempt >= visitorRetryDelays.length : attempt >= retryDelays.length)) throw errorWithTechnicalInfo(lastError,lastTechnicalInfo);
       } catch (error) {
+        if(error?.authExpired)throw error;
         const rawError = String(error?.message || error);
         visitorLimited ||= /429|too many visitors/i.test(rawError);
         const transient = /429|40002|network timeout|try again later|操作太快|failed to fetch|networkerror|load failed/i.test(rawError);
@@ -516,7 +539,7 @@
       collectedSkcs += pageRows.length;
       pageRows.forEach(rememberCategorySchema);
       rows.push(...compactProductRows(pageRows));
-      progress({stage:"products", message:`在售商品：已采集 ${collectedSkcs}${total ? ` / ${total}` : ""} 个 SKC，展开 ${rows.length} 个 SKU`, current:page, total:total ? Math.ceil(total / pageSize) : Math.max(page, 1), rows:rows.length});
+      progress({stage:"products", message:`在售商品：已采集 ${collectedSkcs}${total ? ` / ${total}` : ""} 个 SKC，展开 ${rows.length} 个 SKU`, current:page, total:total ? Math.ceil(total / pageSize) : Math.max(page, 1), items_collected:collectedSkcs, items_total:total, unit:"页", rows:rows.length});
       if (!pageRows.length) {
         complete = !total || collectedSkcs >= total;
         completionReason = total ? "empty_page_after_total" : "empty_catalog";
@@ -636,7 +659,7 @@
       if (enrollmentCount > total) throw new Error("报名记录条数超过平台总数，保留上次完整状态");
       rows.push(...compactActivityRows(list));
       if (rows.length > 100000) throw new Error("报名 SKU 明细超过单批 100000 行，保留上次完整状态");
-      progress({stage:"activities", message:`${sessionStatusFilter == null ? "活动报名" : "未开始＋进行中活动"}：已采集 ${enrollmentCount}${total ? ` / ${total}` : ""} 条，展开 ${rows.length} 个 SKU 价格`, current:pageNo, total:total ? Math.ceil(total / limit) : pageNo, rows:rows.length});
+      progress({stage:"activities", message:`${sessionStatusFilter == null ? "活动报名" : "未开始＋进行中活动"}：已采集 ${enrollmentCount}${total ? ` / ${total}` : ""} 条，展开 ${rows.length} 个 SKU 价格`, current:pageNo, total:total ? Math.ceil(total / limit) : pageNo, items_collected:enrollmentCount, items_total:total, unit:"页", rows:rows.length});
       if (!list.length) {
         complete = enrollmentCount === total;
         completionReason = complete ? "empty_catalog" : "empty_page_before_total";
@@ -648,7 +671,7 @@
         break;
       }
       pageNo += 1;
-      await sleep(1300);
+      await sleep(300);
     }
     const represented = new Set(rows.filter(row=>row.skuId).map(row=>row.enrollId));
     if (represented.size !== seen.size) throw new Error("部分报名记录未返回 SKU 明细，保留上次完整状态");
@@ -792,7 +815,7 @@
     }
     return {success:true, waitedMs:Math.round(performance.now() - startedAt)};
   }
-  async function flow({dimensions = [0], requestHeaders = {}, capturedPayload = {}, capturedTrendPayload = {}}) {
+  async function flow({dimensions = [0], requestHeaders = {}, capturedMallId = "", capturedPayload = {}, capturedTrendPayload = {}}) {
     const items = [];
     const dimensionNames = {0:"实时", 1:"近1日", 2:"本周", 3:"本月", 4:"近7日", 5:"近30日"};
     for (let index = 0; index < dimensions.length; index += 1) {
@@ -800,7 +823,7 @@
       const label = dimensionNames[dimension] || `维度 ${dimension}`;
       const overview = await post("/api/flow/analysis/overview", {...(capturedPayload || {}), timeDimension: dimension}, requestHeaders, {label:`${label}概览接口`});
       const overviewReceivedAt = new Date().toISOString();
-      await sleep(2000);
+      await sleep(450);
       const trend = await post("/api/flow/analysis/trend", {...(capturedTrendPayload || {}), trendType: 1, timeDimension: dimension}, requestHeaders, {label:`${label}趋势接口`});
       if (overview.success !== true) throw new Error(overview.errorMsg || `流量维度 ${dimension} 获取失败`);
       if (trend.success !== true) throw new Error(trend.errorMsg || "流量趋势未完整返回，保留上次数据");
@@ -812,7 +835,7 @@
       items.push({time_dimension: dimension, data: {result: overview.result || {}, response: overview, trend_response: trend, source_page: location.origin + location.pathname, site_label: Array.from(document.querySelectorAll("h1,h2,h3")).map(el => (el.textContent || "").trim()).find(text => /^商品流量\s*[·・—-]\s*.+/.test(text))?.replace(/^商品流量\s*[·・—-]\s*/, "") || null, request_scope: {timeDimension: dimension, trendType: 1}, overview_received_at: overviewReceivedAt, trend_received_at: new Date().toISOString()}});
       progress({stage:"flow", message:`${label}流量完成（${items.length}/${dimensions.length}）`, current:items.length, total:dimensions.length});
     }
-    return {success: true, items};
+    return {success: true, items, sourceMallId:capturedMallId};
   }
   function seconds(day, end = false) {
     return Math.floor(new Date(`${day.replace(/-/g, "/")} ${end ? "23:59:59" : "00:00:00"}`).getTime() / 1000);
@@ -912,7 +935,14 @@
     });
     return found;
   }
-  async function orderAudit({startDate, endDate, requestHeaders = {}, thresholdHours = 72} = {}) {
+  async function orderAudit({startDate, endDate, requestHeaders = {}, thresholdHours = 72, mallId} = {}) {
+    const sourceMallId=currentMallId();
+    const mallHeaders=Object.entries(requestHeaders).filter(([key])=>key.toLowerCase()==="mallid");
+    if(!/^\d+$/.test(sourceMallId) || mallId!==sourceMallId || !mallHeaders.length ||
+       mallHeaders.some(([,value])=>String(value)!==sourceMallId))throw Error("订单巡检请求店铺不匹配，本批未保存");
+    // Captures may spell this header differently; fetch must receive a single value.
+    requestHeaders=Object.fromEntries(Object.entries(requestHeaders).filter(([key])=>key.toLowerCase()!=="mallid"));
+    requestHeaders.mallid=sourceMallId;
     const cancelled = new Map(), abnormal = new Map(), overdue = new Map(), poolTotals = {};
     const pools = [
       {fulfillmentMode:0, queryType:6, label:"卖家发货订单状态筛查"},
@@ -959,6 +989,7 @@
     return {
       success:true,
       range:{start_date:startDate,end_date:endDate,threshold_hours:Number(thresholdHours || 72)},
+      sourceMallId,
       cancelled_count:cancelled.size,
       cancelled_orders:[...cancelled.values()].slice(0,100),
       logistics_exception_count:abnormal.size,
@@ -1339,7 +1370,7 @@
     let result;
     activeRequestId = event.data.id;
     try { result = await handlers[event.data.command](event.data.payload || {}); }
-    catch (error) { result = {success: false, error: String(error?.message || error), technicalInfo:String(error?.technicalInfo || ""), ...(event.data.command === "FLOW" && error?.errorCode === "FLOW_EMPTY_SUMMARY" ? {errorCode:"FLOW_EMPTY_SUMMARY"} : {})}; }
+    catch (error) { result = {success: false, ...(error?.authExpired ? {authExpired:true,authUrl:error.authUrl} : {}), error: String(error?.message || error), technicalInfo:String(error?.technicalInfo || ""), ...(event.data.command === "FLOW" && error?.errorCode === "FLOW_EMPTY_SUMMARY" ? {errorCode:"FLOW_EMPTY_SUMMARY"} : {})}; }
     window.postMessage({source: "temu-dashboard-page", id: event.data.id, result}, "*");
   });
 })();

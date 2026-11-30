@@ -29,11 +29,11 @@ function harness(origin=ORIGIN){
   return {window,listeners,posted,calls,attributes,context,runtime,load,request};
 }
 
-test('protocol 2 bridge announces readiness and only forwards PING or an explicitly scoped panel open',async()=>{
+test('protocol 2 bridge forwards PING, payload-free wake, and an explicitly scoped panel open',async()=>{
   const h=harness(),runtime=h.runtime();await h.load(runtime);
   const ready=h.posted[0].data;
   assert.equal(ready.event,'WORKBENCH_BRIDGE_READY');assert.equal(ready.bridgeProtocol,2);
-  assert.equal(ready.bridgeVersion,'local_web_bridge_v2');assert.equal(h.calls.length,0);
+  assert.equal(ready.bridgeVersion,'local_web_bridge_v2_wake');assert.equal(h.calls.length,0);
   await h.request({});
   const ping=h.posted.at(-1).data.result;
   assert.equal(ping.ok,true);assert.equal(ping.bridgeInstance,ready.bridgeInstance);
@@ -41,7 +41,9 @@ test('protocol 2 bridge announces readiness and only forwards PING or an explici
     scan:true,submit:true,trafficLock:'acquire',price:99});
   assert.deepEqual(h.calls.at(-1).message,{type:'WORKBENCH_OPEN_TRAFFIC_ACCELERATOR',expectedMallId:'123'});
   assert.equal(h.posted.at(-1).data.result.panelOnly,true);
-  assert.ok(h.calls.every(call=>['WORKBENCH_PING','WORKBENCH_OPEN_TRAFFIC_ACCELERATOR'].includes(call.message.type)));
+  await h.request({command:'WORKBENCH_WAKE_COLLECTOR', mallId:'999', task_type:'full_sync', submit:true});
+  assert.deepEqual(h.calls.at(-1).message,{type:'WORKBENCH_WAKE_COLLECTOR'});
+  assert.ok(h.calls.every(call=>['WORKBENCH_PING','WORKBENCH_OPEN_TRAFFIC_ACCELERATOR','WORKBENCH_WAKE_COLLECTOR'].includes(call.message.type)));
 });
 test('foreign frames, commands, invalid scopes and stale bridge instances cannot open a panel',async()=>{
   const h=harness();await h.load(h.runtime());const instance=h.posted[0].data.bridgeInstance;

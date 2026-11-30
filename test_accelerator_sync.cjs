@@ -1,7 +1,7 @@
 const assert=require('node:assert/strict'),{test}=require('node:test'),fs=require('node:fs'),vm=require('node:vm');
 const source=fs.readFileSync('./browser_extension/product-status-sync.js','utf8');
 const STATE_RULE='flow_grow_badge_v1';
-const row=(id,status='enabled')=>({spuId:String(id),siteName:'美国站',status,price:null,sourceUrl:'https://agentseller-us.temu.com/main/flux-analysis'});
+const row=(id,status='enabled')=>({mallId:'123',spuId:String(id),siteName:'美国站',status,price:null,sourceUrl:'https://agentseller-us.temu.com/main/flux-analysis'});
 function harness(options={}){
  let state={enabled:true,scopes:{},...options.state},changed=false,queries=0,targetReads=0;
  const ids=options.ids||Array.from({length:43},(_,i)=>String(100001+i));
@@ -32,7 +32,7 @@ function harness(options={}){
    return {success:true,stateRule:STATE_RULE,trafficAttentionRule:'temu_native_flow_limit_v1',trafficAttentionRows:options.attention?rows.length:0,trafficAttentionKnown:options.attention?rows.length:0,
     sourceMallId:options.wrongMall?'999':'123',rows,complete:!options.incomplete,rawCount:activeCount,total:activeCount,pages:1,...options.queryReply};
   },
-  chrome:{storage:{local:{get:async()=>({'temuCollectorState.v2':options.manual||{status:'done'}})}},
+  chrome:{cookies:{get:async()=>({value:changed?'999':'123'})},storage:{local:{get:async()=>({'temuCollectorState.v2':options.manual||{status:'done'}})}},
    tabs:{create:async value=>{const tab={...value,id:2,status:'complete'};tabs.set(2,tab);created.push(tab);return tab},
     get:async id=>tabs.get(id),sendMessage:async()=>({success:true,current_mall_id:'123'}),
     remove:async id=>{closed.push(id);tabs.delete(id)}}}
@@ -44,7 +44,8 @@ function harness(options={}){
   wbCreateSilentTab:url=>context.chrome.tabs.create({url,active:false}),
   wbCloseSilentTab:id=>context.chrome.tabs.remove(id),
  });
- vm.createContext(context);vm.runInContext(source+';globalThis.tick=wbAcceleratorStatusTick;',context);
+ context.wbCheckTabAuth=async()=>{};
+ vm.createContext(context);require('./test_fixtures/collector-worker.cjs').loadWorkerFunctions(context);vm.runInContext(source+';globalThis.tick=wbAcceleratorStatusTick;',context);
  return {run:(force=true,mall='123')=>context.tick(tabs.get(1),force,mall,message=>progress.push(message)),saved,created,closed,calls,context,read:()=>state,progress};
 }
 test('queries every on-sale SPU with a complete badge-rule result in bounded native batches',async()=>{
@@ -53,12 +54,12 @@ test('queries every on-sale SPU with a complete badge-rule result in bounded nat
  const calls=h.calls.filter(c=>c.command==='ACCELERATORS_QUERY');
  assert.deepEqual(calls.map(c=>c.payload.productIds.length),[20,20,3]);
  assert.equal(new Set(calls.flatMap(c=>c.payload.productIds)).size,43);
- assert.equal(h.saved.length,3);assert.equal(h.read().acceleratorResult.targetCount,43);
+ assert.equal(h.saved.length,1);assert.equal(h.read().acceleratorResult.targetCount,43);
  assert.equal(h.read().acceleratorResult.enabled+h.read().acceleratorResult.disabled,43);
  assert.ok(h.saved.every(item=>item.body.crawl_result.complete===false&&item.body.crawl_result.scan_id));
  assert.ok(h.saved.every(item=>item.body.crawl_result.target_count===43&&item.body.crawl_result.target_hash==='a'.repeat(64)));
  assert.ok(h.saved.every(item=>item.body.crawl_result.state_rule===STATE_RULE));
- assert.deepEqual(h.saved.map(item=>[item.body.crawl_result.raw_count,item.body.crawl_result.total]),[[10,10],[10,10],[2,2]]);
+ assert.deepEqual(h.saved.map(item=>[item.body.crawl_result.raw_count,item.body.crawl_result.total]),[[22,22]]);
  assert.ok(h.read().acceleratorFinishedAt);assert.equal(h.context.wbAutoRunning,false);
 });
 test('attention is requested and uploaded with the same existing switch rows and parser proof',async()=>{
@@ -130,17 +131,17 @@ test('inconsistent active totals or returned-row statistics cannot certify an en
  }
 });
 test('later batch errors preserve prior observations and do not mark a complete scan',async()=>{
- const h=harness({queryError:2});await h.run();assert.equal(h.saved.length,1);assert.equal(h.saved[0].body.rows.length,20);
+ const h=harness({ids:Array.from({length:125},(_,i)=>String(100001+i)),queryError:7});await h.run();assert.equal(h.saved.length,1);assert.equal(h.saved[0].body.rows.length,100);
  assert.match(h.read().acceleratorError,/原生查询失败/);assert.equal(h.read().acceleratorFinishedAt,undefined);
 });
 test('a later incomplete badge result preserves earlier uploads without filling the missing product as disabled',async()=>{
- const h=harness({missing:'100021'});await h.run();
- assert.equal(h.saved.length,1);assert.equal(h.saved[0].body.rows.length,20);
- assert.equal(h.saved.flatMap(item=>item.body.rows).some(row=>row.spuId==='100021'),false);
+ const h=harness({ids:Array.from({length:125},(_,i)=>String(100001+i)),missing:'100101'});await h.run();
+ assert.equal(h.saved.length,1);assert.equal(h.saved[0].body.rows.length,100);
+ assert.equal(h.saved.flatMap(item=>item.body.rows).some(row=>row.spuId==='100101'),false);
  assert.ok(h.read().acceleratorError);assert.equal(h.read().acceleratorFinishedAt,undefined);
 });
 test('catalog changed while querying invalidates whole-catalog success without deleting observations',async()=>{
- const h=harness({changedCatalog:true});await h.run();assert.equal(h.saved.length,3);
+ const h=harness({changedCatalog:true});await h.run();assert.equal(h.saved.length,1);
  assert.match(h.read().acceleratorError,/在售清单已变化/);assert.equal(h.read().acceleratorFinishedAt,undefined);
 });
 test('pending upload cannot advance successful catalog scan time',async()=>{
@@ -151,7 +152,7 @@ test('automatic cadence, pause and manual work are respected while explicit refr
  for(const options of [{state:{enabled:false}},{manual:{status:'running'}},{state:{scopes:{[key]:{updatedAt:Date.now()}}}}]){
   const h=harness(options);await h.run(false);assert.equal(h.created.length,0);
  }
- const h=harness({state:{enabled:false,scopes:{[key]:{updatedAt:Date.now()}}}});await h.run();assert.equal(h.saved.length,3);
+ const h=harness({state:{enabled:false,scopes:{[key]:{updatedAt:Date.now()}}}});await h.run();assert.equal(h.saved.length,1);
  const failed=harness({wrongMall:true});await failed.run(false);assert.ok(failed.read().acceleratorRetryAt>=Date.now()+119*60000);
  await failed.run(false);assert.equal(failed.created.length,1);
 });

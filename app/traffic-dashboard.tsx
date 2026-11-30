@@ -1,4 +1,5 @@
 'use client';
+import {mallClient, wakeCollector} from './collector-progress';
 import { useCallback, useEffect, useState } from 'react';
 import {useWorkbenchMode} from './workbench-mode';
 import {
@@ -221,10 +222,11 @@ export default function TrafficDashboard({
       const r = await fetch('/api/collector/collect-now', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
-        body: JSON.stringify({ mall_id: selected, ...(preferredClient ? { client_id: preferredClient } : {}) }),
+        body: JSON.stringify({ mall_id: selected, ...(connection?.client_id ? { client_id: connection.client_id } : {}) }),
       });
       const result = (await r.json()) as Row;
       if (!r.ok) throw Error(result.error);
+      wakeCollector();
       setSyncMessage(result.message);
       await load();
     } catch (e: any) {
@@ -239,9 +241,8 @@ export default function TrafficDashboard({
   const matchingClients = (Object.values(control.clients || {}) as Row[])
     .filter((client) => selected && client.mall_id === selected)
     .sort((a, b) => timestamp(b.at) - timestamp(a.at));
-  const connection = preferredClient
-    ? scopedClient?.mall_id === selected ? scopedClient : null
-    : matchingClients[0] || (selected && control.heartbeat?.mall_id === selected ? control.heartbeat : null);
+  const connection = mallClient(matchingClients,selected,preferredClient) || matchingClients[0]
+    || (selected && control.heartbeat?.mall_id === selected ? control.heartbeat : null);
   const differentClientShop = preferredClient && scopedClient && scopedClient.mall_id !== selected;
   const autoState = connection?.auto_state;
   const effectiveAutoEnabled =
@@ -250,7 +251,7 @@ export default function TrafficDashboard({
     control.auto_policies?.default?.enabled ??
     autoState?.enabled;
   const connected =
-    timestamp(connection?.at) && Date.now() - timestamp(connection.at) < 90000;
+    timestamp(connection?.at) && Date.now() - timestamp(connection.at) <= 120000;
   const recentTasks: Row[] = (control.task_runs || [])
     .filter((task: Row) => selected && task.mall_id === selected && task.taskMode === 'seller' &&
       (!preferredClient || task.client_id === preferredClient))

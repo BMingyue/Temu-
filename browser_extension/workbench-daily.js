@@ -34,8 +34,9 @@ async function wbDailyMount(){
  autoButton.onclick=async()=>{showAuto(await chrome.runtime.sendMessage({type:'WORKBENCH_AUTO_ENABLE',enabled:!autoEnabled}));if(autoEnabled)tick()};
  async function tick(){if(isAuthPage())return;try{showAuto(await chrome.runtime.sendMessage({type:'WORKBENCH_AUTO_TICK'}));await check()}catch{autoStatus.textContent='扩展连接失效，请刷新此店铺页面'}}
  async function autoCheck(){
-  if(document.hidden||isAuthPage())return;
+  if(isAuthPage())return;
   chrome.runtime.sendMessage({type:'WORKBENCH_CONTROL_POLL'}).catch(()=>{});
+  if(document.hidden)return;
   try{showAuto(await chrome.runtime.sendMessage({type:'WORKBENCH_AUTO_STATUS'}))}catch{}
  }
  const retry=document.createElement('button');retry.textContent='检查 / 补传';retry.onclick=check;box.append(retry);
@@ -43,7 +44,7 @@ async function wbDailyMount(){
  document.body.append(box);await check();
  setTimeout(tick,10000);
  setInterval(tick,60000);
- setInterval(autoCheck,8000);
+ setInterval(autoCheck,15000);
  const badgeTick=()=>{if(!document.hidden&&!isAuthPage())chrome.runtime.sendMessage({type:'WORKBENCH_SIDEBAR_TICK'}).catch(()=>{})};
  setTimeout(()=>{badgeTick();setInterval(badgeTick,60000)},8000);
  await autoCheck();

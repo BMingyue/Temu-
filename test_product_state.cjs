@@ -86,6 +86,7 @@ function harness(options={}) {
     wbEnqueue:async item=>saved.push(item),wbFlush:async()=>({pending:options.pending||0}),
     wbAutoCall:async(id,command)=>{
       if(command==='VERIFY_SELLER_SHOP')return {matches:!switched};
+      if(command==='ACTIVITIES' && options.onActivities)options.onActivities(tabs.get(id));
       if(command==='PRODUCTS'&&options.failProducts)throw Error('商品接口暂不可用');
       if(options.switchOnResult)switched=true;
       return {success:true,sourceMallId:options.wrongHeader?'999':'123',
@@ -94,7 +95,7 @@ function harness(options={}) {
         rows:command==='PRODUCTS'?[{spuId:'100001',skcId:'200001',skuId:'300001',onSale:true}]:[{enrollId:'400001',spuId:'100001',skcId:'200001',skuId:'300001'}],
         ...(command==='ACTIVITIES'?options.activityResult:{})};
     },
-    chrome:{
+    wbCheckTabAuth:async()=>{},chrome:{cookies:{get:async()=>({value:switched?'999':'123'})},
       storage:{local:{get:async()=>({'temuCollectorState.v2':options.manual||{status:'done'}})}},
       tabs:{
         create:async item=>{const tab={...item,id:2,status:'complete'};tabs.set(2,tab);created.push(tab);return tab;},
@@ -114,6 +115,7 @@ function harness(options={}) {
   });
   vm.createContext(context);
   vm.runInContext(fs.readFileSync('./browser_extension/workbench-auto.js','utf8').split('\n').find(line=>line.startsWith('const wbManualTaskBusy=')),context);
+  require('./test_fixtures/collector-worker.cjs').loadWorkerFunctions(context);
   vm.runInContext(source+';globalThis.runTick=wbProductStatusTick;',context);
   return {context,saved,closed,created,read:()=>state,sourceTab:tabs.get(1)};
 }
@@ -125,6 +127,23 @@ test('automatic collection uses own inactive tab and stores both complete datase
   assert.equal(h.saved[1].path,'/api/client/products/activities/upload');
   assert.deepEqual(h.closed,[2]);assert.equal(h.context.wbAutoRunning,false);
   assert.ok(h.read().productFinishedAt);
+});
+test('activity retry reuses the catalog helper and navigates exactly once when the direct read requires its native page',async()=>{
+  const paths=[];
+  const h=harness({onActivities:tab=>{
+    paths.push(new URL(tab.url).pathname);
+    if(paths.length===1)throw Error('页面上下文缺失');
+  }});
+  const task={stage:'activities',identity:{current_mall_id:'123'}};
+  await h.context.runTick(h.sourceTab,true,'123',async()=>{},task);
+  assert.deepEqual(paths,['/goods/list','/activity/marketing-activity/log']);
+  assert.equal(h.created.length,1);
+  assert.equal(h.saved.length,1);
+  assert.equal(h.saved[0].path,'/api/client/products/activities/upload');
+  assert.equal(h.saved[0].body.crawl_result.worker_page,'https://agentseller.temu.com/activity/marketing-activity/log');
+  assert.equal(h.read().productFinishedAt,undefined);
+  await h.context.wbReleaseStageWorker(task);
+  assert.deepEqual(h.closed,[2]);
 });
 test('product sync persists independent taxonomy evidence and exposes category coverage in its summary',async()=>{
   const categoryDiagnostics={parser:'temu_leaf_cat_v1',productCount:1,sourceCounts:{temu_product_catalog:1},fieldNames:['leafCat.catId']};

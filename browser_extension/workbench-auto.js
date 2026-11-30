@@ -87,7 +87,7 @@ async function wbCleanSilentOrphanTabs(){
   catch(error){wbSilentCleanupNeeded=true;throw error}
  });
 }
-async function wbCreateSilentTab(url,{prepare,sourceOrigin,sourceTabId,mall}={}){
+async function wbCreateSilentTab(url,{prepare,sourceOrigin,sourceTabId,mall,windowId,cookieStoreId}={}){
  return wbSilentSerial(async()=>{
   await wbRequireAuthAvailable();
   // Stage at a unique blank page until its ID is durable. The reservation
@@ -100,7 +100,10 @@ async function wbCreateSilentTab(url,{prepare,sourceOrigin,sourceTabId,mall}={})
   let created;
   try{
    await wbRequireAuthAvailable();
-   created=await chrome.tabs.create({url:pendingUrl,active:false});
+   const createOptions={url:pendingUrl,active:false};
+   if(Number.isInteger(windowId))createOptions.windowId=windowId;
+   if(cookieStoreId)createOptions.cookieStoreId=cookieStoreId;
+   created=await chrome.tabs.create(createOptions);
    const source={sourceOrigin,sourceTabId,mall};
    wbLiveSilentTabs.set(created.id,source);
    const entry=sourceOrigin?{tabId:created.id,...source}:created.id;
@@ -206,19 +209,23 @@ function wbCrossOriginAuthError(authUrl,sourceOrigin){
  if(!authUrl||!sourceOrigin)return null;
  const authOrigin=new URL(authUrl).origin;
  if(authOrigin===sourceOrigin)return null;
- return Object.assign(Error('另一站点会话尚未同步'),{crossOriginAuth:true,authUrl,authOrigin});
+ return Object.assign(Error('另一站点会话尚未同步'),{crossOriginAuth:true,authUrl,authOrigin,sourceOrigin});
 }
 async function wbResolveCrossOriginAuth(error,sourceTab,mall){
  globalThis.wbIdentityCacheClear?.(sourceTab?.id);
  const current=sourceTab?.id==null?null:await chrome.tabs.get(sourceTab.id).catch(()=>null);
- if(current&&!wbTabAuthUrl(current)&&wbSellerUrl(current.url)){
+ const authUrl=wbTabAuthUrl(current,error.sourceOrigin);
+ let expired=Boolean(authUrl && new URL(authUrl).origin===error.sourceOrigin);
+ if(current&&!authUrl&&wbSellerUrl(current.url)&&new URL(current.url).origin===error.sourceOrigin){
   const identity=await wbSellerIdentity(current,{verifiedOnly:true}).catch(()=>null);
+  expired=identity?.authExpired===true;
   const latest=await chrome.tabs.get(current.id).catch(()=>null);
   if(identity?.success===true&&wbSameReadyTab(current,latest)){
    if(String(identity.current_mall_id)!==mall)return '当前商家后台已切换店铺，本轮同步已停止';
    return `另一站点（${error.authOrigin}）会话尚未同步，请先在浏览器打开确认一次该站点页面；当前主站在线，已暂缓本项自动同步`;
   }
  }
+ if(!expired)return `另一站点（${error.authOrigin}）会话尚未同步，已暂缓本项采集；请确认该站点已登录`;
  await wbTripAuthPause(WB_AUTH_REQUIRED,error.authUrl);
  return '';
 }
@@ -238,6 +245,7 @@ async function wbCollectionIdentity(tab,force=false,{allowLoading=false}={}){
   wbSellerUrl(tab.url)&&(!tab.pendingUrl||tab.pendingUrl===tab.url);
  if(tab?.status&&tab.status!=='complete'&&!verifyWhileLoading)return null;
  const identity=await wbSellerIdentity(tab,{verifiedOnly:force||verifyWhileLoading});
+ if(identity.scopeMismatch)throw Error('当前页面 Cookie 与接口店铺不匹配，本批未保存');
  if(identity.authExpired){
   const redirect=wbCrossOriginAuthError(tab.url,wbLiveSilentTabs.get(tab.id)?.sourceOrigin);
   if(redirect)throw redirect;
@@ -293,7 +301,8 @@ async function wbAutoCall(tabId,command,payload={}, {readyTimeout=10000}={}){
     const error=Error(r?.error||r?.errorMsg||(expired?WB_AUTH_REQUIRED:'页面未返回有效数据'));
     if(r?.errorCode==='FLOW_EMPTY_SUMMARY')error.errorCode='FLOW_EMPTY_SUMMARY';
     if(expired){
-     const redirect=wbCrossOriginAuthError(tab?.url,wbLiveSilentTabs.get(tabId)?.sourceOrigin);
+     const authUrl=globalThis.wbAuthUrl?.(r.authUrl) ? r.authUrl : tab?.url;
+     const redirect=wbCrossOriginAuthError(authUrl,wbLiveSilentTabs.get(tabId)?.sourceOrigin);
      if(redirect)throw redirect;
      error.authExpired=true;
     }
@@ -326,76 +335,128 @@ async function wbFlowTarget(source,mall,name){
  }
  return source;
 }
-async function wbAutoTick(tab,force=false,expectedMall=""){
+async function wbReleaseStageWorker(context) {
+ const worker=context?.worker;
+ if(!worker)return;
+ context.worker=null;
+ await wbCloseSilentTab(worker.id,worker.param,worker.marker,{suppressAuthTrip:worker.suppressAuthTrip});
+}
+function wbScopeMismatch(error){
+ return /mallid|店铺.*(?:不匹配|不一致|变化|切换)|(?:其他|另一)店铺|静默采集页面已变化/i.test(String(error?.message || error));
+}
+
+async function wbStageWorker(context,origin,path,param,mall,sourceTab){
+ await context.checkCancelled?.();
+ if(context.worker && (context.worker.mall!==mall || context.worker.windowId!==sourceTab.windowId ||
+    context.worker.cookieStoreId!==sourceTab.cookieStoreId)){
+  throw Error('采集店铺或浏览器会话已变化，本批不保存');
+ }
+ const canShareFlow=context.worker?.param==='wb_accelerator_status' && param==='wb_auto_flow';
+ if(context.worker && (context.worker.origin!==origin || context.worker.mall!==mall ||
+    (context.worker.param!==param && !canShareFlow))){
+  await wbReleaseStageWorker(context);
+ }
+ if(!context.worker){
+  const marker=crypto.randomUUID();
+  const url=new URL(path,origin);
+  url.searchParams.set(param,marker);
+  const sourceOrigin=new URL(sourceTab.url).origin;
+  const created=await wbCreateSilentTab(url.href,{sourceOrigin,sourceTabId:sourceTab.id,mall,
+   windowId:sourceTab.windowId,cookieStoreId:sourceTab.cookieStoreId});
+  context.worker={id:created.id,origin,mall,param,marker,windowId:sourceTab.windowId,cookieStoreId:sourceTab.cookieStoreId};
+  context.onWorkerTab?.(created.id);
+  await context.checkCancelled?.();
+  await wbProductWait(created.id,url.href,{sourceOrigin,crossOriginGraceMs:8000});
+  await context.checkCancelled?.();
+  context.worker.ready=true;
+ }
+ await context.checkCancelled?.();
+ return context.worker;
+}
+
+async function wbCheckWorker(worker,context){
+ await context.checkCancelled?.();
+ const tab=await chrome.tabs.get(worker.id);
+ await wbCheckTabAuth(tab);
+ const url=new URL(tab.url);
+ if(url.origin!==worker.origin || url.searchParams.get(worker.param)!==worker.marker ||
+    (tab.pendingUrl && tab.pendingUrl!==tab.url))throw Error('静默采集页面已变化，本批不保存');
+ if(worker.cookieStoreId && tab.cookieStoreId!==worker.cookieStoreId ||
+    Number.isInteger(worker.windowId) && tab.windowId!==worker.windowId){
+  throw Error('静默采集页面已变化，浏览器会话不一致');
+ }
+ const mall=await wbSellerMallCookie(tab);
+ if(!/^\d+$/.test(worker.mall) || mall!==worker.mall)throw Error('采集页面 Cookie 店铺已变化，本批不保存');
+ return tab;
+}
+
+async function wbAutoTick(tab,force=false,expectedMall="",onProgress=async()=>{},stageContext){
+ const context=stageContext || {};
  const initial=await wbAutoRead();
  if(initial.authPaused&&!force)return initial;
  await globalThis.wbTrafficReady?.catch?.(()=>{});
- if(wbAutoRunning||globalThis.wbTrafficActive)return wbAutoRead();
+ if(wbAutoRunning||globalThis.wbTrafficActive)return {...initial,error:'已有采集任务正在执行'};
  wbAutoRunning=true;
- let flowTab=null,flowMarker='',flowScope='',mall='',suppressAuthTrip=false;
+ let flowScope='',mall='',suppressAuthTrip=false;
  return wbWithKeepAlive(async()=>{
  try{
   let state=await wbAutoRead();
   if(!force&&(state.authPaused||!state.enabled))return state;
-  tab=await wbPrepareManualSourceTab(tab,force,state);
+  if(!context.identity)tab=await wbPrepareManualSourceTab(tab,force,state);
   if(!tab?.id||!wbSellerUrl(tab.url)){
    const message=state.authPaused?WB_AUTH_REQUIRED:WB_SELLER_NOT_READY;
    return force?{...state,error:message,message}:state;
   }
-  const identity=await wbCollectionIdentity(tab,force);
+  const identity=context.identity || await wbCollectionIdentity(tab,force);
   if(!identity){
    state=await wbAutoRead();
    const message=state.authPaused?WB_AUTH_REQUIRED:WB_SELLER_NOT_READY;
    return {...state,error:message,message};
   }
   const manual=(await chrome.storage.local.get('temuCollectorState.v2'))['temuCollectorState.v2'];
-  if(wbManualTaskBusy(manual)){await wbAutoWrite({message:'手动采集正在运行，自动更新等待中'});return wbAutoRead()}
+  if(wbManualTaskBusy(manual)){
+   const message='手动采集正在运行，自动更新等待中';
+   await wbAutoWrite({message});
+   return {...await wbAutoRead(),error:message};
+  }
   await wbAutoWrite({message:'正在识别当前店铺'});
   mall=String(identity.current_mall_id||'');
   const shop=identity.shops?.find(s=>String(s.mall_id)===mall)||{mall_id:mall,name:identity.store_name||''};
   if(!/^\d+$/.test(mall))throw Error('无法确认当前店铺，请先完成商家后台登录');
   if(expectedMall&&mall!==expectedMall)throw Error('当前浏览器店铺与工作台选择不同，请打开所选店铺后再同步');
-  let target=await wbFlowTarget(tab,mall,shop.name);
+  let target=context.worker?.origin==='https://agentseller-us.temu.com'
+    ?{url:context.worker.origin+'/main/flux-analysis'}:await wbFlowTarget(tab,mall,shop.name);
   const targetOrigin=new URL(target.url).origin,key=targetOrigin+':'+mall;
   flowScope=key;
   state=await wbAutoRead();const last=state.scopes?.[key]||state.scopes?.[new URL(target.url).hostname+':'+mall]||{};
   if(!force&&state.retryScope===key&&Date.now()<Number(state.retryAt||0))return state;
   if(!force&&Date.now()-Number(last.updatedAt||0)<wbAutoIntervalMs(state)){await wbAutoWrite({message:'静默自动采集已就绪，等待下一轮周期'});return wbAutoRead()}
-  const full=force||last.day!==wbAutoDay()||Array.isArray(last.emptyDimensions)&&last.emptyDimensions.length>0,dimensions=full?[0,1,4,5,2,3]:[0];
+  const full=(force&&!context.scheduled)||last.day!==wbAutoDay()||Array.isArray(last.emptyDimensions)&&last.emptyDimensions.length>0,dimensions=full?[0,1,4,5,2,3]:[0];
   const validDimensions=[],emptyDimensions=[];
   const job='FLOW-'+Date.now()+'-'+mall.slice(-4);
   await wbAutoWrite({job,lastAutoStage:'flow',message:`${shop.name}：正在后台静默采集流量`,startedAt:Date.now()});
-  if(new URL(target.url).pathname!=='/main/flux-analysis'){
-   await wbProductGuard(tab.id,mall,shop.name);
-   flowMarker=crypto.randomUUID();
-   const url=new URL('/main/flux-analysis',target.url);url.searchParams.set('wb_auto_flow',flowMarker);
-   const sourceOrigin=new URL(tab.url).origin;
-   target=await wbCreateSilentTab(url.href,{sourceOrigin,sourceTabId:tab.id,mall});flowTab=target.id;
-   await wbProductWait(flowTab,url.href,{sourceOrigin});
-  }
+  const worker=await wbStageWorker(context,targetOrigin,'/main/flux-analysis','wb_auto_flow',mall,tab);
+  target=await wbProductGuard(worker.id,mall,shop.name,{sourceOrigin:new URL(tab.url).origin});
   const guardTarget=async()=>{
-   const checked=await wbProductGuard(target.id,mall,shop.name);
+   const checked=await wbCheckWorker(worker,context);
    const current=new URL(checked?.url||'about:blank');
    if(current.origin!==targetOrigin||current.pathname!=='/main/flux-analysis')throw Error('流量采集页面已变化，本批不保存');
   };
   await guardTarget();
   for(const dimension of dimensions){
-   state=await wbAutoRead();if(state.authPaused)throw wbAuthError();if(!force&&!state.enabled)throw Error('自动更新已暂停');
+   state=await wbAutoRead();if(state.authPaused)throw wbAuthError();if((!force||context.scheduled)&&!state.enabled)throw Error('自动更新已暂停');
    const currentManual=(await chrome.storage.local.get('temuCollectorState.v2'))['temuCollectorState.v2'];
    if(wbManualTaskBusy(currentManual))throw Error('手动采集已开始，自动更新让路');
-   const before=await wbCollectionIdentity(tab);
-   if(!before)throw Error(WB_SELLER_NOT_READY);
-   if(String(before.current_mall_id)!==mall)throw Error('店铺已切换，本轮停止以避免数据混入');
-   await wbProductGuard(tab.id,mall,shop.name);
    await guardTarget();
    let result,empty=false;
    try{result=await wbAutoCall(target.id,'FLOW',{dimensions:[dimension],mallId:mall,requestHeaders:{mallid:mall}})}
    catch(error){if(error?.errorCode!=='FLOW_EMPTY_SUMMARY')throw error;empty=true}
    await guardTarget();
-   const after=await wbCollectionIdentity(tab);
-   if(!after)throw Error(WB_SELLER_NOT_READY);
-   if(String(after.current_mall_id)!==mall)throw Error('采集中店铺发生变化，本批不保存');
-   await wbProductGuard(tab.id,mall,shop.name);
+   if(!empty && String(result?.sourceMallId || '')!==mall)throw Error('流量请求店铺不匹配，本批未保存');
+   await onProgress(shop.name+'：'+wbFlowRangeNames[dimension],{
+    current:validDimensions.length+emptyDimensions.length+1,total:dimensions.length,unit:'个范围'
+   });
+   await context.checkCancelled?.();
    if(empty){
     emptyDimensions.push(dimension);
     await wbAutoWrite({message:`${shop.name}：${wbFlowRangeNames[dimension]}汇总为空，保留上次数据并继续其他范围`});
@@ -407,7 +468,7 @@ async function wbAutoTick(tab,force=false,expectedMall=""){
     throw Error('流量接口汇总全部为空，未更新有效报表；请在商品流量页确认站点与查询条件');
    }
    result.items[0].data.auto_job_id=job;
-   await wbEnqueue({method:'POST',path:'/api/client/flow-overviews',body:{mall_id:mall,store_name:shop.name,items:result.items}});
+   await wbEnqueue({method:'POST',path:'/api/client/flow-overviews',body:{mall_id:mall,source_mall_id:mall,store_name:shop.name,items:result.items}});
    validDimensions.push(dimension);
    await wbAutoWrite({message:`${shop.name}：已静默保存 ${validDimensions.length}/${dimensions.length} 个有效范围`});
   }
@@ -430,9 +491,13 @@ async function wbAutoTick(tab,force=false,expectedMall=""){
   const failures=Number(prev.flowFailures||0)+1;
   const delay=wbRetryBackoffMs(failures);
   await wbAutoWrite({flowFailures:failures,retryAt:Date.now()+delay,retryScope:flowScope,error:message,message:`流量自动采集暂缓，${Math.round(delay/60000)} 分钟后自动重试`});
+  return {...await wbAutoRead(),scopeMismatch:wbScopeMismatch(message)};
  }
  finally{
-  try{if(flowTab!=null)await wbCloseSilentTab(flowTab,'wb_auto_flow',flowMarker,{suppressAuthTrip})}
+  try{
+   if(context.worker)context.worker.suppressAuthTrip=suppressAuthTrip;
+   if(!stageContext || suppressAuthTrip || !context.worker?.ready)await wbReleaseStageWorker(context);
+  }
   finally{wbAutoRunning=false}
  }
  return wbAutoRead();
@@ -459,7 +524,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
    const mall=String(identity.current_mall_id||'');
    const browser=await wbBrowserIdentity();
    const body={mall_id:mall,task_type:'accelerator_status',client_id:browser.client_id};
-   const response=await wbBridgeFetch(WORKBENCH_CONFIG.api+'/api/collector/collect-now',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(8000)});
+   const response=await wbBridgeFetch(WORKBENCH_CONFIG.api+'/api/bridge/collector-accelerator-request',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(8000)});
    const queued=await response.json().catch(async()=>({error:await response.text().catch(()=>'')}));
    if(!response.ok || queued.error){
     throw Error(queued.error||queued.message||('请求加速器采集失败 HTTP '+response.status));
@@ -484,14 +549,21 @@ async function wbScheduledCollect(tab) {
   return wbAutoRead();
  }
  await globalThis.wbTrafficReady?.catch?.(()=>{});
- if(wbScheduledRunning||wbAutoRunning||globalThis.wbTrafficActive)return wbAutoRead();
+ if(wbScheduledRunning||wbControlPolling||wbAutoRunning||globalThis.wbTrafficActive)return wbAutoRead();
  wbScheduledRunning=true;
  try {
   // Recheck manual requests before each automatic stage, including requests
   // received while the previous stage was running.
-  for(const collect of [wbProductStatusTick,wbAcceleratorStatusTick,wbAutoTick]){
-   const control=await wbControlPoll(tab);
+  for(const [group,collect] of [['product_status',wbProductStatusTick],['accelerator_status',wbAcceleratorStatusTick],['flow',wbAutoTick]]){
+   const control=await wbControlPoll(tab,null,group);
+   if(control?.scheduled){
+    if(control.stopped)return wbAutoRead();
+    continue;
+   }
    if(control?.pending||control?.handled||wbAutoRunning||(await wbAutoRead()).authPaused)return wbAutoRead();
+   // A V2 backend has arbitrated this stage, even if nothing was due. Older
+   // backends and disconnected local services keep the durable outbox runner.
+   if(control?.supportsSchedule)continue;
    const result=await collect(tab);
    if(result?.authPaused){
     await wbReportAuthPause(result).catch(()=>{});
@@ -558,6 +630,7 @@ if(chrome.alarms) {
 }
 let wbControlPolling=false;
 let wbControlPollInFlight=null;
+const WB_FINISH_RECEIPT='workbench.collector.terminal.v2';
 async function wbControlPost(body){
  const r=await wbBridgeFetch(WORKBENCH_CONFIG.api+'/api/bridge/collector-control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({version:chrome.runtime.getManifest().version,...body}),signal:AbortSignal.timeout(5000)});
  if(!r.ok)throw Error('本地采集控制连接失败');return r.json();
@@ -620,27 +693,30 @@ async function wbReportAuthPause(status,{probe=true}={}){
  })().finally(()=>{wbAuthHeartbeatInFlight=null});
  return wbAuthHeartbeatInFlight;
 }
-async function wbRunFullSilentSync(tab,mall,onProgress){
- const parts=[],errors=[];
- await onProgress('第 1/3 步：正在静默同步在售商品与活动报名').catch(()=>{});
- const prod=await wbProductStatusTick(tab,true,mall,onProgress);
- if(prod?.authPaused||prod?.error===WB_AUTH_REQUIRED)return prod;
- if(prod?.productError)errors.push('商品＋活动：'+prod.productError);else parts.push(prod?.message||'商品＋活动已同步');
- await onProgress('第 2/3 步：正在静默核对全部在售商品加速器状态').catch(()=>{});
- const accel=await wbAcceleratorStatusTick(tab,true,mall,onProgress);
- if(accel?.authPaused||accel?.error===WB_AUTH_REQUIRED)return accel;
- if(accel?.acceleratorError)errors.push('加速器：'+accel.acceleratorError);else parts.push('加速器已核对');
- await onProgress('第 3/3 步：正在静默采集店铺流量汇总与趋势').catch(()=>{});
- const flow=await wbAutoTick(tab,true,mall);
- if(flow?.error&&!/汇总为空/.test(flow.error))errors.push('流量：'+flow.error);else parts.push('流量已同步');
- return {
-  finishedAt:Date.now(),
-  error:errors.join('；'),
-  message:errors.length?`部分完成（${parts.join('，')}）；异常：${errors.join('；')}`:'全量静默同步已完成（商品＋活动＋加速器＋流量）',
- };
-}
 let wbControlAuthProbe=null;
-async function wbControlPoll(tab){
+async function wbDueStages(group,tab,mall,name,state){
+ if(state.enabled===false || state.authPaused)return [];
+ const now=Date.now(), interval=wbAutoIntervalMs(state);
+ const due=stamp=>now-Number(stamp || 0)>=interval;
+ const scopes=state.scopes || {};
+ if(group==='product_status'){
+  if((!state.productMallId || state.productMallId===mall) && state.productRetryAt>now)return [];
+  const scope=scopes[new URL(tab.url).hostname+':'+mall] || {};
+  return ['products','activities'].filter(key=>due(scope[key+'UpdatedAt'] ?? scope.productUpdatedAt));
+ }
+ if(group==='accelerator_status'){
+  if((!state.acceleratorMallId || state.acceleratorMallId===mall) && state.acceleratorRetryAt>now)return [];
+  return due(scopes['accelerators-us-catalog:'+mall]?.updatedAt)?['accelerators']:[];
+ }
+ if(group==='flow'){
+  const target=await wbFlowTarget(tab,mall,name);
+  const url=new URL(target.url), key=url.origin+':'+mall;
+  if(state.retryScope===key && state.retryAt>now)return [];
+  return due((scopes[key] || scopes[url.hostname+':'+mall])?.updatedAt)?['flow']:[];
+ }
+ return [];
+}
+async function wbControlPoll(tab, backgroundIdentity=null, scheduleGroup=null){
  let status=await wbAutoRead();
  if(!status.authPaused&&globalThis.wbAuthUrl?.(tab?.url)&&!wbProductHelper(tab)){
   await wbTripAuthPause(WB_AUTH_REQUIRED,tab.url);
@@ -673,17 +749,22 @@ async function wbControlPoll(tab){
  if(wbControlPollInFlight)return wbControlPollInFlight;
  wbControlPolling=true;
  wbControlPollInFlight=(async()=>{
-  let command=null,context=null;
+  let command=null,context=null,scheduleAttempted=false;
   try{
+   const receipt=(await chrome.storage.local.get(WB_FINISH_RECEIPT))[WB_FINISH_RECEIPT];
+   if(receipt?.finished_id){
+    await wbControlPost(receipt);
+    await chrome.storage.local.remove(WB_FINISH_RECEIPT);
+   }
    await globalThis.wbTrafficReady?.catch?.(()=>{});
    let status=await wbAutoRead();
    const manual=(await chrome.storage.local.get('temuCollectorState.v2'))['temuCollectorState.v2'];
    const blocked=globalThis.wbTrafficActive?'流量加速器正在运行，请先暂停或停止加速任务':wbManualTaskBusy(manual)?'手动采集仍在运行，请先在采集面板停止任务':wbAutoRunning?'静默采集正在执行：'+(status.message||'正在读取当前店铺')+'；本次请求已排队，当前阶段结束后优先领取':'';
-   const identity=await wbCollectionIdentity(tab);
+   const identity=backgroundIdentity || await wbCollectionIdentity(tab);
    if(!identity)return {pending:false,skipped:true};
    const mall=String(identity.current_mall_id||''),shop=identity.shops?.find(s=>String(s.mall_id)===mall)||{name:identity.store_name||''};
    const browser=await wbBrowserIdentity();
-   const name=String(shop?.name||'');
+   const name=String(shop?.name || (status.lastSellerMallId===mall ? status.lastSellerStoreName : '') || '');
    if(/^\d+$/.test(mall)&&(status.lastSellerMallId!==mall||status.lastSellerStoreName!==name)){
     await wbAutoWrite({lastSellerMallId:mall,lastSellerStoreName:name});
    }
@@ -692,7 +773,8 @@ async function wbControlPoll(tab){
    status=await wbAutoRead();
    if(status.authPaused){await wbReportAuthPause(status).catch(()=>{});return {pending:false,skipped:true}}
    context={client_id:browser.client_id,browser:browser.browser,mall_id:mall,store_name:name,auto_state};
-   const response=await wbControlPost({...context,claim:!blocked&&!wbAuthPausePending&&/^\d+$/.test(mall),blocked_reason:blocked,message:blocked||auto_state.product_error||status.error||status.message||'静默自动采集已连接'});
+   const canClaim=!blocked&&!wbAuthPausePending&&/^\d+$/.test(mall);
+   let response=await wbControlPost({...context,claim:canClaim,blocked_reason:blocked,message:blocked||auto_state.product_error||status.error||status.message||'静默自动采集已连接'});
    const policy=response.auto_policy;
    if(policy&&Number(policy.revision||0)>Number(status.policyRevision||0)){
     await wbApplyAutoPolicy(policy);
@@ -702,24 +784,29 @@ async function wbControlPoll(tab){
     context.auto_state.silent_mode=status.silentMode!==false;
     context.auto_state.policy_revision=Number(status.policyRevision||0);
    }
-   command=response.command;
-   if(command){
-    const began=Date.now();
-    const progress=async message=>wbControlPost({...context,claim:false,progress_id:command.id,message,
-     auto_state:{...context.auto_state,...wbAuthStateFields(await wbAutoRead())}});
-    const result=command.kind==='daily_audit'?await globalThis.wbRunDailyAudit(tab,command,context)
-     :command.kind==='full_sync'?await wbRunFullSilentSync(tab,command.mall_id,progress)
-     :command.kind==='product_status'?await wbProductStatusTick(tab,true,command.mall_id,progress)
-     :command.kind==='accelerator_status'?await wbAcceleratorStatusTick(tab,true,command.mall_id,progress)
-     :await wbAutoTick(tab,true,command.mall_id);
-    const sync=await wbStatus();
-    const commandError=command.kind==='full_sync'?result.error:(command.kind==='accelerator_status'?result.acceleratorError:result.error||(command.kind==='product_status'?result.productError:''))||(Number((command.kind==='accelerator_status'?result.acceleratorFinishedAt:result.finishedAt)||0)<began?'本次采集未启动，可能已有任务运行，请稍后重试':'');
-    const finalStatus=await wbAutoRead();
-    await wbControlPost({...context,claim:false,finished_id:command.id,error:commandError,
-     auto_state:{...context.auto_state,...wbAuthStateFields(finalStatus)},
-     message:finalStatus.authPaused?WB_AUTH_REQUIRED:result.message+(sync.pending?'；待补传 '+sync.pending+' 批':'；已同步本地')});
+   if(scheduleGroup && response.supports_schedule && canClaim && !response.pending && !response.command){
+    const stages=await wbDueStages(scheduleGroup,tab,mall,name,status);
+    if(stages.length){
+     scheduleAttempted=true;
+     // A manual request received since the previous poll wins this claim too.
+     response=await wbControlPost({...context,claim:true,scheduled_stages:stages});
+    }
    }
-   return {handled:!!command,pending:response.pending===true};
+   command=response.command;
+   let stopped=false;
+   if(command){
+    const result=await wbExecuteCommand(tab,command,context,identity);
+    const finalStatus=await wbAutoRead();
+    stopped=result.status==='cancelled' || finalStatus.authPaused ||
+     (result.failed_stages?.length && (result.progress_state?.stages || []).some(stage=>wbScopeMismatch(stage.error)));
+    const receipt={...context,...result,claim:false,finished_id:command.id,
+     auto_state:{...context.auto_state,...wbAuthStateFields(finalStatus)}};
+    // Retry this exact terminal receipt if the local service briefly disconnects.
+    try{await wbControlPost(receipt)}
+    catch{await chrome.storage.local.set({[WB_FINISH_RECEIPT]:receipt})}
+   }
+   return {handled:!!command,pending:response.pending===true,scheduled:command?.scheduled===true,
+    supportsSchedule:response.supports_schedule===true,stopped};
   }catch(error){
    const expired=await wbPauseOnAuthError(error,tab?.url);
    if(expired&&!command){
@@ -730,7 +817,9 @@ async function wbControlPoll(tab){
    if(command&&context)await wbControlPost({...context,claim:false,finished_id:command.id,error:message,
     auto_state:{...context.auto_state,...wbAuthStateFields(await wbAutoRead())}}).catch(()=>{});
    await wbAutoWrite({controlError:message}).catch(()=>{});
-   return {pending:false,unreachable:true};
+   // A lost response after a schedule claim may already represent a running
+   // command. Do not start the same work locally when delivery is uncertain.
+   return {pending:scheduleAttempted,unreachable:true};
   }finally{
    wbControlPolling=false;
    wbControlPollInFlight=null;
@@ -738,6 +827,70 @@ async function wbControlPoll(tab){
  })();
  return wbControlPollInFlight;
 }
+
+let wbBackgroundPollInFlight=null;
+let wbBackgroundLastPoll=-Infinity;
+async function wbBackgroundControlPoll({force=false}={}){
+ if(typeof wbActiveCommand!=='undefined' && wbActiveCommand){
+  if(force)await wbActiveCommand.heartbeat();
+  return {pending:false,handled:true};
+ }
+ if(wbBackgroundPollInFlight)return wbBackgroundPollInFlight;
+ if(!force && Date.now()-wbBackgroundLastPoll<10000)return {skipped:true};
+ wbBackgroundLastPoll=Date.now();
+ wbBackgroundPollInFlight=(async()=>{
+  const tabs=await chrome.tabs.query({url:WB_SELLER_TAB_MATCHES});
+  const candidates=tabs.filter(tab=>wbSellerUrl(tab.url) && !wbProductHelper(tab) &&
+   (!tab.pendingUrl || wbSellerUrl(tab.pendingUrl) && new URL(tab.pendingUrl).origin===new URL(tab.url).origin))
+   .sort((a,b)=>Number(b.status==='complete')-Number(a.status==='complete') ||
+    Number(b.active)-Number(a.active) || Number(b.lastAccessed||0)-Number(a.lastAccessed||0));
+  const visited=new Set();
+  for(const tab of candidates){
+   if(globalThis.wbAuthUrl?.(tab.pendingUrl))continue;
+   const mall=await wbSellerMallCookie(tab);
+   if(!/^\d+$/.test(mall)||visited.has(mall))continue;
+   visited.add(mall);
+   const status=await wbAutoRead();
+   // Paused sessions must prove recovery with USER_INFO. Cookie-only liveness
+   // is sufficient to route a command; the owned tab verifies each read.
+   const identity=status.authPaused ? null : {success:true,current_mall_id:mall,
+    store_name:status.lastSellerMallId===mall ? status.lastSellerStoreName || '' : ''};
+   const result=await wbControlPoll(tab,identity);
+   if(result?.handled)return result;
+  }
+  return {pending:false};
+ })().finally(()=>{wbBackgroundPollInFlight=null});
+ return wbBackgroundPollInFlight;
+}
+
+chrome.tabs?.onUpdated?.addListener((_id,change,tab)=>{
+ if(change.status==='complete' && wbSellerUrl(tab?.url) && !wbProductHelper(tab)){
+  void wbBackgroundControlPoll().catch(()=>{});
+ }
+});
+if(chrome.alarms){
+ chrome.alarms.create('workbench-control-heartbeat',{periodInMinutes:0.5});
+ chrome.alarms.onAlarm.addListener(alarm=>{
+  if(alarm.name==='workbench-control-heartbeat')void wbBackgroundControlPoll().catch(()=>{});
+ });
+}
 chrome.runtime.onMessage.addListener((message,sender,reply)=>{
- if(sender.id===chrome.runtime.id&&message?.type==='WORKBENCH_CONTROL_POLL'){wbControlPoll(sender.tab).then(()=>reply({ok:true}));return true}return false;
+ if(sender.id!==chrome.runtime.id)return false;
+ if(message?.type==='COLLECT_PROGRESS'){
+  if(typeof wbActiveCommand!=='undefined')wbActiveCommand?.progress(sender.tab?.id,message.progress);
+  return false;
+ }
+ if(message?.type==='WORKBENCH_WAKE_COLLECTOR'){
+  let origin;
+  try{origin=new URL(sender.url || sender.tab?.url).origin}catch{return false}
+  if(origin!=='http://127.0.0.1:5173'||(sender.frameId!=null && sender.frameId!==0))return false;
+  void wbBackgroundControlPoll({force:true}).catch(()=>{});
+  reply({ok:true});
+  return false;
+ }
+ if(message?.type==='WORKBENCH_CONTROL_POLL' && wbSellerUrl(sender.tab?.url)){
+  void wbBackgroundControlPoll().catch(()=>{});
+  reply({ok:true});
+ }
+ return false;
 });

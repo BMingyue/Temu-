@@ -7,7 +7,7 @@ function harness(options={}){
  const tabs=new Map([[1,cn],[2,us]]),identities={1:mall,2:options.usMall||mall};
  const calls=[],uploads=[],created=[],guards=[];
  const local={'workbench.auto.v1':{enabled:true,scopes:{},...options.state},'temuCollectorState.v2':options.manual||{status:'done'}};
- const chrome={storage:{local:{get:async key=>({[key]:local[key]}),set:async value=>Object.assign(local,value)}},
+ const chrome={cookies:{get:async()=>({value:identities[3]})},storage:{local:{get:async key=>({[key]:local[key]}),set:async value=>Object.assign(local,value)}},
   runtime:{onMessage:{addListener(){}}},
   tabs:{query:async()=>options.noUs?[]:[us],get:async id=>tabs.get(id),
    create:async value=>{const tab={id:3,status:'complete',...value};tabs.set(3,tab);identities[3]=mall;created.push(tab);return tab;},
@@ -18,14 +18,14 @@ function harness(options={}){
   wbSellerIdentity:async tab=>({current_mall_id:identities[tab.id],store_name:'shop'}),
   wbProductGuard:async(id,expected)=>{guards.push(id);if(identities[id]!==expected||options.guardRejectUs&&id===2)throw Error('目标店铺已切换');return tabs.get(id);},
   wbProductWait:async()=>{},wbEnqueue:async upload=>uploads.push(upload),wbFlush:async()=>({pending:0})};
- vm.createContext(context);vm.runInContext(source+';globalThis.tick=wbAutoTick;',context);
- context.wbAutoCall=async(id,command)=>{calls.push({id,command});if(options.onFlow)options.onFlow({identities,tabs});if(options.fail)throw Error('synthetic flow failure');return {items:[{data:{result:{impressionCount:1},trend_response:{success:true}}}]};};
+ vm.createContext(context);require('./test_fixtures/collector-worker.cjs').loadCookieReader(context);vm.runInContext(source+';globalThis.tick=wbAutoTick;',context);
+ context.wbAutoCall=async(id,command)=>{calls.push({id,command});if(options.onFlow)options.onFlow({identities,tabs});if(options.fail)throw Error('synthetic flow failure');return {sourceMallId:'123',items:[{data:{result:{impressionCount:1},trend_response:{success:true}}}]};};
  return {run:()=>context.tick(cn,options.force===true,mall),read:()=>local['workbench.auto.v1'],calls,uploads,created,guards};
 }
-test('automatic flow prefers existing independently confirmed same-mall US page',async()=>{
- const h=harness();await h.run();assert.equal(h.created.length,0);assert.equal(h.calls.length,6);
- assert(h.calls.every(call=>call.id===2));assert(h.guards.filter(id=>id===2).length>=14);
- assert(h.guards.filter(id=>id===1).length>=12);
+test('automatic flow selects same-mall US origin and collects in a separate helper',async()=>{
+ const h=harness();await h.run();assert.equal(h.created.length,1);assert.equal(h.calls.length,6);
+ assert(h.calls.every(call=>call.id===3));assert(h.guards.includes(2));
+ assert(!h.guards.includes(1));
  assert(h.read().scopes[US+':'+mall].updatedAt);assert.equal(h.read().scopes[CN+':'+mall],undefined);
 });
 test('US page for a different mall is not used or navigated',async()=>{
@@ -53,18 +53,18 @@ test('failure records the selected target scope and cannot suppress another orig
  const cn=harness({noUs:true,fail:true,state:{retryScope:US+':'+mall}});await cn.run();
  assert.equal(cn.read().retryScope,CN+':'+mall);assert.equal(cn.uploads.length,0);
 });
-test('source switching during a US flow request prevents saving the result',async()=>{
+test('user source navigation does not interrupt the independently verified worker',async()=>{
  const h=harness({onFlow:({identities})=>{identities[1]='999';}});await h.run();
- assert.equal(h.uploads.length,0);assert.match(h.read().error,/店铺发生变化/);
+ assert.equal(h.uploads.length,6);assert.equal(h.read().error,'');
 });
 test('US target switching during a flow request prevents saving the result',async()=>{
- const h=harness({onFlow:({identities})=>{identities[2]='999';}});await h.run();
- assert.equal(h.uploads.length,0);assert.match(h.read().error,/目标店铺已切换/);
+ const h=harness({onFlow:({identities})=>{identities[3]='999';}});await h.run();
+ assert.equal(h.uploads.length,0);assert.match(h.read().error,/店铺已变化/);
 });
 test('US target navigation to a different origin or path rejects same-mall results',async()=>{
  for(const url of [CN+'/main/flux-analysis',US+'/goods/list']){
-  const h=harness({onFlow:({tabs})=>{tabs.get(2).url=url;}});await h.run();
-  assert.equal(h.uploads.length,0);assert.match(h.read().error,/流量采集页面已变化/);
+  const h=harness({onFlow:({tabs})=>{tabs.get(3).url=url;}});await h.run();
+  assert.equal(h.uploads.length,0);assert.match(h.read().error,/采集页面已变化/);
   assert.equal(h.read().retryScope,US+':'+mall);
  }
 });

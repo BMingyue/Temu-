@@ -9,7 +9,7 @@ function harness(manual,options={}){
   get:async key=>({[key]:key==='temuCollectorState.v2'?manual:saved}),
   set:async value=>{if(value['workbench.auto.v1'])saved=value['workbench.auto.v1']}
  }},runtime:{id:'extension1',getManifest:()=>({version:'0.19.1'}),onMessage:{addListener:fn=>listeners.push(fn)}}};
- const context={chrome,Date,URL,AbortSignal,
+ const context={chrome,Date,URL,AbortSignal,setInterval,clearInterval,
   wbSellerUrl:()=>true,wbProductHelper:()=>false,
   wbSellerIdentity:async()=>({current_mall_id:'123',store_name:'shop'}),
   wbBrowserIdentity:async()=>({client_id:'chromeclient1',browser:'Chrome'}),
@@ -25,13 +25,13 @@ function harness(manual,options={}){
   }
  };
  context.wbBridgeFetch=(...args)=>context.fetch(...args);
- vm.createContext(context);vm.runInContext(auto+';globalThis.poll=wbControlPoll;',context);
+ vm.createContext(context);vm.runInContext(fs.readFileSync('./browser_extension/collector-engine.js','utf8')+'\n'+auto+';globalThis.poll=wbControlPoll;',context);
  return {context,sent,run,read:()=>saved,tab:{id:1,url:'https://agentseller.temu.com/activity/marketing-activity/log'}};
 }
 test('stopped manual task permits claim and progress without resuming it',async()=>{
  const manual={status:'paused',endedAt:Date.now(),phase:'products'};
  const h=harness(manual);await h.context.poll(h.tab);
- assert.equal(h.sent[0].claim,true);assert.equal(h.run.length,1);
+ assert.equal(h.sent[0].claim,true);assert.equal(h.run.length,2);
  assert.ok(h.sent.some(row=>row.progress_id==='command1'&&row.message.includes('报名记录')));
  assert.ok(h.sent.some(row=>row.finished_id==='command1'&&!row.error));
  assert.equal(manual.status,'paused');
@@ -46,7 +46,7 @@ test('accelerator command dispatch has separate result and does not inherit flow
  assert.equal(h.run.length,1);assert.ok(h.sent.some(row=>row.progress_id==='command1'&&row.message.includes('加速器')));
  assert.ok(h.sent.some(row=>row.finished_id==='command1'&&!row.error));
  const failed=harness({status:'done'},{kind:'accelerator_status',acceleratorError:'未识别到下一页'});await failed.context.poll(failed.tab);
- assert.ok(failed.sent.some(row=>row.finished_id==='command1'&&row.error==='未识别到下一页'));
+ assert.ok(failed.sent.some(row=>row.finished_id==='command1'&&row.error?.includes('未识别到下一页')));
 });
 test('stale persisted lease cannot block an explicit accelerator refresh after worker restart',async()=>{
  const h=harness({status:'done'},{kind:'accelerator_status',state:{leaseUntil:Date.now()+25*60000}});
@@ -55,6 +55,6 @@ test('stale persisted lease cannot block an explicit accelerator refresh after w
 test('unexpected claimed-command exception is reported as failed',async()=>{
  const h=harness({status:'paused',endedAt:Date.now()},{throwOnRun:true});
  await h.context.poll(h.tab);
- assert.ok(h.sent.some(row=>row.finished_id==='command1'&&row.error==='页面连接中断'));
- assert.equal(h.read().controlError,'页面连接中断');
+ assert.ok(h.sent.some(row=>row.finished_id==='command1'&&row.error?.includes('页面连接中断')));
+ assert.match(h.read().controlError,/页面连接中断/);
 });

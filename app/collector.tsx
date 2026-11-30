@@ -6,6 +6,7 @@ import FlowDetail from './flow-detail';
 import SilentCollectorBar from './silent-collector-bar';
 import {BatchSelectionTools,useBatchSelection} from './batch-selection';
 import { useWorkbenchMode } from './workbench-mode';
+import CollectorProgress, {useCollectorControl} from './collector-progress';
 type Row = Record<string, any>;
 const labels: Record<string, string> = {
   products: '商品目录',
@@ -99,7 +100,6 @@ export default function Collector({
 }) {
   const { professional } = useWorkbenchMode();
   const [data, setData] = useState<Row | null>(null),
-    [control, setControl] = useState<Row | null>(null),
     [shop, setShop] = useState(''),
     [kind, setKind] = useState('flow'),
     [error, setError] = useState(''),
@@ -107,14 +107,11 @@ export default function Collector({
   useEffect(() => {
     setShop(preferredMall);
   }, [preferredMall]);
+  const control = useCollectorControl();
   const load = useCallback(async () => {
-    const [r, controlResponse] = await Promise.all([
-      fetch('/api/collector/state?' + new URLSearchParams({ mall_id: shop })),
-      fetch('/api/collector/control', { cache: 'no-store' }),
-    ]);
+    const r = await fetch('/api/collector/state?' + new URLSearchParams({ mall_id: shop }));
     if (!r.ok) throw Error('扩展数据服务未连接');
     setData(await r.json());
-    if (controlResponse.ok) setControl(await controlResponse.json());
     const a = await fetch(
       '/api/sync-audit?' + new URLSearchParams({ mall_id: shop }),
     );
@@ -159,7 +156,8 @@ export default function Collector({
   const name = (id: string) =>
     visibleShops.find((r: Row) => r.mall_id === id)?.name || id;
   const taskMode: Record<string, string> = {
-    seller: '订单＋流量＋物流费',
+    product_status: '商品与活动', accelerator_status: '加速器状态', full_sync: '全量静默同步',
+    flow: '店铺流量', daily_audit: '每日必做巡检', seller: '订单＋流量＋物流费',
     products: '商品＋活动',
     ads: '广告',
   };
@@ -169,7 +167,7 @@ export default function Collector({
     paused: '已暂停',
     finished: '已完成',
     done: '已完成',
-    failed: '失败',
+    failed: '失败', partial:'部分完成', cancelled:'已取消',
   };
   const activeTasks: Row[] = control?.active_tasks || [];
   const recentRuns: Row[] = (control?.task_runs || []).slice(0, 20);
@@ -244,14 +242,19 @@ export default function Collector({
           ))}
         </div>
         {!professional && <p className="panelnote">等待 {taskSummary.queued ?? 0} · 执行中 {taskSummary.running ?? 0}</p>}
+        {(taskSummary.partial > 0 || taskSummary.cancelled > 0) && <p className="panelnote">
+          部分完成 {taskSummary.partial ?? 0} · 已取消 {taskSummary.cancelled ?? 0}
+        </p>}
         {!!activeTasks.length && <div className="task-live-grid">
-          {activeTasks.map((task) => <article key={task.client_id} className={'task-live ' + task.status}>
+          {activeTasks.map((task) => <article key={task.command_id || task.client_id} className={'task-live ' + task.status}>
             <div><strong>{task.browser || '浏览器'} · {task.store_name || task.mall_id || '识别店铺中'}</strong><span className="tag">{taskStatus[task.status] || task.status}</span></div>
             <p>{taskMode[task.taskMode] || task.taskMode || '采集任务'} · {task.message || task.phase || '正在处理'}</p>
-            <div className="task-progress"><i style={{ width: `${Math.max(0, Math.min(100, Number(task.progress || 0)))}%` }} /></div>
-            <small>进度 {Number(task.progress || 0).toFixed(0)}%{task.eta ? ` · 预计剩余 ${task.eta}` : ''}{professional && <> · 最近上报 {task.at ? new Date(task.at).toLocaleString('zh-CN') : '—'}</>}</small>
+            {task.command_id ? <CollectorProgress task={task}/> : <><div className="task-progress"><i style={{ width: `${Math.max(0, Math.min(100, Number(task.progress || 0)))}%` }} /></div>
+            <small>进度 {Number(task.progress || 0).toFixed(0)}%{task.eta ? ` · 预计剩余 ${task.eta}` : ''}{professional && <> · 最近上报 {task.at ? new Date(task.at).toLocaleString('zh-CN') : '—'}</>}</small></>}
           </article>)}
         </div>}
+        {recentRuns.filter(task => task.command_id && ['queued','partial','failed'].includes(task.status)).map(task =>
+          <CollectorProgress key={task.command_id} task={task}/>)}
         {!professional && !!recentRuns.filter(task=>task.status==='failed').length && <details className="task-history"><summary>查看最近失败的采集任务</summary>
           {recentRuns.filter(task=>task.status==='failed').map(task=><p key={task.id}><strong>{task.store_name || task.mall_id || '采集任务'} · {taskMode[task.taskMode] || task.taskMode || '采集任务'}</strong><br/>{task.message || '采集未完成，请检查商家后台后重试。'}</p>)}
         </details>}

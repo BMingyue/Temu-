@@ -1,4 +1,5 @@
 'use client';
+import {wakeCollector} from './collector-progress';
 import {type ReactNode,type Ref,useCallback,useEffect,useImperativeHandle,useMemo,useRef,useState} from 'react';
 import {Bell,BellOff,BellRing,Volume2,VolumeX} from 'lucide-react';
 import {Button} from '@/components/ui/button';
@@ -336,12 +337,13 @@ export default function Patrol({
       if (client?.auto_state?.auth_paused === true) throw Error(COLLECTOR_LOGIN_REQUIRED);
       if (!client) throw Error('所选浏览器助手未连接，请刷新后重试。');
       if (client.mall_id !== preferredMall) throw Error('浏览器店铺已切换，请刷新后重试。');
-      if (!(Date.now() - Date.parse(client.at || '') < 90_000)) throw Error('所选浏览器助手已离线，请恢复连接后重试。');
+      if (!(Date.now() - Date.parse(client.at || '') <= 120_000)) throw Error('所选浏览器助手已离线，请恢复连接后重试。');
       const result = await api<{message?: string; command_id?: string}>('/api/collector/collect-now', {
         mall_id: preferredMall,
         task_type: 'full_sync',
         client_id: collectorClientId,
       });
+      wakeCollector();
       const feedback = result.command_id ? '已下发后台静默同步。' : result.message || '已下发后台静默同步。';
       if (scope.current !== preferredMall) return feedback;
       setCollectionFeedback(feedback);

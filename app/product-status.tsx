@@ -6,6 +6,7 @@ import ProductRuleEditor,{ProductMaintenance} from './product-rule-editor';
 import {useWorkbenchMode} from './workbench-mode';
 
 import {BatchSelectionTools,useBatchSelection} from './batch-selection';
+import CollectorProgress, {useCollectorControl, wakeCollector, mallClient} from './collector-progress';
 type Row=Record<string,any>;
 const stamp=(value:any)=>value?new Date(value).toLocaleString('zh-CN'):'尚未采集';
 const friendlySyncText=(value:any)=>String(value||'')
@@ -34,7 +35,8 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
  const [mall,setMall]=useState(preferredMall),[shops,setShops]=useState<Row[]>([]),[data,setData]=useState<Row|null>(null);
  const [query,setQuery]=useState(''),[pool,setPool]=useState('on_sale'),[category,setCategory]=useState(''),[platformCategory,setPlatformCategory]=useState(''),[activity,setActivity]=useState('all'),[boost,setBoost]=useState('all');
  const [error,setError]=useState(''),[message,setMessage]=useState(''),[busy,setBusy]=useState(false),[page,setPage]=useState(1);
- const [control,setControl]=useState<Row|null>(null),[reload,setReload]=useState(0);
+ const control=useCollectorControl();
+ const [reload,setReload]=useState(0);
  const [editingRules,setEditingRules]=useState(false),[editingProduct,setEditingProduct]=useState<Row|null>(null);
  const [batchCategory,setBatchCategory]=useState('');
  useEffect(()=>{if(preferredMall)setMall(preferredMall)},[preferredMall]);
@@ -47,12 +49,6 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
    if(!controller.signal.aborted){setData(value);setError('')}
   }catch(reason:any){if(reason.name!=='AbortError')setError(reason.message)}finally{loading=false}};
   load();const timer=setInterval(load,15000);window.addEventListener('focus',load);
-  return()=>{controller.abort();clearInterval(timer);window.removeEventListener('focus',load)};
- },[mall,reload]);
- useEffect(()=>{
-  const controller=new AbortController();let loading=false;
-  const load=async()=>{if(loading||document.hidden)return;loading=true;try{const status=await api('/api/collector/control',undefined,controller.signal);if(!controller.signal.aborted)setControl(status)}catch(reason:any){if(reason.name!=='AbortError')setError(reason.message)}finally{loading=false}};
-  load();const timer=setInterval(load,3000);window.addEventListener('focus',load);
   return()=>{controller.abort();clearInterval(timer);window.removeEventListener('focus',load)};
  },[mall,reload]);
  useEffect(()=>{setMessage('');setEditingRules(false);setEditingProduct(null)},[mall]);
@@ -92,18 +88,18 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
    batch.clear();setMessage(batchCategory?'已将 '+selected.length+' 个商品归类到「'+batchCategory+'」。':'已恢复 '+selected.length+' 个商品自动匹配。');setReload(value=>value+1);
   }catch(reason:any){setError(reason.message)}finally{setBusy(false)}
  }
+ const client=mallClient(Object.values(control?.clients || {}),mall,clientId);
+ const targetClient=client?.client_id || '';
  const sync=useCallback(async(taskType='product_status')=>{
   if(!mall)return;setBusy(true);setError('');try{
-   const value=await api('/api/collector/collect-now',{mall_id:mall,task_type:taskType,...(clientId?{client_id:clientId}:{})});
-   setMessage(value.message);setReload(value=>value+1);
+   const value=await api('/api/collector/collect-now',{mall_id:mall,task_type:taskType,...(targetClient?{client_id:targetClient}:{})});
+   wakeCollector();setMessage(value.message);setReload(value=>value+1);
   }catch(reason:any){setError(reason.message)}finally{setBusy(false)}
- },[mall,clientId]);
- const client=control?.clients?.[clientId];
- const policyEnabled=control?.auto_policies?.[clientId]?.enabled ?? (mall?control?.auto_policies?.['mall:'+mall]?.enabled:undefined) ?? control?.auto_policies?.default?.enabled ?? client?.auto_state?.enabled;
- const policyInterval=control?.auto_policies?.[clientId]?.interval_minutes ?? (mall?control?.auto_policies?.['mall:'+mall]?.interval_minutes:undefined) ?? control?.auto_policies?.default?.interval_minutes ?? client?.auto_state?.interval_minutes ?? 60;
- const otherBrowserShop=!!client?.mall_id&&client.mall_id!==mall;
- const pendingCommand=control?.commands?.find((row:Row)=>row.mall_id===mall&&['product_status','accelerator_status'].includes(row.kind)&&['queued','running'].includes(row.status));
- const lastCommand=control?.commands?.find((row:Row)=>row.mall_id===mall&&['product_status','accelerator_status'].includes(row.kind));
+ },[mall,targetClient]);
+ const policyEnabled=control?.auto_policies?.[targetClient]?.enabled ?? control?.auto_policies?.['mall:'+mall]?.enabled ?? control?.auto_policies?.default?.enabled ?? client?.auto_state?.enabled;
+ const policyInterval=control?.auto_policies?.[targetClient]?.interval_minutes ?? control?.auto_policies?.['mall:'+mall]?.interval_minutes ?? control?.auto_policies?.default?.interval_minutes ?? client?.auto_state?.interval_minutes ?? 60;
+ const pendingCommand=control?.commands?.find((row:Row)=>row.mall_id===mall&&['product_status','accelerator_status','full_sync'].includes(row.kind)&&['queued','running'].includes(row.status));
+ const lastCommand=control?.commands?.find((row:Row)=>row.mall_id===mall&&['product_status','accelerator_status','full_sync'].includes(row.kind));
  return <div>
    {editingRules&&data?.mallId===mall&&data.categoryConfig&&<div hidden={!professional}><ProductRuleEditor key={mall} mall={mall} config={data.categoryConfig} onSaved={()=>setReload(value=>value+1)} onClose={()=>setEditingRules(false)}/></div>}
    {editingProduct&&data?.mallId===mall&&data.categoryConfig&&<div hidden={!professional}><ProductMaintenance key={mall+'|'+editingProduct.spuId} mall={mall} config={data.categoryConfig} product={editingProduct} onSaved={()=>setReload(value=>value+1)} onClose={()=>setEditingProduct(null)}/></div>}
@@ -116,8 +112,8 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
      {preferredMall&&!shops.some(shop=>shop.mall_id===preferredMall)&&<option value={preferredMall}>当前浏览器店铺</option>}
      {shops.map(shop=><option key={shop.mall_id} value={shop.mall_id}>{shop.name||shop.mall_id}</option>)}
     </select>
-    <Button disabled={!mall||busy||!!pendingCommand||otherBrowserShop} onClick={()=>sync()}>{pendingCommand?.kind==='product_status'?(pendingCommand.status==='running'?'正在采集…':'等待插件领取…'):busy?'请求中…':'立即更新商品＋活动'}</Button>
-     <Button variant="outline" disabled={!mall||busy||!!pendingCommand||otherBrowserShop||!!client&&!catalogQueryReady(client.version)} onClick={()=>sync('accelerator_status')}>{pendingCommand?.kind==='accelerator_status'?(pendingCommand.status==='running'?'正在采集加速器…':'加速器等待领取…'):'更新加速器状态'}</Button>
+    <Button disabled={!mall||busy||!!pendingCommand||client?.auto_state?.auth_paused} onClick={()=>sync()}>{pendingCommand?.kind==='product_status'?(pendingCommand.status==='running'?'正在采集…':'等待插件领取…'):busy?'请求中…':'立即更新商品＋活动'}</Button>
+     <Button variant="outline" disabled={!mall||busy||!!pendingCommand||client?.auto_state?.auth_paused||!!client&&!catalogQueryReady(client.version)} onClick={()=>sync('accelerator_status')}>{pendingCommand?.kind==='accelerator_status'?(pendingCommand.status==='running'?'正在采集加速器…':'加速器等待领取…'):'更新加速器状态'}</Button>
     <Button variant="outline" disabled={!mall} onClick={()=>setReload(value=>value+1)}>刷新本地列表</Button>
      {professional&&<Button variant="outline" disabled={!data?.categoryConfig||data.mallId!==mall} onClick={()=>setEditingRules(value=>!value)}>维护类目与规格</Button>}
     {professional&&client&&<span className="tag">当前浏览器 {client.browser} · 扩展 {client.version}</span>}
@@ -125,7 +121,7 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
    {error&&<div className="banner danger"><AlertCircle size={17}/><span>{friendlySyncText(error)}</span></div>}
    {message&&<div className="banner success" role="status"><CheckCircle2 size={17}/><span>{message}</span></div>}
    {client&&!catalogQueryReady(client.version)&&<div className="banner warning"><AlertCircle size={17}/><span>按“流量加速中”标志核对全部在售商品，需要重新加载助手到 0.20.11，并刷新商家后台和工作台。</span></div>}
-   {otherBrowserShop&&<p className="panelnote">当前查看其他店铺的数据。同步前请先在此浏览器商家后台切换到所选店铺。</p>}
+   {client?.auto_state?.auth_paused&&<p className="panelnote">所选店铺已暂停采集，请重新登录商家后台。</p>}
    {(typeof policyEnabled==='boolean' || lastCommand) && (
     <div className="status-notice-deck">
      {typeof policyEnabled==='boolean'&&(() => {
@@ -169,27 +165,10 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
        </div>
       );
      })()}
-     {lastCommand&&(() => {
-      const failed = lastCommand.status === 'failed';
-      const done = lastCommand.status === 'finished';
-      return (
-       <div className={'status-notice-card ' + (failed ? 'is-warn' : done ? 'is-ok' : '')} role="status">
-        <span className="status-notice-icon" aria-hidden="true">
-         {failed ? <AlertCircle size={16}/> : <CheckCircle2 size={16}/>}
-        </span>
-        <div className="status-notice-body">
-         <div className="status-notice-head">
-          <strong>{({queued:'等待领取',running:'正在采集',finished:'同步完成',failed:'采集未完成'} as Row)[lastCommand.status]||'同步状态'}</strong>
-          <span className="status-notice-meta"><Clock3 size={12}/>{stamp(lastCommand.updated_at||lastCommand.finished||lastCommand.started||lastCommand.created)}</span>
-         </div>
-         <p className="status-notice-detail">{friendlySyncText(lastCommand.message)}</p>
-        </div>
-       </div>
-      );
-     })()}
+     {lastCommand && <CollectorProgress key={lastCommand.id} task={pendingCommand || lastCommand} />}
     </div>
    )}
-   {professional?<p className="panelnote">批量上品后可主动刷新，手动请求优先于下一阶段的自动采集；已有采集阶段会先完成并显示排队进度。静默自动采集开启且商家后台在线时，商品、报名记录、加速器与流量默认每 60 分钟在后台静音标签页完成巡航（不抢窗口焦点、防休眠节流），失败后按阶梯退避自动重试。页面每 3 秒查看请求进度、每 15 秒读取本地列表，不会触发平台抓取。加速器按商品信息的“流量加速中”标志判断：有标志为已开启，无标志为未开启。商品、活动、加速器及流量标记的数据有效期为 {(data?.freshnessWindowMinutes ?? 720) / 60} 小时；未采集或过期的状态标为待确认，始终保留采集时间。<a className="external" style={{marginLeft:6}} href="https://agentseller-us.temu.com/main/flux-analysis" target="_blank" rel="noreferrer">打开加速器来源页 ↗</a></p>:<p className="panelnote">按类目查商品，展开查看规格与报名。数据未采集或过期时显示“待确认”。</p>}
+   {professional?<p className="panelnote">批量上品后可主动刷新，手动请求优先于下一阶段的自动采集；已有采集阶段会先完成并显示排队进度。静默自动采集开启且商家后台在线时，商品、报名记录、加速器与流量默认每 60 分钟在后台静音标签页完成巡航（不抢窗口焦点、防休眠节流），失败后按阶梯退避自动重试。页面采集时每 1.5 秒查看进度、每 15 秒读取本地列表，不会触发平台抓取。加速器按商品信息的“流量加速中”标志判断：有标志为已开启，无标志为未开启。商品、活动、加速器及流量标记的数据有效期为 {(data?.freshnessWindowMinutes ?? 720) / 60} 小时；未采集或过期的状态标为待确认，始终保留采集时间。<a className="external" style={{marginLeft:6}} href="https://agentseller-us.temu.com/main/flux-analysis" target="_blank" rel="noreferrer">打开加速器来源页 ↗</a></p>:<p className="panelnote">按类目查商品，展开查看规格与报名。数据未采集或过期时显示“待确认”。</p>}
    {data&&<><div className="metricgrid">
     <div><strong>{data.counts.onSale}</strong><span>在售 SPU</span></div>{professional&&<div><strong>{data.counts.skus}</strong><span>在售规格</span></div>}
     <div><strong>{data.counts.enrolled}</strong><span>有报名记录</span></div>

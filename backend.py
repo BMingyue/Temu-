@@ -405,7 +405,7 @@ class Handler(BaseHTTPRequestHandler):
   if self.path in PRICE_BRIDGE_PATHS and self.bridge_origin():
    self.send_header('Access-Control-Allow-Origin',self.headers['Origin'])
    self.send_header('Vary','Origin')
-  if self.path in ['/api/health','/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/gpt/bootstrap','/api/bridge/collector-control','/api/bridge/activity-enrollment','/api/bridge/force-restart'] and self.bridge_origin():
+  if self.path in ['/api/health','/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/gpt/bootstrap','/api/bridge/collector-control','/api/bridge/collector-accelerator-request','/api/bridge/activity-enrollment','/api/bridge/force-restart'] and self.bridge_origin():
    self.send_header('Access-Control-Allow-Origin',self.headers['Origin'])
    self.send_header('Vary','Origin')
   super().end_headers()
@@ -415,7 +415,7 @@ class Handler(BaseHTTPRequestHandler):
    self.send_header('Access-Control-Allow-Methods','POST')
    self.send_header('Access-Control-Allow-Headers','Authorization, Content-Type')
    return self.end_headers()
-  if self.path not in ['/api/health','/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/gpt/bootstrap','/api/bridge/collector-control','/api/bridge/activity-enrollment','/api/bridge/force-restart'] or not self.bridge_origin() or self.headers.get('Host','').split(':')[0] not in ['127.0.0.1','localhost']: return self.reply({'error':'来源不受支持'},403)
+  if self.path not in ['/api/health','/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/gpt/bootstrap','/api/bridge/collector-control','/api/bridge/collector-accelerator-request','/api/bridge/activity-enrollment','/api/bridge/force-restart'] or not self.bridge_origin() or self.headers.get('Host','').split(':')[0] not in ['127.0.0.1','localhost']: return self.reply({'error':'来源不受支持'},403)
   self.send_response(204)
   self.send_header('Access-Control-Allow-Methods','GET, POST')
   self.send_header('Access-Control-Allow-Headers','Authorization, Content-Type')
@@ -514,7 +514,7 @@ class Handler(BaseHTTPRequestHandler):
   return self.reply({'error':'未知入口'},404)
  def do_POST(self):
   bootstrap=self.path in ['/api/bridge/gpt/bootstrap','/api/bridge/force-restart']
-  bridge=self.path in ['/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/collector-control','/api/bridge/activity-enrollment']
+  bridge=self.path in ['/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/collector-control','/api/bridge/collector-accelerator-request','/api/bridge/activity-enrollment']
   if bootstrap:
    if not self.bridge_bootstrap_allowed(): return self.reply({'error':'仅允许本机浏览器扩展完成操作'},403)
   elif bridge or self.path in PRICE_BRIDGE_PATHS:
@@ -552,7 +552,11 @@ class Handler(BaseHTTPRequestHandler):
    if self.path=='/api/bridge/price-review/presets': return self.reply(price_review.bridge_presets(body,connect))
    if self.path=='/api/bridge/price-review/record': return self.reply(price_review.bridge_record(body,connect))
    if self.path=='/api/features/product-rules': return self.reply(product_rules.save(body,connect))
+   if self.path=='/api/bridge/collector-accelerator-request':
+    return self.reply(collector_control.request(DATA,{'task_type':'accelerator_status','mall_id':body.get('mall_id'),'client_id':body.get('client_id')}))
    if self.path=='/api/collector/collect-now': return self.reply(collector_control.request(DATA,body))
+   if self.path=='/api/collector/cancel': return self.reply(collector_control.cancel(DATA,body))
+   if self.path=='/api/collector/retry': return self.reply(collector_control.retry(DATA,body))
    if self.path=='/api/collector/auto-settings': return self.reply(collector_control.set_auto_policy(DATA,body))
    if self.path=='/api/bridge/collector-control': return self.reply(collector_control.bridge(DATA,body))
    if self.path=='/api/bridge/coverage': return self.reply(sync_audit.ads_coverage(connect,body))

@@ -37,6 +37,6 @@ test('flow preparation requires same-shop native overview and trend payloads',as
 });
 test('missing controls wait for request instead of immediately failing, wrong mall is rejected',async()=>{
  const h=prepare({buttonAt:1000,capture:()=>({headers:{mallid:'999','anti-content':'example'}})});
- await assert.rejects(h.run('products'),/当前店铺匹配/);
- assert.equal(h.stats().poll,120);assert.equal(h.stats().clicks,0);
+ await assert.rejects(h.run('products'),/当前店铺不匹配/);
+ assert.equal(h.stats().poll,1);assert.equal(h.stats().clicks,0);
 });

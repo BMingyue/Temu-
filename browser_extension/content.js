@@ -131,8 +131,24 @@ function flowBodyStatus(captured) {
   return info.hasBeforeRequest ? "no_raw" : "no_before_request";
 }
 
-async function prepareCapturedRequest(message, kind) {
+async function prepareCapturedRequest(message, kind, refresh=false) {
   if (!kind) return {headers:{}, payload:null};
+  const expected=String(message.payload?.mallId || message.payload?.requestHeaders?.mallid || "");
+  const cookieRequest=()=>{
+    if(refresh || !/^\d+$/.test(expected) || typeof location==="undefined" || typeof document==="undefined" ||
+       !["interactive","complete"].includes(document.readyState))return null;
+    const catalog=kind==="products" || kind==="activities";
+    const originOk=catalog ? location.origin==="https://agentseller.temu.com" :
+      ["https://agentseller-us.temu.com","https://agentseller.temu.com"].includes(location.origin) && location.pathname==="/main/flux-analysis";
+    if(!originOk)return null;
+    const mall=(document.cookie || "").match(/(?:^|;\s*)mallid=([^;]+)/)?.[1];
+    if(mall!==expected)throw Error("当前店铺 Cookie 与采集任务不匹配，本批未保存");
+    return {headers:{mallid:mall},payload:null,cookieRequest:true};
+  };
+  const rejectOtherShop=captured=>{
+    const observed=capturedHeader(captured,"mallid");
+    if(expected && observed && observed!==expected)throw Error("原生请求与当前店铺不匹配，本批未保存");
+  };
   if (kind === "accelerators") {
     const expectedMallId=String(message.payload?.mallId||"");
     const marker=new URL(location.href).searchParams.get("wb_accelerator_status");
@@ -141,19 +157,25 @@ async function prepareCapturedRequest(message, kind) {
       throw Error("加速器查询仅能读取本轮独立的美国站流量页");
     }
     let triggered=false;
-    for(let attempt=0;attempt<120;attempt++){
+    for(let attempt=0;attempt<=12;attempt++){
       const captured=await chrome.runtime.sendMessage({type:"GET_CAPTURED_HEADERS",tabId:message.tabId,kind:message.command==="ACCELERATORS_QUERY"?"flow_list":"flow"});
+      rejectOtherShop(captured);
       if(capturedHeader(captured,"mallid")===expectedMallId && /^\d+$/.test(expectedMallId) && (message.command!=="ACCELERATORS_QUERY" ||
           captured.requestMethod==="POST" && captured.requestPath==="https://agentseller-us.temu.com/api/flow/analysis/list"))return captured;
-      if(attempt>=12&&!triggered)triggered=triggerProductSearch();
+      if(refresh&&!triggered)triggered=triggerProductSearch();
+      if(attempt===12){
+        const direct=cookieRequest();
+        if(direct)return direct;
+        break;
+      }
       await wait(250);
     }
     throw Error("美国站流量页尚未产生当前店铺的原生请求，请完成登录或验证后查询");
   }
   if (kind === "flow") {
     const expectedMallId = String(message.payload?.mallId || message.payload?.requestHeaders?.mallid || "").trim();
-    let refreshed = null, evidence = {}, lastOverview = {}, lastTrend = {};
-    for (let attempt = 0; attempt < 120; attempt++) {
+    let refreshed = null, evidence = {}, lastOverview = {}, lastTrend = {}, scopeMismatch=false;
+    for (let attempt = 0; attempt <= 24; attempt++) {
       const overview = await chrome.runtime.sendMessage({type:"GET_CAPTURED_HEADERS",tabId:message.tabId,kind:"flow"});
       const trend = await chrome.runtime.sendMessage({type:"GET_CAPTURED_HEADERS",tabId:message.tabId,kind:"flow_trend"});
       lastOverview = overview; lastTrend = trend;
@@ -161,6 +183,10 @@ async function prepareCapturedRequest(message, kind) {
       evidence = {overview:Boolean(overview?.requestId || overview?.capturedAt),trend:Boolean(trend?.requestId || trend?.capturedAt),
         overviewPayload:Boolean(overview.payload && typeof overview.payload==="object"),trendPayload:Boolean(trend.payload && typeof trend.payload==="object"),
         mallMatch:/^\d+$/.test(mall) && (!expectedMallId || mall===expectedMallId) && capturedHeader(trend,"mallid")===mall};
+      if(expected && [overview,trend].some(item=>capturedHeader(item,"mallid") && capturedHeader(item,"mallid")!==expected)){
+        scopeMismatch=true;
+        break;
+      }
       if (evidence.mallMatch && evidence.overviewPayload && evidence.trendPayload &&
           (!refreshed || [overview,trend].every(item => item.payload.timeDimension != null && item.payload.timeDimension !== "" &&
             Number(item.payload.timeDimension) === refreshed.dimension && Number(item.requestStartedAt) >= refreshed.capturedAfter))) {
@@ -170,13 +196,16 @@ async function prepareCapturedRequest(message, kind) {
       if (contract) return contract;
       // Refresh only the summary's native read-only time tabs, then restore the
       // original range. The separate product-detail query has different filters.
-      if (attempt >= 12 && !refreshed) {
+      if (attempt >= (refresh ? 0 : 12) && !refreshed) {
+        const direct=cookieRequest();
+        if(direct)return direct;
         const range = flowSummaryRange();
         if (range) refreshed = await refreshFlowSummaryRange(range,message,expectedMallId);
       }
       await wait(250);
     }
-    const error = Error("流量页尚未产生当前店铺的概览与趋势请求，请打开商品流量页并确认站点；已保留历史有效数据");
+    const error = Error(scopeMismatch ? "当前店铺的概览与趋势请求店铺不匹配，本批未保存" :
+      "流量页尚未产生当前店铺的概览与趋势请求，请打开商品流量页并确认站点；已保留历史有效数据");
     const now = Date.now();
     error.technicalInfo = JSON.stringify({...evidence,
       bodyStatus:{overview:flowBodyStatus(lastOverview),trend:flowBodyStatus(lastTrend)},
@@ -188,17 +217,20 @@ async function prepareCapturedRequest(message, kind) {
     throw error;
   }
   if (kind === "products" || kind === "activities") {
-    // Native requests do not always carry anti-content. The independent numeric
-    // mallid from this tab's actual endpoint request is required in all cases.
     const expectedMallId = String(message.payload?.mallId || "").trim();
     let triggered = false;
-    for (let attempt = 0; attempt < 120; attempt += 1) {
+    for (let attempt = 0; attempt <= 24; attempt += 1) {
       const captured = await chrome.runtime.sendMessage({type:"GET_CAPTURED_HEADERS", tabId:message.tabId, kind});
       const mallId = capturedHeader(captured, "mallid");
+      rejectOtherShop(captured);
       if (/^\d+$/.test(mallId) && (!expectedMallId || mallId === expectedMallId)) return captured;
       // USER_INFO can be ready while React is still loading the list. Preserve
       // any arriving native capture and wait for hydration before one search.
-      if (attempt >= 12 && !triggered) triggered = triggerProductSearch();
+      if(attempt===12){
+        const direct=cookieRequest();
+        if(direct)return direct;
+      }
+      if (attempt >= (refresh ? 0 : 12) && !triggered) triggered = triggerProductSearch();
       await wait(250);
     }
     const label = kind === "activities" ? "报名记录" : "商品列表";
@@ -272,8 +304,25 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
   const kind = ({ACCELERATORS_QUERY:"accelerators",FLOW:"flow",ORDERS:"orders",ORDER_AUDIT:"orders",PRECISE_SHIPPING:"orders",RETURNS:"returns",ADS_REPORTS:"ads",PRODUCTS:"products",ACTIVITIES:"activities"})[message.command];
-  const prepare = prepareCapturedRequest(message, kind);
   const id = crypto.randomUUID();
+  let direct=false,retried=false;
+  const dispatch=async refresh=>{
+    if(refresh){
+      const kinds=kind==="flow"?["flow","flow_trend"]:[kind==="accelerators"?"flow_list":kind];
+      await Promise.all(kinds.map(entry=>chrome.runtime.sendMessage({type:"CLEAR_CAPTURED_REQUEST",tabId:message.tabId,kind:entry})));
+    }
+    const captured=await prepareCapturedRequest(message,kind,refresh);
+    direct=captured?.cookieRequest===true;
+    window.postMessage({source:"temu-dashboard-extension",id,command:message.command,
+      payload:{...(message.payload || {}),requestHeaders:{...(message.payload?.requestHeaders || {}),...(captured?.headers || {})},
+        capturedMallId:capturedHeader(captured,"mallid"),capturedPayload:captured?.payload || null,
+        capturedTrendPayload:captured?.trendPayload || null}},"*");
+  };
+  const fail=error=>{
+    clearTimeout(timeout);
+    window.removeEventListener("message",onResult);
+    sendResponse({success:false,error:String(error?.message || error),...(typeof error?.technicalInfo==="string"?{technicalInfo:error.technicalInfo}:{})});
+  };
   const timeout = setTimeout(() => {
     window.removeEventListener("message", onResult);
     sendResponse({success: false, error: "页面采集超时"});
@@ -285,22 +334,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       document.dispatchEvent(new CustomEvent("temu-collector-progress", {detail:event.data.progress}));
       return;
     }
+    const result = event.data.result;
+    if(direct && !retried && result?.success===false && /页面上下文|页面未就绪|请求头|请求上下文|page context/i.test(result.error || "")){
+      retried=true;
+      dispatch(true).catch(fail);
+      return;
+    }
     clearTimeout(timeout);
     window.removeEventListener("message", onResult);
-    const result = event.data.result;
     if (result && typeof result === "object") {
       const {errorCode,...response} = result;
       sendResponse({...response,...(message.command === "FLOW" && result.success === false && errorCode === "FLOW_EMPTY_SUMMARY" ? {errorCode:"FLOW_EMPTY_SUMMARY"} : {})});
     } else sendResponse(result);
   }
   window.addEventListener("message", onResult);
-  prepare
-    .then((captured) => window.postMessage({source: "temu-dashboard-extension", id, command: message.command, payload: {...(message.payload || {}), requestHeaders:{...(captured?.headers || {}), ...(message.payload?.requestHeaders || {})}, capturedMallId:capturedHeader(captured, "mallid"), capturedPayload:captured?.payload || null, capturedTrendPayload:captured?.trendPayload || null}}, "*"))
-    .catch((error) => {
-      clearTimeout(timeout);
-      window.removeEventListener("message", onResult);
-      sendResponse({success:false, error:String(error?.message || error), ...(typeof error?.technicalInfo === "string" ? {technicalInfo:error.technicalInfo} : {})});
-    });
+  dispatch(false).catch(fail);
   return true;
 });
 
