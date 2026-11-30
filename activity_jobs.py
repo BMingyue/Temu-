@@ -17,7 +17,6 @@ import collector
 
 
 MONEY = Decimal("0.01")
-DISCOUNT = Decimal("0.75")
 SIZE_TOLERANCE = Decimal("2")
 TWO_PRICE_TOLERANCE_CENTS = 200
 DEFAULT_CONFIG = {
@@ -173,9 +172,17 @@ def _dimension_unit(value):
     return match[1] if match else ""
 
 
+def discount_from(value):
+    text = _text(value)
+    if not re.fullmatch(r"0?\.[0-9]{1,4}", text) or not Decimal("0.10") < Decimal(text) <= Decimal("0.99"):
+        raise ValueError("活动折扣须大于 0.10 且不超过 0.99，最多四位小数")
+    return format(Decimal(text).normalize(), "f")
+
+
 def config_from(body=None):
     body = body or {}
     config = json.loads(json.dumps(DEFAULT_CONFIG))
+    config["discount_rate"] = discount_from(body.get("discount_rate", config["discount_rate"]))
     for key in ("price_tolerance_cents", "evidence_max_age_hours", "require_adjustable_confirmation", "inventory_rule", "inventory_fixed", "two_price_mode"):
         if key in body:
             config[key] = body[key]
@@ -604,10 +611,10 @@ def _make_item(candidate, product, duplicate, config, evidence_captured=None):
 
     floor = _money(mapping["floor"], "底价") if mapping else None
     target = _money(mapping["target_daily"], "目标日常价") if mapping else None
-    seventy_five = (target * DISCOUNT).quantize(MONEY, rounding=ROUND_HALF_UP) if target else None
-    planned_activity = seventy_five
+    rate = Decimal(discount_from(config.get("discount_rate", "0.75")))
+    planned_activity = (target * rate).quantize(MONEY, rounding=ROUND_HALF_UP) if target else None
     if floor is not None and planned_activity < floor:
-        reasons.append("活动预留价打75折后低于日常底价，请检查两档价格")
+        reasons.append(f"活动预留价打{rate * 100:g}折后低于日常底价，请检查两档价格")
     item_key = "|".join((candidate["spuId"], candidate["skcId"], candidate["skuId"]))
     floor_only = candidate.get("adjustable") is False and identity_ok and bool(mapping) and not category_reason
     if reasons:
@@ -626,9 +633,9 @@ def _make_item(candidate, product, duplicate, config, evidence_captured=None):
         "priceMatchMax": amount_string(match_max) if match_max is not None else None,
         "floorPrice": amount_string(floor) if floor is not None else None,
         "targetDailyPrice": amount_string(target) if target is not None else None,
-        "seventyFivePercent": amount_string(seventy_five) if seventy_five is not None else None,
+        "seventyFivePercent": amount_string(planned_activity) if planned_activity is not None else None,
         "plannedActivityPrice": amount_string(planned_activity) if planned_activity is not None else None,
-        "floorMarginAt75": amount_string(seventy_five - floor) if floor is not None else None,
+        "floorMarginAt75": amount_string(planned_activity - floor) if floor is not None else None,
         "inventory": inventory, "inventorySource": inventory_source,
         "candidateStatus": candidate.get("candidateStatus"), "adjustable": candidate.get("adjustable"),
         "identityResolution": candidate.get("identityResolution") or "activity_page_sku_id",
@@ -719,7 +726,7 @@ def two_price_precheck(candidate, product, duplicate, config, captured):
     reference = _money(candidate.get('referenceActivityPrice'), '平台活动参考价', True)
     floor = _money(rule['floor'], '裸跑价') if rule else None
     target = _money(rule['target_daily'], '活动前标价') if rule else None
-    rate = _money(config.get('discount_rate', '0.75'), '活动折扣')
+    rate = Decimal(discount_from(config.get('discount_rate', '0.75')))
     expected = (target * rate).quantize(MONEY, rounding=ROUND_HALF_UP) if target else None
     tolerance = int(config['price_tolerance_cents'])
     current_matches_target = daily is not None and target is not None and abs(cents(daily)-cents(target)) <= tolerance
@@ -808,27 +815,37 @@ def save_settings(body, connect):
     name = _text(body.get("preset_name", ""))
     mall = _identifier(body.get("mall_id"), "店铺ID", required=False)
     if len(name)>60:raise ValueError("预设名称最多 60 个字符")
+    with connect() as db:
+        return write_settings(db, config, mall, name)
+
+
+def write_settings(db, config, mall, name):
     default_id = "default:" + mall if mall else "default"
     active_id = "active_preset:" + mall if mall else "active_preset"
     preset_prefix = "preset:" + mall + ":" if mall else "preset:"
-    with connect() as db:
-        if name:
-            previous=db.execute("SELECT payload FROM activity_settings WHERE id=?",(default_id,)).fetchone()
-            if not previous and mall:previous=db.execute("SELECT payload FROM activity_settings WHERE id='default'").fetchone()
-            count=db.execute("SELECT COUNT(*) FROM activity_settings WHERE id LIKE ?",(preset_prefix+'%',)).fetchone()[0]
-            if previous and count==0:
-                db.execute("INSERT OR IGNORE INTO activity_settings VALUES(?,?,?)", (preset_prefix+"原有设置",now(),previous["payload"]))
-            db.execute("INSERT OR REPLACE INTO activity_settings VALUES(?,?,?)", (preset_prefix+name,now(),json.dumps(config,ensure_ascii=False)))
-            db.execute("INSERT OR REPLACE INTO activity_settings VALUES(?,?,?)", (active_id,now(),json.dumps(name,ensure_ascii=False)))
-        else:
-            active=db.execute("SELECT payload FROM activity_settings WHERE id=?",(active_id,)).fetchone()
-            if active:
-                name=json.loads(active["payload"])
-                db.execute("INSERT OR REPLACE INTO activity_settings VALUES(?,?,?)", (preset_prefix+name,now(),json.dumps(config,ensure_ascii=False)))
-        db.execute("INSERT OR REPLACE INTO activity_settings VALUES(?,?,?)", (
-            default_id, now(), json.dumps(config, ensure_ascii=False),
-        ))
-    return {"ok": True, "activity_settings": config, "active_preset":name, "mall_id":mall}
+    updated = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    payload = json.dumps(config, ensure_ascii=False)
+    if name:
+        previous = db.execute("SELECT payload FROM activity_settings WHERE id=?", (default_id,)).fetchone()
+        if not previous and mall:
+            previous = db.execute("SELECT payload FROM activity_settings WHERE id='default'").fetchone()
+        legacy_scope = " AND instr(substr(id,8), ':')=0" if not mall else ""
+        has_preset = db.execute("SELECT 1 FROM activity_settings WHERE substr(id,1,?)=?" + legacy_scope + " LIMIT 1",
+                                (len(preset_prefix), preset_prefix)).fetchone()
+        if previous and not has_preset:
+            db.execute("INSERT OR IGNORE INTO activity_settings VALUES(?,?,?)",
+                       (preset_prefix + "原有设置", updated, previous["payload"]))
+        db.execute("INSERT OR REPLACE INTO activity_settings VALUES(?,?,?)",
+                   (active_id, updated, json.dumps(name, ensure_ascii=False)))
+    else:
+        active = db.execute("SELECT payload FROM activity_settings WHERE id=?", (active_id,)).fetchone()
+        if active:
+            name = json.loads(active["payload"])
+    if name:
+        db.execute("INSERT OR REPLACE INTO activity_settings VALUES(?,?,?)", (preset_prefix + name, updated, payload))
+    db.execute("INSERT OR REPLACE INTO activity_settings VALUES(?,?,?)", (default_id, updated, payload))
+    return {"ok": True, "activity_settings": config, "active_preset": name, "mall_id": mall,
+            "preset_updated": updated}
 
 
 def _audit(db, job_id, item_key, stage, event, payload):

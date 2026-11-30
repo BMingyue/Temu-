@@ -18,6 +18,7 @@ export const tools = [
   {id:'filetools', title:'长文件名迁移', section:'maintenance'},
   {id:'more', title:'辅助与设置', section:'maintenance'},
   {id:'images', title:'上新工作台', section:'launch'},
+  {id:'price-review', title:'上新核价分类', section:'launch'},
   {id:'traffic', title:'历史页面快照', section:'maintenance', extra:true},
   {id:'overview', title:'CSV 经营复盘', section:'maintenance', extra:true},
   {id:'catalog', title:'历史商品目录', section:'maintenance', extra:true},

@@ -11,6 +11,19 @@ WARNING_TEXT = '当前价格低于店铺预设'
 
 
 class ExtensionPackageTests(unittest.TestCase):
+    def test_price_review_content_script_and_bridge_match_in_every_package(self):
+        source = ROOT / 'browser_extension'
+        for browser, suffix in [('chrome', 'zip'), ('edge', 'zip'), ('firefox', 'xpi')]:
+            with self.subTest(browser=browser), zipfile.ZipFile(
+                    RELEASE / f'Temu-data-collector-{browser}-{VERSION}.{suffix}') as archive:
+                manifest = json.loads(archive.read('manifest.json'))
+                scripts = [entry for entry in manifest['content_scripts'] if 'price-review.js' in entry['js']]
+                self.assertEqual(len(scripts), 1)
+                for host in ('agentseller.temu.com', 'agentseller-us.temu.com'):
+                    self.assertIn(f'https://{host}/*', scripts[0]['matches'])
+                for name in ('price-review.js', 'workbench-sync.js', 'workbench-panel-manager.js', 'page-bridge.js'):
+                    self.assertEqual(archive.read(name), (source / name).read_bytes())
+
     def test_chrome_and_edge_packages_use_service_worker_and_contain_fix(self):
         for browser in ('chrome', 'edge'):
             path = RELEASE / f'Temu-data-collector-{browser}-{VERSION}.zip'

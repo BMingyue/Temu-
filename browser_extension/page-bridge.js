@@ -416,9 +416,12 @@
   };
   const compactProductRows = (pageRows) => pageRows.flatMap((product) => {
     const skus = Array.isArray(product?.productSkuSummaries) ? product.productSkuSummaries : [];
+    const title = [product?.productName, product?.productTitle, product?.goodsName]
+      .find(value => typeof value === 'string' && value.trim())?.replace(/[\u0000-\u001f\s]+/gu, ' ').trim();
     const base = {
       spuId:String(product?.productId || ""),
       skcId:String(product?.productSkcId || ""),
+      ...(title ? {title:[...title].slice(0,500).join('')} : {}),
       imageUrl:String(product?.mainImageUrl || ""),
       ...productCategory(product),
       onSale:true, lifecycleStatus:"已发布到站点", saleStatusSource:"skcTopStatus:100", currency:"CNY",

@@ -25,6 +25,7 @@ import MoreTools from './more-tools';
 import Qualification from './qualification';
 import TrafficDashboard from './traffic-dashboard';
 import ActivityJobs from './activity-jobs';
+import PriceReview from './price-review';
 import Delisting from './delisting';
 import FeatureCenter from './feature-center';
 import ProductStatus from './product-status';
@@ -955,6 +956,7 @@ function WorkbenchContent() {
         )}
         {tab === 'qualification' && <Qualification />}
         {tab === 'activity' && <ActivityJobs preferredMall={scopeMall} />}
+        {tab === 'price-review' && <PriceReview preferredMall={scopeMall} />}
         {tab === 'traffic-accelerator' && (selectedShop && scopeMall ? (
           <div className="banner">
             <span>打开加速器面板需要在所选店铺所在的浏览器操作。{storeName || scopeMall} 的采集记录可在商品状态中查看。</span>

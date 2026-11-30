@@ -10,6 +10,7 @@ import image_studio_bridge
 import activity_jobs
 import activity_enrollment
 import price_window
+import price_review
 import feature_tools
 import product_operations
 import patrol_health
@@ -170,6 +171,7 @@ def init():
   windows_notifier.init(db)
   operations.init(db)
   activity_jobs.init(db)
+  price_review.init(db)
   activity_enrollment.init(db)
  token_file=DATA/'bridge-token'
  if not token_file.exists(): token_file.write_text(secrets.token_urlsafe(32),encoding='utf-8')
@@ -380,6 +382,9 @@ def launch_tool(key):
   return {'message':'已打开主扩展文件夹和浏览器扩展管理页。首次使用请选择“加载已解压的扩展程序”；已有扩展请点击重新加载。'}
  return {'message':f'已打开店小秘上架 {info["version"]}，请在工具中核对脚本、图片处理和商品后开始任务' if key=='uploader' else '已打开工具窗口，请在原工具中选择参数并开始任务'}
 
+PRICE_BRIDGE_PATHS = ('/api/bridge/price-window', '/api/bridge/price-review/presets', '/api/bridge/price-review/record')
+
+
 class Handler(BaseHTTPRequestHandler):
  # Bound how long a broken/half-open browser request can occupy a worker.
  timeout=30
@@ -397,7 +402,7 @@ class Handler(BaseHTTPRequestHandler):
   # rejected even though the service itself listens on loopback only.
   return self.headers.get('Host','').split(':')[0] in ['127.0.0.1','localhost'] and self.bridge_origin()
  def end_headers(self):
-  if self.path=='/api/bridge/price-window' and self.bridge_origin():
+  if self.path in PRICE_BRIDGE_PATHS and self.bridge_origin():
    self.send_header('Access-Control-Allow-Origin',self.headers['Origin'])
    self.send_header('Vary','Origin')
   if self.path in ['/api/health','/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/gpt/bootstrap','/api/bridge/collector-control','/api/bridge/activity-enrollment','/api/bridge/force-restart'] and self.bridge_origin():
@@ -405,7 +410,7 @@ class Handler(BaseHTTPRequestHandler):
    self.send_header('Vary','Origin')
   super().end_headers()
  def do_OPTIONS(self):
-  if self.path=='/api/bridge/price-window' and self.bridge_origin() and self.headers.get('Host','').split(':')[0] in ['127.0.0.1','localhost']:
+  if self.path in PRICE_BRIDGE_PATHS and self.bridge_bootstrap_allowed():
    self.send_response(204)
    self.send_header('Access-Control-Allow-Methods','POST')
    self.send_header('Access-Control-Allow-Headers','Authorization, Content-Type')
@@ -499,6 +504,9 @@ class Handler(BaseHTTPRequestHandler):
   if url.path=='/api/activity-jobs/state':
    query=parse_qs(url.query)
    return self.reply(activity_jobs.job_snapshot(connect,query.get('job_id',[''])[0],query.get('mall_id',[''])[0]))
+  if url.path=='/api/price-review/state':
+   try:return self.reply(price_review.state(connect,parse_qs(url.query).get('mall_id',[''])[0]))
+   except ValueError as e:return self.reply({'error':str(e)},400)
   if url.path=='/api/activity-enrollment/state':
    return self.reply(activity_enrollment.snapshot(connect,parse_qs(url.query).get('mall_id',[''])[0]))
   if url.path=='/api/daily': return self.reply(operations.snapshot(connect))
@@ -509,7 +517,7 @@ class Handler(BaseHTTPRequestHandler):
   bridge=self.path in ['/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/collector-control','/api/bridge/activity-enrollment']
   if bootstrap:
    if not self.bridge_bootstrap_allowed(): return self.reply({'error':'仅允许本机浏览器扩展完成操作'},403)
-  elif bridge or self.path=='/api/bridge/price-window':
+  elif bridge or self.path in PRICE_BRIDGE_PATHS:
    if not self.bridge_allowed(): return self.reply({'error':'扩展连接凭据或来源不匹配'},403)
   elif not self.allowed() or self.headers.get('X-Workbench')!='local': return self.reply({'error':'仅允许本机工作台操作'},403)
   try:
@@ -541,6 +549,8 @@ class Handler(BaseHTTPRequestHandler):
       RESTART_PENDING=True
     return self.reply({'ok':True,'instance_id':INSTANCE_ID})
    if self.path=='/api/bridge/price-window': return self.reply(price_window.settings(body,connect))
+   if self.path=='/api/bridge/price-review/presets': return self.reply(price_review.bridge_presets(body,connect))
+   if self.path=='/api/bridge/price-review/record': return self.reply(price_review.bridge_record(body,connect))
    if self.path=='/api/features/product-rules': return self.reply(product_rules.save(body,connect))
    if self.path=='/api/collector/collect-now': return self.reply(collector_control.request(DATA,body))
    if self.path=='/api/collector/auto-settings': return self.reply(collector_control.set_auto_policy(DATA,body))
@@ -577,6 +587,9 @@ class Handler(BaseHTTPRequestHandler):
    if self.path=='/api/daily/task': return self.reply(operations.update(body,connect))
    if self.path=='/api/activity-jobs/plan': return self.reply(activity_jobs.create_plan(body,connect))
    if self.path=='/api/activity-jobs/settings': return self.reply(activity_jobs.save_settings(body,connect))
+   if self.path=='/api/price-review/preset': return self.reply(price_review.save_preset(body,connect))
+   if self.path=='/api/price-review/follow-up': return self.reply(price_review.update_follow_up(body,connect))
+   if self.path=='/api/price-review/delete': return self.reply(price_review.delete_record(body,connect))
    if self.path=='/api/activity-jobs/selection': return self.reply(activity_jobs.update_selection(body,connect))
    if self.path=='/api/activity-jobs/manifest': return self.reply(activity_jobs.prepare_manifest(body,connect))
    if self.path=='/api/activity-jobs/transition': return self.reply(activity_jobs.record_transition(body,connect))

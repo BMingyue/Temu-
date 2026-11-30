@@ -30,11 +30,13 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {clampWork
     {key:'enrollment', label:'自动报名状态', selector:'#wbEnrollmentStatus'},
     {key:'activity', label:'活动扫描状态', selector:'#temuActivityEvidenceButton'},
     {key:'price', label:'当前窗口调价', selector:'#wbPriceWindow'},
+    {key:'priceReview', label:'上新核价助手', selector:'#wbPriceReview'},
     {key:'flow', label:'流量页本地工具', selector:'#workbench-flow-tools'},
     {key:'traffic', label:'流量加速助手', selector:'[data-traffic-assistant]'},
     {key:'delisting', label:'商品批量下架', selector:'#__batch_delisting_assistant_root__'},
   ];
   const DEFAULTS = Object.fromEntries(PANELS.map((panel) => [panel.key, false]));
+  DEFAULTS.priceReview = null;
   let settings = {...DEFAULTS};
   let customPosition = false;
   let drag = null;
@@ -43,8 +45,10 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {clampWork
     return [...document.querySelectorAll(panel.selector)].filter((element) => !element.closest?.(`#${ROOT_ID}`));
   }
   function applyPanel(panel) {
-    const visible = settings[panel.key] === true;
     for (const element of managedElements(panel)) {
+      const visible = panel.key === 'priceReview'
+        ? settings.priceReview !== false && element.dataset.priceReviewOpen === 'true'
+        : settings[panel.key] === true;
       if (visible || (panel.key === 'traffic' && element.dataset.trafficRunning === 'true')) {
         element.style.removeProperty('display');
         element.removeAttribute('data-wb-manager-hidden');
@@ -90,7 +94,9 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {clampWork
   }
 
   function renderChecks() {
-    for (const input of shadow.querySelectorAll('input[data-key]')) input.checked = settings[input.dataset.key] === true;
+    for (const input of shadow.querySelectorAll('input[data-key]')) {
+      input.checked = input.dataset.key === 'priceReview' ? settings.priceReview !== false : settings[input.dataset.key] === true;
+    }
   }
   function setPosition(left, top) {
     const position = clampWorkbenchFabPosition(left, top, fab.offsetWidth || 46, fab.offsetHeight || 46, window.innerWidth, window.innerHeight, FAB_MARGIN);
@@ -134,7 +140,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {clampWork
     alignMenu();
   });
   shadow.querySelector('.close').addEventListener('click', () => { menu.hidden = true; });
-  shadow.querySelector('[data-action="none"]').addEventListener('click', async () => { settings = {...DEFAULTS}; renderChecks(); applyAll(); await save().catch(() => {}); });
+  shadow.querySelector('[data-action="none"]').addEventListener('click', async () => { settings = Object.fromEntries(PANELS.map((panel) => [panel.key, false])); renderChecks(); applyAll(); await save().catch(() => {}); });
   shadow.querySelector('[data-action="all"]').addEventListener('click', async () => { settings = Object.fromEntries(PANELS.map((panel) => [panel.key, true])); renderChecks(); applyAll(); await save().catch(() => {}); });
 
   fab.addEventListener('pointerdown', (event) => {
@@ -189,11 +195,11 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {clampWork
   (document.documentElement || document.body).appendChild(host);
   let applyTimer = 0;
   const observer = new MutationObserver((mutations) => {
-    if (!mutations.some((mutation) => mutation.addedNodes.length)) return;
+    if (!mutations.some((mutation) => mutation.addedNodes.length || mutation.attributeName === 'data-price-review-open')) return;
     clearTimeout(applyTimer);
     applyTimer = setTimeout(applyAll, 80);
   });
-  observer.observe(document.documentElement, {childList:true, subtree:true});
+  observer.observe(document.documentElement, {childList:true, subtree:true, attributes:true, attributeFilter:['data-price-review-open']});
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || !changes[STORAGE_KEY]) return;
     const saved = changes[STORAGE_KEY].newValue;

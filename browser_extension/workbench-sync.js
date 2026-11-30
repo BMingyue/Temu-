@@ -242,6 +242,36 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
    await chrome.storage.local.set({[key]:{at:new Date().toISOString(),status:'submission_attempt_unverified',summary:wbClean(message.summary)}});return {ok:true};
   }).then(reply).catch(error=>reply({error:String(error.message||error)}));return true;
  }
+ if(message?.type==='WORKBENCH_PRICE_REVIEW_PRESETS'||message?.type==='WORKBENCH_PRICE_REVIEW_RECORD'){
+  (async()=>{
+   const source=sender.url||sender.tab?.url||'';
+   const reviewPage=/^https:\/\/agentseller(?:-us)?\.temu\.com\/newon\/product-select(?:[?#][^\s]*)?$/;
+   if((sender.frameId??0)!==0||!reviewPage.test(source)||!reviewPage.test(sender.tab?.url||'')||
+      new URL(source).origin!==new URL(sender.tab.url).origin)throw Error('核价助手只能由商品生命周期管理页使用');
+   const url=new URL(source);
+   const cookieOptions={url:url.origin+url.pathname,name:'mallid'};
+   if(sender.tab.cookieStoreId)cookieOptions.storeId=sender.tab.cookieStoreId;
+   if(sender.tab.incognito&&!cookieOptions.storeId){
+    const stores=await chrome.cookies.getAllCookieStores();
+    const store=stores.find(item=>item.tabIds.includes(sender.tab.id));
+    if(!store)throw Error('无法确认当前浏览器窗口的店铺');
+    cookieOptions.storeId=store.id;
+   }
+   const cookie=await chrome.cookies.get(cookieOptions);
+   const mall=cookie?.value||'';
+   if(!/^[0-9]{1,40}$/.test(mall))throw Error('无法确认当前店铺，请重新登录店铺');
+   const recording=message.type==='WORKBENCH_PRICE_REVIEW_RECORD';
+   if((recording||message.mall_id)&&message.mall_id!==mall)throw Error('店铺已切换，请关闭并重新打开核价助手');
+   const body={...(recording?wbClean(message.body):{}),mall_id:mall,source_url:url.origin+url.pathname};
+   const endpoint=recording?'record':'presets';
+   const response=await wbBridgeFetch(WORKBENCH_CONFIG.api+'/api/bridge/price-review/'+endpoint,{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(8000)
+   });
+   const value=await response.json();
+   if(!response.ok)throw Error(value.error||'价格核价连接失败');
+   return value;
+  })().then(reply).catch(error=>reply({error:String(error.message||error)}));return true;
+ }
  if(message?.type==='WORKBENCH_PRICE_RULES'){
   (async()=>{
    const url=new URL(sender.tab?.url||'');
