@@ -7,6 +7,7 @@ import type {SnowDensity} from './mingyue-snowfall';
 import type {PatrolGuideEntry, PatrolSummary} from './patrol';
 import {tools} from './workbench-navigation';
 import {useWorkbenchMode} from './workbench-mode';
+import {playMingyueSound} from './mingyue-sound';
 
 const toolDetails: Record<(typeof tools)[number]['id'], string> = {
   patrol: '处理健康、流量、客服与订单预警',
@@ -68,7 +69,7 @@ export function RabbitStage({open, onOpen, moonlight, summary, authPaused}: {
   return <div className="sidebar-ornament">
     <button type="button" className="sidebar-ornament-stage" aria-label="玉兔向导"
       aria-haspopup="dialog" aria-expanded={open} data-moonlight={moonlight} data-rabbit-mood={mood}
-      onClick={() => { setRipple(previous => previous + 1); onOpen(); }}>
+      onClick={() => { setRipple(previous => previous + 1); playMingyueSound('jade'); onOpen(); }}>
       <span className="sidebar-ornament-scene" aria-hidden="true">
         <span className="ornament-moon-halo" />
         <img src="/assets/mingyue/ornament-jade-rabbit.png" alt="" decoding="async" />
@@ -100,8 +101,8 @@ function GuideItem({id, label, detail, keywords, onSelect}: {
   </Command.Item>;
 }
 
-export function RabbitGuide({open, onOpenChange, summary, storeName, authPaused, moonlight, density, version,
-  shopOptions, onShopSwitcher, onSettings, onLocate, onNavigate, onTheme, onDensity, onMoonlight, onCollect, onRefresh, onRestart}: {
+export function RabbitGuide({open, onOpenChange, summary, storeName, authPaused, moonlight, density, version, soundEnabled,
+  shopOptions, onShopSwitcher, onSettings, onLocate, onNavigate, onTheme, onDensity, onMoonlight, onSound, onCollect, onRefresh, onRestart}: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   summary: PatrolSummary | null;
@@ -110,14 +111,16 @@ export function RabbitGuide({open, onOpenChange, summary, storeName, authPaused,
   moonlight: boolean;
   density: SnowDensity;
   version: string;
+  soundEnabled: boolean;
   shopOptions: {id: string; label: string; detail: string; select: () => void}[];
   onShopSwitcher: () => void;
   onSettings: () => void;
   onLocate: (entry: PatrolGuideEntry) => void;
   onNavigate: (tab: string) => void;
-  onTheme: (preset: MingyuePresetId) => void;
-  onDensity: (density: SnowDensity) => void;
+  onTheme: (preset: MingyuePresetId, label: string) => void;
+  onDensity: (density: SnowDensity, label: string) => void;
   onMoonlight: (enabled: boolean) => void;
+  onSound: (enabled: boolean) => void;
   onCollect: () => Promise<string>;
   onRefresh: () => Promise<string>;
   onRestart: () => void;
@@ -218,13 +221,16 @@ export function RabbitGuide({open, onOpenChange, summary, storeName, authPaused,
             </Command.Group>
             <Command.Group heading="护眼主题与雪景氛围">
               {themes.map(([preset, label]) => <GuideItem key={preset} id={preset} label={label} keywords={['护眼', '主题']}
-                onSelect={() => select(() => onTheme(preset))} />)}
+                onSelect={() => select(() => onTheme(preset, label))} />)}
               {densities.map(([value, label]) => <GuideItem key={value} id={value} label={label} keywords={['雪量', '飘雪']}
-                detail={density === value ? '当前雪量' : undefined} onSelect={() => select(() => onDensity(value))} />)}
+                detail={density === value ? '当前雪量' : undefined} onSelect={() => select(() => onDensity(value, label))} />)}
               <GuideItem id="rabbit-light" label={moonlight ? '暖烛柔光' : '朗月清辉'} detail="切换玉兔月灯微光"
                 keywords={['暖烛柔光', '朗月清辉']} onSelect={() => select(() => onMoonlight(!moonlight))} />
               <GuideItem id="boat-light" label="点亮 / 熄灭寒江雪舟渔灯" keywords={['小船', '船灯']}
                 onSelect={() => select(() => window.dispatchEvent(new Event('mingyue:boat-lantern-toggle')))} />
+              <GuideItem id="scenery-sound" label={soundEnabled ? '东方微音效（已开启）' : '东方微音效（已关闭）'}
+                detail="默认关闭 · 水滴、梅风与青瓷轻声" keywords={['音效', '声音', '静音', '微音效', '彩蛋']}
+                onSelect={() => select(() => onSound(!soundEnabled))} />
             </Command.Group>
           </Command.List>
         </Command>

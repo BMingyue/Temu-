@@ -3,6 +3,7 @@
 import {useEffect, useState} from 'react';
 import {Button} from '@/components/ui/button';
 import {BatchSelectionTools, useBatchSelection} from './batch-selection';
+import {MingyueNumber, MingyueSkeleton, mingyueToast} from './mingyue-motion';
 import {activityLineCents, centsText, discountUnits, priceCents} from './price-review-money';
 
 const labels = {
@@ -133,7 +134,9 @@ function PriceReviewScope({preferredMall}:{preferredMall:string}) {
       await api(remove ? 'delete' : 'follow-up', undefined, {
         mall_id:record.mall_id, skc_id:record.skc_id, follow_up:record.follow_up === 'done' ? 'pending' : 'done',
       });
-      setMessage(remove ? '已删除这条本地核价记录。' : '已更新跟进状态。');
+      const status = remove ? '已删除这条本地核价记录。' : '已更新跟进状态。';
+      setMessage(status);
+      mingyueToast({title: status, tone: 'jade', seal: '价'});
       refresh();
     } catch (error) {
       setError((error as Error).message);
@@ -146,6 +149,12 @@ function PriceReviewScope({preferredMall}:{preferredMall:string}) {
     setMall(value);
     setCategory('');
     setMessage('');
+  }
+
+  function chooseClassification(next: Classification | '') {
+    if (next === classification) return;
+    setClassification(next);
+    mingyueToast({title: next ? labels[next] : '全部核价记录', tone: 'celadon', seal: '价'});
   }
 
   const summary = [
@@ -164,18 +173,21 @@ function PriceReviewScope({preferredMall}:{preferredMall:string}) {
           <Button variant="outline" disabled={loading || busy} onClick={refresh}>{loading ? '读取中…' : '刷新'}</Button>
         </div>
       </div>
-      <div className="metricgrid">{summary.map(([label,count]) => <div key={label}><strong>{loading && !scoped ? '—' : count}</strong><span>{label} SPU</span></div>)}</div>
+      <div className="metricgrid">{summary.map(([label,count]) => <div key={label}>
+        {loading && !scoped ? <strong>—</strong> : <MingyueNumber as="strong" value={count} />}
+        <span>{label} SPU</span>
+      </div>)}</div>
       {error && <p className="banner danger" role="alert">{error}</p>}
       {message && <p className="banner success" role="status">{message}</p>}
     </section>
 
     <section className="panel">
       <div className="sectionhead"><h2>核价记录</h2><span className="tag">{results.length} 款</span></div>
-      <div className="buttons" aria-label="核价分类筛选">
-        <Button aria-pressed={!classification} variant={classification ? 'outline' : 'default'} onClick={() => setClassification('')}>全部</Button>
+      <div className="buttons price-review-filters" aria-label="核价分类筛选">
+        <Button aria-pressed={!classification} variant={classification ? 'outline' : 'default'} onClick={() => chooseClassification('')}>全部</Button>
         {(Object.entries(labels) as [Classification,string][]).map(([key,label]) =>
           <Button key={key} aria-pressed={classification === key} variant={classification === key ? 'default' : 'outline'}
-            onClick={() => setClassification(key)}>{label}（{scoped?.counts[key] || 0}）</Button>)}
+            onClick={() => chooseClassification(key)}>{label}（{scoped?.counts[key] || 0}）</Button>)}
       </div>
       <div className="formgrid">
         {!preferredMall && <label className="field"><span>店铺</span><select value={mall} disabled={busy} onChange={event => switchMall(event.target.value)}>
@@ -201,8 +213,13 @@ function PriceReviewScope({preferredMall}:{preferredMall:string}) {
         ]}/>
       <div className="buttons"><Button variant="outline" disabled={!batch.selectedRows.length}
         onClick={() => exportCsv(batch.selectedRows)}>导出所选 CSV</Button></div>
-      {!results.length ? <p className="panelnote">{loading ? '正在读取核价记录…' : '当前筛选下暂无核价记录。'}</p> :
-        <div className="tablewrap"><table><thead><tr>
+      {!results.length ? <>
+        <p className="panelnote">{loading ? '正在读取核价记录…' : '当前筛选下暂无核价记录。'}</p>
+        {loading && !scoped && <div className="price-review-skeleton">
+          {[0, 1, 2].map(row => <MingyueSkeleton key={row} />)}
+        </div>}
+      </> :
+        <div className="tablewrap"><table className="price-review-table"><thead><tr>
           <th>选择</th><th>商品 / 核价分类</th><th>SKC 与 SKU 明细</th>
         </tr></thead><tbody>{batch.visibleRows.map(product => <tr key={product.key} data-batch-selected={batch.isSelected(product)}>
           <td><input type="checkbox" className="batch-row-check" aria-label={'选择商品 ' + (product.spu_id || product.records[0].skc_id)}

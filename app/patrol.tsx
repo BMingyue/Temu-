@@ -7,6 +7,8 @@ import {useWorkbenchMode} from './workbench-mode';
 import {useMingyueDialog} from './mingyue-rabbit';
 
 import {BatchSelectionTools,useBatchSelection} from './batch-selection';
+import {MingyueNumber, MingyueSkeleton} from './mingyue-motion';
+import {playMingyueSound} from './mingyue-sound';
 import workbenchRelease from '../workbench-release.json';
 const PAGE_SIZE = 50;
 const STALE_MINUTES = 12 * 60;
@@ -545,6 +547,17 @@ export default function Patrol({
   const quietLedger = healthFolded ? (trafficFolded ? 'both' : 'health') : (trafficFolded ? 'traffic' : undefined);
   const zen = healthUncleared === 0 && trafficUncleared === 0 && shopUncleared === 0 && shopUnknown === 0
     && !expanded.shop && !expanded.health && !expanded.traffic;
+  const pendingTotal = healthUncleared + trafficUncleared + shopUncleared;
+  const zenCue = useRef({mall: preferredMall, hadPending: false});
+  useEffect(() => {
+    if (zenCue.current.mall !== preferredMall) zenCue.current = {mall: preferredMall, hadPending: false};
+    if (!current) return;
+    if (pendingTotal > 0) zenCue.current.hadPending = true;
+    if (zen && zenCue.current.hadPending) {
+      zenCue.current.hadPending = false;
+      if (active) playMingyueSound('zen');
+    }
+  }, [active, current, pendingTotal, preferredMall, zen]);
   const trafficEmpty = trafficComplete
     ? trafficCoverage?.total ? '当前完整快照暂无流量待关注商品。' : '当前在售商品范围为空。'
     : '流量标记尚未完整确认。';
@@ -792,6 +805,9 @@ export default function Patrol({
         {!preferredMall && <p>请从「切换本机店铺」选择单个店铺查看巡店预警。</p>}
         {error && <div className="banner danger" role="alert">{error}</div>}
         {collectionFeedback && <p className="panelnote" role="status">{collectionFeedback}</p>}
+        {preferredMall && !current && !error && <div className="patrol-pulse-deck patrol-pulse-skeleton">
+          {[0, 1, 2].map(column => <MingyueSkeleton key={column} />)}
+        </div>}
         {current && (
           <div className="patrol-pulse-deck" aria-label="巡店健康概览">
             {([
@@ -802,7 +818,7 @@ export default function Patrol({
               <button type="button" className="patrol-pulse-card" key={card.detail}
                 data-pulse-tone={card.count ? card.detail === 'traffic' ? 'amber' : 'cinnabar' : 'jade'}
                 aria-controls={`patrol-${card.detail}`} onClick={() => jumpToDetail(card.detail)}>
-                <strong className="patrol-pulse-number">{card.count}</strong>
+                <MingyueNumber as="strong" className="patrol-pulse-number" value={card.count} />
                 <span className="patrol-pulse-label">{card.label}</span>
                 {'sub' in card && card.sub && <small>{card.sub}</small>}
               </button>

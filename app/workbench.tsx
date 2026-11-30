@@ -37,7 +37,9 @@ import {RabbitGuide, RabbitStage, useMingyueDialog} from './mingyue-rabbit';
 import { WorkbenchModeProvider, useWorkbenchMode } from './workbench-mode';
 import {BatchSelectionTools, useBatchSelection} from './batch-selection';
 import { sections, tools as nav, sectionForTab } from './workbench-navigation';
-import { applyMingyueTheme, loadSavedMingyueTheme } from './mingyue-theme-sync';
+import { applyMingyueTheme, loadSavedMingyueTheme, transitionMingyueTheme, type MingyuePresetId } from './mingyue-theme-sync';
+import { MingyueToaster, mingyueToast } from './mingyue-motion';
+import { loadMingyueSoundEnabled, playMingyueSound, setMingyueSoundEnabled } from './mingyue-sound';
 import workbenchRelease from '../workbench-release.json';
 type Row = Record<string, any>;
 const SNOW_DENSITY_KEY = 'mingyue.snow.density.v1';
@@ -295,6 +297,7 @@ function WorkbenchContent() {
   const [heartbeatNow, setHeartbeatNow] = useState(Date.now);
   const [moonlight, setMoonlight] = useState(false);
   const [snowDensity, setSnowDensity] = useState<SnowDensity>('medium');
+  const [soundEnabled, setSoundEnabled] = useState(false);
   const shopNames = new Map(storedShops.map(shop => [shop.mall_id, shop.name]));
   const browserShops = Object.values(clients).filter(
     (client): client is ShopClient & {mall_id: string} => Boolean(client.mall_id),
@@ -331,6 +334,9 @@ function WorkbenchContent() {
     setGuideTarget(null);
     setMessage('');
     setShopSwitcherOpen(false);
+    const label = shop?.kind === 'all' ? '全部店铺汇总'
+      : shop?.store_name || homeClient?.store_name || homeClient?.mall_id || '本浏览器店铺';
+    mingyueToast({title: '已切换店铺', description: label, tone: 'celadon', seal: '店'});
   }
   function openShopSwitcher() {
     const anchor = shopSwitcherButton.current?.getBoundingClientRect();
@@ -368,14 +374,39 @@ function WorkbenchContent() {
   });
   const otherShopCount = browserShopOptions.filter(shop => !shop.home).length + localShopOptions.length;
   useEffect(() => {
+    setSoundEnabled(loadMingyueSoundEnabled());
+    const syncSound = () => setSoundEnabled(loadMingyueSoundEnabled());
+    window.addEventListener('storage', syncSound);
+    return () => window.removeEventListener('storage', syncSound);
+  }, []);
+  useEffect(() => {
     try {
       const saved = localStorage.getItem(SNOW_DENSITY_KEY);
       if (saved === 'light' || saved === 'medium' || saved === 'calm') setSnowDensity(saved);
     } catch {}
   }, []);
-  function chooseSnowDensity(next: SnowDensity) {
+  function chooseSnowDensity(next: SnowDensity, label: string) {
     setSnowDensity(next);
     try { localStorage.setItem(SNOW_DENSITY_KEY, next); } catch {}
+    mingyueToast({title: label, tone: 'celadon', seal: '雪'});
+  }
+  function chooseTheme(preset: MingyuePresetId, label: string) {
+    transitionMingyueTheme({...loadSavedMingyueTheme(), preset});
+    mingyueToast({title: label, tone: 'celadon', seal: '月'});
+    playMingyueSound('jade');
+  }
+  function chooseMoonlight(enabled: boolean) {
+    setMoonlight(enabled);
+    mingyueToast({title: enabled ? '朗月清辉' : '暖烛柔光', tone: 'gold', seal: '月'});
+  }
+  function chooseSound(enabled: boolean) {
+    const saved = setMingyueSoundEnabled(enabled);
+    setSoundEnabled(saved);
+    if (enabled && saved) playMingyueSound('jade');
+    mingyueToast({
+      title: saved !== enabled ? '微音效设置未能保存' : saved ? '已开启东方微音效' : '已关闭东方微音效',
+      tone: 'celadon', seal: '音',
+    });
   }
   function openCollectorSettings() {
     setSettingsOpen(true);
@@ -747,23 +778,27 @@ function WorkbenchContent() {
         <MingyueScenery paused={isStudioPage} />
         <MingyueSnowfall paused={isStudioPage} density={snowDensity} />
       </div>
-      <RabbitGuide open={guideOpen} onOpenChange={setGuideOpen} summary={currentPatrol}
-        storeName={storeName || scopeMall} authPaused={authPaused} moonlight={moonlight} density={snowDensity}
-        version={workbenchRelease.version} shopOptions={[...browserShopOptions, ...localShopOptions]} onShopSwitcher={openShopSwitcher}
-        onSettings={openCollectorSettings} onNavigate={setTab} onLocate={entry => {
-          setGuideTarget({mallId: scopeMall, entry: {...entry}});
-          setTab('patrol');
-        }}
-        onTheme={preset => applyMingyueTheme({...loadSavedMingyueTheme(), preset})}
-        onDensity={chooseSnowDensity} onMoonlight={setMoonlight}
-        onCollect={() => patrolGuide.current?.collect() ?? Promise.resolve('巡店正在加载，请稍后重试。')}
-        onRefresh={async () => {
-          const [workbench, patrol] = await Promise.allSettled([load(), patrolGuide.current?.refresh()]);
-          const workbenchMessage = workbench.status === 'fulfilled' ? '全站数据已刷新。' : '全站数据刷新失败。';
-          const patrolMessage = patrol.status === 'fulfilled' ? patrol.value || '' : '巡店预警刷新失败。';
-          return workbenchMessage + patrolMessage;
-        }}
-        onRestart={() => { if (!busy) void restartWorkbench(); }} />
+      <div className="mingyue-feedback-layer">
+        <RabbitGuide open={guideOpen} onOpenChange={setGuideOpen} summary={currentPatrol}
+          storeName={storeName || scopeMall} authPaused={authPaused} moonlight={moonlight} density={snowDensity}
+          soundEnabled={soundEnabled} onSound={chooseSound}
+          version={workbenchRelease.version} shopOptions={[...browserShopOptions, ...localShopOptions]} onShopSwitcher={openShopSwitcher}
+          onSettings={openCollectorSettings} onNavigate={setTab} onLocate={entry => {
+            setGuideTarget({mallId: scopeMall, entry: {...entry}});
+            setTab('patrol');
+          }}
+          onTheme={chooseTheme}
+          onDensity={chooseSnowDensity} onMoonlight={chooseMoonlight}
+          onCollect={() => patrolGuide.current?.collect() ?? Promise.resolve('巡店正在加载，请稍后重试。')}
+          onRefresh={async () => {
+            const [workbench, patrol] = await Promise.allSettled([load(), patrolGuide.current?.refresh()]);
+            const workbenchMessage = workbench.status === 'fulfilled' ? '全站数据已刷新。' : '全站数据刷新失败。';
+            const patrolMessage = patrol.status === 'fulfilled' ? patrol.value || '' : '巡店预警刷新失败。';
+            return workbenchMessage + patrolMessage;
+          }}
+          onRestart={() => { if (!busy) void restartWorkbench(); }} />
+        <MingyueToaster />
+      </div>
       <div
         className={
           'shell ' +

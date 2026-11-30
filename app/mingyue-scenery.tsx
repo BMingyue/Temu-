@@ -1,6 +1,8 @@
 'use client';
 
 import {useEffect, useId, useRef, useState} from 'react';
+import {mingyueToast} from './mingyue-motion';
+import {playMingyueSound} from './mingyue-sound';
 
 type Figure = {id: number; x: number; y: number};
 type CraneSource = 'click' | 'pointer' | 'ambient';
@@ -89,10 +91,14 @@ export default function MingyueScenery({paused}: {paused: boolean}) {
   }, []);
 
   useEffect(() => {
-    const toggleLantern = () => setLantern(previous => !(previous ?? night));
+    const toggleLantern = () => {
+      const next = !lit;
+      setLantern(next);
+      mingyueToast({title: next ? '雪舟渔灯已点亮' : '雪舟渔灯已熄灭', tone: 'gold', seal: '舟'});
+    };
     window.addEventListener('mingyue:boat-lantern-toggle', toggleLantern);
     return () => window.removeEventListener('mingyue:boat-lantern-toggle', toggleLantern);
-  }, [night]);
+  }, [lit]);
 
   useEffect(() => {
     if (paused) {
@@ -184,17 +190,21 @@ export default function MingyueScenery({paused}: {paused: boolean}) {
       if (boat.current && hits(boat.current, x, y, 7)) {
         const hull = boat.current.getBoundingClientRect();
         window.dispatchEvent(new Event('mingyue:boat-lantern-toggle'));
+        playMingyueSound('water');
         setJourney(previous => {
           const heading = previous.offset >= 3 ? -1 : previous.offset <= -2 ? 1 : previous.heading;
           return {offset: previous.offset + heading, heading};
         });
         setRipples(previous => [...previous.slice(-5), {id, x: hull.x + hull.width * .52, y: hull.bottom - 4}]);
       } else if (hits(branch.current, x, y, 0)) {
+        playMingyueSound('chime');
         setShake(id);
         snowBurst(x, y, 12, 22);
       } else if (y >= height * .76) {
+        playMingyueSound('water');
         setRipples(previous => [...previous.slice(-5), {id, x, y}]);
       } else if (y <= height * .58) {
+        playMingyueSound('chime');
         releaseCrane(x, Math.max(height * .13, y), 'click');
         snowBurst(x, y, 0, 9);
       }

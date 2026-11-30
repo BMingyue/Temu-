@@ -1,7 +1,8 @@
 'use client';
 
-import {useSyncExternalStore, useState} from 'react';
+import {type CSSProperties, useSyncExternalStore, useState} from 'react';
 import {Button} from '@/components/ui/button';
+import {MingyueNumber} from './mingyue-motion';
 
 type Row = Record<string, any>;
 const listeners = new Set<() => void>();
@@ -97,11 +98,12 @@ export default function CollectorProgress({task}: {task:Row}) {
     } catch (reason) { setError(reason instanceof Error ? reason.message : '操作失败'); }
     finally { setBusy(false); }
   }
-  return <section className="collector-progress-card" aria-label="采集进度">
+  return <section className="collector-progress-card" aria-label="采集进度" data-task-status={task.status}
+    data-running={running ? 'true' : 'false'}>
     <div className="collector-progress-heading"><strong>{task.store_name || task.mall_id} · {labels[task.status] || task.status}</strong>
-      <span>{percent.toFixed(0)}%</span></div>
+      <span><MingyueNumber value={Math.round(percent)} />%</span></div>
     <div className="task-progress" role="progressbar" aria-label="采集完成进度" aria-valuemin={0}
-      aria-valuemax={100} aria-valuenow={percent}><i style={{width:percent+'%',transition:'width .4s ease'}} /></div>
+      aria-valuemax={100} aria-valuenow={percent}><i style={{'--collector-percent':percent + '%'} as CSSProperties} /></div>
     <p>{progress.stage_index > 0 && `第 ${progress.stage_index}/${progress.stage_total} 步 · `}
       {progress.stage_label || task.message}
       {progress.total > 0 && ` · 第 ${progress.current}/${progress.total} ${progress.unit || ''}`}

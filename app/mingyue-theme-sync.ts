@@ -40,9 +40,15 @@ export function normalizeMingyueTheme(raw: unknown): MingyueThemeConfig {
   };
 }
 
-export function applyMingyueTheme(raw: unknown): MingyueThemeConfig {
-  const cfg = normalizeMingyueTheme(raw);
-  if (typeof document === 'undefined') return cfg;
+let activeTransition: {view?: ViewTransition; clear: () => void} | undefined;
+
+function persistMingyueTheme(cfg: MingyueThemeConfig) {
+  try {
+    localStorage.setItem(MINGYUE_THEME_STORAGE_KEY, JSON.stringify(cfg));
+  } catch {}
+}
+
+function applyThemeConfig(cfg: MingyueThemeConfig): MingyueThemeConfig {
   const root = document.documentElement;
   root.dataset.mingyuePreset = cfg.preset;
   // Dimming veil when brightness < 100 (never uses CSS filter on body so fixed layout never breaks)
@@ -54,9 +60,62 @@ export function applyMingyueTheme(raw: unknown): MingyueThemeConfig {
   root.style.setProperty('--mingyue-lift-alpha', String(liftAlpha));
   root.style.setProperty('--mingyue-warm-alpha', String(warmAlpha));
   root.style.setProperty('--mingyue-ornament-opacity', String(ornOpacity));
+  persistMingyueTheme(cfg);
+  return cfg;
+}
+
+function clearActiveTransition() {
+  const pending = activeTransition;
+  pending?.clear();
+  pending?.view?.skipTransition();
+}
+
+export function applyMingyueTheme(raw: unknown): MingyueThemeConfig {
+  const cfg = normalizeMingyueTheme(raw);
+  if (typeof document === 'undefined') return cfg;
+  clearActiveTransition();
+  return applyThemeConfig(cfg);
+}
+
+export function transitionMingyueTheme(raw: unknown, origin?: {x?: number; y?: number}): MingyueThemeConfig {
+  const cfg = normalizeMingyueTheme(raw);
+  if (typeof document === 'undefined') return cfg;
+
+  const root = document.documentElement;
+  if (root.dataset.mingyuePreset === cfg.preset || document.hidden
+    || typeof document.startViewTransition !== 'function'
+    || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    return applyMingyueTheme(cfg);
+  }
+
+  clearActiveTransition();
+  persistMingyueTheme(cfg);
+  const pending: NonNullable<typeof activeTransition> = {
+    clear() {
+      if (activeTransition !== pending) return;
+      activeTransition = undefined;
+      delete root.dataset.mingyueThemeTransition;
+      root.style.removeProperty('--mingyue-vt-x');
+      root.style.removeProperty('--mingyue-vt-y');
+    },
+  };
+  activeTransition = pending;
+  root.style.setProperty('--mingyue-vt-x', Number.isFinite(origin?.x) ? `${origin?.x}px` : '88%');
+  root.style.setProperty('--mingyue-vt-y', Number.isFinite(origin?.y) ? `${origin?.y}px` : '8%');
+  root.dataset.mingyueThemeTransition = 'active';
   try {
-    localStorage.setItem(MINGYUE_THEME_STORAGE_KEY, JSON.stringify(cfg));
-  } catch {}
+    const view = document.startViewTransition(() => {
+      if (activeTransition === pending) applyThemeConfig(cfg);
+    });
+    pending.view = view;
+    void view.ready.catch(() => {});
+    void view.finished.then(pending.clear, () => {
+      if (activeTransition === pending) applyMingyueTheme(cfg);
+    });
+  } catch {
+    pending.clear();
+    return applyMingyueTheme(cfg);
+  }
   return cfg;
 }
 
