@@ -36,7 +36,7 @@
       {spec: '40*50in-法兰绒', price: '49'},
       {spec: '50*60in-法兰绒', price: '68'},
       {spec: '60*80in-法兰绒', price: '83'}
-    ], maxPages: 200, delayMs: 1200, scanPageDelayMs: 30000, timeoutMs: 60000, resultTimeoutMs: 60000
+    ], maxPages: 200, delayMs: 150, scanPageDelayMs: 2000, concurrency: 2, windowMode: 'tiled', timeoutMs: 60000, resultTimeoutMs: 60000
   };
   function validate(config) {
     if (!config || !Array.isArray(config.categories) || !config.categories.length || config.categories.some(x => !category(x))) throw new Error('请至少填写一个完整类目');
@@ -51,13 +51,18 @@
       keys.add(key); cents(rule.price);
     }
     if (!Number.isInteger(config.maxPages) || config.maxPages < 1 || config.maxPages > 2000) throw new Error('最大页数需为1～2000');
-    if (!Number.isFinite(config.delayMs) || config.delayMs < 300 || config.delayMs > 10000) throw new Error('操作间隔需为300～10000毫秒');
+    const delayMs = config.delayMs ?? defaults.delayMs;
+    if (!Number.isFinite(delayMs) || delayMs < 80 || delayMs > 10000) throw new Error('操作间隔需为80～10000毫秒');
     if (!Number.isFinite(config.timeoutMs) || config.timeoutMs < 500 || config.timeoutMs > 120000) throw new Error('等待时间配置无效');
     const scanPageDelayMs = config.scanPageDelayMs ?? defaults.scanPageDelayMs;
-    if (!Number.isFinite(scanPageDelayMs) || scanPageDelayMs < 15000 || scanPageDelayMs > 120000) throw new Error('扫描翻页间隔需为15～120秒');
+    if (!Number.isFinite(scanPageDelayMs) || scanPageDelayMs < 0 || scanPageDelayMs > 120000) throw new Error('扫描翻页间隔需为0～120秒');
+    const concurrency = config.concurrency ?? defaults.concurrency;
+    if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 4) throw new Error('并发窗口数需为1～4');
+    const windowMode = config.windowMode ?? defaults.windowMode;
+    if (!['tiled', 'tabs'].includes(windowMode)) throw new Error('运行方式无效');
     const resultTimeoutMs = config.resultTimeoutMs ?? defaults.resultTimeoutMs;
     if (!Number.isFinite(resultTimeoutMs) || resultTimeoutMs < 500 || resultTimeoutMs > 120000) throw new Error('结果等待时间配置无效');
-    return JSON.parse(JSON.stringify({...config, scanPageDelayMs, resultTimeoutMs}));
+    return JSON.parse(JSON.stringify({...config, delayMs, scanPageDelayMs, concurrency, windowMode, resultTimeoutMs}));
   }
   function matchProduct(product, config) {
     if (!/^\d+$/.test(product.id || '')) return {ok: false, reason: '未识别唯一SPU ID'};

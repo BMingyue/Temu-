@@ -1,8 +1,11 @@
 const assert=require('node:assert/strict');
-const fs=require('node:fs');const path=require('node:path');
+const fs=require('node:fs');const path=require('node:path');const os=require('node:os');
 const {chromium}=require('./local_tools/dxm-uploader/_internal/playwright/driver/package');
 const workbenchVersion=JSON.parse(fs.readFileSync(path.join(__dirname,'workbench-release.json'),'utf8')).version;
-const evidence=path.resolve(process.env.WORKBENCH_TEST_EVIDENCE_DIR||path.join(__dirname,'data/verification/20261101-traffic-bridge-ui'));fs.mkdirSync(evidence,{recursive:true});
+const evidence=process.env.WORKBENCH_TEST_EVIDENCE_DIR
+ ? path.resolve(process.env.WORKBENCH_TEST_EVIDENCE_DIR)
+ : fs.mkdtempSync(path.join(os.tmpdir(),'mingyue-traffic-bridge-'));
+fs.mkdirSync(evidence,{recursive:true});
 const result={at:new Date().toISOString(),mode:'isolated headless UI; fake extension messages and API reads; all writes/external network blocked; request/retry timers shortened',checks:[],writes:[],errors:[]};
 (async()=>{
  const browser=await chromium.launch({executablePath:process.env.WORKBENCH_TEST_CHROME||path.join(__dirname,'runtime/gpt-chrome/chrome-win64/chrome.exe'),headless:true});
@@ -10,9 +13,9 @@ const result={at:new Date().toISOString(),mode:'isolated headless UI; fake exten
  await page.addInitScript(()=>{
   localStorage.setItem('workbench.quickstart.v20261029','seen');
   const timeout=window.setTimeout.bind(window),interval=window.setInterval.bind(window);
-  window.setTimeout=(fn,delay,...args)=>timeout(fn,delay===5000?120:delay===45000?220:delay,...args);
+  window.setTimeout=(fn,delay,...args)=>timeout(fn,delay===5000?(window.__bridge?.holdPing?3000:120):delay===45000?220:delay,...args);
   window.setInterval=(fn,delay,...args)=>interval(fn,delay===15000?350:delay,...args);
-  window.__bridge={mode:'healthy',instance:'bridge-a',commands:[],pingDelay:10};
+  window.__bridge={mode:'healthy',instance:'bridge-a',commands:[],pingDelay:10,pingReplies:[]};
   window.addEventListener('message',event=>{
    const data=event.data;if(event.source!==window||data?.source!=='temu-workbench-web')return;
    const bridge=window.__bridge;bridge.commands.push({command:data.command,mallId:data.mallId,bridgeInstance:data.bridgeInstance});
@@ -24,7 +27,9 @@ const result={at:new Date().toISOString(),mode:'isolated headless UI; fake exten
    const meta={bridgeProtocol:2,bridgeVersion:'local_web_bridge_v2',bridgeInstance:bridge.instance};
    if(data.command==='WORKBENCH_PING'){
     if(bridge.mode==='legacy'){timeout(()=>reply({ok:true,version:'0.20.13',capabilities:['traffic-accelerator']}),10);return;}
-    timeout(()=>reply({ok:true,version:'0.20.14',capabilities:bridge.mode==='no-capability'?[]:['traffic-accelerator'],...meta}),bridge.pingDelay);return;
+    const sendPing=()=>reply({ok:true,version:'0.20.14',capabilities:bridge.mode==='no-capability'?[]:['traffic-accelerator'],...meta});
+    if(bridge.holdPing)bridge.pingReplies.push(sendPing);else timeout(sendPing,bridge.pingDelay);
+    return;
    }
    if(data.command==='WORKBENCH_OPEN_TRAFFIC_ACCELERATOR'){
     if(bridge.mode==='silent-open')return;
@@ -89,12 +94,20 @@ const result={at:new Date().toISOString(),mode:'isolated headless UI; fake exten
   await reset('missing');await page.getByRole('button',{name:'重新检测插件',exact:true}).click();await page.getByRole('alert').filter({hasText:'尚未收到此页面的插件响应'}).waitFor();assert.equal((await commands()).filter(item=>item.command==='WORKBENCH_OPEN_TRAFFIC_ACCELERATOR').length,0);
   await reset('healthy');await page.evaluate(()=>window.dispatchEvent(new Event('focus')));await healthy();
   result.checks.push('缺能力或无页面响应时不以在线心跳代替连接；返回页面触发PING恢复');
-  await reset('healthy');await page.evaluate(()=>window.__bridge.pingDelay=90);await open().click();
-  await page.getByRole('button',{name:'查看全部店铺',exact:true}).click();await page.getByRole('alert').filter({hasText:'店铺范围已变化'}).waitFor();assert.equal((await commands()).filter(item=>item.command==='WORKBENCH_OPEN_TRAFFIC_ACCELERATOR').length,0);
+  await reset('healthy');await page.evaluate(()=>{window.__bridge.holdPing=true;});await open().click();
+  await page.waitForFunction(()=>window.__bridge.pingReplies.length>0);
+  await page.getByRole('button',{name:/^切换本机店铺/}).click();
+  await page.getByRole('dialog',{name:'切换本机店铺'}).getByRole('button',{name:'查看全部店铺汇总',exact:true}).click();
+  await page.getByText('请先在工作台顶部选择当前浏览器店铺，再打开该店的面板。',{exact:true}).waitFor();
+  await page.evaluate(()=>{window.__bridge.holdPing=false;window.__bridge.pingReplies.splice(0).forEach(reply=>reply());});
+  await healthy();
   await open().click();await page.getByRole('alert').filter({hasText:'请先在工作台顶部选择当前浏览器店铺'}).waitFor();
+  assert.equal((await commands()).filter(item=>item.command==='WORKBENCH_OPEN_TRAFFIC_ACCELERATOR').length,0);
   result.checks.push('握手期间店铺范围改变及未选择店铺均不发送OPEN');
   await page.screenshot({path:path.join(evidence,'scope-protection.png'),fullPage:false});
   assert.equal(result.writes.length,0);assert.equal(result.errors.length,0);result.passed=true;
  }catch(error){result.passed=false;result.error=error.stack;await page.screenshot({path:path.join(evidence,'failure.png')}).catch(()=>{});throw error;}
  finally{fs.writeFileSync(path.join(evidence,'ui-verification.json'),JSON.stringify(result,null,2));await browser.close();}
-})().catch(error=>{console.error(error);process.exit(1)});
+})().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>{
+ if(!process.env.WORKBENCH_TEST_EVIDENCE_DIR)fs.rmSync(evidence,{recursive:true,force:true});
+});

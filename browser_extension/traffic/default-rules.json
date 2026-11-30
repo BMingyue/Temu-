@@ -8,8 +8,10 @@
     {"spec": "60*80in-法兰绒", "price": "83"}
   ],
   "maxPages": 200,
-  "delayMs": 1200,
-  "scanPageDelayMs": 30000,
+  "delayMs": 150,
+  "scanPageDelayMs": 2000,
+  "concurrency": 2,
+  "windowMode": "tiled",
   "timeoutMs": 60000,
   "resultTimeoutMs": 60000
 }

@@ -1,0 +1,436 @@
+const assert = require('node:assert/strict');
+const {test} = require('node:test');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const {randomUUID} = require('node:crypto');
+const {chromium} = require('./local_tools/dxm-uploader/_internal/playwright/driver/package');
+
+const background = fs.readFileSync('browser_extension/delisting-background.js', 'utf8');
+const assistant = fs.readFileSync('browser_extension/delisting-assistant.js', 'utf8');
+const HISTORY = 'delistingHistory.v2';
+const PENDING = 'delistingPending.v2';
+const SETTINGS = {idType: 'SKU ID', reason: '亏损下架', delay: 0, retry: 0, concurrency: 3, windowMode: 'tiled'};
+const US = 'https://agentseller-us.temu.com';
+const GLOBAL = 'https://agentseller.temu.com';
+
+function event() {
+  const listeners = [];
+  return {
+    addListener(listener) { listeners.push(listener); },
+    fire(...args) { return listeners.map(listener => listener(...args)); }
+  };
+}
+
+function coordinator({origin = US, saved = {}, extraTabs = [], cookieStoreId} = {}) {
+  const tabs = new Map([[1, {id: 1, url: origin + '/goods/list', windowId: 7, cookieStoreId}],
+    ...extraTabs.map(tab => [tab.id, tab])]);
+  const removed = new Set();
+  const broadcasts = [];
+  const opened = [];
+  const messages = event();
+  const closed = event();
+  const updated = event();
+  let offset = 0;
+  let mallId = '12345';
+  let nextId = 100;
+  function addTab(options, windowId) {
+    const tab = {id: nextId++, url: options.url, windowId, cookieStoreId: options.cookieStoreId};
+    tabs.set(tab.id, tab);
+    opened.push({tab, options});
+    return tab;
+  }
+  async function removeTab(id) {
+    if (!tabs.delete(id)) return;
+    removed.add(id);
+    closed.fire(id);
+  }
+  const chrome = {
+    runtime: {id: 'test-extension', onMessage: messages},
+    storage: {local: {
+      get: async keys => structuredClone(Object.fromEntries(keys.map(key => [key, saved[key]]))),
+      set: async changes => Object.assign(saved, structuredClone(changes))
+    }},
+    cookies: {get: async () => ({value: mallId})},
+    tabs: {
+      onRemoved: closed, onUpdated: updated,
+      get: async id => {
+        assert(tabs.has(id), 'tab must exist');
+        return tabs.get(id);
+      },
+      create: async options => addTab(options, options.windowId),
+      query: async ({windowId} = {}) => [...tabs.values()].filter(tab => windowId == null || tab.windowId === windowId),
+      remove: removeTab,
+      sendMessage: async (id, message) => broadcasts.push({id, message})
+    },
+    windows: {
+      create: async options => {
+        const windowId = nextId + 1000;
+        if (options.tabId != null) {
+          const tab = tabs.get(options.tabId);
+          tab.windowId = windowId;
+          return {id: windowId, tabs: [tab]};
+        }
+        return {id: windowId, tabs: [addTab(options, windowId)]};
+      },
+      remove: async id => {
+        for (const tab of tabs.values()) if (tab.windowId === id) await removeTab(tab.id);
+      }
+    }
+  };
+  const scope = vm.createContext({
+    chrome, URL, crypto: {randomUUID},
+    Date: class extends Date { static now() { return Date.now() + offset; } }
+  });
+  vm.runInContext(background, scope);
+
+  const send = (tabId, type, payload) => new Promise((resolve, reject) => {
+    const accepted = messages.fire({type, ...payload}, {id: chrome.runtime.id, tab: tabs.get(tabId), frameId: 0},
+      response => resolve(structuredClone(response)));
+    if (!accepted.includes(true)) reject(Error('message was not accepted: ' + type));
+  });
+  async function start(ids, config = {}) {
+    const requested = await send(1, 'DELISTING_PREVIEW', {ids});
+    assert.equal(requested.ok, true);
+    const session = await send(1, 'DELISTING_START',
+      {ids: requested.ids, mallId: requested.mallId, config: {...SETTINGS, ...config}, screen: {width: 1800, height: 800}});
+    assert.equal(session.ok, true);
+    const call = (tabId, name, payload) => send(tabId, 'DELISTING_' + name, {
+      runId: session.runId, workerInstance: 'worker-' + tabId, ...payload
+    });
+    return {session, call};
+  }
+  return {saved, tabs, opened, removed, broadcasts, send, start, removeTab,
+    advance: ms => { offset += ms; }, setMall: mall => { mallId = mall; },
+    sweep: scope.wbCleanDelistingOrphanTabs};
+}
+
+test('three workers claim distinct IDs and serialize durable submission locks and success history', async () => {
+  const app = coordinator();
+  const legacy = [
+    {id: '8444', ok: true, message: '历史完成', at: '2025-01-01'},
+    {id: '8555', ok: false, message: '旧记录', at: '2025-01-02'}
+  ];
+  const migrated = await app.send(1, 'DELISTING_HISTORY_READ', {legacy});
+  assert.deepEqual(migrated.history, legacy);
+  const {call} = await app.start(['8444', '9111', '9222', '9333', '9222']);
+  const workers = app.opened.map(item => item.tab.id);
+  assert.equal(workers.length, 3);
+  assert.deepEqual(app.opened.map(item => item.options.left), [0, 600, 1200]);
+  assert(app.opened.every(item => item.options.type === 'popup' && item.options.focused));
+  await Promise.all(workers.map(id => call(id, 'WORKER_REGISTER')));
+  const claims = await Promise.all(workers.map(id => call(id, 'WORKER_CLAIM')));
+  const ids = claims.map(claim => claim.id);
+  assert.deepEqual(ids, ['9111', '9222', '9333']);
+  assert.equal((await call(workers[0], 'WORKER_CLAIM')).ok, false);
+  await Promise.all(workers.map((id, i) => call(id, 'WORKER_GATE', {id: ids[i], phase: 'apply'})));
+  assert.deepEqual(app.saved[PENDING].map(item => item.id), ids);
+  assert.equal((await call(workers[0], 'WORKER_GATE', {id: ids[0], phase: 'apply'})).ok, false);
+  await Promise.all(workers.map((id, i) => call(id, 'WORKER_REPORT', {id: ids[i], ok: true})));
+  assert.deepEqual(app.saved[HISTORY].filter(item => item.ok).map(item => item.id), ['8444', ...ids]);
+  assert.deepEqual(app.saved[PENDING], []);
+  assert.equal((await call(1, 'STATUS')).status.completed, 3);
+  assert.deepEqual([...app.removed], workers);
+  const preview = await app.send(1, 'DELISTING_PREVIEW', {ids: ['9222', '3333']});
+  assert.deepEqual(preview.ids, ['3333']);
+  assert.deepEqual(preview.known, ['9222']);
+  const clearedHistory = await app.send(1, 'DELISTING_CLEAR_HISTORY');
+  assert.equal(clearedHistory.ok, true);
+  assert.deepEqual(clearedHistory.history, []);
+  const previewAfterClear = await app.send(1, 'DELISTING_PREVIEW', {ids: ['9222', '3333']});
+  assert.deepEqual(previewAfterClear.ids, ['9222', '3333']);
+});
+
+test('rate limiting pauses claims, then safe stop preserves used submission locks and untouched IDs', async () => {
+  const app = coordinator({origin: GLOBAL});
+  const {call} = await app.start(['1111', '2222', '3333', '4444', '5555'], {windowMode: 'tabs'});
+  const workers = app.opened.map(item => item.tab.id);
+  assert(app.opened.every(item => new URL(item.options.url).origin === GLOBAL && item.options.active === false));
+  await Promise.all(workers.map(id => call(id, 'WORKER_REGISTER')));
+  const claims = await Promise.all(workers.map(id => call(id, 'WORKER_CLAIM')));
+  await call(workers[0], 'WORKER_GATE', {id: claims[0].id, phase: 'apply'});
+  await call(workers[0], 'WORKER_REPORT', {id: claims[0].id, ok: false, code: 'rateLimited'});
+  assert.equal((await call(workers[0], 'WORKER_CLAIM')).paused, true);
+  assert.equal((await call(1, 'CONTROL', {action: 'resume'})).status.paused, true);
+  app.advance(3100);
+  const resumed = await call(1, 'CONTROL', {action: 'resume'});
+  assert.equal(resumed.status.paused, false);
+  await call(workers[1], 'WORKER_GATE', {id: claims[1].id, phase: 'apply'});
+  await call(1, 'CONTROL', {action: 'pause'});
+  assert.equal((await call(workers[1], 'WORKER_GATE', {id: claims[1].id, phase: 'confirm'})).paused, true);
+  await call(1, 'CONTROL', {action: 'stop'});
+  assert.equal((await call(workers[1], 'WORKER_GATE', {id: claims[1].id, phase: 'confirm'})).stop, true);
+  await call(workers[1], 'WORKER_REPORT', {id: claims[1].id, ok: false, code: 'stopped'});
+  await call(workers[2], 'WORKER_REPORT', {id: claims[2].id, ok: false, code: 'stopped'});
+  const {status} = await call(1, 'STATUS');
+  assert.equal(status.done, true);
+  assert.deepEqual(status.pendingIds, ['1111', '2222']);
+  assert(status.remainingIds.includes('5555'));
+  assert.deepEqual(app.saved[PENDING].map(item => item.id), ['1111', '2222']);
+  assert(app.broadcasts.some(item => item.message.stopping));
+  assert.deepEqual([...app.removed], workers);
+  const restarted = coordinator({origin: GLOBAL, saved: app.saved});
+  const preview = await restarted.send(1, 'DELISTING_PREVIEW', {ids: ['1111', '2222', '5555']});
+  assert.deepEqual(preview.ids, ['5555']);
+  assert.deepEqual(preview.blocked, ['1111', '2222']);
+  const clearedPending = await restarted.send(1, 'DELISTING_CLEAR_PENDING');
+  assert.equal(clearedPending.ok, true);
+  assert.deepEqual(clearedPending.pendingIds, []);
+  const previewUnblocked = await restarted.send(1, 'DELISTING_PREVIEW', {ids: ['1111', '5555']});
+  assert.deepEqual(previewUnblocked.ids, ['1111', '5555']);
+});
+
+test('closing a worker reclaims only its pre-apply assignment and restart sweeps marked orphan tabs', async () => {
+  const app = coordinator();
+  const {call} = await app.start(['1111', '2222', '3333', '4444']);
+  const workers = app.opened.map(item => item.tab.id);
+  await Promise.all(workers.map(id => call(id, 'WORKER_REGISTER')));
+  await app.sweep();
+  assert.equal(app.removed.size, 0);
+  const claims = await Promise.all(workers.map(id => call(id, 'WORKER_CLAIM')));
+  await call(workers[0], 'WORKER_GATE', {id: claims[0].id, phase: 'apply'});
+  await app.removeTab(workers[0]);
+  await app.removeTab(workers[1]);
+  await call(workers[2], 'WORKER_REPORT', {id: claims[2].id, ok: false});
+  const reclaimed = await call(workers[2], 'WORKER_CLAIM');
+  assert.equal(reclaimed.id, '2222');
+  assert.deepEqual(app.saved[PENDING].map(item => item.id), ['1111']);
+  const orphan = coordinator({extraTabs: [{id: 7, url: US + '/goods/list?wb_delist_worker=1&wb_delist_run=leftover', windowId: 77}]});
+  await orphan.sweep();
+  assert.deepEqual([...orphan.removed], [7]);
+});
+
+test('one remaining ID stays in the source page and a changed shop cannot cross the apply gate', async () => {
+  const app = coordinator();
+  const {call, session} = await app.start(['1234']);
+  assert.equal(session.single, true);
+  assert.equal(app.opened.length, 0);
+  await call(1, 'WORKER_CLAIM');
+  app.setMall('56789');
+  const gate = await call(1, 'WORKER_GATE', {id: '1234', phase: 'apply'});
+  assert.equal(gate.stop, true);
+  assert.equal(app.saved[PENDING], undefined);
+  await call(1, 'WORKER_REPORT', {id: '1234', ok: false, code: 'stopped'});
+  assert.match((await call(1, 'STATUS')).status.reason, /店铺.*变化/);
+});
+
+test('the 2,000-row history cap does not permit a repeated successful submission', async () => {
+  const full = Array.from({length: 2000}, (_, index) => ({
+    id: String(10000 + index), ok: true, at: '2025-01-01'
+  }));
+  const app = coordinator({saved: {[HISTORY]: full}});
+  await app.send(1, 'DELISTING_HISTORY_READ', {legacy: [{id: '9876', ok: true, at: '2024-01-01'}]});
+  assert.equal(app.saved[HISTORY].length, 2000);
+  assert(!app.saved[HISTORY].some(item => item.id === '9876'));
+  const preview = await app.send(1, 'DELISTING_PREVIEW', {ids: ['9876', '1234']});
+  assert.deepEqual(preview.known, ['9876']);
+  assert.deepEqual(preview.ids, ['1234']);
+});
+
+test('tiled windows take the source Firefox cookie store and preserve windows with additional user tabs', async () => {
+  const app = coordinator({cookieStoreId: 'firefox-container-3'});
+  const {call} = await app.start(['1111', '2222']);
+  assert(app.opened.every(item => item.options.cookieStoreId === 'firefox-container-3'));
+  assert(app.opened.every(item => item.tab.windowId !== 7));
+  const item = app.opened[0];
+  app.tabs.set(998, {id: 998, windowId: item.tab.windowId, url: US + '/goods/list'});
+  const {status} = await call(1, 'CONTROL', {action: 'stop'});
+  assert.equal(status.done, true);
+  assert.equal(app.removed.size, 2);
+  assert(app.tabs.has(998));
+});
+
+const fixtureHtml = `<!doctype html><html><body>
+  <div id="decoy"><button>亏损下架</button><button>SKU ID</button><button id="wrong">申请下架</button></div>
+  <div data-chat><button id="entry">发商品</button><button>发送</button></div>
+  <section id="form" role="dialog" hidden>
+    <h2>发送下架商品信息</h2>
+    <div><label>商品ID</label><button role="combobox" aria-controls="types" id="type">SKC ID</button></div>
+    <input placeholder="输入完整商品ID" id="idInput">
+    <div><label>下架原因</label><button role="combobox" aria-controls="reasons" id="reason">请选择</button></div>
+    <button id="apply">申请下架</button>
+  </section>
+  <div id="types" role="listbox" hidden><div role="option">SKU ID</div></div>
+  <div id="reasons" role="listbox" hidden><div role="option">亏损下架</div></div>
+  <section id="confirmation" role="dialog" hidden>
+    <h2>确认下架？</h2><button>取消</button><button id="confirm" disabled>确认（1s）</button>
+  </section>
+  <div id="toast" role="alert" hidden></div><div id="large-list"></div>
+</body></html>`;
+
+async function fixture(browser, app, tabId, {hidden = false, shadow = false} = {}) {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const url = app.tabs.get(tabId).url;
+  await context.route('**/*', route => route.request().url() === url
+    ? route.fulfill({status: 200, contentType: 'text/html; charset=utf-8', body: fixtureHtml}) : route.abort());
+  await page.exposeFunction('delistingMessage', message => {
+    if (message.type === 'WB_SLEEP') return new Promise(resolve => setTimeout(() => resolve({ok: true}), message.ms));
+    const {type, ...payload} = message;
+    return app.send(tabId, type, payload);
+  });
+  await page.goto(url);
+  await page.evaluate(({hidden, shadow}) => {
+    window.chrome = {runtime: {id: 'test-extension', sendMessage: message => {
+      window.fixture.sends.push(message);
+      return window.delistingMessage(message);
+    }}};
+    window.fixture = {applied: [], confirmed: 0, decoys: 0, wholePageScans: 0, selections: [], sends: []};
+    document.cookie = 'mallid=12345';
+    if (hidden) Object.defineProperty(document, 'hidden', {value: true});
+    const original = Document.prototype.querySelectorAll;
+    Document.prototype.querySelectorAll = function(selector) {
+      if (selector === '*') window.fixture.wholePageScans++;
+      return original.call(this, selector);
+    };
+    const get = id => document.getElementById(id);
+    const clutter = Array.from({length: 4000}, () => '<div>商品详情</div>').join('');
+    get('large-list').innerHTML = clutter;
+    const form = get('form');
+    get('entry').onclick = () => { form.hidden = false; };
+    get('wrong').onclick = () => { window.fixture.decoys++; };
+    for (const [trigger, portal] of [['type', 'types'], ['reason', 'reasons']]) {
+      const dropdown = get(trigger);
+      dropdown.onclick = () => {
+        const start = performance.now();
+        setTimeout(() => {
+          get(portal).hidden = false;
+          get(portal).firstElementChild.onclick = event => {
+            dropdown.textContent = event.target.textContent;
+            get(portal).hidden = true;
+            window.fixture.selections.push(performance.now() - start);
+          };
+        }, 15);
+      };
+    }
+    get('apply').onclick = () => {
+      window.fixture.applied.push({id: get('idInput').value, at: performance.now()});
+      get('confirmation').hidden = false;
+      const confirm = get('confirm');
+      setTimeout(() => { confirm.disabled = false; confirm.textContent = '确认'; }, 1000);
+    };
+    get('confirm').onclick = () => {
+      window.fixture.confirmed++;
+      window.fixture.confirmedAt = performance.now();
+      get('confirmation').hidden = true;
+      form.hidden = true;
+      get('toast').textContent = '申请成功';
+      get('toast').hidden = false;
+    };
+    if (shadow) {
+      const host = document.createElement('fixture-delisting');
+      host.attachShadow({mode: 'open'}).append(form);
+      document.body.append(host);
+    }
+  }, {hidden, shadow});
+  await page.addScriptTag({content: assistant});
+  return {page, close: () => context.close()};
+}
+
+test('DOM fixture fills only the first ID in dry-run and finds local portal choices immediately', async () => {
+  const browser = await chromium.launch({
+    executablePath: process.env.WORKBENCH_TEST_CHROME || path.resolve('runtime/gpt-chrome/chrome-win64/chrome.exe'),
+    headless: true
+  });
+  try {
+    const app = coordinator();
+    const {page} = await fixture(browser, app, 1, {shadow: true});
+    await page.evaluate(() => {
+      window.confirm = () => true;
+      document.getElementById('bda-ids').value = '1234\n5678';
+      document.getElementById('bda-id-type').value = 'SKU ID';
+      document.getElementById('bda-reason').value = '亏损下架';
+      document.querySelector('[data-act="start"]').click();
+    });
+    await page.waitForFunction(() => document.querySelector('[data-role="status-text"]').textContent.includes('演练完成'));
+    const result = await page.evaluate(() => ({...window.fixture,
+      id: document.querySelector('fixture-delisting').shadowRoot.getElementById('idInput').value}));
+    assert.equal(result.id, '1234');
+    assert.deepEqual(result.applied, []);
+    assert.equal(result.confirmed, 0);
+    assert.equal(result.decoys, 0);
+    assert.equal(result.wholePageScans, 0);
+    assert.equal(result.selections.length, 2);
+    assert(result.selections.every(duration => duration < 230), 'does not wait fixed 250 ms per dropdown');
+    assert.equal(app.opened.length, 0);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('compact background worker performs the confirmation countdown and uses the background timer', async () => {
+  const browser = await chromium.launch({
+    executablePath: process.env.WORKBENCH_TEST_CHROME || path.resolve('runtime/gpt-chrome/chrome-win64/chrome.exe'),
+    headless: true
+  });
+  try {
+    const app = coordinator();
+    const {call} = await app.start(['1111', '2222'], {concurrency: 2, windowMode: 'tabs'});
+    const worker = app.opened[0].tab.id;
+    const {page} = await fixture(browser, app, worker, {hidden: true});
+    await page.waitForFunction(() => window.fixture.confirmed === 1);
+    const result = await page.evaluate(() => ({
+      ...window.fixture,
+      banner: document.querySelector('#__batch_delisting_assistant_worker__').textContent,
+      panel: Boolean(document.querySelector('.bda-panel'))
+    }));
+    assert.equal(result.panel, false);
+    assert.match(result.banner, /下架 Worker #1/);
+    assert.equal(result.applied[0].id, '1111');
+    assert(result.confirmedAt - result.applied[0].at >= 990);
+    assert(result.sends.some(message => message.type === 'WB_SLEEP' && message.ms === 60));
+    assert.equal(result.decoys, 0);
+    assert.equal(result.wholePageScans, 0);
+    await page.waitForFunction(() => window.fixture.sends.some(message => message.type === 'DELISTING_WORKER_REPORT'));
+    assert.equal((await call(1, 'STATUS')).status.completed, 1);
+    assert(app.saved[HISTORY].some(item => item.id === '1111' && item.ok));
+  } finally {
+    await browser.close();
+  }
+});
+
+test('dialog close without toast still succeeds cleanly while failure toast fails promptly', async () => {
+  const browser = await chromium.launch({
+    executablePath: process.env.WORKBENCH_TEST_CHROME || path.resolve('runtime/gpt-chrome/chrome-win64/chrome.exe'),
+    headless: true
+  });
+  try {
+    const app1 = coordinator();
+    const {call: call1} = await app1.start(['3111', '3112'], {concurrency: 2, windowMode: 'tabs'});
+    const w1 = app1.opened[0].tab.id;
+    const {page: p1} = await fixture(browser, app1, w1, {hidden: true});
+    await p1.evaluate(() => {
+      const form = document.getElementById('form');
+      document.getElementById('confirm').onclick = () => {
+        window.fixture.confirmed++;
+        document.getElementById('confirmation').hidden = true;
+        form.hidden = true;
+        // Real Temu customer service may close both dialogs without rendering a toast.
+      };
+    });
+    await p1.waitForFunction(() => window.fixture.sends.some(m => m.type === 'DELISTING_WORKER_REPORT'));
+    assert((await call1(1, 'STATUS')).status.completed >= 1);
+
+    const app2 = coordinator();
+    const {call: call2} = await app2.start(['3222', '3223'], {concurrency: 2, windowMode: 'tabs'});
+    const w2 = app2.opened[0].tab.id;
+    const {page: p2} = await fixture(browser, app2, w2, {hidden: true});
+    await p2.evaluate(() => {
+      const form = document.getElementById('form');
+      document.getElementById('confirm').onclick = () => {
+        window.fixture.confirmed++;
+        document.getElementById('confirmation').hidden = true;
+        form.hidden = true;
+        const toast = document.getElementById('toast');
+        toast.textContent = '下架失败：商品不存在';
+        toast.hidden = false;
+      };
+    });
+    await p2.waitForFunction(() => window.fixture.sends.some(m => m.type === 'DELISTING_WORKER_REPORT'));
+    const status2 = (await call2(1, 'STATUS')).status;
+    assert.equal(status2.completed, 0);
+    assert(status2.pendingIds.length >= 1);
+  } finally {
+    await browser.close();
+  }
+});

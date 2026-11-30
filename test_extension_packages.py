@@ -40,11 +40,23 @@ class ExtensionPackageTests(unittest.TestCase):
             self.assertIn('workbench.panel.fab.position.v1', manager)
 
     def test_product_status_scripts_match_source_in_every_package(self):
-        scripts = ['collector-engine.js', 'sidebar-alerts.js', 'accelerator-query.js', 'content.js', 'sidepanel.js', 'service-worker.js', 'workbench-daily.js', 'page-bridge.js', 'workbench-auto.js', 'product-status-sync.js', 'product-state-evidence.js', 'extension-features.js', 'traffic-background.js', 'workbench-web-bridge.js', 'traffic/adapter.js', 'traffic/scan-only.js', 'traffic/runner.js', 'traffic/rules.js', 'traffic/identity-reader.js', 'traffic/records-transfer.js']
+        scripts = ['collector-engine.js', 'sidebar-alerts.js', 'accelerator-query.js', 'content.js', 'sidepanel.js', 'service-worker.js', 'workbench-daily.js', 'page-bridge.js', 'workbench-auto.js', 'product-status-sync.js', 'product-state-evidence.js', 'extension-features.js', 'traffic-background.js', 'workbench-web-bridge.js', 'traffic/adapter.js', 'traffic/scan-only.js', 'traffic/runner.js', 'traffic/rules.js', 'traffic/identity-reader.js', 'traffic/records-transfer.js', 'traffic/default-rules.json']
         for browser, suffix in [('chrome','zip'),('edge','zip'),('firefox','xpi')]:
             with zipfile.ZipFile(RELEASE / f'Temu-data-collector-{browser}-{VERSION}.{suffix}') as archive:
                 for name in scripts:
                     self.assertEqual(archive.read(name), (ROOT / 'browser_extension' / name).read_bytes())
+
+    def test_delisting_scripts_match_source_in_every_package(self):
+        source = ROOT / 'browser_extension'
+        for browser, suffix in [('chrome', 'zip'), ('edge', 'zip'), ('firefox', 'xpi')]:
+            with self.subTest(browser=browser), zipfile.ZipFile(
+                    RELEASE / f'Temu-data-collector-{browser}-{VERSION}.{suffix}') as archive:
+                for name in ('delisting-assistant.js', 'delisting-background.js'):
+                    self.assertEqual(archive.read(name), (source / name).read_bytes())
+                manifest = json.loads(archive.read('manifest.json'))
+                self.assertTrue(any('delisting-assistant.js' in entry['js'] for entry in manifest['content_scripts']))
+                background = manifest['background']['scripts']
+                self.assertLess(background.index('delisting-background.js'), background.index('service-worker.js'))
 
     def test_firefox_package_uses_scripts_and_contains_fix(self):
         path = RELEASE / f'Temu-data-collector-firefox-{VERSION}.xpi'

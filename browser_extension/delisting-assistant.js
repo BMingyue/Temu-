@@ -1,9 +1,12 @@
 (() => {
   'use strict';
 
-  const ROOT_ID = '__batch_delisting_assistant_root__';
+  if (!/^https:\/\/agentseller(?:-us)?\.temu\.com$/.test(location.origin)) return;
+  const params = new URLSearchParams(location.search);
+  if (['wb_traffic_worker', 'wb_accelerator_status', 'wb_auto_flow'].some(key => params.has(key))) return;
+  const workerMode = params.has('wb_delist_worker') || params.has('wb_delist_run');
+  const ROOT_ID = workerMode ? '__batch_delisting_assistant_worker__' : '__batch_delisting_assistant_root__';
   const STORAGE_KEY = '__batch_delisting_assistant_v1__';
-  const MAX_HISTORY = 500;
   const FAB_MARGIN = 10;
   const FAB_DRAG_THRESHOLD = 5;
 
@@ -21,12 +24,30 @@
     failed: 0,
     total: 0,
     current: '',
+    pendingIds: [],
+    runId: workerMode ? params.get('wb_delist_run') : '',
+    workerInstance: workerMode ? crypto.randomUUID() : '',
+    mallId: '',
+    failedIds: [],
     history: Array.isArray(persisted.history) ? persisted.history : []
   };
 
   const root = document.createElement('div');
   root.id = ROOT_ID;
-  root.innerHTML = `
+  let els = null;
+  let chatScope = null;
+  let shadowHosts = null;
+  let shadowObserver;
+  let textRevision = 0;
+  const textIndexes = new WeakMap();
+  const workerIndex = params.get('wb_delist_worker');
+  if (workerMode) {
+    root.setAttribute('role', 'status');
+    root.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;padding:3px 8px;background:#194491;color:white;font:12px system-ui;pointer-events:none;';
+    document.documentElement.appendChild(root);
+    updateStatus('正在核对店铺并连接客服…');
+  } else {
+    root.innerHTML = `
     <style>
       #${ROOT_ID}, #${ROOT_ID} * { box-sizing: border-box; }
       #${ROOT_ID} { font-family: system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif; color: #172033; }
@@ -66,7 +87,7 @@
     </style>
     <section class="bda-panel bda-hidden" aria-label="商品批量下架助手">
       <header class="bda-head">
-        <div><span class="bda-title">商品批量下架助手</span><span class="bda-version">工作台版 0.15.10</span></div>
+        <div><span class="bda-title">商品批量下架助手</span><span class="bda-version">工作台版 0.25.0</span></div>
         <button class="bda-icon-btn" data-act="hide" title="收起" type="button">−</button>
       </header>
       <div class="bda-body">
@@ -101,20 +122,33 @@
         <div class="bda-row">
           <div>
             <label for="bda-delay">每条间隔（毫秒）</label>
-            <input id="bda-delay" type="number" min="1000" max="30000" step="500" value="1800">
+            <input id="bda-delay" type="number" min="0" max="30000" step="1" value="300">
           </div>
           <div>
             <label for="bda-retry">失败重试次数</label>
             <input id="bda-retry" type="number" min="0" max="5" step="1" value="1">
           </div>
         </div>
+        <div class="bda-row">
+          <div>
+            <label for="bda-concurrency">并发窗口数（1=单页极速）</label>
+            <input id="bda-concurrency" type="number" min="1" max="5" step="1" value="3">
+          </div>
+          <div>
+            <label for="bda-window-mode">窗口方式</label>
+            <select id="bda-window-mode">
+              <option value="tiled">自动平铺小窗口</option>
+              <option value="tabs">后台标签页</option>
+            </select>
+          </div>
+        </div>
         <div class="bda-options">
           <label class="bda-check"><input id="bda-dry-run" type="checkbox" checked> 演练模式：只填第一条，不点击“申请下架”</label>
-          <label class="bda-check"><input id="bda-skip-history" type="checkbox" checked> 跳过本机记录中已成功的编号</label>
           <div class="bda-history">
             <span data-role="history-info">历史已完成 0 个</span>
             <div class="bda-history-actions">
               <button data-act="exclude-history" type="button">从列表排除</button>
+              <button data-act="clear-pending" class="bda-hidden" type="button">解除待核实</button>
               <button data-act="clear-history" type="button">清空历史</button>
             </div>
           </div>
@@ -129,15 +163,17 @@
           <div class="bda-progress"><i data-role="progress"></i></div>
         </div>
         <div class="bda-log" data-role="log">尚未开始</div>
-        <div class="bda-note">正式执行会向平台提交真实下架申请。运行时请保持页面可见，不要手动操作客服窗口。</div>
+        <div class="bda-actions"><button data-act="keep-failed" type="button" disabled>保留可重试编号到输入框</button></div>
+        <div class="bda-note">正式执行会提交真实下架申请，已成功和待核实编号会自动跳过。运行时请勿手动操作客服窗口。</div>
       </div>
     </section>
     <button class="bda-fab" data-act="show" type="button" title="拖动调整位置；双击恢复右下角；单击展开助手" aria-label="下架助手：可拖动，双击恢复默认位置">下架</button>
   `;
-  document.documentElement.appendChild(root);
+    document.documentElement.appendChild(root);
+  }
 
   const $ = (selector) => root.querySelector(selector);
-  const els = {
+  if (!workerMode) els = {
     panel: $('.bda-panel'),
     fab: $('.bda-fab'),
     ids: $('#bda-ids'),
@@ -145,22 +181,34 @@
     reason: $('#bda-reason'),
     delay: $('#bda-delay'),
     retry: $('#bda-retry'),
+    concurrency: $('#bda-concurrency'),
+    windowMode: $('#bda-window-mode'),
     dryRun: $('#bda-dry-run'),
-    skipHistory: $('#bda-skip-history'),
     start: $('[data-act="start"]'),
     pause: $('[data-act="pause"]'),
     stop: $('[data-act="stop"]'),
     status: $('[data-role="status-text"]'),
     progress: $('[data-role="progress"]'),
-    log: $('[data-role="log"]')
+    log: $('[data-role="log"]'),
+    historyInfo: $('[data-role="history-info"]'),
+    clearPending: $('[data-act="clear-pending"]'),
+    clearHistory: $('[data-act="clear-history"]'),
+    keepFailed: $('[data-act="keep-failed"]')
   };
-  els.historyInfo = $('[data-role="history-info"]');
-
-  hydrateSettings();
-  restoreFabPosition();
-  updateHistoryInfo();
-  bindEvents();
-  updateStatus('等待导入编号');
+  chrome.runtime.onMessage?.addListener((message, sender) => {
+    if (sender.id !== chrome.runtime.id || message?.type !== 'DELISTING_CONTROL_STATE' || message.runId !== state.runId) return;
+    state.paused = Boolean(message.paused);
+    state.stopping = Boolean(message.stopping);
+  });
+  if (workerMode) {
+    runWorker().catch(error => updateStatus(error.message));
+  } else {
+    hydrateSettings();
+    restoreFabPosition();
+    updateHistoryInfo();
+    bindEvents();
+    refreshHistory().catch(error => log(`读取共享历史失败：${error.message}`));
+  }
 
   function bindEvents() {
     bindFabDrag();
@@ -192,19 +240,20 @@
         updateStatus('已清空');
       }
       if (action === 'dedupe' && !state.running) normalizeTextarea();
-      if (action === 'exclude-history' && !state.running) excludeCompletedFromTextarea();
-      if (action === 'clear-history' && !state.running) clearHistory();
+      if (action === 'exclude-history' && !state.running) await excludeCompletedFromTextarea();
+      if (action === 'clear-pending' && !state.running) await clearPendingRecords();
+      if (action === 'clear-history' && !state.running) await clearHistoryRecords();
+      if (action === 'keep-failed' && !state.running) {
+        els.ids.value = state.failedIds.join('\n');
+        updateStatus(`已保留 ${state.failedIds.length} 个可重试编号`);
+      }
       if (action === 'clipboard' && !state.running) await readClipboard();
       if (action === 'start' && !state.running) await startRun();
-      if (action === 'pause' && state.running) togglePause();
-      if (action === 'stop' && state.running) {
-        state.stopping = true;
-        state.paused = false;
-        updateStatus('正在安全停止…');
-      }
+      if (action === 'pause' && state.running) await control(state.paused ? 'resume' : 'pause');
+      if (action === 'stop' && state.running) await control('stop');
     });
 
-    for (const control of [els.idType, els.reason, els.delay, els.retry, els.dryRun, els.skipHistory]) {
+    for (const control of [els.idType, els.reason, els.delay, els.retry, els.dryRun, els.concurrency, els.windowMode]) {
       control.addEventListener('change', saveSettings);
     }
   }
@@ -333,30 +382,74 @@
     return ids;
   }
 
-  function excludeCompletedFromTextarea() {
+  async function excludeCompletedFromTextarea() {
     const ids = parseIds(els.ids.value);
-    const succeeded = successfulHistoryIds();
-    const remaining = ids.filter((id) => !succeeded.has(id));
+    let remaining;
+    try {
+      ({ids: remaining} = await rpc('DELISTING_PREVIEW', {ids, historyOnly: true, legacy: loadPersisted().history || []}));
+    }
+    catch (error) { updateStatus(error.message); return; }
     const removed = ids.length - remaining.length;
     els.ids.value = remaining.join('\n');
     updateStatus(removed
-      ? `已排除 ${removed} 个历史完成编号，剩余 ${remaining.length} 个`
-      : `未发现历史完成编号，当前 ${remaining.length} 个`);
-    log(removed ? `从待处理列表排除 ${removed} 个已完成编号` : '待处理列表中没有已完成编号');
+      ? `已排除 ${removed} 个已完成或待核实编号，剩余 ${remaining.length} 个`
+      : `当前 ${remaining.length} 个编号均可处理`);
   }
 
-  function clearHistory() {
+  async function clearPendingRecords() {
+    if (!state.pendingIds.length) {
+      updateStatus('当前没有待核实编号');
+      return;
+    }
+    if (!window.confirm(`请确认已在 Temu 后台人工核实以下 ${state.pendingIds.length} 个编号的下架状态：\n${state.pendingIds.join('、')}\n\n确定解除待核实锁吗？`)) return;
+    try {
+      const {history, pendingIds} = await rpc('DELISTING_CLEAR_PENDING');
+      state.history = history;
+      state.pendingIds = pendingIds;
+      updateHistoryInfo();
+      updateStatus('已解除待核实记录');
+      log('已人工核实并解除待核实记录');
+    } catch (error) {
+      updateStatus(error.message);
+    }
+  }
+
+  async function clearHistoryRecords() {
     const count = successfulHistoryIds().size;
     if (!count) {
       updateStatus('完成历史为空');
       return;
     }
-    if (!window.confirm(`确定清空本机记录的 ${count} 个已完成编号吗？\n清空后再次导入这些编号将不会自动跳过。`)) return;
-    state.history = [];
-    savePersisted({ ...loadPersisted(), history: [] });
+    if (!window.confirm(`确定清空本机共享记录中的 ${count} 个已完成编号吗？\n清空后再次导入这些编号将不会自动跳过。`)) return;
+    try {
+      const {history, pendingIds} = await rpc('DELISTING_CLEAR_HISTORY');
+      state.history = history;
+      state.pendingIds = pendingIds;
+      savePersisted({...loadPersisted(), history: []});
+      updateHistoryInfo();
+      updateStatus('已清空完成历史');
+      log(`已清空 ${count} 个历史完成编号`);
+    } catch (error) {
+      updateStatus(error.message);
+    }
+  }
+
+  async function rpc(type, payload = {}) {
+    const response = await chrome.runtime.sendMessage({type, ...payload});
+    if (!response?.ok) throw Error(response?.error || '下架后台暂不可用，请核实处理结果');
+    return response;
+  }
+
+  function runMessage(type, payload = {}) {
+    return rpc(type, {runId: state.runId, workerInstance: state.workerInstance, ...payload});
+  }
+
+  async function refreshHistory() {
+    const {history, pendingIds} = await rpc('DELISTING_HISTORY_READ', {legacy: loadPersisted().history || []});
+    state.history = history;
+    state.pendingIds = pendingIds;
     updateHistoryInfo();
-    updateStatus('已清空完成历史');
-    log(`已清空 ${count} 个历史完成编号`);
+    return pendingIds;
   }
 
   function parseIds(raw) {
@@ -368,8 +461,7 @@
       .replace(/[，,;；|\t\r\n]+/g, ' ');
     for (const token of normalized.split(/\s+/)) {
       const id = token.trim().replace(/^["'\[\](){}]+|["'\[\](){}]+$/g, '');
-      if (!id || id.length < 4 || ignored.has(id.toUpperCase())) continue;
-      if (!/^[A-Za-z0-9_-]+$/.test(id)) continue;
+      if (!/^[A-Za-z0-9_-]{4,}$/.test(id) || ignored.has(id.toUpperCase())) continue;
       if (!seen.has(id)) {
         seen.add(id);
         result.push(id);
@@ -379,88 +471,69 @@
   }
 
   async function startRun() {
-    let ids = normalizeTextarea();
+    const ids = normalizeTextarea();
     if (!ids.length) return;
-
-    if (els.skipHistory.checked) {
-      const succeeded = successfulHistoryIds();
-      const before = ids.length;
-      ids = ids.filter((id) => !succeeded.has(id));
-      if (before !== ids.length) log(`已跳过 ${before - ids.length} 个历史成功编号`);
-      if (!ids.length) {
-        updateStatus('这些编号此前均已成功处理');
-        return;
-      }
-    }
-
     const dryRun = els.dryRun.checked;
-    const confirmed = window.confirm(
-      dryRun
-        ? `将以演练模式填入第一条（${ids[0]}），不会点击“申请下架”。继续吗？`
-        : `即将真实提交 ${ids.length} 条下架申请。\n编号类型：${els.idType.value}\n下架原因：${els.reason.value}\n\n请确认编号和原因无误。`
-    );
-    if (!confirmed) return;
-
+    const config = readSettings();
     saveSettings();
     state.running = true;
     state.paused = false;
     state.stopping = false;
     state.completed = 0;
     state.failed = 0;
-    state.total = dryRun ? 1 : ids.length;
-    state.current = '';
+    state.total = 0;
+    state.runId = '';
+    state.dryRun = dryRun;
+    state.mallId = '';
+    state.failedIds = [];
     setControlsRunning(true);
-    clearLog();
-    log(dryRun ? '开始演练，最终提交按钮不会被点击' : `开始正式执行，共 ${ids.length} 条`);
-
     try {
-      await ensureChatReady();
-      for (const id of ids) {
-        if (dryRun && state.completed + state.failed >= 1) break;
-        if (state.stopping) break;
-        await waitWhilePaused();
-        if (state.stopping) break;
-
-        state.current = id;
-        updateStatus(`正在处理 ${state.completed + state.failed + 1}/${state.total}：${id}`);
-        let success = false;
-        let lastError = null;
-        const retryCount = clampNumber(els.retry.value, 0, 5, 1);
-
-        for (let attempt = 0; attempt <= retryCount && !success; attempt += 1) {
-          try {
-            if (attempt > 0) log(`${id} 第 ${attempt + 1} 次尝试`);
-            const result = await submitOne(id, dryRun);
-            success = true;
-            state.completed += 1;
-            if (!dryRun) addHistory(id, true, '提交成功');
-            log(dryRun ? `${id} 已填入，演练停止在提交前` : `✓ ${id} 已提交`);
-            if (result === 'dry-run') break;
-          } catch (error) {
-            lastError = error;
-            log(`× ${id}：${error.message}`);
-            if (attempt < retryCount && !error.noRetry) await sleep(1200);
-            if (error.noRetry) break;
-          }
-        }
-
-        if (!success) {
-          state.failed += 1;
-          addHistory(id, false, lastError?.message || '未知错误');
-        }
-        updateProgress();
-        if (dryRun) break;
-        if (!state.stopping) await sleep(clampNumber(els.delay.value, 1000, 30000, 1800));
-      }
-
-      if (state.stopping) {
-        updateStatus(`已停止：成功 ${state.completed}，失败 ${state.failed}`);
-      } else if (dryRun) {
+      if (dryRun) {
+        if (!window.confirm(`将以演练模式填入第一条（${ids[0]}），不会点击“申请下架”。继续吗？`)) return;
+        clearLog();
+        state.total = 1;
+        await ensureChatReady();
+        await submitOne(ids[0], true, config);
+        state.completed = 1;
+        log(`${ids[0]} 已填入，演练停止在提交前`);
         updateStatus('演练完成：表单已填好，未提交。请核对页面');
-      } else {
-        updateStatus(`处理完成：成功 ${state.completed}，失败 ${state.failed}`);
+        return;
       }
+
+      const plan = await rpc('DELISTING_PREVIEW', {ids, legacy: loadPersisted().history || []});
+      if (!plan.ids.length) {
+        updateStatus('这些编号均已成功处理或正在等待人工核实');
+        logBlocked(plan);
+        return;
+      }
+      const count = Math.min(config.concurrency, plan.ids.length);
+      const mode = count === 1 ? '当前页面单路' : config.windowMode === 'tiled' ? '自动平铺小窗口' : '后台标签页';
+      if (!window.confirm(`即将真实提交 ${plan.ids.length} 条下架申请。\n店铺 ID：${plan.mallId}\n编号类型：${config.idType}\n下架原因：${config.reason}\n并发路数：${count}\n窗口方式：${mode}\n\n请确认店铺、编号和原因无误。`)) return;
+      clearLog();
+      const run = await rpc('DELISTING_START', {
+        ids: plan.ids, mallId: plan.mallId, config,
+        screen: {left: screen.availLeft, top: screen.availTop, width: screen.availWidth, height: screen.availHeight}
+      });
+      if (!run.runId) {
+        updateStatus('这些编号均已成功处理或正在等待人工核实');
+        logBlocked(run);
+        return;
+      }
+      state.runId = run.runId;
+      state.mallId = plan.mallId;
+      setControlsRunning(true);
+      if (run.single) {
+        formalLoop(config).catch(async error => {
+          await runMessage('DELISTING_WORKER_FAULT', {runId: run.runId, message: error.message}).catch(() => {});
+        });
+      }
+      await watchRun(run.status, plan);
+      await refreshHistory().catch(error => log(`刷新历史失败：${error.message}`));
     } catch (error) {
+      if (state.runId) {
+        state.stopping = true;
+        await runMessage('DELISTING_CONTROL', {action: 'stop'}).catch(() => {});
+      }
       log(`流程中断：${error.message}`);
       updateStatus(`流程中断：${error.message}`);
     } finally {
@@ -468,13 +541,142 @@
       state.paused = false;
       state.stopping = false;
       state.current = '';
+      state.runId = '';
+      state.dryRun = false;
       setControlsRunning(false);
+      shadowObserver?.disconnect();
+      shadowHosts = null;
+      chatScope = null;
+      textRevision += 1;
     }
+  }
+
+  function logBlocked(plan) {
+    if (plan.known?.length) log(`已跳过 ${plan.known.length} 个历史成功编号`);
+    if (plan.blocked?.length) log(`以下编号需人工核实：${plan.blocked.join('、')}`);
+  }
+
+  async function watchRun(first, plan) {
+    let status = first;
+    for (;;) {
+      state.completed = status.completed;
+      state.failed = status.failed;
+      state.total = status.total;
+      state.paused = status.paused;
+      state.stopping = status.stopping;
+      els.pause.textContent = status.paused ? '继续' : '暂停';
+      els.pause.disabled = status.stopping || status.cooldownMs > 0;
+      els.stop.disabled = status.stopping;
+      const workers = status.workers.filter(worker => worker.status !== '已关闭')
+        .map(worker => `#${worker.index} ${worker.id || worker.status}`).join(' · ');
+      const progress = `成功 ${status.completed} / 失败 ${status.failedIds.length} / 待核实 ${status.pendingIds.length} / 总计 ${status.total}`;
+      const reason = status.reason || (status.done ? '处理完成' : status.paused ? '已暂停' : '正在处理');
+      updateStatus(`${reason} · ${progress}${!status.done && workers ? ` · ${workers}` : ''}`);
+      els.log.textContent = status.logs.map(item => `[${formatTime(item.at)}] ${item.message}`).join('\n');
+      if (status.done) {
+        state.failedIds = [...new Set([...status.failedIds, ...status.remainingIds])];
+        logBlocked(plan);
+        if (state.failedIds.length) log(`可重试或尚未提交：${state.failedIds.join('、')}`);
+        if (status.pendingIds.length) log(`已进入提交阶段，请人工核实：${status.pendingIds.join('、')}`);
+        return;
+      }
+      await sleep(350);
+      ({status} = await runMessage('DELISTING_STATUS'));
+    }
+  }
+
+  async function control(action) {
+    if (!state.runId) {
+      if (!state.dryRun) return;
+      state.stopping = action === 'stop';
+      state.paused = action === 'pause';
+      els.pause.textContent = state.paused ? '继续' : '暂停';
+      return;
+    }
+    try {
+      const {status} = await runMessage('DELISTING_CONTROL', {action});
+      state.paused = status.paused;
+      state.stopping = status.stopping;
+    } catch (error) {
+      log(error.message);
+    }
+  }
+
+  async function runWorker() {
+    if (!/^[1-5]$/.test(workerIndex || '') || !/^[a-zA-Z0-9-]{8,80}$/.test(state.runId || '') || location.pathname !== '/goods/list') {
+      throw Error('无有效下架会话');
+    }
+    try {
+      const {config, mallId, stop, paused} = await runMessage('DELISTING_WORKER_REGISTER');
+      if (stop) return;
+      state.mallId = mallId;
+      state.paused = Boolean(paused);
+      await formalLoop(config);
+    } catch (error) {
+      await runMessage('DELISTING_WORKER_FAULT', {message: error.message, code: error.code}).catch(() => {});
+      throw error;
+    }
+  }
+
+  async function formalLoop(config) {
+    const runId = state.runId;
+    let ready = false;
+    while (state.runId === runId && !state.stopping) {
+      const claim = await runMessage('DELISTING_WORKER_CLAIM');
+      if (claim.stop) return;
+      if (!claim.id) {
+        if (workerMode) updateStatus(claim.paused ? '已暂停' : '等待编号');
+        await sleep(250);
+        continue;
+      }
+      state.current = claim.id;
+      if (workerMode) updateStatus(`处理中 ${claim.id}`);
+      let error;
+      for (let attempt = 0; attempt <= config.retry; attempt += 1) {
+        try {
+          await gate(claim.id, 'prepare');
+          if (!ready) {
+            await ensureChatReady();
+            ready = true;
+          }
+          await submitOne(claim.id, false, config);
+          error = null;
+          break;
+        } catch (failure) {
+          error = failure;
+          if (failure.noRetry || failure.code || state.stopping) break;
+          if (attempt < config.retry) await sleep(Math.max(150, config.delay));
+        }
+      }
+      await runMessage('DELISTING_WORKER_REPORT', {
+        runId, id: claim.id, ok: !error, message: error?.message || '提交成功', code: error?.code || ''
+      });
+      state.current = '';
+      if (!state.stopping && config.delay) await sleep(config.delay);
+    }
+  }
+
+  function stopped() {
+    return Object.assign(Error('用户或后台已停止'), {code: 'stopped'});
+  }
+
+  async function gate(id, phase) {
+    while (!state.stopping) {
+      const answer = await runMessage('DELISTING_WORKER_GATE', {id, phase});
+      if (answer.stop || state.stopping) throw stopped();
+      if (answer.permitted) {
+        if (phase !== 'prepare' && state.paused) throw Error('任务已暂停，请核实当前编号');
+        return;
+      }
+      if (!answer.paused) break;
+      await sleep(150);
+    }
+    throw stopped();
   }
 
   async function ensureChatReady() {
     updateStatus('正在打开客服会话…');
-    if (findByText('发商品', { exact: true })) return;
+    if (chatText('发商品')) return;
 
     if (!findByText('联系官方客服', { exact: true })) {
       const service = await waitFor(() => findByText('客服', { exact: true }), 8000, '未找到顶部“客服”入口');
@@ -484,78 +686,122 @@
     const contactOrChat = await waitFor(() =>
       findByText('联系官方客服', { exact: true }) ||
       findChatEditor() ||
-      findByText('发商品', { exact: true }),
+      chatText('发商品'),
     12000, '客服面板未打开');
 
     if (normalizedText(contactOrChat) === '联系官方客服') {
       safeClick(contactOrChat);
-      await sleep(800);
     }
 
-    if (findByText('发商品', { exact: true })) return;
-
-    const editor = await waitFor(findChatEditor, 15000, '未找到客服消息输入框');
+    const next = await waitFor(() => {
+      const entry = chatText('发商品');
+      if (entry) return {entry};
+      const editor = findChatEditor();
+      return editor ? {editor} : null;
+    }, 15000, '未找到客服消息输入框');
+    if (next.entry) return;
+    const {editor} = next;
     setControlValue(editor, '商品下架');
-    const send = await waitFor(() => findByText('发送', { exact: true }), 5000, '未找到客服“发送”按钮');
+    const send = await waitFor(() => chatText('发送'), 5000, '未找到客服“发送”按钮');
     safeClick(send);
-    await waitFor(() => findByText('发商品', { exact: true }), 20000, '客服未返回“发商品”入口，请稍后重试');
+    await waitFor(() => chatText('发商品'), 20000, '客服未返回“发商品”入口，请稍后重试');
     log('客服下架入口已准备好');
   }
 
-  async function submitOne(id, dryRun) {
+  function assertShop() {
+    const actual = (document.cookie || '').match(/(?:^|;\s*)mallid=([^;]+)/)?.[1];
+    const switched = findByText('检测到店铺已切换', {exact: false, selector: NOTICE_SELECTOR});
+    if ((actual && actual !== state.mallId) || switched) {
+      throw Object.assign(Error('页面店铺已变化，停止下架'), {code: 'shopChanged'});
+    }
+  }
+
+  function assertPlatformReady() {
+    const issue = platformIssue();
+    if (issue) throw issue;
+  }
+
+  async function submitOne(id, dryRun, config) {
     await waitWhilePaused();
-    if (state.stopping) throw new Error('已停止');
+    if (state.stopping) throw stopped();
     if (findConfirmDialog()) {
       const error = new Error('页面已有待处理的“确认下架”弹窗，请先核对上一条结果');
       error.noRetry = true;
+      error.code = 'dialogPending';
       throw error;
     }
 
     let dialog = findDelistingDialog();
     if (!dialog) {
-      const sendProduct = await waitFor(() => findByText('发商品', { exact: true }), 12000, '未找到“发商品”入口');
+      const sendProduct = await waitFor(() => chatText('发商品'), 12000, '未找到“发商品”入口');
       safeClick(sendProduct);
       dialog = await waitFor(findDelistingDialog, 12000, '下架商品表单未弹出');
     }
 
-    await selectField(dialog, '商品ID', els.idType.value);
+    await selectField(dialog, '商品ID', config.idType);
     const idInput = await waitFor(() => findIdInput(dialog), 5000, '未找到商品编号输入框');
     setControlValue(idInput, id);
-    await selectField(dialog, '下架原因', els.reason.value);
+    await selectField(dialog, '下架原因', config.reason);
 
     if (dryRun) return 'dry-run';
 
-    const apply = await waitFor(() => findByText('申请下架', { exact: true, within: dialog }), 5000, '未找到“申请下架”按钮');
-    if (apply.disabled || apply.getAttribute('aria-disabled') === 'true') {
-      throw new Error('“申请下架”按钮不可用，请检查编号或原因');
-    }
-    const priorSuccess = findSubmissionSuccess();
-    safeClick(apply);
+    const findApply = () => {
+      const button = findByText('申请下架', {within: dialog, selector: CLICKABLE, noTextFallback: true});
+      return usable(button) ? button : null;
+    };
+    const apply = await waitFor(findApply, 5000, '“申请下架”按钮不可用，请检查编号或原因');
+    const validForm = () => findApply() === apply && findIdInput(dialog)?.value === id && !findConfirmDialog() &&
+      fieldMatches(dialog, '商品ID', config.idType) && fieldMatches(dialog, '下架原因', config.reason);
+    assertShop();
+    assertPlatformReady();
+    if (!validForm()) throw Error('申请下架前表单已变化，请核实商品编号和原因');
     try {
+      await gate(id, 'apply');
+      assertShop();
+      assertPlatformReady();
+      if (!validForm()) throw Error('申请下架前表单已变化，请核实商品编号和原因');
+      const priorSuccess = new Map(submissionNotices().map(element => [element, normalizedText(element)]));
+      const priorFailure = new Map(submissionFailureNotices().map(element => [element, normalizedText(element)]));
+      safeClick(apply);
       const result = await waitFor(() => {
+        const failure = newSubmissionFailure(priorFailure);
+        if (failure) return { failed: normalizedText(failure) };
         const confirmation = findConfirmDialog();
         if (confirmation) return { confirmation };
-        const success = findSubmissionSuccess();
-        if (success && success !== priorSuccess) return { submitted: true };
+        if (newSubmissionSuccess(priorSuccess)) return { submitted: true };
         return null;
       }, 18000, '申请下架后未出现确认弹窗或成功提示，请检查页面');
+      if (result.failed) throw Error(result.failed);
 
       if (result.confirmation) {
         log(`${id} 等待平台确认按钮倒计时…`);
         const confirm = await waitFor(() => {
-          const confirmation = findConfirmDialog();
-          if (!confirmation) return null;
-          const button = findConfirmButton(confirmation);
-          return button && !button.disabled && button.getAttribute('aria-disabled') !== 'true' ? button : null;
+          const button = findConfirmButton(result.confirmation);
+          return usable(button) ? button : null;
         }, 20000, '确认下架按钮长时间不可用，请检查弹窗');
-        await waitWhilePaused();
-        if (state.stopping) throw new Error('用户已停止');
+        await gate(id, 'confirm');
+        assertShop();
+        assertPlatformReady();
+        if (!usable(confirm) || findConfirmDialog() !== result.confirmation || findConfirmButton(result.confirmation) !== confirm) {
+          throw Error('确认下架前弹窗已变化，请核实处理结果');
+        }
         safeClick(confirm);
-        await waitFor(() => {
-          if (findConfirmDialog()) return null;
-          const success = findSubmissionSuccess();
-          return (success && success !== priorSuccess) || !findDelistingDialog();
-        }, 18000, '点击确认后未收到完成结果，请检查页面');
+        let closedAt = 0;
+        const confirmed = await waitFor(() => {
+          const failure = newSubmissionFailure(priorFailure);
+          if (failure) return { failed: normalizedText(failure) };
+          if (findConfirmDialog()) { closedAt = 0; return null; }
+          if (newSubmissionSuccess(priorSuccess)) return { ok: true };
+          if (!findDelistingDialog()) {
+            // Temu customer service may close both dialogs and post the card into chat without a toast.
+            if (!closedAt) closedAt = Date.now();
+            if (Date.now() - closedAt >= 240) return { ok: true };
+          } else {
+            closedAt = 0;
+          }
+          return null;
+        }, 18000, '点击确认后未收到完成结果，请人工核实', {observing: true});
+        if (confirmed.failed) throw Error(confirmed.failed);
       }
     } catch (error) {
       error.noRetry = true;
@@ -564,14 +810,37 @@
     return 'submitted';
   }
 
-  function findSubmissionSuccess() {
-    return findByText(['提交成功', '申请成功', '发送成功'], { exact: false });
+  const CLICKABLE = 'button,a,[role="button"],[role="option"],[tabindex],li';
+  const NOTICE_SELECTOR = '[role="alert"],[role="status"],[aria-live],.el-message,.ant-message-notice,[class*="Toast"],[class*="toast"],[class*="notice"],[class*="Notice"],[class*="message"]';
+  const DIALOG_SELECTOR = '[role="dialog"],.el-dialog,.ant-modal,.ant-modal-content,[class*="modal"],[class*="Modal"],[class*="dialog"],[class*="Dialog"]';
+  const OPTIONS_SELECTOR = '[role="option"],li,button,[role="button"],[class*="option"],[class*="Option"]';
+  const CHAT_SELECTOR = '[data-chat],[class*="chat-panel"],[class*="ChatPanel"],[class*="chat-container"],[class*="ChatContainer"]';
+  const OWN_SURFACE = `#${ROOT_ID},#wbPanelManager,#temuCollectorRoot`;
+
+  function submissionNotices() {
+    const options = {exact: false, selector: NOTICE_SELECTOR, keepNode: true};
+    const notices = textCandidates(['提交成功', '申请成功', '发送成功'], options);
+    return notices.filter(element => !/未提交|未申请|未发送|失败/.test(normalizedText(element)));
+  }
+
+  function newSubmissionSuccess(previous) {
+    return submissionNotices().find(element => previous.get(element) !== normalizedText(element));
+  }
+
+  function submissionFailureNotices() {
+    const options = {exact: false, selector: NOTICE_SELECTOR, keepNode: true};
+    return textCandidates(['下架失败', '提交失败', '申请失败', '发送失败', '操作失败', '无法下架', '不支持下架', '商品不存在', '参数错误', '编号有误'], options);
+  }
+
+  function newSubmissionFailure(previous) {
+    return submissionFailureNotices().find(element => previous.get(element) !== normalizedText(element));
   }
 
   function findConfirmButton(dialog) {
-    return queryDeep('button,[role="button"]', dialog)
-      .filter(isVisible)
-      .find((button) => /^确认(?:\s*[（(]\s*\d+\s*s\s*[)）])?$/i.test(normalizedText(button))) || null;
+    if (!dialog?.isConnected) return null;
+    return queryDeep('button,[role="button"]', dialog).find(button =>
+      /^确认(?:\s*[（(]\s*\d+\s*(?:s|秒)\s*[)）])?$/i.test(normalizedText(button)) && isVisible(button)
+    ) || null;
   }
 
   function findConfirmDialog() {
@@ -579,14 +848,10 @@
       /确认下架[?？]?/.test(normalizedText(node))
       && !!findConfirmButton(node)
       && !!queryDeep('button,[role="button"]', node).find((button) => isVisible(button) && normalizedText(button) === '取消');
-    const dialogs = queryDeep('[role="dialog"],.el-dialog,.ant-modal,.ant-modal-content,[class*="modal"],[class*="Modal"],[class*="dialog"],[class*="Dialog"]')
-      .filter(isVisible)
-      .filter(hasConfirmControls);
+    const dialogs = queryDeep(DIALOG_SELECTOR).filter(node => briefText(node).includes('确认下架') && isVisible(node) && hasConfirmControls(node));
     if (dialogs.length) return smallestArea(dialogs);
 
-    const titles = queryDeep('h1,h2,h3,div,span,p')
-      .filter(isVisible)
-      .filter((node) => /^确认下架[?？]?$/.test(normalizedText(node)));
+    const titles = textCandidates(['确认下架', '确认下架?', '确认下架？'], {selector: 'h1,h2,h3,[role="heading"]', keepNode: true});
     for (const title of titles) {
       let node = title.parentElement;
       for (let i = 0; i < 8 && node && node !== document.body; i += 1, node = node.parentElement) {
@@ -597,6 +862,7 @@
   }
 
   async function selectField(dialog, labelText, optionText) {
+    if (fieldMatches(dialog, labelText, optionText)) return;
     const nativeSelect = findNativeSelectNearLabel(dialog, labelText);
     if (nativeSelect) {
       const option = [...nativeSelect.options].find((item) => normalizedText(item) === optionText);
@@ -604,29 +870,46 @@
       nativeSelect.value = option.value;
       nativeSelect.dispatchEvent(new Event('input', { bubbles: true }));
       nativeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      await waitFor(() => fieldMatches(dialog, labelText, optionText), 5000, `${labelText}未更新为“${optionText}”`);
       return;
     }
 
     const current = findDropdownNearLabel(dialog, labelText);
     if (!current) throw new Error(`未找到“${labelText}”选择框`);
-    if (normalizedText(current).includes(optionText)) return;
+    const existing = new Set(textCandidates(optionText, {selector: OPTIONS_SELECTOR}));
     safeClick(current);
-    await sleep(250);
-    const option = await waitFor(() => findByText(optionText, { exact: true }), 5000, `未找到选项“${optionText}”`);
+    const option = await waitFor(() => {
+      const linkedPopup = current.getAttribute('aria-controls') || current.getAttribute('aria-owns');
+      const options = linkedPopup ? document.getElementById(linkedPopup) : null;
+      const direct = findByText(optionText, {within: options || dialog, selector: OPTIONS_SELECTOR});
+      if (direct && !existing.has(direct) && !direct.contains(current)) return direct;
+      const visibleNew = textCandidates(optionText, {selector: OPTIONS_SELECTOR, noTextFallback: true})
+        .filter(candidate => !existing.has(candidate) && !candidate.contains(current));
+      return visibleNew.length === 1 ? visibleNew[0] : null;
+    }, 5000, `未找到唯一选项“${optionText}”`);
     safeClick(option);
-    await sleep(220);
+    await waitFor(() => fieldMatches(dialog, labelText, optionText) || !isVisible(option), 5000, `${labelText}未更新为“${optionText}”`);
+  }
+
+  function fieldMatches(dialog, labelText, optionText) {
+    const nativeSelect = findNativeSelectNearLabel(dialog, labelText);
+    if (nativeSelect) return normalizedText(nativeSelect.selectedOptions[0]) === optionText;
+    const current = findDropdownNearLabel(dialog, labelText);
+    if (!current) return false;
+    return current.value === optionText || normalizedText(current) === optionText ||
+      [...current.querySelectorAll('[aria-selected="true"],[class*="selection-item"],[class*="select-value"]')]
+        .some(node => normalizedText(node) === optionText && isVisible(node));
   }
 
   function findDelistingDialog() {
-    const selectors = '[role="dialog"], .el-dialog, .ant-modal, .ant-modal-content, .modal';
-    const dialogs = queryDeep(selectors)
-      .filter(isVisible)
+    const dialogs = queryDeep(DIALOG_SELECTOR)
       .filter((el) => {
-        const text = normalizedText(el);
+        const text = briefText(el);
         return text.includes('发送下架商品信息')
           && text.includes('商品ID')
           && text.includes('下架原因')
-          && text.includes('申请下架');
+          && text.includes('申请下架')
+          && isVisible(el);
       });
     if (dialogs.length) return smallestArea(dialogs);
 
@@ -648,9 +931,29 @@
   }
 
   function findChatEditor() {
-    const controls = queryDeep('textarea, input:not([type="hidden"]), [contenteditable="true"]').filter(isVisible);
-    return controls.find((el) => /简单描述|遇到的问题|输入消息|请输入消息/.test(el.placeholder || el.getAttribute('aria-label') || ''))
-      || controls.find((el) => el.getAttribute('contenteditable') === 'true' && findByText('发送', { exact: true }));
+    const selector = 'textarea,input:not([type="hidden"]),[contenteditable="true"]';
+    const scopes = chatScope?.isConnected ? [chatScope, document] : [document];
+    for (const scope of scopes) {
+      const editor = queryDeep(selector, scope).find(el =>
+        /简单描述|遇到的问题|输入消息|请输入消息/.test(el.placeholder || el.getAttribute('aria-label') || '') && isVisible(el)
+      );
+      if (editor) {
+        chatScope = editor.closest(CHAT_SELECTOR) || chatScope;
+        return editor;
+      }
+      if (scope !== document) {
+        const rich = queryDeep('[contenteditable="true"]', scope).find(isVisible);
+        if (rich && findByText('发送', {within: scope})) return rich;
+      }
+    }
+    return null;
+  }
+
+  function chatText(text) {
+    const local = chatScope?.isConnected ? findByText(text, {within: chatScope}) : null;
+    const found = local || findByText(text);
+    if (found) chatScope = found.closest(CHAT_SELECTOR) || chatScope;
+    return found;
   }
 
   function findNativeSelectNearLabel(dialog, labelText) {
@@ -670,7 +973,7 @@
       'input[readonly]', 'button', '[aria-haspopup="listbox"]'
     ];
     for (const selector of selectors) {
-      const candidate = [...row.querySelectorAll(selector)].find((el) => isVisible(el) && !label.contains(el));
+      const candidate = queryDeep(selector, row).find((el) => !label.contains(el) && isVisible(el));
       if (candidate) return candidate;
     }
     return [...row.children].find((el) => el !== label && isVisible(el)) || null;
@@ -678,12 +981,11 @@
 
   function findFieldLabel(dialog, labelText) {
     const candidates = queryDeep('label,span,div', dialog)
-      .filter(isVisible)
       .filter((element) => {
-        const text = normalizedText(element)
+        const text = briefText(element)
           .replace(/^[*＊\s]+/, '')
           .replace(/[:：]\s*$/, '');
-        return text === labelText;
+        return text === labelText && isVisible(element);
       });
     return smallestArea(candidates);
   }
@@ -691,7 +993,7 @@
   function nearestFieldRow(label, boundary) {
     let node = label.parentElement;
     for (let i = 0; i < 5 && node && node !== boundary; i += 1) {
-      const text = normalizedText(node);
+      const text = briefText(node);
       const controls = node.querySelectorAll('input,select,button,[role="combobox"],[class*="select"]');
       if (controls.length && text.length < 180) return node;
       node = node.parentElement;
@@ -700,57 +1002,123 @@
   }
 
   function findByText(textOrTexts, options = {}) {
+    return textCandidates(textOrTexts, options)[0] || null;
+  }
+
+  function textCandidates(textOrTexts, options = {}) {
     const texts = Array.isArray(textOrTexts) ? textOrTexts : [textOrTexts];
     const exact = options.exact !== false;
     const within = options.within || document;
-    const candidates = [];
-    for (const node of queryDeep('button,a,[role="button"],li,span,div,p', within)) {
-      if (!isVisible(node) || root.contains(node)) continue;
-      const text = normalizedText(node);
-      if (!text || text.length > 240) continue;
-      for (const target of texts) {
-        const matches = exact ? text === target : text.includes(target);
-        if (!matches) continue;
-        const clickable = node.closest('button,a,[role="button"],[role="option"],li,[tabindex]') || node;
-        if (!isVisible(clickable) || root.contains(clickable)) continue;
-        const rect = clickable.getBoundingClientRect();
-        const score = (text === target ? 100000 : 0)
-          + (/^(BUTTON|A|LI)$/.test(clickable.tagName) ? 10000 : 0)
-          - Math.max(1, rect.width * rect.height);
-        candidates.push({ element: clickable, score });
+    const matches = text => text && text.length <= 240 && texts.some(target => exact ? text === target : text.includes(target));
+    const direct = queryDeep(options.selector || CLICKABLE, within).filter(node => matches(briefText(node)));
+    const collect = (nodes) => [...new Set(nodes.map(node => {
+      if (options.keepNode) return node;
+      const parent = node.closest(CLICKABLE);
+      return parent && insideScope(parent, within) ? parent : node;
+    }))].filter(node => !excluded(node) && isVisible(node));
+    const candidates = collect(direct);
+    if (!candidates.length && !options.noTextFallback) {
+      const leaves = searchScopes(within).flatMap(scope => indexText(scope).filter(item => matches(item.text)).map(item => item.element));
+      return collect(leaves);
+    }
+    return candidates;
+  }
+
+  function excluded(element) {
+    const host = element?.getRootNode()?.host;
+    return element?.closest(OWN_SURFACE) || host?.closest(OWN_SURFACE);
+  }
+
+  function insideScope(element, scope) {
+    for (let node = element; node; node = node.getRootNode()?.host) {
+      if (scope.contains(node)) return true;
+    }
+    return false;
+  }
+
+  function collectShadowHosts(start) {
+    if (start.nodeType === Node.ELEMENT_NODE && excluded(start)) return;
+    const walker = document.createTreeWalker(start, NodeFilter.SHOW_ELEMENT, {
+      acceptNode: element => element.matches(`${OWN_SURFACE},script,style,template`) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
+    });
+    for (let element = start; element; element = walker.nextNode()) {
+      if (element.shadowRoot && !shadowHosts.has(element)) {
+        shadowHosts.add(element);
+        shadowObserver.observe(element.shadowRoot, {childList: true, subtree: true, characterData: true});
+        collectShadowHosts(element.shadowRoot);
       }
     }
-    candidates.sort((a, b) => b.score - a.score);
-    return candidates[0]?.element || null;
+  }
+
+  function searchScopes(start) {
+    if (!shadowHosts) {
+      shadowHosts = new Set();
+      shadowObserver = new MutationObserver(records => {
+        for (const record of records) {
+          const target = record.target.nodeType === Node.TEXT_NODE ? record.target.parentElement : record.target;
+          if (target?.nodeType === Node.ELEMENT_NODE && excluded(target)) continue;
+          textRevision += 1;
+          for (const node of record.addedNodes) {
+            if (node.nodeType === Node.ELEMENT_NODE) collectShadowHosts(node);
+          }
+        }
+      });
+      shadowObserver.observe(document, {childList: true, subtree: true, characterData: true});
+      collectShadowHosts(document);
+    }
+    const scopes = [start];
+    for (const host of shadowHosts) {
+      if (!host.isConnected) {
+        shadowHosts.delete(host);
+      } else if (insideScope(host, start) && !host.closest('[hidden],[aria-hidden="true"]')) {
+        scopes.push(host.shadowRoot);
+      }
+    }
+    return scopes;
+  }
+
+  function indexText(scope) {
+    const cached = textIndexes.get(scope);
+    if (cached?.revision === textRevision) return cached.entries;
+    const entries = [];
+    const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const text = normalizeText(node.nodeValue);
+      const element = node.parentElement;
+      if (text && text.length <= 240 && element && !element.matches('script,style,template') && !excluded(element)) entries.push({text, element});
+    }
+    textIndexes.set(scope, {revision: textRevision, entries});
+    return entries;
   }
 
   function queryDeep(selector, start = document) {
-    const result = [];
-    const visited = new Set();
-    const scan = (scope) => {
-      if (!scope || visited.has(scope)) return;
-      visited.add(scope);
-      try { result.push(...scope.querySelectorAll(selector)); } catch (_) { /* ignore */ }
-      let elements = [];
-      try { elements = scope.querySelectorAll('*'); } catch (_) { /* ignore */ }
-      for (const el of elements) if (el.shadowRoot) scan(el.shadowRoot);
-    };
-    scan(start);
-    return [...new Set(result)];
+    if (!start?.isConnected && start !== document) return [];
+    return searchScopes(start).flatMap(scope => [...scope.querySelectorAll(selector)]);
+  }
+
+  function normalizeText(value) {
+    return String(value ?? '').replace(/\s+/g, ' ').trim();
+  }
+
+  function briefText(element) {
+    return normalizeText(element?.textContent || element?.value);
   }
 
   function normalizedText(element) {
-    return String(element?.innerText ?? element?.textContent ?? element?.value ?? '')
-      .replace(/\s+/g, ' ')
-      .trim();
+    return normalizeText(element?.innerText || element?.textContent || element?.value);
   }
 
   function isVisible(element) {
     if (!element || !element.isConnected) return false;
-    const style = getComputedStyle(element);
-    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
     const rect = element.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
+    if (!rect.width || !rect.height) return false;
+    if (element.checkVisibility) return element.checkVisibility({checkOpacity: true, checkVisibilityCSS: true});
+    const style = getComputedStyle(element);
+    return style.visibility !== 'hidden' && Number(style.opacity) !== 0;
+  }
+
+  function usable(element) {
+    return element && !element.disabled && element.getAttribute('aria-disabled') !== 'true' && isVisible(element);
   }
 
   function smallestArea(elements) {
@@ -762,6 +1130,7 @@
   }
 
   function safeClick(element) {
+    if (!usable(element)) throw Error('平台目标控件已消失或不可用');
     element.scrollIntoView?.({ block: 'center', inline: 'center' });
     element.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, view: window }));
     element.click();
@@ -782,44 +1151,72 @@
     }
   }
 
-  async function waitFor(predicate, timeoutMs, errorMessage) {
-    const started = Date.now();
-    while (Date.now() - started < timeoutMs) {
-      if (state.stopping) throw new Error('用户已停止');
-      await waitWhilePaused();
+  function platformIssue() {
+    const options = {exact: false, selector: NOTICE_SELECTOR};
+    const limited = findByText(['请求过于频繁', '操作过于频繁', '操作频繁', '系统繁忙', '请求频繁'], options);
+    if (limited) return Object.assign(Error(normalizedText(limited)), {code: 'rateLimited'});
+    const disconnected = findByText(['客服连接断开', '服务不可用', '客服已断开'], options);
+    if (disconnected) return Object.assign(Error(normalizedText(disconnected)), {code: 'disconnected'});
+    return null;
+  }
+
+  async function waitFor(predicate, timeoutMs, errorMessage, {observing = false} = {}) {
+    let deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!observing) {
+        if (state.paused) {
+          const pausedAt = Date.now();
+          await waitWhilePaused();
+          deadline += Date.now() - pausedAt;
+        }
+        if (state.stopping) throw stopped();
+      }
+      assertPlatformReady();
       const value = predicate();
       if (value) return value;
-      await sleep(180);
+      await sleep(60);
     }
     throw new Error(errorMessage || '等待页面响应超时');
   }
 
   async function waitWhilePaused() {
-    while (state.paused && !state.stopping) await sleep(250);
+    while (state.paused && !state.stopping) await sleep(150);
   }
 
-  function sleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-  }
-
-  function togglePause() {
-    state.paused = !state.paused;
-    els.pause.textContent = state.paused ? '继续' : '暂停';
-    updateStatus(state.paused ? `已暂停${state.current ? `：${state.current}` : ''}` : '继续执行…');
+  async function sleep(ms) {
+    if (!ms) return;
+    if (document.hidden && chrome.runtime?.sendMessage) {
+      try {
+        let remaining = ms;
+        while (remaining > 0) {
+          const part = Math.min(15000, remaining);
+          const response = await chrome.runtime.sendMessage({type: 'WB_SLEEP', ms: part});
+          if (!response?.ok) throw Error('后台定时器不可用');
+          remaining -= part;
+        }
+        return;
+      } catch { /* Native timeout also supports a local dry run without the background worker. */ }
+    }
+    await new Promise(resolve => setTimeout(resolve, ms));
   }
 
   function setControlsRunning(running) {
     els.start.disabled = running;
-    els.pause.disabled = !running;
-    els.stop.disabled = !running;
-    els.ids.disabled = running;
-    els.idType.disabled = running;
-    els.reason.disabled = running;
-    els.dryRun.disabled = running;
+    const controllable = running && (state.dryRun || state.runId);
+    els.pause.disabled = !controllable;
+    els.stop.disabled = !controllable;
+    for (const element of [els.ids, els.idType, els.reason, els.delay, els.retry, els.dryRun, els.windowMode, els.concurrency, els.clearPending, els.clearHistory]) {
+      if (element) element.disabled = running;
+    }
+    els.keepFailed.disabled = running || !state.failedIds.length;
     if (!running) els.pause.textContent = '暂停';
   }
 
   function updateStatus(message) {
+    if (workerMode) {
+      root.textContent = `下架 Worker #${workerIndex || '?'} · ${message}`;
+      return;
+    }
     els.status.textContent = message;
     updateProgress();
   }
@@ -835,17 +1232,14 @@
   }
 
   function log(message) {
-    const time = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    if (workerMode) return;
+    const time = formatTime(Date.now());
     els.log.textContent += `${els.log.textContent ? '\n' : ''}[${time}] ${message}`;
     els.log.scrollTop = els.log.scrollHeight;
   }
 
-  function addHistory(id, ok, message) {
-    state.history = state.history.filter((item) => item.id !== id);
-    state.history.push({ id, ok, message, at: new Date().toISOString() });
-    state.history = state.history.slice(-MAX_HISTORY);
-    savePersisted({ ...loadPersisted(), history: state.history });
-    updateHistoryInfo();
+  function formatTime(at) {
+    return new Date(at).toLocaleTimeString('zh-CN', {hour12: false});
   }
 
   function successfulHistoryIds() {
@@ -854,32 +1248,35 @@
 
   function updateHistoryInfo() {
     const count = successfulHistoryIds().size;
-    els.historyInfo.textContent = `历史已完成 ${count} 个`;
+    const pending = state.pendingIds.length ? ` · 待核实 ${state.pendingIds.length} 个` : '';
+    els.historyInfo.textContent = `历史已完成 ${count} 个${pending}`;
+    els.clearPending?.classList.toggle('bda-hidden', !state.pendingIds.length);
   }
 
   function saveSettings() {
-    savePersisted({
-      ...loadPersisted(),
-      settings: {
-        idType: els.idType.value,
-        reason: els.reason.value,
-        delay: clampNumber(els.delay.value, 1000, 30000, 1800),
-        retry: clampNumber(els.retry.value, 0, 5, 1),
-        dryRun: els.dryRun.checked,
-        skipHistory: els.skipHistory.checked
-      },
-      history: state.history
-    });
+    savePersisted({...loadPersisted(), settings: {...readSettings(), dryRun: els.dryRun.checked}});
+  }
+
+  function readSettings() {
+    return {
+      idType: els.idType.value,
+      reason: els.reason.value,
+      delay: Math.round(clampNumber(els.delay.value, 0, 30000, 300)),
+      retry: Math.round(clampNumber(els.retry.value, 0, 5, 1)),
+      concurrency: Math.round(clampNumber(els.concurrency.value, 1, 5, 3)),
+      windowMode: els.windowMode.value === 'tabs' ? 'tabs' : 'tiled'
+    };
   }
 
   function hydrateSettings() {
     const settings = persisted.settings || {};
     if ([...els.idType.options].some((option) => option.value === settings.idType)) els.idType.value = settings.idType;
     if ([...els.reason.options].some((option) => option.value === settings.reason)) els.reason.value = settings.reason;
-    els.delay.value = clampNumber(settings.delay, 1000, 30000, 1800);
+    els.delay.value = clampNumber(settings.delay, 0, 30000, 300);
     els.retry.value = clampNumber(settings.retry, 0, 5, 1);
+    els.concurrency.value = Math.round(clampNumber(settings.concurrency, 1, 5, 3));
+    els.windowMode.value = settings.windowMode === 'tabs' ? 'tabs' : 'tiled';
     els.dryRun.checked = settings.dryRun !== false;
-    els.skipHistory.checked = settings.skipHistory !== false;
   }
 
   function loadPersisted() {
@@ -893,6 +1290,7 @@
   }
 
   function clampNumber(value, min, max, fallback) {
+    if (value == null || value === '') return fallback;
     const parsed = Number(value);
     if (!Number.isFinite(parsed)) return fallback;
     return Math.max(min, Math.min(max, parsed));

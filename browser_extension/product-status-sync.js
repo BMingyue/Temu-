@@ -1,8 +1,14 @@
 /* Refresh only the logged-in shop's current product/enrollment snapshots.
  * Own inactive tab; read-only endpoints; no login or seller switching. */
 const WB_PRODUCT_INTERVAL = 120 * 60000;
+globalThis.wbWriteWorkerTab = tab => {
+  try {
+    const url = new URL(tab?.url || tab?.pendingUrl || '');
+    return url.searchParams.has('wb_traffic_worker') || url.searchParams.has('wb_delist_worker');
+  } catch { return false; }
+};
 const wbProductHelper = tab => {
-  if (globalThis.wbOwnsSilentTab?.(tab?.id)) return true;
+  if (globalThis.wbOwnsSilentTab?.(tab?.id) || globalThis.wbWriteWorkerTab(tab)) return true;
   try {
     const url=new URL(tab?.url || "");
     return ["wb_product_status","wb_auto_flow","wb_accelerator_status","wb_daily_audit","wb_schedule"].some(key=>url.searchParams.has(key));

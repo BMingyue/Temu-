@@ -100,7 +100,7 @@ export default function TrafficAccelerator({ preferredMall = '', preferredStore 
   return <div className="feature-center">
     <section className="panel">
       <div className="sectionhead">
-        <div><h2><Zap size={21} style={{ display: 'inline', verticalAlign: 'middle' }} /> 流量加速器</h2><p>工作台统一入口 · 已整合流量加速助手 v1.0.7</p></div>
+        <div><h2><Zap size={21} style={{ display: 'inline', verticalAlign: 'middle' }} /> 流量加速器</h2><p>流量加速助手 v1.1.0 · 工作台扩展 0.25.0</p></div>
         <span className={'tag ' + (connected ? 'green' : 'amber')} aria-label="加速器插件连接状态">{checking ? '正在连接插件' : connected ? `插件已连接${version ? ' · ' + version : ''}` : '未连接，正在自动重试'}</span>
       </div>
       <p>在当前浏览器打开 Temu 美国站“经营分析 → 流量分析”，并显示加速器操作面板。</p>
@@ -118,12 +118,13 @@ export default function TrafficAccelerator({ preferredMall = '', preferredStore 
     </section>
 
     <section className="panel">
-      <div className="sectionhead"><div><h2>使用顺序</h2><p>每位同事使用自己浏览器登录的店铺；先确认规则，再开始任务。</p></div><span className="tag">保持目标标签页可见</span></div>
+      <div className="sectionhead"><div><h2>使用顺序</h2><p>每位同事使用自己浏览器登录的店铺，先确认规则，再开始任务。</p></div><span className="tag">默认 2 路并发</span></div>
       <ol>
         <li>打开面板，核对店铺、商品筛选范围、类目、活动标签和每条完整 SKU 的价格。</li>
         <li>先点“只读扫描”，核对独立商品数量和列表筛选结果。扫描不会打开商品或提交；SKU 和价格窗口仍需在实际开启流程中核验。</li>
-        <li>确认无误后，在面板点“一键开启”。助手逐件核对规则、选择持续 14 天、填写价格并提交，遇到不确定结果会停止等待核实。</li>
-        <li>运行中使用面板“暂停／停止”；结束后导出结果 CSV。不要同时切换店铺、筛选或每页条数。</li>
+        <li>并发可设为 1～4 路，默认平铺 2 个小窗口，也可选后台标签页。只读扫描始终在主页执行，正式运行选择 1 路时也在主页处理。</li>
+        <li>点“一键开启”后，助手逐件核对规则、选择持续 14 天、填写并复核价格。并发模式先扫描候选，再按 SPU 分批查询。搜索控件无法确认时会退回单页处理。</li>
+        <li>运行中可统一暂停、继续或停止，遇到结果待核实会停止派发。请保持原操作页打开，运行期间避免切换店铺、筛选或每页条数，结束后可导出结果 CSV。</li>
       </ol>
       <div className="banner"><span><strong>随包规则需按自己的店铺核对</strong><br />默认类目“小盖毯、午休毯”，活动标签“限时秒杀”；40*50in、50*60in、60*80in 法兰绒 SKU 的申报价分别为 49、68、83 元。可在面板修改并导出规则备份，持续时间固定为 14 天。</span></div>
       <p className="panelnote">成功记录与待核实记录保存在当前浏览器的本机扩展存储中。不同同事和不同插件 ID 不共享记录；更换为统一插件前，先在旧助手导出完整 JSON 备份，再在统一助手导入同一店铺的完整备份，并人工核对来源店铺 ID；结果 CSV 仅供查看，不能迁移去重历史。</p>

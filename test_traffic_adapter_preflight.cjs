@@ -6,7 +6,7 @@ const {chromium}=require('./local_tools/dxm-uploader/_internal/playwright/driver
 const rules=fs.readFileSync('./browser_extension/traffic/rules.js','utf8');
 const adapter=fs.readFileSync('./browser_extension/traffic/adapter.js','utf8');
 let browser;
-before(async()=>{browser=await chromium.launch({executablePath:path.resolve('runtime/gpt-chrome/chrome-win64/chrome.exe'),headless:true});});
+before(async()=>{browser=await chromium.launch({executablePath:process.env.WORKBENCH_TEST_CHROME||path.resolve('runtime/gpt-chrome/chrome-win64/chrome.exe'),headless:true});});
 after(async()=>{await browser?.close();});
 async function fixture(options={},source=adapter){
   const context=await browser.newContext({viewport:{width:1000,height:700}});

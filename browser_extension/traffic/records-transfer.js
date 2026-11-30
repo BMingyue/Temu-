@@ -2,10 +2,12 @@
 (() => {
   'use strict';
   const LIMIT = 5 * 1024 * 1024;
-  const KEYS = ['trafficConfig','trafficLastRun','trafficConfirmedSuccess','trafficPending','trafficImportedRuns'];
+  const KEYS = ['trafficConfig','trafficLastRun','trafficConfirmedSuccess','trafficPending','trafficPendingQueue','trafficImportedRuns'];
   const str = (value,max=300) => typeof value === 'string' && value.length <= max;
   const id = value => typeof value === 'string' && /^\d{1,30}$/.test(value);
   const validDate = value => str(value,40) && Number.isFinite(Date.parse(value));
+  const pendingKey = item => String(item.key || item.goodsId || 'spu:' + item.id) + ':' + item.runId;
+  const pendingRecords = value => [value.trafficPending,...(value.trafficPendingQueue || [])].filter(Boolean);
   function product(value) {
     if (!value || !id(value.id) || !(value.goodsId === '' || value.goodsId === undefined || id(value.goodsId)) || !str(value.key,40) || value.key !== (value.goodsId || 'spu:' + value.id)) throw Error('商品标识或保护键无效');
     if (value.prices !== undefined && (!Array.isArray(value.prices) || value.prices.length > 200 || value.prices.some(item => !item || !str(item.spec,200) || !/^\d{1,8}(\.\d{1,2})?$/.test(String(item.price))))) throw Error('规格价格记录无效');
@@ -22,27 +24,39 @@
       product(item);
       if (!validDate(item.confirmedAt) || !validDate(item.expiresAt) || Date.parse(item.expiresAt) < Date.parse(item.confirmedAt) || Date.parse(item.expiresAt) - Date.parse(item.confirmedAt) > 15 * 86400000 || Date.parse(item.confirmedAt) > Date.now() + 300000) throw Error('成功保护期限无效');
     }
-    if (value.trafficPending) { product(value.trafficPending); if (!validDate(value.trafficPending.time) || !str(value.trafficPending.runId,100) || !value.trafficPending.runId) throw Error('待核实记录无效'); }
-    const runs = [value.trafficLastRun,...(value.trafficImportedRuns || [])].filter(Boolean);
-    if (!Array.isArray(value.trafficImportedRuns || []) || runs.length > 30) throw Error('历史任务格式无效或超过30份');
-    for (const run of runs) {
+    if (value.trafficPendingQueue !== undefined && (!Array.isArray(value.trafficPendingQueue) || value.trafficPendingQueue.length > 4)) throw Error('待核实记录队列无效');
+    const pending = pendingRecords(value);
+    for (const item of pending) {
+      product(item);
+      if (!validDate(item.time) || !str(item.runId,100) || !item.runId || (item.mallId && item.mallId !== data.mallId)) throw Error('待核实记录无效，或与备份店铺不一致');
+    }
+    if (!Array.isArray(value.trafficImportedRuns || [])) throw Error('历史任务格式无效');
+    const originalRuns = [value.trafficLastRun,...(value.trafficImportedRuns || [])].filter(Boolean);
+    if (originalRuns.length > 30) throw Error('历史任务超过30份');
+    const runs = new Map();
+    for (const run of originalRuns) {
       if (!run || !Array.isArray(run.records) || run.records.length > 50000 || !Array.isArray(run.logs || []) || (run.logs || []).length > 50000) throw Error('任务记录格式无效');
-      if (run.config) globalThis.TrafficRules.validate(run.config);
+      runs.set(run, run.config ? {...run,config:globalThis.TrafficRules.validate(run.config)} : run);
       for (const record of run.records) { product(record); if (!['success','failed','unknown','excluded','candidate','skipped'].includes(record.result)) throw Error('结果状态无效'); }
     }
-    const unknown = runs.flatMap(run => run.records).filter(item => item.result === 'unknown');
-    const unresolved = new Map(unknown.map(item => [item.key + ':' + item.runId,item]));
-    if (value.trafficPending) unresolved.set(value.trafficPending.key + ':' + value.trafficPending.runId,value.trafficPending);
-    if (unresolved.size > 1) throw Error('备份包含多个待核实结果，请先在来源助手逐项人工核实，再迁移');
-    const pending = [...unresolved.values()][0];
-    if (pending && (!validDate(pending.time) || !pending.runId)) throw Error('待核实结果缺少时间或任务标识');
+    const records = originalRuns.flatMap(run => run.records);
+    const verified = new Set(records.filter(item => item.manuallyVerified).map(pendingKey));
+    const unresolved = new Map(pending.map(item => [pendingKey(item),item]));
+    for (const item of records.filter(item => item.result === 'unknown' && !verified.has(pendingKey(item)))) {
+      if (!validDate(item.time) || !item.runId) throw Error('待核实结果缺少时间或任务标识');
+      if (!unresolved.has(pendingKey(item))) unresolved.set(pendingKey(item),item);
+    }
+    if (unresolved.size > 4) throw Error('备份待核实结果超过4条，请先人工核实');
+    const [firstPending,...trafficPendingQueue] = [...unresolved.values()];
     const config = value.trafficConfig ? globalThis.TrafficRules.validate(value.trafficConfig) : undefined;
-    return {mallId:data.mallId,storage:{trafficConfig:config,trafficConfirmedSuccess:entries,trafficPending:pending,trafficLastRun:value.trafficLastRun,trafficImportedRuns:value.trafficImportedRuns || []}};
+    return {mallId:data.mallId,storage:{trafficConfig:config,trafficConfirmedSuccess:entries,trafficPending:firstPending,trafficPendingQueue,trafficLastRun:runs.get(value.trafficLastRun),trafficImportedRuns:(value.trafficImportedRuns || []).filter(Boolean).map(run => runs.get(run))}};
   }
   function parse(text) { if (typeof text !== 'string' || new TextEncoder().encode(text).length > LIMIT) throw Error('备份超过5MB上限'); return normalize(JSON.parse(text)); }
   function merge(existing,incoming) {
-    const before = existing.trafficPending, after = incoming.trafficPending;
-    if (before && after && (before.key !== after.key || before.runId !== after.runId)) throw Error('本机和备份各有不同的待核实记录，导入已取消；请先分别人工核实，原记录保留');
+    const before = pendingRecords(existing), after = pendingRecords(incoming);
+    if (before.length && after.length && (before.length !== after.length || before.some(item => !after.some(other => pendingKey(item) === pendingKey(other))))) {
+      throw Error('本机和备份各有不同的待核实记录，导入已取消；请先分别人工核实，原记录保留');
+    }
     const successes = new Map();
     for (const entry of [...(existing.trafficConfirmedSuccess || []),...(incoming.trafficConfirmedSuccess || [])]) {
       const old = successes.get(entry.key);
@@ -53,7 +67,9 @@
     const uniqueRuns = [...new Map(runs.map(run => [String(run.runId) + ':' + String(run.time),run])).values()];
     if (uniqueRuns.length > 29) throw Error('本机历史迁移档案过多，导入已取消；请先导出备份');
     const result = {trafficConfirmedSuccess:[...successes.values()],trafficImportedRuns:uniqueRuns};
-    if (before || after) result.trafficPending = before || after;
+    if (before.length || after.length) {
+      [result.trafficPending,...result.trafficPendingQueue] = before.length ? before : after;
+    }
     if (!existing.trafficConfig && incoming.trafficConfig) result.trafficConfig = incoming.trafficConfig;
     if (!existing.trafficLastRun && incoming.trafficLastRun) result.trafficLastRun = incoming.trafficLastRun;
     return result;

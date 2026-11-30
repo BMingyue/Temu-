@@ -1,10 +1,20 @@
 (function (root) {
   'use strict';
+  const version = '1.1.0';
   const R = root.TrafficRules;
   const ROWS = 'tr,[role="row"],[data-row-key],[class*="table-row"],[class*="tableRow"],[class*="table_row"]';
   const OVERLAYS = '[role="dialog"],[aria-modal="true"],[class*="modal-content"],[class*="modalContent"],[class*="ModalContent"],[class*="drawer-content"],[class*="drawerContent"],[class*="DrawerContent"]';
   const compact = R.normalize;
   const text = element => element?.innerText || '';
+  async function sleep(ms, allowHidden = true) {
+    if (allowHidden && document.hidden && root.chrome?.runtime?.sendMessage) {
+      try {
+        const reply = await root.chrome.runtime.sendMessage({type:'WB_SLEEP', ms});
+        if (reply?.ok) return;
+      } catch {}
+    }
+    await new Promise(resolve => setTimeout(resolve, ms));
+  }
   let identitySnapshot = null;
   async function refreshIdentities() {
     const rows = rowCandidates();
@@ -45,11 +55,11 @@
       return ![...el.children].some(child => visible(child) && compact(text(child)) === compact(text(el)));
     });
   }
-  function clickTargets(scope, labels) {
+  function clickTargets(scope, labels, {includeDisabled=false}={}) {
     return unique(exact(scope, labels).map(el => {
       const parent = el.closest('button,a,[role="button"],label');
       return parent && scope.contains(parent) ? parent : el;
-    })).filter(el => !disabled(el));
+    })).filter(el => includeDisabled || !disabled(el));
   }
   function one(elements, description) {
     if (elements.length !== 1) throw new Error(description + '识别结果不是唯一（' + elements.length + '处）');
@@ -315,21 +325,29 @@
   }
   function outcomeTracker() {
     const old = new Map(notices().map(el => [el, text(el)]));
-    let result = null, armed = false;
+    let result = null, armed = false, dirty = true, lastScan = 0;
     function check() {
-      if (!armed || result) return;
+      if (!armed || result || (!dirty && Date.now() - lastScan < 240)) return;
+      dirty = false;
+      lastScan = Date.now();
       for (const el of old.keys()) if (!el.isConnected || !visible(el)) old.delete(el);
+      let next;
       for (const el of notices()) {
         const value = text(el).trim();
         if (old.get(el) === value) continue;
-        if (/流量加速成功/.test(value)) result = {kind: 'success', message: value};
-        else result = {kind: 'failed', message: value};
-        Object.defineProperty(result, 'element', {value:el});
+        const kind = /流量加速成功/.test(value) ? 'success' : 'failed';
+        if (next && next.kind !== kind) {
+          result = {kind:'ambiguous',message:'同时出现新的成功与失败提示'};
+          return;
+        }
+        next = {kind,message:value};
+        Object.defineProperty(next,'element',{value:el});
       }
+      if (next) result = next;
     }
-    const observer = new MutationObserver(check);
+    const observer = new MutationObserver(() => { dirty = true; });
     observer.observe(document.documentElement, {subtree: true, childList: true, characterData: true, attributes: true});
-    return {arm() { armed = true; check(); }, read() { check(); return result; }, close() { observer.disconnect(); }};
+    return {arm() { armed = true; check(); }, read() { if (observer.takeRecords().length) dirty = true; check(); return result; }, close() { observer.disconnect(); }};
   }
   function pagination() {
     const candidates = [...document.querySelectorAll('[class*="pagination"],[class*="Pagination"],[role="navigation"][aria-label*="分页"]')].filter(el => visible(el) && !el.closest(OVERLAYS));
@@ -411,26 +429,149 @@
     }
     return document.scrollingElement;
   }
-  async function revealRows(check=async()=>{}, report=()=>{}) {
+  async function revealRows(check=async()=>{}, report=()=>{}, {allowHidden=false}={}) {
     const area=scrollArea();
     if(!area)return;
-    area.scrollTop=0;await new Promise(resolve=>setTimeout(resolve,150));
+    area.scrollTop=0;await sleep(150,allowHidden);
     for(let steps=0;steps<600;steps++){
       await check();
       if(area.scrollTop+area.clientHeight>=area.scrollHeight-5)break;
       const before=area.scrollTop;
-      area.scrollTop=Math.min(area.scrollTop+Math.max(200,area.clientHeight*.7),area.scrollHeight);
+      area.scrollTop=Math.min(area.scrollTop+Math.max(240,area.clientHeight*.9),area.scrollHeight);
       report({percent:Math.min(100,Math.round((area.scrollTop+area.clientHeight)/Math.max(1,area.scrollHeight)*100))});
-      await new Promise(resolve=>setTimeout(resolve,750));
+      await sleep(150,allowHidden);
       if(area.scrollTop===before)break;
     }
-    area.scrollTop=0;await new Promise(resolve=>setTimeout(resolve,200));
+    area.scrollTop=0;await sleep(100,allowHidden);
+  }
+  const searchError = message => Object.assign(new Error(message), {searchUnsupported:true});
+  function searchControls() {
+    const inputs = [...document.querySelectorAll('input[placeholder]')]
+      .filter(el => visible(el) && compact(el.placeholder) === '多个查询用空格或逗号依次输入' && !el.closest(OVERLAYS));
+    if (inputs.length !== 1) throw searchError('未唯一识别商品ID查询输入框');
+    const input = inputs[0];
+    const selectSelector = 'select,[role="combobox"],[aria-haspopup="listbox"],[data-testid="beast-core-select"],[data-testid="beast-core-select-selector"],[class*="SEL_selector"],[class*="Select_selector"]';
+    const findTypes = scope => {
+      const selects = [...scope.querySelectorAll(selectSelector)]
+        .filter(el => visible(el) && el !== input && !el.contains(input));
+      const semantic = selects.filter(el => !selects.some(child => child !== el && el.contains(child)));
+      if (semantic.length) return semantic;
+      return unique(exact(scope, ['SPU','SKU','SKC','商品ID']).map(el => {
+        const button = el.closest('button,[role="button"],[tabindex]');
+        return button && scope.contains(button) ? button : el;
+      }));
+    };
+    let typeControl = null;
+    for (let scope = input.parentElement; scope && scope !== document.body; scope = scope.parentElement) {
+      // The query controls belong above the products. Never broaden to the table.
+      if (scope.querySelector(ROWS)) break;
+      if (!typeControl) {
+        const scopedTypes = findTypes(scope);
+        if (scopedTypes.length === 1) typeControl = scopedTypes[0];
+        else if (scopedTypes.length > 1) {
+          // Real Temu filter forms place sibling dropdowns (商品分类/站点/商品情况等) in the same
+          // form container. Narrow to ID-type selectors only when multiple selects share one container.
+          const idTypes = scopedTypes.filter(el => /^(?:SPU|SKU|SKC|商品ID)$/i.test(selectedSearchType(el)));
+          if (idTypes.length === 1) typeControl = idTypes[0];
+        }
+      }
+      const labels = exact(scope, ['商品ID查询','商品ID查询：']);
+      const buttons = clickTargets(scope, ['查询'], {includeDisabled:true})
+        .filter(el => el.matches('button,a,[role="button"],[data-testid^="beast-core-button"]'));
+      if (!labels.length || !buttons.length) continue;
+      if (!typeControl) {
+        const scopedTypes = findTypes(scope).filter(el => !el.contains(buttons[0]));
+        if (scopedTypes.length === 1) typeControl = scopedTypes[0];
+      }
+      if (labels.length === 1 && buttons.length === 1 && typeControl && !typeControl.contains(buttons[0]) && !input.readOnly && !disabled(input)) {
+        return {input, type:typeControl, button:buttons[0]};
+      }
+      break;
+    }
+    throw searchError('商品ID查询区域的标签、ID类型或查询按钮不唯一');
+  }
+  function selectedSearchType(type) {
+    if (type instanceof HTMLSelectElement) return compact(type.selectedOptions[0]?.textContent || type.value);
+    // A custom combobox may expose the selected value in a readonly input or
+    // mirror it as text. The option popup is separate from the value control.
+    const input = type instanceof HTMLInputElement ? type : type.querySelector('input');
+    const value = input?.value || type.getAttribute('aria-valuetext') || text(type);
+    return compact(value);
+  }
+  async function searchBySpuIds(spuIds, {gate=async()=>{}, timeoutMs=15000}={}) {
+    if (!Array.isArray(spuIds) || spuIds.length < 1 || spuIds.length > 20 ||
+        new Set(spuIds).size !== spuIds.length || spuIds.some(id => typeof id !== 'string' || !/^\d{1,30}$/.test(id))) {
+      throw new Error('商品ID查询需要1～20个不同的数字SPU ID');
+    }
+    async function wait(predicate, waitMs, error) {
+      let deadline = Date.now() + waitMs;
+      while (Date.now() < deadline) {
+        const before = Date.now();
+        await gate();
+        deadline += Date.now() - before;
+        const result = await predicate();
+        if (result) return result;
+        await sleep(60);
+      }
+      throw error;
+    }
+    await gate();
+    let {input, type} = searchControls();
+    if (selectedSearchType(type) !== 'SPU') {
+      if (type instanceof HTMLSelectElement) {
+        const option = [...type.options].filter(el => compact(el.textContent) === 'SPU' && !el.disabled);
+        if (option.length !== 1) throw searchError('商品ID查询下拉框未唯一提供SPU选项');
+        type.value = option[0].value;
+        type.dispatchEvent(new Event('input',{bubbles:true}));
+        type.dispatchEvent(new Event('change',{bubbles:true}));
+      } else {
+        const choices = () => [...document.querySelectorAll('[role="option"],[role="listbox"] button,[data-testid*="select-option"],[class*="SEL_option"]')]
+          .filter(el => visible(el) && !disabled(el) && compact(text(el)) === 'SPU');
+        const old = new Set(choices());
+        click(type);
+        const option = await wait(() => {
+          const available = choices().filter(el => !old.has(el));
+          const leaves = available.filter(el => !available.some(child => child !== el && el.contains(child)));
+          return leaves.length === 1 ? leaves[0] : null;
+        }, Math.min(timeoutMs,3000), searchError('商品ID查询下拉框未唯一提供SPU选项'));
+        click(option);
+      }
+      await wait(() => selectedSearchType(searchControls().type) === 'SPU', Math.min(timeoutMs,3000), searchError('商品ID查询未切换到SPU类型'));
+      ({input} = searchControls());
+    }
+    const query = spuIds.join(' ');
+    setValue(input, query);
+    const controls = await wait(() => {
+      const current = searchControls();
+      return current.input.value === query && selectedSearchType(current.type) === 'SPU' && !disabled(current.button) ? current : null;
+    }, Math.min(timeoutMs,3000),searchError('未能核实待提交的SPU查询条件'));
+    const wanted = new Set(spuIds);
+    const priorRows = rowCandidates(), priorSignature = fingerprint();
+    let sawResponse = false, last = null, stableSince = 0;
+    click(controls.button);
+    return wait(async () => {
+      if (loading()) { sawResponse = true; last = null; return null; }
+      const rows = rowCandidates();
+      if (rows.length !== priorRows.length || rows.some((row,index) => row !== priorRows[index]) || fingerprint() !== priorSignature) sawResponse = true;
+      if (!sawResponse) return null;
+      let page;
+      try { page = pageInfo(); } catch {}
+      if (!rows.length && page?.total !== 0 && ![...document.querySelectorAll('[class*="empty" i],[data-testid*="empty" i]')]
+        .some(el => visible(el) && /^(?:暂无数据|暂无(?:符合条件的)?商品|未查询到(?:相关)?商品|没有符合条件的商品)$/.test(compact(text(el))))) return null;
+      if (page?.total !== undefined && page.total !== null && page.total !== rows.length) return null;
+      try { await refreshIdentities(); } catch { last = null; return null; }
+      const found = products();
+      if (loading()) { last = null; return null; }
+      const signature = found.map(product => product.id + ':' + product.key).join(',');
+      if (signature !== last) { last = signature; stableSince = Date.now(); }
+      return Date.now() - stableSince >= (found.length ? 300 : 600) ? found.filter(product => wanted.has(product.id)) : null;
+    }, timeoutMs, new Error('SPU查询结果未能确认完整或稳定，已停止本窗口'));
   }
   function fingerprint() { return products().map(p => p.id).filter(Boolean).join(','); }
   function loading() { return [...document.querySelectorAll('[aria-busy="true"],[class*="loading-spinning"],[class*="spin-spinning"]')].some(visible); }
   function serverProblem() {
     const candidates = document.querySelectorAll('[role="alert"],[class*="toast"],[class*="message"],[class*="Message"],[class*="notification"],[class*="error"],[class*="Error"],[class*="empty"],[class*="Empty"],h1,h2,p');
-    const pattern = /服务器.{0,8}(?:无响应|繁忙|异常|错误)|服务不可用|系统繁忙|(?:访问|操作|请求)过于频繁|请求频繁|请求失败|请求超时|网络异常|too many requests|service unavailable/i;
+    const pattern = /服务器.{0,8}(?:无响应|繁忙|异常|错误)|服务不可用|系统繁忙|(?:访问|操作|请求)(?:过于)?频繁|请求失败|请求超时|网络(?:异常|错误|连接断开)|too many requests|service unavailable|network error/i;
     for (const el of candidates) {
       if (!visible(el) || el.closest('#wbDailyBar')) continue;
       const value = text(el).trim();
@@ -478,8 +619,8 @@
     try { const info = pageInfo(); pageStats = {current:info.current, total:info.total, pageSize:info.pageSize, expected:info.expected}; } catch {}
     let stagedText = null;
     try { const current = drawer(); if (current) stagedText = [...current.querySelectorAll('[class*="flux-shift-table_skuItem__"]')].map(row => ({displayed:text(row).trim(), raw:(row.textContent || '').slice(0,1500)})); } catch {}
-    return {version: '1.0.7', page: location.origin + location.pathname, time: new Date().toISOString(), pageStats, stagedText,
+    return {version, page: location.origin + location.pathname, time: new Date().toISOString(), pageStats, stagedText,
       products: rows.map(p => ({id: p.id, goodsId:p.goodsId, key:p.key, category: p.category, tags: p.tags, opportunity: p.opportunity, html: clean(p.element)})), pagination: pager, dialog: modal ? clean(modal) : null};
   }
-  root.TrafficDOM = {visible, disabled, text, exact, control, click, allowedPage, refreshIdentities, products, drawer, priceDialog, confirmation, verifyIdentity, select14, is14Selected, getMore, readPriceRows, setValue, verifyValues, verifyStagedPrices, outcomeTracker, notices, pageInfo, firstPage, pauseUpdater, restoreUpdater, scrollArea, revealRows, fingerprint, loading, serverProblem, drawerCloseControl, closeDrawer, diagnostics};
+  root.TrafficDOM = {version,visible, disabled, text, exact, control, click, allowedPage, refreshIdentities, products, drawer, priceDialog, confirmation, verifyIdentity, select14, is14Selected, getMore, readPriceRows, setValue, verifyValues, verifyStagedPrices, outcomeTracker, notices, pageInfo, firstPage, pauseUpdater, restoreUpdater, scrollArea, revealRows, fingerprint, loading, serverProblem, drawerCloseControl, closeDrawer, diagnostics,sleep,searchControls,searchBySpuIds};
 })(globalThis);

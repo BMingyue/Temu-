@@ -1,29 +1,30 @@
 (function(root){
  'use strict';
- const D=root.TrafficDOM,R=root.TrafficRules,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+ const D=root.TrafficDOM,R=root.TrafficRules;
  async function collect(config,options){
   const saved=R.validate(config),started=new Date().toISOString(),mutable=options.allowCompletedRemoval===true;
+  const sleep=ms=>D.sleep(ms,options.allowHidden===true);
   const check=options.gate||(async()=>{if(!D.allowedPage())throw Error('已离开流量分析页面')});
   const gate=async()=>{
-   do{await check();if(root.__trafficReadOnlyStop)throw Error('用户已停止只读测试');const problem=D.serverProblem();if(problem)throw Error('页面提示服务器或网络异常，已停止，未自动重试：'+problem);if(document.visibilityState!=='hidden')return;await sleep(250)}while(true);
+   do{await check();if(root.__trafficReadOnlyStop)throw Error('用户已停止只读测试');const problem=D.serverProblem();if(problem)throw Error('页面提示服务器或网络异常，已停止，未自动重试：'+problem);if(options.allowHidden||document.visibilityState!=='hidden')return;await sleep(120)}while(true);
   };
   async function waitInfo(message){
    await options.onLoading?.({message});
    let deadline=Date.now()+saved.timeoutMs,last='',since=0,lastError;
    while(Date.now()<deadline){
     const before=Date.now();await gate();deadline+=Date.now()-before;
-    let info;try{info=D.pageInfo()}catch(error){lastError=error;last='';await sleep(200);continue}
-    if(info.total===null||!info.pageSize||D.loading()){last='';await sleep(200);continue}
+    let info;try{info=D.pageInfo()}catch(error){lastError=error;last='';await sleep(120);continue}
+    if(info.total===null||!info.pageSize||D.loading()){last='';await sleep(120);continue}
     const signature=[info.current,info.total,info.pageSize,info.last].join(',');
     if(signature!==last){last=signature;since=Date.now()}
-    if(Date.now()-since>=Math.min(info.total===0?900:300,saved.timeoutMs/2))return info;
-    await sleep(200);
+    if(Date.now()-since>=Math.min(info.total===0?600:300,saved.timeoutMs/2))return info;
+    await sleep(120);
    }
    throw Error(message+'等待超时'+(lastError?'：'+lastError.message:''));
   }
   const initial=await waitInfo('等待商品分页加载');
   const total=initial.total,size=initial.pageSize,seen=new Set(),pages=[],items=[];let rowCount=0,previousPage='',lastIdentityError='';
-  const summary=complete=>({version:'1.0.7',started,finished:new Date().toISOString(),complete,total,scanned:seen.size,rowsRead:rowCount,uniqueSpu:new Set(items.map(item=>item.id)).size,matched:items.filter(item=>item.matched).length,pages,items});
+  const summary=complete=>({version:'1.1.0',started,finished:new Date().toISOString(),complete,total,scanned:seen.size,rowsRead:rowCount,uniqueSpu:new Set(items.map(item=>item.id)).size,matched:items.filter(item=>item.matched).length,pages,items});
   function validate(info){
    if(info.pageSize!==size)throw Error('运行中更改了每页条数，已停止；请在停止状态设置好后重新扫描');
    const completed=mutable?Number(options.completedCount?.()||0):0;
@@ -40,23 +41,23 @@
    const before=validate(await waitInfo('等待第'+number+'页分页加载'));
    if(mutable&&number>Math.max(1,Math.ceil(before.total/size))&&before.current!==number)return{redirect:before.current};
    const progress=details=>options.onProgress?.({page:number,expected:Math.max(0,Math.min(size,before.total-(number-1)*size)),observed:D.products().length,...details});
-   progress({percent:0});await sleep(1000);await D.revealRows(gate,progress);
+   progress({percent:0});await sleep(200);await D.revealRows(gate,progress,{allowHidden:options.allowHidden===true});
    let deadline=Date.now()+saved.timeoutMs,last='',since=0,observed=0,expected=before.expected;
    while(Date.now()<deadline){
     const pausedAt=Date.now();await gate();deadline+=Date.now()-pausedAt;
-    let info;try{info=D.pageInfo()}catch{await sleep(250);continue}
-    if(info.total===0&&total>0&&(!mutable||Number(options.completedCount?.()||0)<total)){await sleep(250);continue}
+    let info;try{info=D.pageInfo()}catch{await sleep(120);continue}
+    if(info.total===0&&total>0&&(!mutable||Number(options.completedCount?.()||0)<total)){await sleep(120);continue}
     validate(info);
     if(mutable&&number>Math.max(1,Math.ceil(info.total/size))&&info.current!==number)return{redirect:info.current};
-    try{await D.refreshIdentities();lastIdentityError=''}catch(error){lastIdentityError=error.message;observed=D.products().length;await sleep(250);continue}
+    try{await D.refreshIdentities();lastIdentityError=''}catch(error){lastIdentityError=error.message;observed=D.products().length;await sleep(120);continue}
     const products=D.products(),keys=products.map(product=>product.key);if(observed!==products.length)progress({});observed=products.length;
     expected=Math.max(0,Math.min(size,info.total-(number-1)*size));
     const signature=keys.join(',');
     if(info.current===number&&products.length===expected&&keys.every(Boolean)&&new Set(keys).size===keys.length&&!D.loading()&&(allowSame||signature!==previousPage)){
      const stable=[info.total,signature].join(':');if(stable!==last){last=stable;since=Date.now()}
-     if(Date.now()-since>=Math.min(900,saved.timeoutMs/2))return{info,products,signature};
+     if(Date.now()-since>=Math.min(expected===0?600:300,saved.timeoutMs/2))return{info,products,signature};
     }else{last='';since=0}
-    await sleep(250);
+    await sleep(120);
    }
    throw Error('第'+number+'页读取不完整：应有'+expected+'件，实际识别'+observed+'件。未自动重试'+(lastIdentityError?'；'+lastIdentityError:''));
   }
@@ -77,11 +78,11 @@
     const coverage={pass:1,page:number,pageSize:size,expected:info.expected,scanned:products.length,uniqueAdded:fresh.length,uniqueTotal:seen.size,duplicate:products.length-fresh.length,matched:freshItems.filter(item=>item.matched).length};pages.push(coverage);
     await options.onPage?.({page:info,products:fresh,items:freshItems,coverage});
     await gate();
+    if(options.stopWhen?.())return summary(false);
     // All original items have been read and processed. Own successful removals may
     // temporarily destroy the footer; no additional page is needed in this case.
-    if(mutable&&seen.size===total)return summary(true);
+    if(seen.size===total)return summary(true);
     const after=validate(await waitInfo('等待处理后的商品分页加载'));
-    if(!mutable&&seen.size===total)return summary(true);
     if(mutable&&after.total<info.total){
      await options.onLoading?.({message:'本轮成功后列表剩余'+after.total+'条，继续核对当前页补入的商品'});
      number=after.current;allowSame=true;continue;

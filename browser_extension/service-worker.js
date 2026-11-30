@@ -1,7 +1,7 @@
 // Chrome loads this file as a service worker and needs the imports below.
 // Firefox loads the same dependency list as background scripts from the manifest;
 // importScripts is unavailable in that document context, so guard the call.
-if (typeof importScripts === "function") importScripts("traffic-background.js", "workbench-config.js", "workbench-sync.js", "collector-engine.js", "workbench-auto.js", "product-status-sync.js", "workbench-daily-audit.js", "sidebar-alerts.js", "extension-features.js");
+if (typeof importScripts === "function") importScripts("traffic-background.js", "delisting-background.js", "workbench-config.js", "workbench-sync.js", "collector-engine.js", "workbench-auto.js", "product-status-sync.js", "workbench-daily-audit.js", "sidebar-alerts.js", "extension-features.js");
 
 // Reattach only the local UI bridge after extension reload. Existing workbench
 // tabs retain their UI state; no seller tab, collector or traffic task is run.
@@ -15,19 +15,19 @@ async function wbReconnectLocalWebBridges() {
   return {attempted:targets.length,connected:results.filter(result => result.status === "fulfilled").length};
 }
 async function wbCleanOrphanHelperTabs() {
-  await globalThis.wbCleanSilentOrphanTabs?.();
+  await Promise.allSettled([globalThis.wbCleanSilentOrphanTabs?.(),globalThis.wbCleanTrafficOrphanTabs?.(),globalThis.wbCleanDelistingOrphanTabs?.()]);
   if (typeof chrome.tabs?.query !== "function") return;
   try {
     const tabs = await chrome.tabs.query({url:["https://agentseller-us.temu.com/*","https://agentseller.temu.com/*","https://ads.temu.com/*"]});
     for (const tab of tabs) {
-      if (tab?.id && !globalThis.wbOwnsSilentTab?.(tab.id) && typeof wbProductHelper === "function" && wbProductHelper(tab)) {
+      if (tab?.id && !globalThis.wbOwnsSilentTab?.(tab.id) && !globalThis.wbWriteWorkerTab?.(tab) && typeof wbProductHelper === "function" && wbProductHelper(tab)) {
         await chrome.tabs.remove(tab.id).catch(() => null);
       }
     }
   } catch {}
 }
 wbReconnectLocalWebBridges().catch(() => {});
-if(globalThis.wbCleanSilentOrphanTabs)wbCleanOrphanHelperTabs().catch(() => {});
+if (globalThis.wbCleanSilentOrphanTabs || globalThis.wbCleanTrafficOrphanTabs || globalThis.wbCleanDelistingOrphanTabs) wbCleanOrphanHelperTabs().catch(() => {});
 chrome.runtime.onStartup?.addListener(() => { wbReconnectLocalWebBridges().catch(() => {}); wbCleanOrphanHelperTabs().catch(() => {}); });
 
 chrome.runtime.onInstalled.addListener(async () => {
@@ -160,7 +160,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       const url = mode === "products" ? "https://agentseller.temu.com/goods/list" : seller ? "https://agentseller.temu.com/main/flux-analysis" : "https://ads.temu.com/ad-list.html";
       const launch={mode,at:Date.now()};
       await chrome.storage.local.set({"temuCollectorLaunch.v1":launch});
-      const tabs = await chrome.tabs.query({url:matches});
+      const tabs = (await chrome.tabs.query({url:matches})).filter(tab => !globalThis.wbWriteWorkerTab?.(tab));
       let tab = tabs.find((item) => item.active) || tabs[0];
       if (!tab) {
         tab = await chrome.tabs.create({url,active:true});
@@ -208,8 +208,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       const tab=await chrome.tabs.get(message.tabId);
       const url=new URL(tab.url||"");
       if(!["agentseller.temu.com","agentseller-us.temu.com"].includes(url.hostname))throw new Error("当前页面不是 Temu 商家后台");
-      const cookie=await chrome.cookies.get({url:url.origin+"/",name:"mallid"});
-      sendResponse({mallId:String(cookie?.value||"")});
+      const mallId=typeof wbSellerMallCookie === 'function' ? await wbSellerMallCookie(tab) : String((await chrome.cookies.get({url:url.origin+"/",name:"mallid"}))?.value || '');
+      sendResponse({mallId});
     })().catch((error)=>sendResponse({error:String(error.message||error)}));
     return true;
   }
