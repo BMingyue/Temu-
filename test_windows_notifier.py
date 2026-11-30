@@ -204,6 +204,22 @@ class WindowsNotifierTests(unittest.TestCase):
         self.assertEqual(len(sent), 2)
         self.assertIn('第 2 次提醒', sent[1]['title'])
 
+    def test_order_center_clear_dismisses_prior_notification(self):
+        sent, cleared = [], []
+        dispatch = lambda **kw: (sent.append(kw), (True, 'ok'))[1]
+        clear_toast = lambda mall: cleared.append(mall)
+
+        self.upload([self.row('order_center', evidence='group_badge')])
+        notifier.evaluate_and_notify(self.connect, mall_id='123', now=self.now, dispatch_fn=dispatch, clear_fn=clear_toast)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(cleared), 0)
+
+        t1 = self.now + timedelta(seconds=30)
+        self.upload([self.row('order_center', status='clear', count=0, evidence='leaf')], seconds=30)
+        notifier.evaluate_and_notify(self.connect, mall_id='123', now=t1, dispatch_fn=dispatch, clear_fn=clear_toast)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(cleared, ['123'])
+
     def test_toast_xml_escapes_special_characters_and_includes_protocol_action(self):
         xml = notifier.build_toast_xml(
             title='明月工作台 · A&B <店>',

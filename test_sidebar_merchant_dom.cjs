@@ -75,10 +75,20 @@ test('captured merchant headers, unmounted leaves and real badge wrappers',async
   await prepare();
   let result=await page.evaluate(()=>window.scan());
   assert.deepEqual(result.rows.slice(0,3).map(row=>row.status),['clear','clear','clear']);
-  assert.equal(result.rows[3].status,'attention');
+  assert.equal(result.rows[3].status,'clear');
   assert.deepEqual(await page.evaluate(()=>window.clicks),[]);
   assert.equal(result.rows[0].targetUrl,'https://agentseller-us.temu.com/chat-app/index');
-  report.checks.push('original expanded capture reads three clear leaves and independent parent red dot without toggling');
+  report.checks.push('original expanded capture ignores 订单列表 99+ badge and keeps order_center clear without toggling');
+  await prepare();
+  await page.evaluate(()=>{
+   const complain=document.querySelector('a[data-report-click-text="申诉单列表"] [class*="mmsHint"]');
+   complain.innerHTML='<div class="badgeWrapper" style="overflow:initial"><div class="newHintText">2</div></div>';
+  });
+  result=await page.evaluate(()=>window.scan());
+  assert.deepEqual(result.rows.slice(0,3).map(row=>row.status),['clear','clear','clear']);
+  assert.equal(result.rows[3].status,'attention');
+  assert.equal(result.rows[3].count,2);
+  report.checks.push('other order submenu badges such as 申诉单列表 still alert alongside 订单列表 99+');
   await prepare({collapsed:true,accordion:true});
   result=await page.evaluate(()=>window.scan());
   assert.deepEqual(result.rows.slice(0,3).map(row=>row.status),['clear','clear','clear']);

@@ -338,6 +338,8 @@ def _evaluate_locked(connect, mall_id=None, now=None, dispatch_fn=None, clear_fn
         items = shop.get('items') or []
         pending = [i for i in items if i.get('status') == 'attention' and not i.get('cleared')]
         cleared_or_clear_kinds = {i['badgeKind'] for i in items if i.get('status') == 'clear'}
+        if 'order_center' not in {i['badgeKind'] for i in items}:
+            cleared_or_clear_kinds.add('order_center')
         cleared_keys = {i['alertKey'] for i in items if i.get('cleared')}
 
         had_active_before = False

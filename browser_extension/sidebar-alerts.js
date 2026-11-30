@@ -104,11 +104,38 @@ async function wbReadSidebarBadges(options = {}) {
       const useGroup=group&&leaf.status!=='attention';
       return {kind:def.kind,...(useGroup?supportGroup:leaf),evidence:useGroup?'group_badge':leaf.status==='unknown'?'not_visible':'leaf'};
     });
-    // A parent order dot can belong to another order task. Do not turn it into
-    // both a cancellation and a refund warning.
+    // Exclude 订单列表 badges (e.g. 99+ regular orders) from triggering 订单管理 alerts.
+    // Only non-订单列表 order submenus (e.g. 补寄列表/申诉单列表/拒付处理) can trigger order_center.
     const specific=rows.some(row=>['cancellations','refunds'].includes(row.kind)&&row.status==='attention');
-    rows.push({kind:'order_center',...(orderGroup.status==='attention'&&!specific?orderGroup:
-      {status:orderGroup.status==='unknown'?'unknown':'clear',count:orderGroup.status==='unknown'?null:0,targetUrl:orderGroup.targetUrl}),evidence:'group_badge'});
+    const orderExcluded=new Set(['订单列表','取消订单','退货/退款','退货退款','退货 / 退款']);
+    const otherOrderLabels=['补寄列表','申诉单列表','拒付处理','在线下单','订单导出','智能推单'];
+    const orderControl=disclosure('订单管理');
+    let orderCenter={status:orderGroup.status==='unknown'?'unknown':'clear',count:orderGroup.status==='unknown'?null:0,targetUrl:orderGroup.targetUrl,evidence:'group_badge'};
+    if(orderGroup.status==='attention'&&!specific) {
+      if(orderControl&&openState(orderControl)&&orderControl.panel) {
+        const panelLinks=[...orderControl.panel.querySelectorAll('a[href],[role="menuitem"],a[data-report-click-text]')].filter(visible);
+        const otherAttention=panelLinks
+          .filter(link=>!orderExcluded.has(labelText(link)))
+          .map(marker)
+          .find(item=>item.status==='attention');
+        if(otherAttention) orderCenter={...otherAttention,evidence:'leaf'};
+        else if(panelLinks.length) orderCenter={status:'clear',count:0,targetUrl:orderGroup.targetUrl,evidence:'leaf'};
+        else orderCenter={status:'unknown',count:null,targetUrl:orderGroup.targetUrl,evidence:'not_visible'};
+      } else {
+        const orderList=read(['订单列表']);
+        const otherOrder=read(otherOrderLabels);
+        if(otherOrder.status==='attention') {
+          orderCenter={...otherOrder,evidence:'leaf'};
+        } else if(orderList.status==='attention') {
+          orderCenter={status:'clear',count:0,targetUrl:orderGroup.targetUrl,evidence:'leaf'};
+        } else {
+          // A collapsed 订单管理 parent red dot cannot distinguish 订单列表 (99+) from other items;
+          // wait for submenu expansion instead of firing false reminders.
+          orderCenter={status:'unknown',count:null,targetUrl:orderGroup.targetUrl,evidence:'not_visible'};
+        }
+      }
+    }
+    rows.push({kind:'order_center',...orderCenter});
     return rows;
   }
   const unchanged=()=>startedMall&&mall()===startedMall&&sourceUrl===location.origin+location.pathname;
