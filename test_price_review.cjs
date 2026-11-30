@@ -425,3 +425,446 @@ test('browser ignores closed offscreen Beast drawers, opens via floating 核价 
     await browser.close();
   }
 });
+
+test('batch presets require full shop coverage, a unique exact winner, or a matching shop lock', () => {
+  const near = {name:'近似尺寸', scope:'shop', config:{size_prices:{'60×40cm':{floor:'48'}}}};
+  const global = {...preset, name:'全局预设', scope:'global'};
+  const partial = {...preset, name:'仅一个规格'};
+  const exact = {...preset, config:{size_prices:{...rules, '90×60cm':{floor:'74'}}}};
+  const both = [sku(), sku(6000, 9500, 1, {spec:'90×60cm'})];
+  assert.equal(review.chooseBatchPreset([sku()], [global, near, preset]).preset, preset);
+  assert.equal(review.chooseBatchPreset(both, [partial, exact]).preset, exact);
+  assert.match(review.chooseBatchPreset(both, [partial]).reason, /未匹配预设规格/);
+  assert.match(review.chooseBatchPreset([sku()], [global]).reason, /没有价格预设/);
+  assert.match(review.chooseBatchPreset([sku()], [global, preset], 'lock:全局预设').reason, /已不存在/);
+  const other = {...preset, name:'另一个地垫预设'};
+  assert.match(review.chooseBatchPreset([sku()], [preset, other]).reason, /匹配冲突.*地垫、另一个地垫预设/);
+  assert.equal(review.chooseBatchPreset([sku()], [preset, other], 'lock:另一个地垫预设').preset, other);
+});
+
+const batchUrl = 'https://agentseller.temu.com/newon/product-select';
+const batchBrowser = {skip:!executable || !fs.existsSync(playwrightPath)};
+const idFor = index => String(710000000000 + index);
+const batchButton = selector => '#wbPriceReviewFab [data-batch-' + selector + ']';
+
+function batchProduct(index, fields = {}) {
+  return {skc:idFor(index), spu:String(720000000000 + index), title:'核价商品 ' + index,
+    rows:[{spec:'60.21*39.86cm', id:String(730000000000 + index * 10)}], ...fields};
+}
+
+async function withBatchPage(products, callback, bridge) {
+  const {chromium} = require(playwrightPath);
+  const browser = await chromium.launch({executablePath:executable,headless:true});
+  try {
+    const page = await browser.newPage({viewport:{width:1440,height:900}});
+    const messages = [];
+    const pageErrors = [];
+    page.on('pageerror', error => pageErrors.push(error.message));
+    await page.route('**/*', route => route.request().url() === batchUrl ? route.fulfill({
+      contentType:'text/html', body:`<meta charset="utf-8"><style>
+        [hidden]{display:none!important}
+        #drawer{position:fixed;top:90px;left:430px;background:white;border:1px solid #999;padding:16px;z-index:10}
+        #drawer td{padding:4px} #drawer input,#drawer textarea{width:85px}
+        #popups{position:fixed;top:42px;left:660px;z-index:20;background:white}
+        #notice{position:fixed;left:520px;top:5px;background:white}
+      </style><table id="list"><thead><tr><th>商品信息</th><th>SKC属性</th><th>SKU属性集</th><th>操作</th></tr></thead><tbody></tbody></table>
+      <div id="loading" class="beast-loading-spinning" hidden>加载中</div>
+      <div id="unrelated"><span>另一个已有提示</span><button id="unrelated-confirm">确认</button><button>取消</button></div>
+      <section id="drawer" hidden><header><h2>查看并确认申报价格</h2><button data-testid="beast-core-icon-close" aria-label="关闭">×</button></header>
+        <div id="drawer-content"></div><footer><button id="submit">全部提交(1项)</button> <button id="cancel">取消</button></footer>
+      </section><div id="popups"></div><div id="notice" role="alert" hidden></div>`,
+    }) : route.abort());
+    await page.exposeFunction('batchBridge', async message => {
+      messages.push(message);
+      const result = await bridge?.(message);
+      return result || (message.type === 'WORKBENCH_PRICE_REVIEW_PRESETS' ?
+        {ok:true, mall_id:'111', price_presets:[preset], active_preset:preset.name} : {ok:true});
+    });
+    await page.goto(batchUrl);
+    await page.evaluate(({products,native}) => {
+      window.chrome.runtime = {sendMessage:window.batchBridge};
+      const list = document.querySelector('#list tbody');
+      const drawer = document.querySelector('#drawer');
+      const content = document.querySelector('#drawer-content');
+      const submit = document.querySelector('#submit');
+      const loading = document.querySelector('#loading');
+      const popups = document.querySelector('#popups');
+      const notice = document.querySelector('#notice');
+      const timeline = window.batchTimeline = [];
+      let current;
+      const stamp = (event, extra) => timeline.push({event, skc:current?.skc, ...extra});
+      function renderList() {
+        list.innerHTML = products.map(item => `<tr><td><span data-product-title="${item.title}">${item.title}</span> SPU: ${item.spu}</td>
+          <td>${item.skc}</td><td>${item.rows.map(row => `<div><span>${row.id}</span><span>${row.spec}</span><span>货号: -</span></div>`).join('')}</td>
+          <td><button data-open="${item.skc}">查看并确认申报价格</button></td></tr>`).join('');
+      }
+      function renderDrawer() {
+        const labels = ['SKU属性集','站点','改价次数','原申报价格','调整后申报价格','操作','新申报价格',
+          current.extraLabel || '同类商品信息参考'];
+        content.innerHTML = `<p>SKC: ${current.skc}</p><table><thead><tr>${labels.map(label => '<th>' + label + '</th>').join('')}</tr></thead>
+          <tbody>${current.rows.map(row => `<tr><td>${row.spec}</td><td>${row.site || '美国站'}</td>
+            <td>${row.adjustCount ?? '2'}</td><td>${row.original ?? '75.00'}</td><td>${row.platform ?? '49.00'}</td>
+            <td>${native}</td><td><input data-price disabled></td><td>${row.extra || ''}</td></tr>`).join('')}</tbody></table>`;
+        submit.textContent = `全部提交(${current.rows.length}项)`;
+      }
+      function error(label) {
+        notice.textContent = label;
+        notice.hidden = false;
+      }
+      function close(submitted = false) {
+        stamp(submitted ? 'closed-submitted' : 'closed-cancel');
+        drawer.hidden = true;
+        popups.replaceChildren();
+        notice.hidden = true;
+        if (submitted) {
+          if (!current.noToast) error('已提交');
+          loading.hidden = false;
+          setTimeout(() => {
+            renderList();
+            loading.hidden = true;
+            stamp('refresh-done');
+          }, 480);
+        }
+      }
+      function popup(label, onConfirm, onCancel, className = 'beast-popover') {
+        const box = document.createElement('div');
+        box.className = className;
+        box.innerHTML = '<p></p><div><button>确认</button><button>取消</button></div>';
+        box.querySelector('p').textContent = label;
+        const [confirm,cancel] = box.querySelectorAll('button');
+        confirm.onclick = () => onConfirm(box);
+        cancel.onclick = () => { box.remove(); onCancel?.(); };
+        popups.append(box);
+      }
+      renderList();
+      list.onclick = event => {
+        const trigger = event.target.closest('[data-open]');
+        if (!trigger) return;
+        current = products.find(item => item.skc === trigger.dataset.open);
+        stamp('opened', {loading:!loading.hidden});
+        popups.replaceChildren();
+        notice.hidden = true;
+        drawer.hidden = false;
+        if (current.loadDelay) {
+          content.innerHTML = '<div aria-busy="true">加载中</div>';
+          setTimeout(renderDrawer, current.loadDelay);
+        } else renderDrawer();
+      };
+      function cancelDrawer() {
+        stamp('cancel-click');
+        if (current.discard) popup('确认放弃本次修改？', () => { stamp('discard-confirm'); close(); });
+        else close();
+      }
+      document.querySelector('#cancel').onclick = cancelDrawer;
+      drawer.querySelector('[aria-label="关闭"]').onclick = cancelDrawer;
+      document.querySelector('#unrelated-confirm').onclick = () => stamp('unrelated-confirm');
+      content.addEventListener('change', event => {
+        if (event.target.matches('select')) {
+          stamp('action', {value:event.target.value});
+          const row = event.target.closest('tr');
+          row.querySelector('[data-price]').disabled = event.target.value !== '1';
+          if (current.dynamicExtra && event.target.value === '1') row.lastElementChild.innerHTML = current.dynamicExtra;
+        } else if (event.target.matches('[data-price]')) {
+          stamp('price', {value:event.target.value});
+          if (current.badReadback) event.target.value = '48.00';
+        }
+      });
+      submit.onclick = () => {
+        stamp('submit-click', {actions:[...drawer.querySelectorAll('select')].map(field => field.value),
+          prices:[...drawer.querySelectorAll('[data-price]')].map(field => field.value)});
+        const confirm = box => {
+          stamp('confirm-click');
+          const settle = () => {
+            if (current.errorAfterConfirm) error(current.errorAfterConfirm);
+            else close(true);
+            if (!current.keepPopupOnError) box.remove();
+          };
+          if (current.holdPlatformConfirmation) window.finishBatchPlatformConfirm = settle;
+          else settle();
+        };
+        switch (current.submitMode) {
+          case 'direct': close(true); break;
+          case 'limit': error('请求过于频繁，请稍后重试'); break;
+          case 'error-close': error('提交失败：参数错误'); drawer.hidden = true; break;
+          case 'ambiguous':
+            popup('确认提交1项 · 共1个站点', confirm);
+            popup('确认提交1项 · 美国站：1项', confirm);
+            break;
+          default:
+            popup(`确认提交${current.rows.length}项 · 共1个站点 · 美国站：${current.rows.length}项`, confirm);
+        }
+      };
+    }, {products, native});
+    await page.addScriptTag({content:source});
+    await page.locator('#wbPriceReviewFab .pr-fab').click();
+    try {
+      await callback({page, messages, readTimeline:() => page.evaluate(() => window.batchTimeline),
+        records:() => messages.filter(message => message.type === 'WORKBENCH_PRICE_REVIEW_RECORD')});
+    } catch (error) {
+      const details = await page.evaluate(() => ({
+        status:document.querySelector('#wbPriceReviewFab [data-batch-status]')?.textContent,
+        manual:document.querySelector('#wbPriceReviewFab [data-batch-manual] ul')?.textContent,
+        timeline:window.batchTimeline,
+      }));
+      throw Error(error.message + '\n' + JSON.stringify(details), {cause:error});
+    }
+    assert.deepEqual(pageErrors, []);
+  } finally { await browser.close(); }
+}
+
+const waitBatchText = (page, text, timeout = 12000) => page.locator(batchButton('status')).getByText(text).waitFor({timeout});
+const finishBatch = page => waitBatchText(page, '当页核价已完成。');
+
+test('browser auto submits through a bare Popover, ignores old confirms, supports direct close and waits for a refreshed list',
+  batchBrowser, async () => {
+    const first = batchProduct(1, {loadDelay:220,holdPlatformConfirmation:true,dynamicExtra:'<textarea placeholder="请输入"></textarea>',
+      rows:[{spec:'60.21*39.86cm', id:'730000000010'},{spec:'62*40cm', id:'730000000011',platform:'69.34'}]});
+    const second = batchProduct(2, {submitMode:'direct',noToast:true});
+    await withBatchPage([first,second], async ({page, records, readTimeline}) => {
+      await page.locator(batchButton('start')).click();
+      await page.waitForFunction(() => typeof window.finishBatchPlatformConfirm === 'function');
+      assert.equal(records().length, 0);
+      await page.evaluate(() => window.finishBatchPlatformConfirm());
+      await finishBatch(page);
+      const timeline = await readTimeline();
+      assert.deepEqual(timeline.filter(item => item.event === 'opened').map(item => [item.skc,item.loading]),
+        [[first.skc,false],[second.skc,false]]);
+      assert.equal(timeline.filter(item => item.event === 'confirm-click').length, 1);
+      assert.equal(timeline.filter(item => item.event === 'unrelated-confirm').length, 0);
+      assert.deepEqual(timeline.find(item => item.event === 'submit-click').actions, ['1','0']);
+      assert.deepEqual(timeline.find(item => item.event === 'submit-click').prices, ['70.34','']);
+      assert.deepEqual(records().map(record => record.body.skc_id), [first.skc,second.skc]);
+      assert.deepEqual(records()[0].body.rows.map(row => row.sku_id), ['730000000010','730000000011']);
+      assert.equal(records()[0].body.capture_kind, 'submit_click');
+      assert.match(await page.locator(batchButton('summary')).textContent(), /已提交 2 · 待人工跳过 0 · 失败 0/);
+    });
+  });
+
+test('browser batch preflight skips every control on unsafe products and supports reopening the manual list',
+  batchBrowser, async () => {
+    const invalid = [
+      batchProduct(3,{rows:[{spec:'60.21*39.86cm',id:'730000000030'},{spec:'60.21*39.86cm',id:'730000000031',site:'英国站'}]}),
+      batchProduct(4,{extraLabel:'调整原因＊',rows:[{spec:'60.21*39.86cm',id:'730000000040',extra:'<input placeholder="请输入">'}]}),
+      batchProduct(5,{rows:[{spec:'60.21*39.86cm',id:'730000000050',extra:'<div aria-required="true"><textarea></textarea></div>'}]}),
+      batchProduct(6,{rows:[{spec:'60.21*39.86cm',id:'730000000060',adjustCount:'未知'}]}),
+    ];
+    const valid = batchProduct(7,{extraLabel:'备注',rows:[{spec:'60.21*39.86cm',id:'730000000070',extra:'<input placeholder="请输入">'}]});
+    await withBatchPage([...invalid,valid], async ({page, records, readTimeline}) => {
+      await page.locator(batchButton('start')).click();
+      await finishBatch(page);
+      const timeline = await readTimeline();
+      for (const item of invalid) assert.deepEqual(timeline.filter(event => event.skc === item.skc).map(event => event.event),
+        ['opened','cancel-click','closed-cancel']);
+      assert.deepEqual(records().map(record => record.body.skc_id), [valid.skc]);
+      const manual = page.locator(batchButton('manual'));
+      assert.deepEqual(await manual.locator('li p').allTextContents(), [
+        '60.21*39.86cm · 仅自动处理美国站','60.21*39.86cm 有必填附加列尚未填写',
+        '60.21*39.86cm 有必填附加列尚未填写','60.21*39.86cm · 改价次数无法识别',
+      ]);
+      await manual.locator('li').filter({hasText:invalid[1].skc}).getByRole('button',{name:'打开核对'}).click();
+      await page.locator('#drawer').waitFor();
+      assert.match(await page.locator('#drawer-content > p').textContent(), new RegExp(invalid[1].skc));
+      await page.locator('#cancel').click();
+      await page.locator('#wbPriceReviewFab .pr-fab').click();
+      await page.locator(batchButton('clear')).click();
+      await manual.waitFor({state:'hidden'});
+    });
+  });
+
+test('browser relay awaits trusted manual submit and confirmation, can pause between items, and resumes after manual close',
+  batchBrowser, async () => {
+    const first = batchProduct(8);
+    const second = batchProduct(9);
+    await withBatchPage([first,second], async ({page,records,readTimeline}) => {
+      await page.locator(batchButton('mode')).selectOption('relay');
+      await page.locator(batchButton('start')).click();
+      const bar = page.locator('#wbPriceReview [data-batch-bar]');
+      await bar.getByText(/已填好并核验全部 1 行/).waitFor();
+      assert.equal(await page.locator('#drawer [data-price]').inputValue(),'70.34');
+      assert.equal((await readTimeline()).filter(item => item.event === 'submit-click').length,0);
+      await bar.getByRole('button',{name:'暂停'}).click();
+      await page.locator('#submit').click();
+      await page.locator('#popups button').first().waitFor();
+      assert.equal(records().length,0);
+      await page.locator('#popups').getByRole('button',{name:'确认',exact:true}).click();
+      await page.locator('#drawer').waitFor({state:'hidden'});
+      await page.waitForTimeout(580);
+      assert.equal((await readTimeline()).filter(item => item.event === 'opened').length,1);
+      await page.locator(batchButton('pause')).click();
+      await bar.getByText(/已填好并核验全部 1 行/).waitFor();
+      await page.locator('#cancel').click();
+      await finishBatch(page);
+      assert.deepEqual(records().map(record => record.body.skc_id), [first.skc]);
+      assert.match(await page.locator(batchButton('manual')).textContent(), new RegExp(second.skc + '.*已手动关闭抽屉'));
+    });
+  });
+
+test('browser auto stop invalidates an in-flight confirmation and keeps later products untouched',
+  batchBrowser, async () => {
+    const first = batchProduct(10);
+    let checks = 0;
+    let finishCheck;
+    let reachedCheck;
+    const pending = new Promise(resolve => { finishCheck = resolve; });
+    const reached = new Promise(resolve => { reachedCheck = resolve; });
+    await withBatchPage([first,batchProduct(11)], async ({page,records,readTimeline}) => {
+      try {
+        await page.locator(batchButton('start')).click();
+        await page.locator('#popups button').first().waitFor();
+        await Promise.race([reached, page.waitForTimeout(5000).then(() => { throw Error('二次确认前未复核店铺'); })]);
+        await page.locator('#wbPriceReview [data-batch-stop]').click();
+        await waitBatchText(page,'当页核价已停止。');
+      } finally { finishCheck(); }
+      await page.waitForTimeout(600);
+      assert.equal(records().length,0);
+      assert.deepEqual((await readTimeline()).map(item => item.event), ['opened','action','price','submit-click']);
+    }, async message => {
+      if (message.type === 'WORKBENCH_PRICE_REVIEW_PRESETS' && message.mall_id && ++checks === 3) {
+        reachedCheck();
+        await pending;
+      }
+    });
+  });
+
+test('browser auto pauses on multiple new confirmations and the copied diagnostic contains only safe labels',
+  batchBrowser, async () => {
+    const first = batchProduct(12, {submitMode:'ambiguous',title:'保密标题 8800101011101'});
+    await withBatchPage([first,batchProduct(13)], async ({page,records,readTimeline}) => {
+      await page.evaluate(() => {
+        Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:data => {window.copiedDiagnostic = data;}}});
+      });
+      await page.locator(batchButton('start')).click();
+      await waitBatchText(page,/提交结果未确认/);
+      assert.equal(await page.locator(batchButton('pause')).textContent(),'继续');
+      assert.deepEqual((await readTimeline()).filter(item => /confirm|opened/.test(item.event)).map(item => item.event),['opened']);
+      assert.equal(records().length,0);
+      await page.locator('#wbPriceReview details summary').click();
+      await page.locator('#wbPriceReview [data-diagnostic]').click();
+      const copied = await page.evaluate(() => window.copiedDiagnostic);
+      assert.doesNotMatch(copied,/8800101011101|710000000012|美国站|75\.00/);
+      const diagnostic = JSON.parse(copied);
+      assert.ok(diagnostic.confirmPopups.length >= 2);
+      for (const popup of diagnostic.confirmPopups) {
+        assert.equal(popup.onScreen,true);
+        assert.deepEqual(popup.buttons.map(button => button.text),['确认','取消']);
+      }
+      await page.locator(batchButton('stop')).click();
+    });
+  });
+
+test('browser auto records per-product errors, cancels the owned popup, and pauses on rate limiting',
+  batchBrowser, async () => {
+    const bad = batchProduct(14,{errorAfterConfirm:'新申报价格不能低于规定价格',keepPopupOnError:true,discard:true});
+    const limit = batchProduct(15,{submitMode:'limit'});
+    await withBatchPage([bad,limit,batchProduct(16)], async ({page,records,readTimeline}) => {
+      await page.locator(batchButton('start')).click();
+      await waitBatchText(page,/请求过于频繁/);
+      const timeline = await readTimeline();
+      assert.deepEqual(timeline.filter(item => item.skc === bad.skc).map(item => item.event),
+        ['opened','action','price','submit-click','confirm-click','cancel-click','discard-confirm','closed-cancel']);
+      assert.deepEqual(timeline.filter(item => item.event === 'opened').map(item => item.skc),[bad.skc,limit.skc]);
+      assert.equal(records().length,0);
+      assert.match(await page.locator(batchButton('summary')).textContent(),/已提交 0 · 待人工跳过 0 · 失败 2/);
+      await page.locator(batchButton('stop')).click();
+    });
+  });
+
+test('browser batch shows matching conflicts and allows an explicit shop lock',
+  batchBrowser, async () => {
+    const other = {...preset,name:'地垫备用'};
+    await withBatchPage([batchProduct(17)], async ({page,records,readTimeline}) => {
+      await page.locator(batchButton('start')).click();
+      await finishBatch(page);
+      assert.match(await page.locator(batchButton('manual')).textContent(),/匹配冲突：地垫、地垫备用/);
+      assert.deepEqual((await readTimeline()).map(item => item.event),['opened','cancel-click','closed-cancel']);
+      await page.locator(batchButton('strategy')).selectOption('lock:地垫备用');
+      await page.locator(batchButton('start')).click();
+      await finishBatch(page);
+      assert.equal(records().length,1);
+      assert.equal(records()[0].body.preset_name,'地垫备用');
+    }, message => message.type === 'WORKBENCH_PRICE_REVIEW_PRESETS' ?
+      {ok:true,mall_id:'111',price_presets:[preset,other,{...preset,scope:'global',name:'全局旧预设'}]} : undefined);
+  });
+
+test('browser batch stops on shop change before writing any control',
+  batchBrowser, async () => {
+    await withBatchPage([batchProduct(18),batchProduct(19)], async ({page,records,readTimeline}) => {
+      await page.locator(batchButton('start')).click();
+      await waitBatchText(page,/店铺已切换/);
+      assert.equal(records().length,0);
+      assert.deepEqual((await readTimeline()).map(item => item.event),['opened']);
+    }, message => message.type === 'WORKBENCH_PRICE_REVIEW_PRESETS' && message.mall_id ?
+      {ok:true,mall_id:'222',price_presets:[preset]} : undefined);
+  });
+
+test('browser batch blocks a changed readback and a newly rendered required field, and can retry only the workbench sync',
+  batchBrowser, async () => {
+    const first = batchProduct(20,{badReadback:true});
+    const second = batchProduct(21,{dynamicExtra:'<textarea required placeholder="请输入"></textarea>'});
+    const third = batchProduct(22,{submitMode:'direct'});
+    let attempts = 0;
+    await withBatchPage([first,second,third], async ({page,records,readTimeline}) => {
+      await page.locator(batchButton('start')).click();
+      await finishBatch(page);
+      assert.deepEqual((await readTimeline()).filter(item => item.event === 'submit-click').map(item => item.skc),[third.skc]);
+      assert.match(await page.locator(batchButton('summary')).textContent(),/已提交 1 · 待人工跳过 0 · 失败 2 · 同步警告 1/);
+      const retry = page.locator('#wbPriceReviewNotice').getByRole('button',{name:'重试同步分类'});
+      await retry.click();
+      await page.locator('#wbPriceReviewNotice').getByText(/已同步提交时的弹窗记录/).waitFor();
+      assert.equal(records().length,2);
+      assert.deepEqual(records()[0],records()[1]);
+      assert.doesNotMatch(await page.locator(batchButton('summary')).textContent(),/同步警告/);
+    }, message => message.type === 'WORKBENCH_PRICE_REVIEW_RECORD' && ++attempts === 1 ?
+      {ok:false,error:'工作台连接中断'} : undefined);
+  });
+
+test('browser treats a platform validation error as failed even when the drawer closes and advances to the next item',
+  batchBrowser, async () => {
+    const first = batchProduct(23,{submitMode:'error-close'});
+    const second = batchProduct(24,{submitMode:'direct'});
+    await withBatchPage([first,second], async ({page,records,readTimeline}) => {
+      await page.locator(batchButton('start')).click();
+      await finishBatch(page);
+      assert.deepEqual((await readTimeline()).filter(item => item.event === 'opened').map(item => item.skc),[first.skc,second.skc]);
+      assert.deepEqual(records().map(record => record.body.skc_id),[second.skc]);
+      assert.match(await page.locator(batchButton('manual')).textContent(),/提交失败：参数错误/);
+    });
+  });
+
+test('browser route departure stops an auto batch before it can act on a visible confirmation',
+  batchBrowser, async () => {
+    let resolveShopCheck;
+    const shopCheck = new Promise(resolve => { resolveShopCheck = resolve; });
+    let checks = 0;
+    await withBatchPage([batchProduct(25),batchProduct(26)], async ({page,records,readTimeline}) => {
+      try {
+        await page.locator(batchButton('start')).click();
+        await page.locator('#popups button').first().waitFor();
+        await page.evaluate(() => history.pushState({}, '', '/newon/other'));
+        await page.locator('#wbPriceReviewFab').waitFor({state:'hidden'});
+      } finally { resolveShopCheck(); }
+      await page.waitForTimeout(450);
+      assert.equal(records().length,0);
+      assert.deepEqual((await readTimeline()).map(item => item.event), ['opened','action','price','submit-click']);
+      await page.evaluate(() => history.pushState({}, '', '/newon/product-select'));
+      await waitBatchText(page,/已离开商品生命周期管理页/);
+    }, async message => {
+      if (message.type === 'WORKBENCH_PRICE_REVIEW_PRESETS' && message.mall_id && ++checks === 3) await shopCheck;
+    });
+  });
+
+test('browser synthetic clicks cannot start a batch or capture a standalone submit',
+  batchBrowser, async () => {
+    const first = batchProduct(27,{submitMode:'direct'});
+    await withBatchPage([first], async ({page,records,readTimeline}) => {
+      await page.locator(batchButton('start')).evaluate(button => button.click());
+      await page.waitForTimeout(380);
+      assert.deepEqual(await readTimeline(),[]);
+      await page.locator('[data-open]').click();
+      await page.getByRole('button',{name:'一键自动填入弹窗',exact:true}).click();
+      await page.locator('#wbPriceReview output').getByText(/已核验 1 行/).waitFor();
+      await page.locator('#submit').evaluate(button => button.click());
+      await page.locator('#drawer').waitFor({state:'hidden'});
+      assert.equal(records().length,0);
+    });
+  });

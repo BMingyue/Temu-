@@ -1,4 +1,4 @@
-/* Semi-automatic price review. Only the seller can submit the Temu drawer. */
+/* Single-item review and seller-started current-page batches. */
 (() => {
   'use strict';
   const PATH = '/newon/product-select';
@@ -172,6 +172,27 @@
     return choices[0]?.preset ?? null;
   }
 
+  function chooseBatchPreset(rows, presets, strategy = 'auto') {
+    const shopPresets = presets.filter(preset => preset.scope === 'shop');
+    const locked = strategy.startsWith('lock:');
+    const candidates = locked ? shopPresets.filter(preset => preset.name === strategy.slice(5)) : shopPresets;
+    if (!candidates.length) return {preset:null, reason:locked ? '锁定的店铺预设已不存在' : '当前店铺没有价格预设'};
+    if (!rows.length) return {preset:null, reason:'核价弹窗没有可识别的行'};
+
+    const scores = candidates.map(preset => {
+      const matches = rows.map(row => matchSizeRule(row.spec, preset.config?.size_prices));
+      return {preset, matchedCount:matches.filter(match => match.rule).length,
+        exactCount:matches.filter(match => match.exact).length, ambiguous:matches.some(match => match.warning)};
+    });
+    const complete = scores.filter(score => score.matchedCount === rows.length)
+      .sort((a, b) => b.matchedCount - a.matchedCount || b.exactCount - a.exactCount);
+    if (!complete.length) return {preset:null, reason:scores.some(score => score.ambiguous) ?
+      '未匹配预设规格，存在尺寸浮动范围冲突' : '未匹配预设规格，没有店铺预设覆盖全部行'};
+    const tied = complete.filter(score => score.exactCount === complete[0].exactCount);
+    if (tied.length > 1) return {preset:null, reason:'店铺预设匹配冲突：' + tied.map(score => score.preset.name).join('、')};
+    return {preset:complete[0].preset, reason:''};
+  }
+
   function summarizeSpuClassification(rows) {
     const accepted = rows.filter(row => row.action === 'accept' && ['activity','bare'].includes(row.tier));
     const tiers = new Set(accepted.map(row => row.tier));
@@ -195,7 +216,27 @@
   const CONTROL = 'select,[role="combobox"],[aria-haspopup="listbox"],[data-testid="beast-core-select"],[data-testid="beast-core-select-selector"],[class*="SEL_selector"],[class*="Select_selector"],[class*="select-selector"],[class*="SelectSelector"],[class*="select-trigger"],[class*="SelectTrigger"],input[readonly]';
   const PRICE_INPUT = 'input:not([type]),input[type="text"],input[type="number"],input[type="tel"]';
   const EXTRA_CONTROLS = 'input:not([type="hidden"]),select,textarea,[role="combobox"],[role="checkbox"]';
+  const OPTIONAL_EXTRA_LABELS = new Set(['同类商品信息参考', '商品备注', '备注']);
+  const REQUIRED_MARK = /[*＊]|必填/;
   const headerKey = label => label.replace(/\s|[*＊ⓘℹ?？]/g, '').replace(/[（(](?:CNY|人民币|元)[)）]$/i, '').toUpperCase();
+
+  function extraControlEmpty(control) {
+    if (control.type === 'checkbox' || control.type === 'radio' || control.getAttribute('role') === 'checkbox')
+      return !(control.checked || control.getAttribute('aria-checked') === 'true');
+    if (control.tagName === 'SELECT') return !clean(control.value) || !!control.selectedOptions[0]?.disabled;
+    const value = clean(control.value ?? control.getAttribute('aria-valuetext') ?? text(control));
+    return !value || /^(?:请选择|请输入)/.test(value);
+  }
+
+  function requiredExtraMissing(cell, label, isVisible) {
+    const optionalColumn = OPTIONAL_EXTRA_LABELS.has(headerKey(label.replace(/必填/g, '').replace(/[()（）]/g, '')));
+    return all(cell, EXTRA_CONTROLS, isVisible).filter(control => {
+      if (control.matches(':disabled') || control.closest('[aria-disabled="true"]')) return false;
+      const explicitlyRequired = control.required || control.hasAttribute('required') ||
+        cell.contains(control.closest('[aria-required="true"]'));
+      return (explicitlyRequired || (!optionalColumn && REQUIRED_MARK.test(label))) && extraControlEmpty(control);
+    }).length;
+  }
 
   function columnFor(cell, isVisible) {
     const candidates = all(cell, CONTROL, isVisible);
@@ -261,9 +302,9 @@
     const grid = dataGrid(headerRows, cell => !isVisible(cell) && !cell.closest('thead'));
     const labels = Array.from({length:Math.max(...grid.map(row => row.cells.length))}, (_, index) => {
       const cell = [...grid].reverse().find(row => row.cells[index])?.cells[index];
-      return headerKey(text(cell));
+      return text(cell);
     });
-    const keys = labels.map(label => Object.entries(HEADERS).find(([, aliases]) => aliases.includes(label))?.[0] || '');
+    const keys = labels.map(label => Object.entries(HEADERS).find(([, aliases]) => aliases.includes(headerKey(label)))?.[0] || '');
     // Real Temu price-review drawers have two "操作" columns: the review-action dropdown
     // situated between 调整后申报价格 (platform) and 新申报价格 (price), plus a trailing row-action column.
     const actionIndices = keys.reduce((list, value, index) => (value === 'action' ? [...list, index] : list), []);
@@ -282,7 +323,7 @@
     }
     if (!REQUIRED.every(key => keys.filter(value => value === key).length === 1)) return null;
     if (keys.filter(key => key === 'sku').length > 1) return null;
-    return {keys};
+    return {keys, labels};
   }
 
   function identityIn(root, kind) {
@@ -348,10 +389,20 @@
       }));
       const layouts = unique(compatible.map(({keys}) => JSON.stringify(keys)));
       if (layouts.length > 1) throw Error('核价表头与表体存在多种匹配，请人工核对');
-      if (layouts.length === 1) matched.push({keys:compatible[0].keys, grid});
+      if (layouts.length === 1) {
+        const {keys, labels} = compatible[0];
+        // A split table may repeat the same column layout with different required markers.
+        const mergedLabels = labels.map((label, index) => {
+          const alternatives = unique(compatible.map(header => header.labels[index]));
+          if (alternatives.length <= 1 || keys[index]) return label;
+          return alternatives.find(value => REQUIRED_MARK.test(value) &&
+            !OPTIONAL_EXTRA_LABELS.has(headerKey(value.replace(/必填/g, '').replace(/[()（）]/g, '')))) || label;
+        });
+        matched.push({keys, labels:mergedLabels, grid});
+      }
     }
     if (matched.length !== 1) throw Error('无法唯一识别核价表体，已暂停填表');
-    const {keys, grid} = matched[0];
+    const {keys, labels, grid} = matched[0];
     const where = key => keys.indexOf(key);
     const context = options.context || {};
     const ownSkc = identityIn(root, 'SKC');
@@ -400,6 +451,12 @@
           const value = clean(control.value || control.getAttribute('aria-valuetext') || text(control));
           return !value || /^请选择|^请输入/.test(value);
         })).length;
+      const extras = new Map();
+      cells.forEach((cell, index) => {
+        if (!keys[index] && cell && isVisible(cell))
+          extras.set(cell, Math.max(extras.get(cell) || 0, requiredExtraMissing(cell, labels[index] || '', isVisible)));
+      });
+      row.extraRequiredMissing = [...extras.values()].reduce((sum, count) => sum + count, 0);
       return row;
     });
     const counts = new Map();
@@ -409,16 +466,91 @@
     return {root, skc, spu:ownSpu || related.spu || '', title:productTitle(root) || related.title || '', rows};
   }
 
+  const ASSISTANT_UI = '#wbPriceReview,#wbPriceReviewFab,#wbPriceReviewNotice';
+  const BUTTON = 'button,[role="button"],[data-testid*="button" i],input[type="button"],input[type="submit"]';
+  const POPUP = '[role="dialog"],[role="alertdialog"],[role="tooltip"],[aria-modal="true"],[class*="popconfirm" i],[class*="popover" i],[class*="tooltip" i],[class*="modal" i],[data-testid*="popup" i]';
+  const CONFIRM_LABEL = /^(?:确认|确定|确认提交|继续提交)$/;
+  const CANCEL_LABEL = /^(?:取消|返回|继续编辑)$/;
+  const SUBMIT_PROMPT = /确认提交(?:\s*\d+\s*项)?|共\s*\d+\s*个站点/;
+  const DISCARD_PROMPT = /放弃(?:本次)?修改|取消(?:本次)?修改|确认(?:取消|关闭)|修改.{0,30}(?:未保存|不会保存|不保存|丢失)|(?:不保存|退出编辑|离开弹窗)/;
+  const buttonLabel = node => text(node) || clean(node.value);
+  const enabled = node => !!node &&
+    !node.closest(':disabled,[disabled],[aria-disabled="true"],[inert],[class*="BTN_disabled"]');
+  const leafButtons = nodes => nodes.filter(node => !nodes.some(other => other !== node && node.contains(other)));
+
+  function platformButtons(root, match, isVisible = onScreen) {
+    return leafButtons(all(root, BUTTON, node => !node.closest(ASSISTANT_UI) &&
+      match(buttonLabel(node)) && isVisible(node)));
+  }
+
+  function confirmationButtons() {
+    return platformButtons(document, label => CONFIRM_LABEL.test(label) || CANCEL_LABEL.test(label));
+  }
+
+  function popupPrompt(root) {
+    const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const parts = [];
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (!node.parentElement?.closest(BUTTON) && visible(node.parentElement)) parts.push(node.textContent);
+    }
+    return clean(parts.join(' '));
+  }
+
+  function confirmationPopups(buttons, before = new Set(), purpose = 'submit') {
+    const confirms = buttons.filter(button => !before.has(button) && enabled(button) && CONFIRM_LABEL.test(buttonLabel(button)));
+    const cancels = buttons.filter(button => enabled(button) && CANCEL_LABEL.test(buttonLabel(button)));
+    const matches = [];
+    for (const confirm of confirms) {
+      let candidate = null;
+      for (let root = confirm.parentElement; root && !['BODY','HTML','MAIN'].includes(root.tagName); root = root.parentElement) {
+        if (root.querySelector('table') || platformButtons(root, isSubmitButton).length || isListPageContainer(root)) break;
+        const cancel = cancels.filter(button => root.contains(button));
+        if (cancel.length !== 1) continue;
+        const label = popupPrompt(root);
+        if (label.length > 500) break;
+        const discard = DISCARD_PROMPT.test(label);
+        if (purpose === 'submit' && discard) {
+          candidate = null;
+          break;
+        }
+        const preferred = purpose === 'submit' ? SUBMIT_PROMPT.test(label) : discard;
+        if (preferred) {
+          candidate = {root, confirm, cancel:cancel[0], preferred};
+          break;
+        }
+        const floating = root.matches(POPUP) || /^(?:absolute|fixed)$/.test(getComputedStyle(root).position);
+        if (purpose === 'submit' && floating && !before.has(cancel[0]))
+          candidate ||= {root, confirm, cancel:cancel[0], preferred:false};
+        if (root.matches(POPUP)) break;
+      }
+      if (candidate) matches.push(candidate);
+    }
+    return matches;
+  }
+
   function drawerDiagnostic(root) {
     const scope = root || document.body;
     const controls = ['select','input','textarea','[role="combobox"]','[role="listbox"]','[role="option"]'];
+    const buttons = confirmationButtons();
+    const popups = new Set([...confirmationPopups(buttons), ...confirmationPopups(buttons, undefined, 'discard')].map(item => item.root));
+    // Whitelist labels instead of truncating arbitrary platform messages or button text.
+    const safeButtons = label => CONFIRM_LABEL.test(label) || CANCEL_LABEL.test(label);
+    for (const popup of all(document, POPUP, onScreen)) {
+      if (popup.querySelector('table') || platformButtons(popup, isSubmitButton).length ||
+          [...popups].some(known => known.contains(popup) || popup.contains(known))) continue;
+      if (buttons.some(button => popup.contains(button) && CONFIRM_LABEL.test(buttonLabel(button)))) popups.add(popup);
+    }
     return {
-      path: typeof location === 'undefined' ? '' : location.pathname,
+      path: typeof location !== 'undefined' && location.pathname === PATH ? PATH : '',
       hasMatchedDrawer: Boolean(root),
-      submitButtons: all(root || document, 'button,[role="button"],[data-testid*="button" i]')
-        .filter(el => !el.closest('#wbPriceReview,#wbPriceReviewFab') && /提交|确认/.test(text(el)))
+      submitButtons: platformButtons(root || document, label => isSubmitButton(label) || label === '提交' || CONFIRM_LABEL.test(label), visible)
         .slice(0, 10)
-        .map(el => ({tag:el.tagName, text:text(el).slice(0, 24), onScreen:onScreen(el)})),
+        .map(el => ({tag:el.tagName, text:isSubmitButton(buttonLabel(el)) ? SUBMIT : buttonLabel(el), onScreen:onScreen(el)})),
+      confirmPopups:[...popups].slice(0, 10).map(popup => ({
+        buttons:platformButtons(popup, safeButtons).map(button => ({text:buttonLabel(button), onScreen:onScreen(button)})),
+        onScreen:onScreen(popup)
+      })),
       tables:[...scope.querySelectorAll('table')].slice(0, 12).map(table => ({
         visible: visible(table),
         headers:[...table.querySelectorAll('thead th,thead td')].slice(0, 40).map(cell =>
@@ -431,7 +563,7 @@
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {normalizeSpec, parseCents, parseAdjustCount, calcActivityLineCents, matchSizeRule, evaluateReviewRow,
-      buildReviewPlan, chooseBestPreset, summarizeSpuClassification, inspectDrawerFromRoot, drawerDiagnostic};
+      buildReviewPlan, chooseBestPreset, chooseBatchPreset, summarizeSpuClassification, inspectDrawerFromRoot, drawerDiagnostic};
     return;
   }
 
@@ -452,19 +584,26 @@
 
   function extractBareSkus(root, excludeIds) {
     const pairs = new Map();
-    const specPattern = /([0-9]+(?:\.[0-9]+)?\s*[*×xX✕]\s*[0-9]+(?:\.[0-9]+)?\s*(?:cm|in|厘米|英寸))/i;
+    const specPattern = /([0-9]+(?:\.[0-9]+)?\s*[*×xX✕]\s*[0-9]+(?:\.[0-9]+)?\s*(?:cm|in|厘米|英寸))/gi;
     const idPattern = /\b([0-9]{6,40})\b/g;
-    for (const node of all(root, 'td,div,li,p,section')) {
+    const record = content => {
+      if (content.length > 180) return;
+      const matches = [...content.matchAll(specPattern)];
+      if (matches.length !== 1) return;
+      const ids = unique([...content.replace(specPattern, ' ').replace(/(?:SKU\s*)?货号\s*[:：]\s*[^\s]+/gi, ' ')
+        .matchAll(idPattern)].map(match => match[1]).filter(id => !excludeIds.has(id)));
+      if (ids.length !== 1) return;
+      const spec = normalizeSpec(matches[0][1]);
+      pairs.set(ids[0] + '|' + folded(spec), {id:ids[0], spec});
+    };
+    for (const node of all(root, 'td,div,li,p,section,span,[data-sku-id]')) {
       const content = text(node);
-      if (content.length > 180) continue;
-      const specMatch = specPattern.exec(content);
-      if (!specMatch) continue;
-      if ([...content.matchAll(new RegExp(specPattern.source, 'gi'))].length !== 1) continue;
-      const ids = unique([...content.matchAll(idPattern)].map(match => match[1]).filter(id => !excludeIds.has(id)));
-      if (ids.length === 1) {
-        const spec = normalizeSpec(specMatch[1]);
-        const key = ids[0] + '|' + folded(spec);
-        pairs.set(key, {id:ids[0], spec});
+      const words = [...node.childNodes].map(child => child.nodeType === 3 ? child.textContent :
+        child.nodeType === 1 && visible(child) ? text(child) : '').filter(Boolean).join(' ');
+      // Prefer the sibling boundaries when inline elements concatenate IDs and sizes.
+      record(words || content);
+      if (node.querySelector('br')) {
+        for (const line of String(node.innerText || '').split(/\r?\n/)) record(clean(line));
       }
     }
     return [...pairs.values()];
@@ -516,14 +655,12 @@
       const id = node.getAttribute('data-sku-id');
       if (validId(id)) skus.push({id, spec:node.getAttribute('data-specification') || ''});
     }
+    skus.push(...extractBareSkus(root, new Set([spu, skc].filter(Boolean))));
     if (!skus.length) {
       try {
         const id = identityIn(root, 'SKU');
         if (id) skus.push({id, spec:''});
       } catch { /* Multiple unlabeled SKUs cannot be assigned to rows. */ }
-    }
-    if (!skus.length) {
-      skus.push(...extractBareSkus(root, new Set([spu, skc].filter(Boolean))));
     }
     return {skc, spu, title:productTitle(root), skus};
   }
@@ -547,9 +684,7 @@
   }
   function findDrawer() {
     if (location.pathname !== PATH) return null;
-    const rawButtons = all(document, 'button,[role="button"],[data-testid*="button" i]', onScreen)
-      .filter(button => !button.closest('#wbPriceReview,#wbPriceReviewFab') && isSubmitButton(text(button)));
-    const buttons = rawButtons.filter(button => !rawButtons.some(other => other !== button && button.contains(other)));
+    const buttons = platformButtons(document, isSubmitButton);
     const matches = new Map();
     for (const button of buttons) {
       const shell = button.closest(DRAWER_SHELL);
@@ -633,14 +768,26 @@
     return {...inspectDrawerFromRoot(shell.root, {context}), context};
   }
 
+  function inspectBatchDrawer(shell, fallback) {
+    const drawer = inspect(shell, fallback);
+    const labeledSkc = identityIn(shell.root, 'SKC');
+    const prefix = truncatedSkcPrefix(shell.root);
+    if ((labeledSkc && labeledSkc !== drawer.skc) || (prefix && !drawer.skc.startsWith(prefix)))
+      throw Error('列表与核价抽屉的 SKC 不一致');
+    return drawer;
+  }
+
   function currentRow(session, key) {
-    if (session.active.fillInterrupted) throw Error(session.active.fillInterrupted);
+    session.check?.();
+    if (session.active?.fillInterrupted) throw Error(session.active.fillInterrupted);
     const shell = findDrawer();
     if (!shell || shell.root !== session.root) throw Error('核价弹窗已切换或关闭');
     let drawer;
-    try { drawer = inspect(shell, session.context); }
+    try { drawer = session.check ? inspectBatchDrawer(shell, session.context) : inspect(shell, session.context); }
     catch { return null; }
     if (drawer.skc !== session.skc) throw Error('核价商品已变化');
+    if (session.check && drawer.rows.some(row => row.extraRequiredMissing))
+      throw Error('填表过程中出现尚未填写的必填附加列');
     return drawer.rows.find(row => row.key === key && !row.ambiguous);
   }
 
@@ -694,6 +841,8 @@
         const opened = associated.length ? associated : candidates.filter(item => !before.has(item));
         return opened.length === 1 ? opened[0] : null;
       }, '无法唯一定位下拉选项，请手动选择');
+      session.check?.();
+      if (!visible(option) || !enabled(option)) throw Error('下拉选项已变化，请人工核对');
       option.click();
     }
     await waitFor(() => currentRow(session, row.key)?.selectedAction === action, '操作选项未生效，请人工核对');
@@ -707,6 +856,8 @@
         !field.closest('[aria-disabled="true"]'));
       return fields.length === 1 ? fields[0] : null;
     }, '新申报价格输入框未就绪');
+    session.check?.();
+    if (!visible(input) || !enabled(input)) throw Error('新申报价格输入框已变化');
     setInput(input, moneyText(value));
     await waitFor(() => currentRow(session, row.key)?.enteredPriceCents === value, '还价金额回读不一致，请人工核对');
   }
@@ -727,6 +878,727 @@
     const result = await chrome.runtime.sendMessage({type, ...fields});
     if (!result?.ok) throw Error(result?.error || '工作台未返回核价结果，请检查本地连接');
     return result;
+  }
+
+  const LOADING_MARKERS = '[aria-busy="true"],[class*="loading-spinning" i],[class*="spin-spinning" i]';
+  const NOTICE_MARKERS = '[role="alert"],[role="status"],[aria-live],[class*="toast" i],[class*="message" i],[class*="error" i]';
+  const SUBMIT_ERROR = /提交失败|操作失败|系统繁忙|请求过于频繁|操作过于频繁|参数错误|不能低于|不能高于|不能为空|请填写|请选择|网络异常|登录已过期/;
+  const PAUSE_ERROR = /系统繁忙|请求过于频繁|操作过于频繁|网络异常|登录已过期/;
+  const SUCCESS_NOTICE = /^(?:已提交|提交成功)[。！!]?$/;
+
+  function loadingVisible(root = document) {
+    return (root.matches?.(LOADING_MARKERS) && onScreen(root)) ||
+      all(root, LOADING_MARKERS, node => !node.closest(ASSISTANT_UI) && onScreen(node)).length > 0 ||
+      [...root.querySelectorAll('div,span,p')].some(node => !node.childElementCount &&
+        /^加载中[\s.。…]*$/.test(clean(node.textContent)) && !node.closest(ASSISTANT_UI) && onScreen(node));
+  }
+
+  function platformNotices() {
+    const notices = new Map();
+    for (const node of document.querySelectorAll(NOTICE_MARKERS + ',div,span,p,li,strong,b,small,label')) {
+      if (node.childElementCount && !node.matches(NOTICE_MARKERS)) continue;
+      const label = clean(node.textContent);
+      if (label.length > 220 || (!SUBMIT_ERROR.test(label) && !SUCCESS_NOTICE.test(label))) continue;
+      if (node.closest(ASSISTANT_UI) || !onScreen(node)) continue;
+      if (!node.closest(NOTICE_MARKERS) && node.closest('button,select,[role="combobox"],' + optionSelector)) continue;
+      notices.set(node, label);
+    }
+    return notices;
+  }
+
+  function startSubmission() {
+    return {preConfirmButtons:new Set(confirmationButtons()), notices:platformNotices(), confirmed:null, success:false};
+  }
+
+  function readSubmission(attempt) {
+    let error = '';
+    for (const [node, label] of platformNotices()) {
+      if (attempt.notices.get(node) === label) continue;
+      if (SUBMIT_ERROR.test(label) && (!error || PAUSE_ERROR.test(label))) error = label;
+      if (SUCCESS_NOTICE.test(label)) attempt.success = true;
+    }
+    const buttons = confirmationButtons();
+    const hasNewConfirm = buttons.some(button => CONFIRM_LABEL.test(buttonLabel(button)) && !attempt.preConfirmButtons.has(button));
+    const popups = confirmationPopups(buttons, attempt.preConfirmButtons);
+    const preferred = popups.filter(popup => popup.preferred);
+    return {error, popups, hasNewConfirm, candidates:preferred.length ? preferred : popups};
+  }
+
+  function drawerClosed(root) {
+    return !onScreen(root) && !findDrawer();
+  }
+
+  function drawerCancel(shell) {
+    const inDrawer = node => {
+      const popup = node.closest(POPUP);
+      return (!popup || popup === shell.root || !shell.root.contains(popup)) &&
+        !node.closest('table,[role="table"],[role="row"]');
+    };
+    const cancels = platformButtons(shell.root, label => label === '取消').filter(button =>
+      enabled(button) && inDrawer(button));
+    for (let group = shell.submit.parentElement; group && group !== shell.root; group = group.parentElement) {
+      const nearby = cancels.filter(button => group.contains(button));
+      if (nearby.length === 1) return nearby[0];
+      if (nearby.length > 1) break;
+    }
+    if (cancels.length === 1) return cancels[0];
+    const selector = '[data-testid="beast-core-icon-close"],[aria-label="关闭"],[class*="close" i],button,[role="button"]';
+    const icons = all(shell.root, selector, onScreen).filter(node => {
+      if (!inDrawer(node) || node.contains(shell.submit) || node.closest('footer')) return false;
+      const label = buttonLabel(node);
+      if (node.matches('[data-testid="beast-core-icon-close"],[aria-label="关闭"]')) return true;
+      const header = node.closest('header,[role="heading"],[class*="header" i],[class*="title" i]');
+      return (label === '×' || (/close/i.test(node.getAttribute('class') || '') && (!label || label === '关闭'))) &&
+        (shell.root.contains(header) || !node.closest(POPUP + ',[role="row"]') || node.closest(POPUP) === shell.root);
+    });
+    const targets = [...new Set(leafButtons(icons).map(icon => icon.closest('button,[role="button"]') || icon))]
+      .filter(node => shell.root.contains(node) && enabled(node));
+    return targets.length === 1 ? targets[0] : null;
+  }
+
+  async function closeDrawer(run, shell, submission) {
+    const current = findDrawer();
+    if (current && current.root !== shell.root) return false;
+    if (submission) {
+      const {popups} = readSubmission(submission);
+      if (popups.length > 1) return false;
+      if (popups.length === 1) {
+        await batchReady(run);
+        const live = readSubmission(submission).popups;
+        if (live.length !== 1 || live[0].cancel !== popups[0].cancel) return false;
+        live[0].cancel.click();
+        const dismissed = await batchPoll(run, () => !onScreen(live[0].confirm), 1500);
+        if (!dismissed) return false;
+      } else if (confirmationButtons().some(button =>
+        CONFIRM_LABEL.test(buttonLabel(button)) && !submission.preConfirmButtons.has(button))) return false;
+    }
+    await batchReady(run);
+    if (drawerClosed(shell.root)) return true;
+    const liveShell = findDrawer();
+    if (liveShell?.root !== shell.root) return false;
+    const cancel = drawerCancel(liveShell);
+    if (!cancel) return false;
+    const before = new Set(confirmationButtons());
+    cancel.click();
+    let discardClicked = false;
+    const closed = await batchPoll(run, () => {
+      const buttons = confirmationButtons();
+      const choices = confirmationPopups(buttons, before, 'discard');
+      if (drawerClosed(shell.root) && !choices.length) return true;
+      if (!discardClicked && choices.length === 1) {
+        choices[0].confirm.click();
+        discardClicked = true;
+      }
+      return false;
+    }, 4000);
+    return Boolean(closed);
+  }
+
+  let batch = null;
+  let runToken = 0;
+  let batchPresetOptions = [];
+  let presetOptionsRequest = 0;
+  const batchInProgress = () => ['starting','running','paused'].includes(batch?.state);
+  const batchModeLabel = mode => mode === 'relay' ? '半自动接力当页' : '全自动提交当页';
+  const batchSummary = run => `已提交 ${run.submitted.length} · 待人工跳过 ${run.skipped.length} · 失败 ${run.failed.length}`;
+
+  function batchStatus(run, message) {
+    run.message = message;
+    if (batch === run) renderBatch();
+  }
+
+  function endBatch(run, state, message) {
+    if (batch !== run || !batchInProgress()) return;
+    ++runToken;
+    if (run.pending) {
+      run.failed.push({...run.pending.item, reason:'提交结果待人工核对'});
+      run.pending = null;
+    }
+    run.state = state;
+    batchStatus(run, message);
+    if (fab && location.pathname === PATH && (state === 'finished' || run.skipped.length || run.failed.length))
+      fab.querySelector('.pr-card').hidden = false;
+    scan();
+    if (active && !active.loading && location.pathname === PATH) void loadPresets(active);
+  }
+
+  function assertBatch(run) {
+    if (run.token !== runToken || batch !== run) throw Error('当页核价已停止');
+    if (location.pathname !== PATH) {
+      endBatch(run, 'stopped', '已离开商品生命周期管理页，当页核价已停止。');
+      throw Error('已离开核价页面');
+    }
+  }
+
+  async function batchReady(run) {
+    assertBatch(run);
+    while (run.state === 'paused') {
+      await delay(60);
+      assertBatch(run);
+    }
+  }
+
+  async function batchPoll(run, read, timeout, observeWhilePaused = false) {
+    let remaining = timeout;
+    do {
+      if (!observeWhilePaused) await batchReady(run);
+      assertBatch(run);
+      const started = performance.now();
+      const running = run.state !== 'paused';
+      const value = read();
+      if (value) return value;
+      await delay(60);
+      if (running) remaining -= performance.now() - started;
+    } while (remaining > 0);
+    assertBatch(run);
+    return null;
+  }
+
+  async function pauseForRecovery(run, message, shell, submission) {
+    assertBatch(run);
+    run.resumeMessage = '正在检查当页剩余商品…';
+    run.recoveryRoot = shell?.root;
+    run.recoverySubmission = submission;
+    run.state = 'paused';
+    batchStatus(run, message);
+    await batchReady(run);
+  }
+
+  function toggleBatchPause() {
+    if (batch?.state === 'running') {
+      batch.resumeMessage = batch.message;
+      batch.state = 'paused';
+      batchStatus(batch, '已请求暂停，当前操作将在安全点挂起。');
+    } else if (batch?.state === 'paused') {
+      if ((batch.recoveryRoot && !drawerClosed(batch.recoveryRoot)) ||
+          (batch.recoverySubmission && readSubmission(batch.recoverySubmission).hasNewConfirm)) {
+        batchStatus(batch, '请先在 Temu 手动核对并关闭当前抽屉，再点击「继续」。');
+        return;
+      }
+      batch.recoveryRoot = null;
+      batch.recoverySubmission = null;
+      batch.state = 'running';
+      batchStatus(batch, batch.resumeMessage || '正在继续当页核价…');
+    }
+  }
+
+  function stopBatch() {
+    if (batchInProgress()) endBatch(batch, 'stopped', '当页核价已停止。');
+  }
+
+  function listRowText(trigger) {
+    const value = text(trigger?.closest('tr,[role="row"]'));
+    return value && value !== TITLE ? value : '';
+  }
+
+  function resultItem(drawer, context, trigger, reason = '') {
+    const skc = drawer?.skc || context?.skc || '';
+    return {skc, spu:drawer?.spu || context?.spu || '', title:drawer?.title || context?.title || '',
+      sourceRow:listRowText(trigger), reason};
+  }
+
+  function setBatchPresetOptions(result) {
+    batchPresetOptions = (result.price_presets || []).filter(preset => preset.scope === 'shop');
+    renderBatch();
+  }
+
+  async function loadBatchPresetOptions() {
+    const request = ++presetOptionsRequest;
+    try {
+      const result = await send('WORKBENCH_PRICE_REVIEW_PRESETS');
+      if (request === presetOptionsRequest && !batchInProgress()) setBatchPresetOptions(result);
+    } catch {
+      if (request === presetOptionsRequest && !batchInProgress()) setBatchPresetOptions({});
+    }
+  }
+
+  async function batchPresets(run) {
+    const result = await send('WORKBENCH_PRICE_REVIEW_PRESETS', run.mallId ? {mall_id:run.mallId} : {});
+    assertBatch(run);
+    if (!validId(result.mall_id)) throw Error('无法确认当前店铺，请检查登录状态');
+    if (run.mallId && run.mallId !== String(result.mall_id)) throw Error('店铺已切换，当页核价已中止');
+    return result;
+  }
+
+  function batchPreflight(drawer, preset) {
+    const plan = buildReviewPlan(drawer.rows, preset);
+    const extra = plan.find(row => row.extraRequiredMissing > 0);
+    if (extra) throw Error(`${extra.spec || '核价行'} 有必填附加列尚未填写`);
+    for (const row of plan) {
+      const reason = row.identityWarning || (row.ambiguous ? '核价行标识不唯一' : row.reason) ||
+        (row.manualRequired ? '核价行需要人工核对' : '') ||
+        (parseAdjustCount(row.adjustCount) === null ? '改价次数无法识别' : '') ||
+        (!(row.originalCents > 0 && row.platformCents > 0) ? '原申报价或平台指导价异常' : '');
+      if (reason) throw Error([row.spec, reason].filter(Boolean).join(' · '));
+      if (row.selectedAction === row.action) continue;
+      const [control, duplicate] = columnFor(row.actionCell, visible);
+      if (!control || duplicate || !enabled(control) || control.closest('[class*="select-disabled"]'))
+        throw Error(`${row.spec} 操作下拉框无法唯一定位或不可编辑`);
+      if (control.tagName === 'SELECT' && [...control.options].filter(option =>
+        enabled(option) && clean(option.label) === ACTIONS[row.action]).length !== 1)
+        throw Error(`${row.spec} 操作选项缺失或重复`);
+    }
+    return plan;
+  }
+
+  async function fillBatch(run, session, plan) {
+    for (const planned of plan) {
+      await batchReady(run);
+      const row = await waitFor(() => currentRow(session, planned.key), 'SKU 行已变化');
+      session.check();
+      await applyAction(session, row, planned.action);
+      if (planned.action === 'requote') await applyPrice(session, row, planned.newPriceCents);
+    }
+  }
+
+  function verifyBatchRows(session, plan) {
+    session.check();
+    if (!onScreen(session.root)) throw Error('核价弹窗已切换或关闭');
+    const live = inspectBatchDrawer({root:session.root}, session.context);
+    if (live.skc !== session.skc || live.rows.length !== plan.length) throw Error('核价商品或行数已变化');
+    const rows = new Map(live.rows.map(row => [row.key, row]));
+    if (rows.size !== plan.length) throw Error('核价行标识不唯一');
+    for (const planned of plan) {
+      const row = rows.get(planned.key);
+      if (!row || row.ambiguous || row.extraRequiredMissing || row.selectedAction !== planned.action)
+        throw Error(`${planned.spec} 操作回读或必填附加列检查未通过`);
+      const price = row.enteredPriceCents;
+      if (planned.action === 'requote' && (price !== planned.newPriceCents ||
+        !(price >= planned.bareCents && price < row.originalCents && price > row.platformCents)))
+        throw Error(`${planned.spec} 还价回读未通过`);
+    }
+    return live;
+  }
+
+  function verifyBatch(session, plan) {
+    const shell = findDrawer();
+    if (shell?.root !== session.root || loadingVisible(shell.root)) throw Error('核价弹窗已切换、关闭或正在加载');
+    const live = verifyBatchRows(session, plan);
+    const submits = platformButtons(shell.root, isSubmitButton);
+    if (submits.length !== 1 || submits[0] !== shell.submit || !enabled(shell.submit))
+      throw Error('无法唯一定位可用的「全部提交」按钮');
+    return {shell, live};
+  }
+
+  async function syncSubmitted(run, item, payload) {
+    assertBatch(run);
+    run.pending = null;
+    const entry = {...item, syncWarning:'', synced:false};
+    run.submitted.push(entry);
+    batchStatus(run, '平台抽屉已关闭，正在同步工作台分类…');
+    try {
+      const result = await send('WORKBENCH_PRICE_REVIEW_RECORD', payload);
+      if (result.deleted) entry.syncWarning = '工作台记录已删除，未重新写入';
+      else entry.synced = true;
+    } catch (error) {
+      entry.syncWarning = error.message;
+      if (batch === run && location.pathname === PATH) syncFailure(error.message, payload, () => {
+        entry.synced = true;
+        entry.syncWarning = '';
+        if (batch === run) renderBatch();
+      });
+    }
+    if (batch === run) renderBatch();
+  }
+
+  async function submitBatch(run, session, plan, selected, item) {
+    const {shell, live} = verifyBatch(session, plan);
+    const payload = capture('submit_click', {drawer:live, preset:selected, mallId:run.mallId});
+    const attempt = startSubmission();
+    run.pending = {item, submission:attempt};
+    batchStatus(run, '已核验全部行，正在等待平台确认提交…');
+    shell.submit.click();
+
+    let seenPopup = false;
+    let candidate = null;
+    let firstSeen = 0;
+    let closedAt = 0;
+    let shopCheck = null;
+    const outcome = () => {
+      const {error, candidates, hasNewConfirm} = readSubmission(attempt);
+      if (error) return {error};
+      seenPopup ||= hasNewConfirm;
+      if (shopCheck?.error && /店铺已切换/.test(shopCheck.error.message)) throw shopCheck.error;
+      if (drawerClosed(session.root) && !hasNewConfirm &&
+          (!attempt.confirmed || !onScreen(attempt.confirmed)) && (!seenPopup || attempt.confirmed || attempt.success)) {
+        if (!closedAt) closedAt = performance.now();
+        if (attempt.success || performance.now() - closedAt >= 180) return {done:true};
+      } else closedAt = 0;
+      if (attempt.confirmed || run.state !== 'running' || candidates.length !== 1 || !onScreen(session.root)) {
+        candidate = null;
+        shopCheck = null;
+        return null;
+      }
+      if (candidates[0].confirm !== candidate) {
+        candidate = candidates[0].confirm;
+        shopCheck = null;
+        firstSeen = performance.now();
+        return null;
+      }
+      if (performance.now() - firstSeen < 120) return null;
+      if (!shopCheck) {
+        // Keep watching for feedback while the cookie-backed shop check is in flight.
+        const check = {};
+        shopCheck = check;
+        batchPresets(run).then(() => { check.passed = true; }, error => { check.error = error; });
+      }
+      if (shopCheck.error) throw shopCheck.error;
+      return shopCheck.passed ? {confirm:candidate} : null;
+    };
+
+    let result = await batchPoll(run, outcome, 8000, true);
+    if (result?.confirm) {
+      const current = findDrawer();
+      if (current && current.root !== session.root) throw Error('核价抽屉已切换，二次确认待人工处理');
+      verifyBatchRows(session, plan);
+      attempt.confirmed = result.confirm;
+      result.confirm.click();
+      result = await batchPoll(run, outcome, 10000, true);
+    }
+    if (result?.done) {
+      await syncSubmitted(run, item, payload);
+      return;
+    }
+    run.pending = null;
+    const reason = result?.error || '提交结果未确认。请手动核对，或复制弹窗结构诊断。';
+    run.failed.push({...item, reason});
+    if (!result?.error || PAUSE_ERROR.test(result.error)) {
+      await pauseForRecovery(run, reason, shell, attempt);
+    } else if (!await closeDrawer(run, shell, attempt)) {
+      await pauseForRecovery(run, reason + ' 请手动关闭抽屉后继续。', shell, attempt);
+    }
+  }
+
+  async function relayBatch(run, session, plan, selected, item) {
+    const {shell} = verifyBatch(session, plan);
+    const relay = {session, preset:selected, item, attempt:null, failure:''};
+    run.relay = relay;
+    batchStatus(run, `已填好并核验全部 ${plan.length} 行，请核对后点「全部提交」；提交或关闭弹窗后将自动打开下一件。`);
+    let closedAt = 0;
+    try {
+      const result = await batchPoll(run, () => {
+        const attempt = relay.attempt;
+        const feedback = attempt ? readSubmission(attempt) : null;
+        if (feedback?.error) {
+          relay.failure = feedback.error;
+          relay.attempt = null;
+          run.pending = null;
+          if (PAUSE_ERROR.test(feedback.error)) return {pause:true, submission:attempt};
+          batchStatus(run, '平台提示：' + feedback.error + '。请核对后重新提交或关闭弹窗。');
+        }
+        if (feedback?.hasNewConfirm) attempt.seenPopup = true;
+        if (!drawerClosed(session.root) || feedback?.hasNewConfirm) {
+          closedAt = 0;
+          return null;
+        }
+        if (!closedAt) closedAt = performance.now();
+        return performance.now() - closedAt >= 180 ? {closed:true} : null;
+      }, Infinity, true);
+      if (result?.pause) {
+        run.failed.push({...item, reason:relay.failure});
+        run.relay = null;
+        await pauseForRecovery(run, relay.failure + '。请处理后关闭当前抽屉再继续。', shell, result.submission);
+      } else if (relay.attempt?.payload &&
+          (!relay.attempt.seenPopup || relay.attempt.confirmed || relay.attempt.success)) {
+        await syncSubmitted(run, item, relay.attempt.payload);
+      } else {
+        run.pending = null;
+        if (relay.failure || relay.attempt) run.failed.push({...item, reason:relay.failure || '手动提交结果待人工核对'});
+        else run.skipped.push({...item, reason:'已手动关闭抽屉，未确认提交'});
+      }
+    } finally {
+      run.relay = null;
+    }
+  }
+
+  function captureRelayClick(run, event) {
+    const relay = run.relay;
+    if (!relay) return;
+    const target = event.target;
+    const shell = findDrawer();
+    if (shell?.root === relay.session.root && shell.submit.contains(target)) {
+      if (relay.attempt) return;
+      let payload;
+      try {
+        const drawer = inspectBatchDrawer(shell, relay.session.context);
+        if (drawer.skc !== relay.session.skc) throw Error('核价商品已变化');
+        payload = capture('submit_click', {drawer, preset:relay.preset, mallId:run.mallId});
+        relay.failure = '';
+      } catch (error) {
+        relay.failure = error.message;
+      }
+      relay.attempt = {...startSubmission(), payload, seenPopup:false};
+      run.pending = {item:relay.item};
+    } else if (relay.attempt) {
+      const popup = confirmationPopups(confirmationButtons(), relay.attempt.preConfirmButtons)
+        .find(candidate => candidate.confirm.contains(target) || candidate.cancel.contains(target));
+      if (popup?.confirm.contains(target)) {
+        relay.attempt.confirmed = popup.confirm;
+        relay.attempt.seenPopup = true;
+      } else if (popup?.cancel.contains(target) || (shell?.root === relay.session.root && drawerCancel(shell)?.contains(target))) {
+        relay.attempt = null;
+        run.pending = null;
+      }
+    }
+  }
+
+  async function handleBatchProduct(run, trigger, expected) {
+    run.handledTriggers.add(trigger);
+    batchStatus(run, `正在打开核价商品${expected?.skc ? ' SKC ' + expected.skc : ''}…`);
+    openTrigger(trigger, expected);
+    let seenShell = null;
+    let issue = '未识别到核价抽屉或完整 SKC';
+    const opened = await batchPoll(run, () => {
+      const shell = findDrawer();
+      if (!shell) return null;
+      seenShell = shell;
+      if (loadingVisible(shell.root)) return null;
+      try {
+        const drawer = inspectBatchDrawer(shell, expected);
+        if (!validId(drawer.skc) || !drawer.rows.length) return null;
+        return {shell, drawer};
+      } catch (error) {
+        issue = error.message;
+        if (issue === '列表与核价抽屉的 SKC 不一致') return {shell, mismatch:true};
+        return null;
+      }
+    }, 8000);
+    if (!opened) {
+      if (expected?.skc) run.handledSkcs.add(expected.skc);
+      run.failed.push(resultItem(null, expected, trigger, issue));
+      if (!seenShell || !await closeDrawer(run, seenShell))
+        await pauseForRecovery(run, issue + '。请核对当前页面后继续。', seenShell);
+      return;
+    }
+    const {shell, drawer} = opened;
+    if (opened.mismatch || (expected?.skc && expected.skc !== drawer.skc)) {
+      if (expected?.skc) run.handledSkcs.add(expected.skc);
+      run.failed.push(resultItem(null, expected, trigger, '列表与核价抽屉的 SKC 不一致'));
+      await pauseForRecovery(run, '列表与核价抽屉的 SKC 不一致，请手动核对并关闭抽屉。', shell);
+      return;
+    }
+    const item = resultItem(drawer, expected, trigger);
+    if (run.handledSkcs.has(drawer.skc)) {
+      if (!await closeDrawer(run, shell)) await pauseForRecovery(run, '重复商品的核价抽屉未关闭，请手动关闭后继续。', shell);
+      return;
+    }
+    run.handledSkcs.add(drawer.skc);
+    let phase = 'presets';
+    try {
+      const latest = await batchPresets(run);
+      await batchReady(run);
+      if (findDrawer()?.root !== shell.root || loadingVisible(shell.root)) throw Error('核价抽屉已切换或重新加载');
+      const live = inspectBatchDrawer(shell, drawer.context);
+      if (live.skc !== drawer.skc || !live.rows.length) throw Error('核价商品或行数已变化');
+      const selection = chooseBatchPreset(live.rows, latest.price_presets || [], run.strategy);
+      phase = 'preflight';
+      if (!selection.preset) throw Error(selection.reason);
+      const selected = selection.preset;
+      const plan = batchPreflight(live, selected);
+      phase = 'fill';
+      scan();
+      if (active?.root === shell.root) {
+        mall = run.mallId;
+        presets = latest.price_presets || [];
+        chosen = selected;
+        renderOptions();
+        redraw();
+      }
+      batchStatus(run, `正在填表并核验 ${plan.length} 行 · SKC ${drawer.skc}`);
+      const session = {root:shell.root, context:live.context, skc:drawer.skc, check:() => assertBatch(run)};
+      await fillBatch(run, session, plan);
+      await batchReady(run);
+      verifyBatch(session, plan);
+      phase = 'verifyPreset';
+      const fresh = await batchPresets(run);
+      await batchReady(run);
+      phase = 'fill';
+      const current = chooseBatchPreset(plan, fresh.price_presets || [], run.strategy);
+      if (current.preset?.name !== selected.name || current.preset?.updated !== selected.updated ||
+          JSON.stringify(current.preset?.config) !== JSON.stringify(selected.config))
+        throw Error(current.reason || '店铺预设已变化，请重新核对商品');
+      phase = 'submit';
+      if (run.mode === 'relay') await relayBatch(run, session, plan, selected, item);
+      else await submitBatch(run, session, plan, selected, item);
+    } catch (error) {
+      assertBatch(run);
+      if (/店铺已切换/.test(error.message)) {
+        if (!run.pending) run.failed.push({...item, reason:error.message});
+        endBatch(run, 'stopped', '检测到当前店铺已切换，当页核价已中止。');
+        return;
+      }
+      const pending = run.pending;
+      run.pending = null;
+      (phase === 'preflight' ? run.skipped : run.failed).push({...item, reason:error.message});
+      if (pending || phase === 'presets' || phase === 'verifyPreset') {
+        await pauseForRecovery(run, error.message + '。请手动核对当前抽屉后继续。', shell, pending?.submission);
+      } else if (!await closeDrawer(run, shell)) {
+        await pauseForRecovery(run, error.message + '。抽屉未关闭，请手动关闭后继续。', shell);
+      }
+    }
+  }
+
+  async function waitForList(run) {
+    let readySince = 0;
+    return batchPoll(run, () => {
+      if (loadingVisible()) {
+        readySince = 0;
+        return false;
+      }
+      if (!readySince) readySince = performance.now();
+      return performance.now() - readySince >= 120;
+    }, 10000);
+  }
+
+  async function runBatch(run) {
+    try {
+      const result = await batchPresets(run);
+      setBatchPresetOptions(result);
+      if (!batchPresetOptions.length) throw Error('请先在明月工作台保存当前店铺的价格预设');
+      if (run.strategy.startsWith('lock:') && !batchPresetOptions.some(preset => preset.name === run.strategy.slice(5)))
+        throw Error('锁定的店铺预设已不存在，请重新选择');
+      run.mallId = String(result.mall_id);
+      run.state = 'running';
+      batchStatus(run, '正在等待当页列表就绪…');
+      while (!await waitForList(run)) await pauseForRecovery(run, '列表加载超过 10 秒。请核对页面后继续。');
+      run.initialCount = listReviewTriggers().length;
+      const limit = Math.max(run.initialCount + 10, 60);
+      for (let count = 0; count < limit; count++) {
+        await batchReady(run);
+        const open = findDrawer();
+        if (open) await pauseForRecovery(run, '检测到已打开的核价抽屉。请手动关闭后继续。', open);
+        const next = listReviewTriggers().filter(trigger => !run.handledTriggers.has(trigger))
+          .map(trigger => ({trigger, context:productFromTrigger(trigger)}))
+          .find(({context}) => !context?.skc || !run.handledSkcs.has(context.skc));
+        if (!next) {
+          endBatch(run, 'finished', '当页核价已完成。');
+          return;
+        }
+        await handleBatchProduct(run, next.trigger, next.context);
+        assertBatch(run);
+        batchStatus(run, '正在等待当页列表刷新…');
+        await delay(400);
+        while (!await waitForList(run)) await pauseForRecovery(run, '列表刷新超过 10 秒。请核对页面后继续。');
+      }
+      endBatch(run, 'stopped', '已达到当页安全处理上限，请检查剩余商品。');
+    } catch (error) {
+      if (batch === run && batchInProgress())
+        endBatch(run, 'stopped', location.pathname === PATH ? error.message : '已离开商品生命周期管理页，当页核价已停止。');
+    }
+  }
+
+  function startBatch(event) {
+    if (!event.isTrusted || location.pathname !== PATH || batchInProgress()) return;
+    if (busy || findDrawer()) {
+      fab.querySelector('[data-pr-msg]').textContent = '请先完成单件核价并关闭当前抽屉。';
+      return;
+    }
+    ++presetOptionsRequest;
+    batch = {
+      token:++runToken, state:'starting', mode:fab.querySelector('[data-batch-mode]').value,
+      strategy:fab.querySelector('[data-batch-strategy]').value, mallId:'',
+      handledSkcs:new Set(), handledTriggers:new WeakSet(), submitted:[], skipped:[], failed:[]
+    };
+    batchStatus(batch, '正在连接明月工作台并校验当前店铺预设…');
+    void runBatch(batch);
+  }
+
+  const batchControls = `<button type="button" data-batch-pause>暂停</button>
+    <button type="button" data-batch-stop>停止</button>`;
+  function bindBatchControls(root) {
+    root.querySelector('[data-batch-pause]').addEventListener('click', event => {
+      if (event.isTrusted) toggleBatchPause();
+    });
+    root.querySelector('[data-batch-stop]').addEventListener('click', stopBatch);
+  }
+
+  function renderBatch() {
+    const inProgress = batchInProgress();
+    const hasItems = Boolean(batch?.skipped.length || batch?.failed.length);
+    const summary = batch ? batchSummary(batch) : '已提交 0 · 待人工跳过 0 · 失败 0';
+    const syncWarnings = batch?.submitted.filter(item => item.syncWarning) || [];
+    for (const root of [fab, panel].filter(Boolean)) {
+      const pause = root.querySelector('[data-batch-pause]');
+      pause.hidden = !inProgress || batch.state === 'starting';
+      pause.textContent = batch?.state === 'paused' ? '继续' : '暂停';
+      root.querySelector('[data-batch-stop]').hidden = !inProgress;
+      root.querySelector('[data-batch-summary]').textContent = summary +
+        (syncWarnings.length ? ` · 同步警告 ${syncWarnings.length}` : '');
+      root.querySelector('[data-batch-status]').textContent = batch?.message || '';
+    }
+    if (panel) {
+      panel.querySelector('[data-batch-bar]').hidden = !inProgress && !hasItems;
+      panel.querySelector('[data-batch-label]').textContent = batch ? batchModeLabel(batch.mode) : '';
+    }
+    if (!fab) return;
+    fab.querySelector('[data-batch-mode]').disabled = inProgress;
+    fab.querySelector('[data-batch-start]').hidden = inProgress;
+    fab.querySelector('[data-pr-next]').disabled = inProgress;
+    const strategy = fab.querySelector('[data-batch-strategy]');
+    strategy.disabled = inProgress;
+    const names = [...new Set(batchPresetOptions.map(preset => preset.name))];
+    const optionSignature = JSON.stringify(names);
+    if (strategy.dataset.options !== optionSignature) {
+      const selected = strategy.value;
+      strategy.replaceChildren(new Option('自动匹配店铺预设', 'auto'),
+        ...names.map(name => new Option(name, 'lock:' + name)));
+      strategy.value = names.includes(selected.slice(5)) ? selected : 'auto';
+      strategy.dataset.options = optionSignature;
+    }
+    const manual = fab.querySelector('[data-batch-manual]');
+    manual.hidden = !hasItems && !syncWarnings.length;
+    manual.querySelector('[data-batch-clear]').hidden = inProgress;
+    const list = manual.querySelector('ul');
+    const items = batch ? [...batch.skipped, ...batch.failed, ...syncWarnings] : [];
+    const listSignature = JSON.stringify(items.map(item => [item.skc, item.title, item.reason, item.syncWarning]));
+    if (list.dataset.items !== listSignature) {
+      list.replaceChildren(...items.map(item => {
+        const row = document.createElement('li');
+        const heading = document.createElement('strong');
+        heading.textContent = [item.skc ? 'SKC ' + item.skc : item.spu ? 'SPU ' + item.spu : '商品编号待核对',
+          item.title?.slice(0, 80)].filter(Boolean).join(' · ');
+        const reason = document.createElement('p');
+        reason.textContent = item.syncWarning ? '平台已提交，工作台同步警告：' + item.syncWarning : item.reason;
+        row.append(heading, reason);
+        if (!item.syncWarning) {
+          const open = document.createElement('button');
+          open.type = 'button';
+          open.dataset.batchReview = '';
+          open.textContent = '打开核对';
+          open.onclick = event => {
+            if (event.isTrusted) void openBatchReview(item);
+          };
+          row.append(open);
+        }
+        return row;
+      }));
+      list.dataset.items = listSignature;
+    }
+    for (const open of list.querySelectorAll('[data-batch-review]')) open.disabled = inProgress;
+  }
+
+  async function openBatchReview(item) {
+    const output = fab.querySelector('[data-pr-msg]');
+    if (batchInProgress() || busy || findDrawer()) {
+      output.textContent = '请先结束批量核价并关闭当前抽屉。';
+      return;
+    }
+    const run = batch;
+    try {
+      const result = await send('WORKBENCH_PRICE_REVIEW_PRESETS', {mall_id:run.mallId});
+      if (batch !== run || batchInProgress() || location.pathname !== PATH || findDrawer()) return;
+      if (String(result.mall_id) !== run.mallId) throw Error('当前店铺和这条核价记录不一致');
+      const candidates = listReviewTriggers().map(trigger => ({trigger, context:productFromTrigger(trigger)}));
+      let matches = item.skc ? candidates.filter(candidate => candidate.context?.skc === item.skc) : [];
+      if (!matches.length && item.sourceRow) matches = candidates.filter(({trigger, context}) =>
+        (!context?.skc || context.skc === item.skc) && listRowText(trigger) === item.sourceRow);
+      if (matches.length !== 1) throw Error(matches.length ? '当页有多个匹配入口，请手动核对' : '当页找不到对应的核价入口');
+      output.textContent = '';
+      fab.querySelector('.pr-card').hidden = true;
+      openTrigger(matches[0].trigger, matches[0].context);
+    } catch (error) {
+      output.textContent = error.message;
+    }
   }
 
   let panel, active, chosen, mall = '', presets = [], busy = false, collapsed = false, lastCaptured = 0;
@@ -756,8 +1628,15 @@
       #wbPriceReview small,#wbPriceReview output{display:block}#wbPriceReview output:not(:empty){padding:5px;margin:5px 0}
       #wbPriceReview [data-tone="warning"]{background:#fff5d8;color:#754900}
       #wbPriceReview [data-tone="ok"]{color:#116643}
+      #wbPriceReview [data-batch-bar]{min-width:210px;background:#eef9f7;border-radius:6px;margin:6px 0;padding:7px}
+      #wbPriceReview [data-batch-status]{margin:3px 0 6px}
     </style>
     <header><strong>上新核价助手</strong><button type="button" data-collapse aria-expanded="true">收起</button></header>
+    <div data-batch-bar hidden>
+      <b data-batch-label></b><small data-batch-summary></small>
+      <p data-batch-status aria-live="polite"></p>
+      <div class="wb-actions">${batchControls}</div>
+    </div>
     <div data-body>
       <p data-product></p>
       <label>店铺价格预设 <select aria-label="核价价格预设"></select></label>
@@ -803,19 +1682,29 @@
         status('已复制脱敏结构', 'ok');
       } catch (error) { status(error.message || '复制失败', 'warning'); }
     });
+    bindBatchControls(panel);
     document.documentElement.appendChild(panel);
+    renderBatch();
   }
 
   let fab = null;
   let openedTriggers = new WeakSet();
   function listReviewTriggers() {
     if (location.pathname !== PATH) return [];
-    const nodes = all(document, 'button,[role="button"],a,span,div', visible).filter(node =>
-      !node.closest('#wbPriceReview,#wbPriceReviewFab,[role="dialog"],[aria-modal="true"],.ant-drawer') &&
-      text(node) === TITLE &&
+    const nodes = all(document, 'button,[role="button"],a,span,div', node =>
+      clean(node.textContent).replace(/\s/g, '') === TITLE &&
+      !node.closest(ASSISTANT_UI + ',' + DRAWER_SHELL) &&
+      visible(node) && text(node) === TITLE &&
       Boolean(node.closest('tr,[role="row"]'))
     );
-    return nodes.filter(node => !nodes.some(other => other !== node && node.contains(other)));
+    return leafButtons(nodes).filter(node => enabled(node.closest('button,[role="button"],a') || node));
+  }
+
+  function openTrigger(trigger, context) {
+    recentProduct = {at:Date.now(), context};
+    trigger.scrollIntoView?.({block:'center', inline:'nearest'});
+    (trigger.closest('button,[role="button"],a') || trigger).click();
+    schedule();
   }
 
   function openNextReview() {
@@ -827,12 +1716,7 @@
       next = triggers[0];
     }
     openedTriggers.add(next);
-    const context = productFromTrigger(next);
-    if (context) recentProduct = {at:Date.now(), context};
-    next.scrollIntoView?.({block:'center', inline:'nearest'});
-    const clickable = next.closest('button,[role="button"],a') || next;
-    clickable.click();
-    schedule();
+    openTrigger(next, productFromTrigger(next));
     return {ok:true, count:triggers.length};
   }
 
@@ -849,45 +1733,73 @@
         #wbPriceReviewFab{position:fixed;right:18px;bottom:132px;z-index:2147483647;font:12px/1.4 system-ui,"Microsoft YaHei",sans-serif;color:#173d3b}
         #wbPriceReviewFab[hidden]{display:none}
         #wbPriceReviewFab .pr-fab{width:48px;height:48px;border:0;border-radius:50%;background:#087b71;color:#fff;font-weight:750;cursor:pointer;box-shadow:0 8px 22px rgba(8,123,113,.38)}
-        #wbPriceReviewFab .pr-card{position:absolute;right:56px;bottom:0;width:248px;padding:10px 12px;border-radius:12px;background:#fff;border:1px solid #9bc9c5;box-shadow:0 12px 32px rgba(18,42,57,.24)}
-        #wbPriceReviewFab .pr-card[hidden]{display:none}
+        #wbPriceReviewFab .pr-card{position:absolute;right:56px;bottom:0;width:308px;max-width:calc(100vw - 112px);max-height:calc(100vh - 158px);overflow:auto;padding:10px 12px;border-radius:12px;background:#fff;border:1px solid #9bc9c5;box-shadow:0 12px 32px rgba(18,42,57,.24)}
+        #wbPriceReviewFab [hidden]{display:none}
         #wbPriceReviewFab .pr-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-weight:700;font-size:13px}
         #wbPriceReviewFab .pr-close{border:0;background:transparent;font-size:16px;cursor:pointer;color:#60717f}
         #wbPriceReviewFab .pr-meta{margin:0 0 8px;color:#4a6361;font-size:12px}
         #wbPriceReviewFab .pr-btns{display:flex;flex-direction:column;gap:6px}
-        #wbPriceReviewFab .pr-btns button{border:1px solid #9bc9c5;border-radius:7px;padding:6px 8px;background:#f7ffff;color:#087b71;cursor:pointer;font:inherit;font-weight:600}
-        #wbPriceReviewFab .pr-btns button.pr-primary{background:#087b71;border-color:#087b71;color:#fff}
-        #wbPriceReviewFab .pr-msg{margin:6px 0 0;color:#754900;font-size:11px;min-height:14px}
+        #wbPriceReviewFab button:not(.pr-fab,.pr-close),#wbPriceReviewFab select{border:1px solid #9bc9c5;border-radius:7px;padding:5px 7px;background:#f7ffff;color:#087b71;font:inherit}
+        #wbPriceReviewFab button:not(:disabled){cursor:pointer}
+        #wbPriceReviewFab button:disabled{opacity:.5}
+        #wbPriceReviewFab button.pr-primary{background:#087b71;border-color:#087b71;color:#fff;font-weight:700}
+        #wbPriceReviewFab label{display:grid;grid-template-columns:44px minmax(0,1fr);align-items:center;margin:5px 0}
+        #wbPriceReviewFab .pr-actions{display:flex;gap:6px;margin:7px 0}
+        #wbPriceReviewFab .pr-msg,#wbPriceReviewFab [data-batch-status]{margin:6px 0;color:#754900;overflow-wrap:anywhere}
+        #wbPriceReviewFab .pr-msg:empty,#wbPriceReviewFab [data-batch-status]:empty{display:none}
+        #wbPriceReviewFab details{margin-top:8px}
+        #wbPriceReviewFab summary{cursor:pointer;margin-bottom:4px}
+        #wbPriceReviewFab ul{list-style:none;padding:0;margin:0}
+        #wbPriceReviewFab li{background:#f2f6f7;padding:6px;margin:5px 0;border-radius:6px;overflow-wrap:anywhere}
+        #wbPriceReviewFab li p{margin:4px 0}
       </style>
       <div class="pr-card" hidden>
         <div class="pr-head"><span>上新核价助手</span><button type="button" class="pr-close" title="收起">×</button></div>
-        <p class="pr-meta" data-pr-meta>点击下方按钮打开核价弹窗</p>
-        <div class="pr-btns">
-          <button type="button" class="pr-primary" data-pr-next>打开下一件核价</button>
+        <p class="pr-meta" data-pr-meta></p>
+        <label>模式<select data-batch-mode><option value="auto">全自动提交当页</option><option value="relay">半自动接力当页</option></select></label>
+        <label>预设<select data-batch-strategy><option value="auto">自动匹配店铺预设</option></select></label>
+        <div class="pr-actions">
+          <button type="button" class="pr-primary" data-batch-start>开始核价当页</button>${batchControls}
+        </div>
+        <b data-batch-summary></b>
+        <p data-batch-status aria-live="polite"></p>
+        <section data-batch-manual hidden>
+          <strong>待人工处理清单</strong><ul></ul>
+          <button type="button" data-batch-clear>清空记录</button>
+        </section>
+        <details><summary>单件核价与诊断</summary><div class="pr-btns">
+          <button type="button" data-pr-next>打开下一件核价</button>
           <button type="button" data-pr-rescan>重新识别当前弹窗</button>
           <button type="button" data-pr-diag>复制页面/弹窗诊断</button>
-        </div>
-        <p class="pr-msg" data-pr-msg></p>
+        </div></details>
+        <p class="pr-msg" data-pr-msg aria-live="polite"></p>
       </div>
-      <button type="button" class="pr-fab" title="上新核价助手：一键打开下一件或诊断弹窗">核价</button>`;
+      <button type="button" class="pr-fab" title="上新核价助手">核价</button>`;
       const card = fab.querySelector('.pr-card');
       const msg = fab.querySelector('[data-pr-msg]');
       fab.querySelector('.pr-fab').addEventListener('click', () => {
         if (active && panel) {
           panel.dataset.priceReviewOpen = 'true';
           panel.style.removeProperty('display');
-          if (collapsed) panel.querySelector('[data-collapse]')?.click();
-          card.hidden = true;
-          return;
         }
         card.hidden = !card.hidden;
         if (!card.hidden) {
           msg.textContent = '';
-          const count = listReviewTriggers().length;
-          fab.querySelector('[data-pr-meta]').textContent = count ? `当前页可打开 ${count} 件待核价商品` : '未检测到列表“查看并确认申报价格”按钮';
+          updateFab();
+          if (!batchInProgress()) void loadBatchPresetOptions();
         }
       });
       fab.querySelector('.pr-close').addEventListener('click', () => { card.hidden = true; });
+      bindBatchControls(fab);
+      fab.querySelector('[data-batch-start]').addEventListener('click', startBatch);
+      fab.querySelector('[data-batch-clear]').addEventListener('click', () => {
+        if (batchInProgress()) return;
+        batch = null;
+        msg.textContent = '';
+        renderBatch();
+      });
+      // Keep the existing one-click shortcut reachable after opening the tools.
+      fab.querySelector('[data-pr-next]').closest('details').open = true;
       fab.querySelector('[data-pr-next]').addEventListener('click', () => {
         const result = openNextReview();
         if (result.ok) {
@@ -915,9 +1827,15 @@
         }
       });
       document.documentElement.appendChild(fab);
+      renderBatch();
     }
     fab.hidden = false;
-    if (active) fab.querySelector('.pr-card').hidden = true;
+    if (!fab.querySelector('.pr-card').hidden) {
+      const count = listReviewTriggers().length;
+      const meta = fab.querySelector('[data-pr-meta]');
+      const label = `当前页可核价 ${count} 件`;
+      if (meta.textContent !== label) meta.textContent = label;
+    }
   }
 
   function renderOptions() {
@@ -930,13 +1848,13 @@
   }
 
   async function loadPresets(session) {
-    if (!session || session.loading) return;
+    if (!session || session.loading || batchInProgress()) return;
     session.loading = true;
     status('正在读取当前店铺的价格预设…');
     redraw();
     try {
       const result = await send('WORKBENCH_PRICE_REVIEW_PRESETS');
-      if (active !== session) return;
+      if (active !== session || batchInProgress()) return;
       if (mall !== result.mall_id) session.selectedPreset = '';
       mall = result.mall_id;
       presets = result.price_presets || [];
@@ -945,7 +1863,7 @@
       choosePreset(session);
       status(presets.length ? '' : '请在明月工作台保存当前店铺的价格预设', presets.length ? '' : 'warning');
     } catch (error) {
-      if (active !== session) return;
+      if (active !== session || batchInProgress()) return;
       mall = '';
       presets = [];
       chosen = null;
@@ -1013,16 +1931,17 @@
     extra.dataset.tone = 'warning';
     extra.textContent = missing ? `右侧有 ${missing} 行附加列尚未填写，请在提交前检查。` : '';
     const allowed = !!drawer?.skc && !!chosen && chosen.scope === 'shop' && !!mall && !loading;
-    panel.querySelector('[data-fill]').disabled = busy || !allowed || !plan.some(row => !row.manualRequired && !row.ambiguous);
-    panel.querySelector('[data-sync]').disabled = !allowed || busy;
-    panel.querySelector('select').disabled = busy || loading || !presets.length;
-    panel.querySelector('[data-reload]').disabled = busy || loading;
+    const locked = busy || batchInProgress();
+    panel.querySelector('[data-fill]').disabled = locked || !allowed || !plan.some(row => !row.manualRequired && !row.ambiguous);
+    panel.querySelector('[data-sync]').disabled = !allowed || locked;
+    panel.querySelector('select').disabled = locked || loading || !presets.length;
+    panel.querySelector('[data-reload]').disabled = locked || loading;
     if (chosen?.scope === 'global' && !panel.querySelector('output').textContent)
       status('旧全局预设可用于预览。保存到当前店铺后可填表和同步。', 'warning');
   }
 
   async function fill() {
-    if (!active?.drawer?.skc || busy || chosen?.scope !== 'shop') return;
+    if (!active?.drawer?.skc || busy || batchInProgress() || chosen?.scope !== 'shop') return;
     active.fillInterrupted = '';
     const session = {...active, active, skc:active.drawer.skc};
     const preset = chosen;
@@ -1058,15 +1977,19 @@
     finally { busy = false; scan(); }
   }
 
-  function capture(kind) {
-    const shell = findDrawer();
-    if (!active || !shell || shell.root !== active.root || !mall || chosen?.scope !== 'shop')
-      throw Error('请先确认弹窗与当前店铺价格预设');
-    const drawer = inspect(shell, active.context);
-    if (!drawer.skc || active.drawer?.skc !== drawer.skc) throw Error('无法确认当前核价商品的完整 SKC ID');
+  function capture(kind, snapshot) {
+    if (!snapshot) {
+      const shell = findDrawer();
+      if (!active || !shell || shell.root !== active.root || !mall || chosen?.scope !== 'shop')
+        throw Error('请先确认弹窗与当前店铺价格预设');
+      const drawer = inspect(shell, active.context);
+      if (!drawer.skc || active.drawer?.skc !== drawer.skc) throw Error('无法确认当前核价商品的完整 SKC ID');
+      snapshot = {drawer, preset:chosen, mallId:mall};
+    }
+    const {drawer, preset, mallId} = snapshot;
     lastCaptured = Math.max(Date.now(), lastCaptured + 1);
-    return {mall_id:mall, body:{
-      skc_id:drawer.skc, spu_id:drawer.spu, title:drawer.title, preset_name:chosen.name, preset_updated:chosen.updated,
+    return {mall_id:mallId, body:{
+      skc_id:drawer.skc, spu_id:drawer.spu, title:drawer.title, preset_name:preset.name, preset_updated:preset.updated,
       capture_kind:kind, captured_at:new Date(lastCaptured).toISOString(),
       rows:drawer.rows.map(row => ({
         sku_id:row.sku_id, spec:row.spec, site:row.site, adjustCount:row.adjustCount,
@@ -1076,7 +1999,7 @@
     }};
   }
 
-  function syncFailure(message, payload) {
+  function syncFailure(message, payload, onSynced) {
     document.getElementById('wbPriceReviewNotice')?.remove();
     const notice = document.createElement('aside');
     notice.id = 'wbPriceReviewNotice';
@@ -1098,6 +2021,7 @@
         try {
           const result = await send('WORKBENCH_PRICE_REVIEW_RECORD', payload);
           line.textContent = result.deleted ? '该记录已删除，未重新写入。' : '已同步提交时的弹窗记录，请在工作台查看。';
+          if (!result.deleted) onSynced?.();
           retry.remove();
         } catch (error) { line.textContent = error.message; retry.disabled = false; }
       };
@@ -1107,6 +2031,7 @@
   }
 
   async function sync(kind) {
+    if (batchInProgress()) return;
     let payload;
     try {
       payload = capture(kind);
@@ -1120,6 +2045,10 @@
   }
 
   function scan() {
+    if (batchInProgress() && location.pathname !== PATH) {
+      endBatch(batch, 'stopped', '已离开商品生命周期管理页，当页核价已停止。');
+      return;
+    }
     const shell = findDrawer();
     if (!shell) {
       if (active) {
@@ -1164,7 +2093,7 @@
       } else {
         active.drawer = drawer;
         active.context = drawer.context;
-        if (presets.length && !active.loading) choosePreset(active);
+        if (presets.length && !active.loading && !batchInProgress()) choosePreset(active);
       }
       active.error = '';
     } catch (error) {
@@ -1189,8 +2118,20 @@
 
   document.addEventListener('click', event => {
     if (!event.isTrusted || location.pathname !== PATH || !event.target.closest) return;
+    if (event.target.closest(ASSISTANT_UI)) return;
     const button = findReviewClickTarget(event.target);
-    if (!button || button.closest('#wbPriceReview,#wbPriceReviewFab')) return;
+    if (batchInProgress()) {
+      if (button && text(button) === TITLE) endBatch(batch, 'stopped', '已手动打开核价商品，当页核价已停止。');
+      else if (batch.relay) captureRelayClick(batch, event);
+      else if (batch.state === 'running' || batch.pending) {
+        const clicked = event.target.closest(BUTTON);
+        const label = clicked ? buttonLabel(clicked) : '';
+        if (isSubmitButton(label) || (batch.pending && (CONFIRM_LABEL.test(label) || CANCEL_LABEL.test(label))))
+          endBatch(batch, 'stopped', '检测到手动操作，已停止自动提交。');
+      }
+      return;
+    }
+    if (!button) return;
     if (text(button) === TITLE) {
       const context = productFromTrigger(button);
       recentProduct = {at:Date.now(), context};
@@ -1207,7 +2148,7 @@
   }, true);
   let timer;
   function schedule() {
-    if (location.pathname !== PATH && !active) return;
+    if (location.pathname !== PATH && !active && !fab && !batchInProgress()) return;
     clearTimeout(timer);
     timer = setTimeout(scan, 70);
   }
@@ -1216,6 +2157,10 @@
   }).observe(document.documentElement, {subtree:true, childList:true, characterData:true, attributes:true,
     attributeFilter:['aria-hidden','aria-selected','aria-expanded','hidden','disabled','class','style']});
   window.addEventListener('popstate', schedule);
+  window.navigation?.addEventListener('currententrychange', () => {
+    if (batchInProgress() && location.pathname !== PATH) endBatch(batch, 'stopped', '已离开商品生命周期管理页，当页核价已停止。');
+    schedule();
+  });
   for (const type of ['input','change']) document.addEventListener(type, event => {
     if (active?.root.contains(event.target)) schedule();
   }, true);
