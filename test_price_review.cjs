@@ -355,24 +355,25 @@ test('browser ignores closed offscreen Beast drawers, opens via floating 核价 
         '.measure{height:0;overflow:hidden;line-height:0}' +
         '</style>' +
         '<div id="lifecycle-page"><div>全部 1131 · 价格申报中 106 · 未发布到站点 13 · 已下架/终止 695</div>' +
-        '<table><thead><tr><th>商品信息</th><th>SKC属性</th><th>SKU属性集</th><th>操作</th></tr></thead><tbody><tr>' +
+        '<div class="TB_wrapper"><table><thead><tr><th>商品信息</th><th>SKC属性</th><th>SKU属性集</th><th>操作</th></tr></thead></table>' +
+        '<table><tbody><tr>' +
         '<td><div>1pcs, 2D Flat Flannel Doormat</div><div>SPU: 42995835411</div></td>' +
         '<td><div>404003695218</div><div>申报价格: 48.00~110.00¥</div></td>' +
         '<td><div>461854286362 120*45cm</div><div>426882798672 60*40cm</div><div>426882798673 90*60cm</div><div>426882798674 80*50cm</div></td>' +
-        '<td><span id="open-span" style="cursor:pointer">查看并确认申报价格</span></td></tr></tbody></table></div>' +
+        '<td><a id="open-span" href="javascript:void(0)">查看并确认申报价格</a></td></tr></tbody></table></div></div>' +
         '<div id="ghost-drawer" class="DRW_outerWrapper offscreen"><div>查看并确认申报价格</div><button>全部提交(4项)</button></div>' +
         '<div id="real-drawer" class="DRW_outerWrapper open-drawer" hidden>' +
         '<div class="hdr">查看并确认申报价格 ×</div>' +
-        '<table><thead><tr><th>SKC信息(4)</th><th>SKU属性集</th><th>站点</th><th>改价次数</th><th>原申报价格(CNY)</th><th>调整后申报价格(CNY)</th><th>操作</th><th>新申报价格(CNY)</th><th class="ant-table-cell-scrollbar"></th></tr></thead></table>' +
+        '<table><thead><tr><th><input type="checkbox"></th><th>SKC信息(4)</th><th>SKU属性集</th><th>站点</th><th>可调价提效</th><th>改价次数</th><th>原申报价格(CNY)</th><th>调整后申报价格(CNY)</th><th>操作</th><th>新申报价格(CNY)</th><th>同类商品信息参考</th><th>商品备注</th><th>操作</th></tr></thead></table>' +
         '<table><tbody>' +
-        '<tr class="measure"><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>' +
-        '<tr><td>SKC: 4040036952...</td><td>60*40cm</td><td>美国站</td><td>1</td><td>¥48.00</td><td>¥38.27</td><td><div class="ST_box" tabindex="0">申请调整更新申报价格</div></td><td><input value="38.27" disabled></td></tr>' +
-        '<tr><td>SKC: 4040036952...</td><td>120*45cm</td><td>美国站</td><td>1</td><td>¥105.00</td><td>¥64.58</td><td><div class="ST_box" tabindex="0">申请调整更新申报价格</div></td><td><input value="64.58" disabled></td></tr>' +
-        '<tr><td>SKC: 4040036952...</td><td>90*60cm</td><td>美国站</td><td>1</td><td>¥110.00</td><td>¥64.58</td><td><div class="ST_box" tabindex="0">申请调整更新申报价格</div></td><td><input value="64.58" disabled></td></tr>' +
-        '<tr><td>SKC: 4040036952...</td><td>80*50cm</td><td>美国站</td><td>1</td><td>¥75.00</td><td>¥48.53 ⓘ</td><td><div class="ST_box" tabindex="0">申请调整更新申报价格</div></td><td><input value="48.53" disabled></td></tr>' +
+        '<tr class="measure"><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>' +
+        '<tr><td><input type="checkbox"></td><td>SKC: 4040036952<br>18...</td><td>60*40cm<br>SKU货号:</td><td>美国站</td><td>-</td><td>1</td><td>¥48.00</td><td>¥38.27</td><td><div data-testid="beast-core-select"><div data-testid="beast-core-select-selector" class="ST_box"><input readonly value="申请调整更新申报价格"></div></div></td><td><input data-price value="38.27" disabled></td><td>-</td><td>-</td><td><button type="button">提交</button></td></tr>' +
+        '<tr><td><input type="checkbox"></td><td>SKC: 4040036952<br>18...</td><td>120*45cm<br>SKU货号:</td><td>美国站</td><td>-</td><td>1</td><td>¥105.00</td><td>¥64.58</td><td><div data-testid="beast-core-select"><div data-testid="beast-core-select-selector" class="ST_box"><input readonly value="申请调整更新申报价格"></div></div></td><td><input data-price value="64.58" disabled></td><td>-</td><td>-</td><td><button type="button">提交</button></td></tr>' +
+        '<tr><td><input type="checkbox"></td><td>SKC: 4040036952<br>18...</td><td>90*60cm<br>SKU货号:</td><td>美国站</td><td>-</td><td>1</td><td>¥110.00</td><td>¥64.58</td><td><div data-testid="beast-core-select"><div data-testid="beast-core-select-selector" class="ST_box"><input readonly value="申请调整更新申报价格"></div></div></td><td><input data-price value="64.58" disabled></td><td>-</td><td>-</td><td><button type="button">提交</button></td></tr>' +
+        '<tr><td><input type="checkbox"></td><td>SKC: 4040036952<br>18...</td><td>80*50cm<br>SKU货号:</td><td>美国站</td><td>-</td><td>1</td><td>¥75.00</td><td>¥48.53 ⓘ</td><td><div data-testid="beast-core-select"><div data-testid="beast-core-select-selector" class="ST_box"><input readonly value="申请调整更新申报价格"></div></div></td><td><input data-price value="48.53" disabled></td><td>-</td><td>-</td><td><button type="button">提交</button></td></tr>' +
         '</tbody></table><button id="submit-real">全部提交(4项)</button></div>' +
         '<ul id="menu2" hidden style="position:fixed;left:800px;top:240px;z-index:2000">' +
-        choices.map(label => '<li>' + label + '</li>').join('') + '</ul>'
+        choices.map(label => '<li class="SEL_option">' + label + '</li>').join('') + '</ul>'
       }) : route.abort());
     await page.exposeFunction('bridgeMessage2',message =>
       message.type === 'WORKBENCH_PRICE_REVIEW_PRESETS' ?
@@ -390,8 +391,8 @@ test('browser ignores closed offscreen Beast drawers, opens via floating 核价 
       menu.onclick = event => {
         if (!targetRow) return;
         const label = event.target.textContent.trim();
-        targetRow.querySelector('.ST_box').textContent = label;
-        const input = targetRow.querySelector('input');
+        targetRow.querySelector('.ST_box input').value = label;
+        const input = targetRow.querySelector('input[data-price]');
         input.disabled = label !== '重新调整报价';
         menu.hidden = true;
       };
@@ -405,11 +406,14 @@ test('browser ignores closed offscreen Beast drawers, opens via floating 核价 
     await page.locator('#wbPriceReviewFab [data-pr-next]').click();
     await page.locator('#wbPriceReview').waitFor({state:'visible'});
     await page.locator('#wbPriceReview [data-product]').getByText(/404003695218/).waitFor();
+    const previewHeadings = await page.locator('#wbPriceReview ol li strong').allTextContents();
+    assert.ok(previewHeadings.every(h => !h.includes('SKU货号')), previewHeadings.join(' | '));
+    assert.ok(previewHeadings[0].includes('426882798672'), previewHeadings[0]);
     await page.getByRole('button',{name:'一键自动填入弹窗',exact:true}).click();
     await page.locator('#wbPriceReview output').getByText(/已核验 4 行/).waitFor();
     const state = await page.locator('#real-drawer tbody tr:not(.measure)').evaluateAll(trs => trs.map(tr => ({
-      action: tr.querySelector('.ST_box').textContent.trim(),
-      value: tr.querySelector('input').value,
+      action: tr.querySelector('.ST_box input').value.trim(),
+      value: tr.querySelector('input[data-price]').value,
     })));
     assert.deepEqual(state, [
       {action:'申请调整更新申报价格', value:'38.27'},

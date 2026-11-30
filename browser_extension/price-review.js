@@ -192,7 +192,7 @@
     sku:['SKUID', 'SKU编号']
   };
   const REQUIRED = ['spec','site','count','original','platform','action','price'];
-  const CONTROL = 'select,[role="combobox"],[aria-haspopup="listbox"],[class*="select-selector"],[class*="SelectSelector"],[class*="select-trigger"],[class*="SelectTrigger"],input[readonly]';
+  const CONTROL = 'select,[role="combobox"],[aria-haspopup="listbox"],[data-testid="beast-core-select"],[data-testid="beast-core-select-selector"],[class*="SEL_selector"],[class*="Select_selector"],[class*="select-selector"],[class*="SelectSelector"],[class*="select-trigger"],[class*="SelectTrigger"],input[readonly]';
   const PRICE_INPUT = 'input:not([type]),input[type="text"],input[type="number"],input[type="tel"]';
   const EXTRA_CONTROLS = 'input:not([type="hidden"]),select,textarea,[role="combobox"],[role="checkbox"]';
   const headerKey = label => label.replace(/\s|[*＊ⓘℹ?？]/g, '').replace(/[（(](?:CNY|人民币|元)[)）]$/i, '').toUpperCase();
@@ -222,7 +222,8 @@
     if (native.length === 1) return actionFor(native[0].selectedOptions[0]?.textContent);
     const selected = all(cell, '[class*="selection-item"],[class*="selected-value"],[class*="selectedValue"],[data-selected-value]', isVisible);
     const controls = columnFor(cell, isVisible);
-    const keys = unique([...selected, ...controls].flatMap(element => [
+    const inputs = all(cell, 'input', isVisible);
+    const keys = unique([...selected, ...controls, ...inputs].flatMap(element => [
       element.value, element.getAttribute('aria-valuetext'), element.getAttribute('title'),
       element.getAttribute('data-selected-value'), text(element)
     ].map(actionFor)));
@@ -263,6 +264,22 @@
       return headerKey(text(cell));
     });
     const keys = labels.map(label => Object.entries(HEADERS).find(([, aliases]) => aliases.includes(label))?.[0] || '');
+    // Real Temu price-review drawers have two "操作" columns: the review-action dropdown
+    // situated between 调整后申报价格 (platform) and 新申报价格 (price), plus a trailing row-action column.
+    const actionIndices = keys.reduce((list, value, index) => (value === 'action' ? [...list, index] : list), []);
+    if (actionIndices.length > 1) {
+      const platformIndex = keys.indexOf('platform');
+      const priceIndex = keys.indexOf('price');
+      const between = actionIndices.filter(index =>
+        platformIndex >= 0 && priceIndex >= 0 &&
+        index > Math.min(platformIndex, priceIndex) && index < Math.max(platformIndex, priceIndex));
+      const adjacent = between.length === 1 ? between : actionIndices.filter(index =>
+        (platformIndex >= 0 && Math.abs(index - platformIndex) === 1) ||
+        (priceIndex >= 0 && Math.abs(index - priceIndex) === 1));
+      if (adjacent.length === 1) {
+        for (const index of actionIndices) if (index !== adjacent[0]) keys[index] = '';
+      }
+    }
     if (!REQUIRED.every(key => keys.filter(value => value === key).length === 1)) return null;
     if (keys.filter(key => key === 'sku').length > 1) return null;
     return {keys};
@@ -271,16 +288,16 @@
   function identityIn(root, kind) {
     if (!root) return '';
     const attributes = [`data-${kind.toLowerCase()}-id`, `data-product-${kind.toLowerCase()}-id`];
-    const pattern = new RegExp(`\\b${kind}\\s*(?:ID|编号)?\\s*(?:[:：#]\\s*|\\s+)([0-9]{1,40})(?![0-9A-Za-z_.…-])`, 'gi');
-    const truncated = new RegExp(`\\b${kind}\\s*(?:ID|编号)?\\s*[:：#]?\\s*([0-9]+)\\s*(?:…|\\.{2,})`, 'i');
+    const pattern = new RegExp(`\\b${kind}\\s*(?:ID|编号)?\\s*(?:[:：#]\\s*|\\s+)([0-9]{1,40})(?!\\s*[0-9]+\\s*(?:…|\\.{2,}))(?![0-9A-Za-z_.…-])`, 'gi');
+    const truncated = new RegExp(`\\b${kind}\\s*(?:ID|编号)?\\s*[:：#]?\\s*([0-9]+(?:\\s+[0-9]+)?)\\s*(?:…|\\.{2,})`, 'i');
     const nodes = [root, ...root.querySelectorAll(attributes.map(attribute => `[${attribute}]`).concat('[title]').join(','))];
     const values = [...text(root).matchAll(pattern)].map(match => match[1]);
     for (const node of nodes) {
       for (const attribute of attributes) values.push(node.getAttribute(attribute));
       const title = clean(node.getAttribute('title'));
       for (const match of title.matchAll(pattern)) values.push(match[1]);
-      const prefix = truncated.exec(text(node))?.[1] ||
-        (node !== root ? truncated.exec(text(node.parentElement))?.[1] : '');
+      const prefix = (truncated.exec(text(node))?.[1] ||
+        (node !== root ? truncated.exec(text(node.parentElement))?.[1] : '') || '').replace(/\s+/g, '');
       if (validId(title) && prefix && title.startsWith(prefix) && title.length > prefix.length) values.push(title);
     }
     const found = unique(values.filter(validId));
@@ -319,7 +336,8 @@
       if (!ownHeader && table.tHead && all(table.tHead, 'th,td', isVisible).some(cell => text(cell))) continue;
       const alternatives = ownHeader ? [ownHeader] : headers;
       const bodyRows = [...table.tBodies].flatMap(body => [...body.rows])
-        .filter(row => isVisible(row) && row.cells.length && ![...row.cells].every(cell => cell.tagName === 'TH'));
+        .filter(row => isVisible(row) && row.cells.length && ![...row.cells].every(cell => cell.tagName === 'TH') &&
+          (text(row) || row.querySelector('input,select,textarea,[role="combobox"]')));
       if (!bodyRows.length) continue;
       const grid = dataGrid(bodyRows);
       const compatible = alternatives.filter(({keys}) => grid.every(({cells}) => {
@@ -337,7 +355,9 @@
     const where = key => keys.indexOf(key);
     const context = options.context || {};
     const ownSkc = identityIn(root, 'SKC');
-    const skc = ownSkc || context.skc || '';
+    const skc = (validId(context.skc) && ownSkc && context.skc.startsWith(ownSkc) && context.skc.length > ownSkc.length)
+      ? context.skc
+      : (ownSkc || context.skc || '');
     const related = validId(skc) && context.skc === skc ? context : {};
     const ownSpu = identityIn(root, 'SPU');
     if (ownSpu && related.spu && ownSpu !== related.spu) throw Error('核价弹窗与商品列表的 SPU 不一致');
@@ -354,7 +374,8 @@
         catch (error) { identityWarning = error.message; }
       }
       const row = {
-        element, actionCell, priceCell, spec:text(get('spec')).replace(/^SKU属性集\s*[:：]\s*/, ''),
+        element, actionCell, priceCell,
+        spec:text(get('spec')).replace(/^SKU属性集\s*[:：]\s*/, '').replace(/\s*SKU货号\s*[:：][\s\S]*$/i, ''),
         site:text(get('site')), adjustCount:text(get('count')), originalCents:parseCellCents(text(get('original'))),
         platformCents:parseCellCents(text(get('platform'))),
         sku_id:sku, identityWarning,
@@ -394,7 +415,7 @@
     return {
       path: typeof location === 'undefined' ? '' : location.pathname,
       hasMatchedDrawer: Boolean(root),
-      submitButtons: all(document, 'button,[role="button"],[data-testid*="button" i]')
+      submitButtons: all(root || document, 'button,[role="button"],[data-testid*="button" i]')
         .filter(el => !el.closest('#wbPriceReview,#wbPriceReviewFab') && /提交|确认/.test(text(el)))
         .slice(0, 10)
         .map(el => ({tag:el.tagName, text:text(el).slice(0, 24), onScreen:onScreen(el)})),
@@ -453,7 +474,21 @@
     const row = root.tagName === 'TR' ? root : root.closest?.('tr');
     const table = row?.closest?.('table');
     if (!row || !table) return '';
-    const headerRow = table.tHead?.rows?.[table.tHead.rows.length - 1];
+    let headerRow = table.tHead?.rows?.[table.tHead.rows.length - 1] || null;
+    if (!headerRow) {
+      const container = table.closest('[class*="table" i],[class*="TB_"]') || table.parentElement?.parentElement;
+      if (container) {
+        const candidateTables = [...container.querySelectorAll('table')].filter(t => t !== table && t.tHead?.rows?.length);
+        for (const candidate of candidateTables) {
+          const candidateRow = candidate.tHead.rows[candidate.tHead.rows.length - 1];
+          const labels = [...candidateRow.cells].map(cell => headerKey(text(cell)));
+          if (labels.some(label => /^SKC(?:属性|信息|ID|编号)?$/.test(label))) {
+            headerRow = candidateRow;
+            break;
+          }
+        }
+      }
+    }
     if (!headerRow) return '';
     const headers = [...headerRow.cells].map(cell => headerKey(text(cell)));
     const skcColumn = headers.findIndex(label => /^SKC(?:属性|信息|ID|编号)?$/.test(label));
@@ -463,11 +498,16 @@
     return ids.length === 1 ? ids[0] : '';
   }
 
-  function backgroundIdentity(root, expectedSkc = '') {
+  function backgroundIdentity(root, expectedSkc = '', expectedPrefix = '') {
     const spu = identityIn(root, 'SPU');
     let skc = identityIn(root, 'SKC');
     if (!skc && validId(expectedSkc) && new RegExp(`(?<![0-9])${expectedSkc}(?![0-9])`).test(text(root))) {
       skc = expectedSkc;
+    }
+    if (!skc && validId(expectedPrefix) && expectedPrefix.length >= 6) {
+      const prefixMatches = unique([...text(root).matchAll(new RegExp(`(?<![0-9])(${expectedPrefix}[0-9]{0,20})(?![0-9])`, 'g'))]
+        .map(match => match[1]).filter(id => id !== spu && validId(id)));
+      if (prefixMatches.length === 1) skc = prefixMatches[0];
     }
     if (!skc) skc = bareSkcInTableRow(root, spu);
     if (!skc) return null;
@@ -551,8 +591,9 @@
 
   function truncatedSkcPrefix(root) {
     if (!root) return '';
-    const match = /\bSKC\s*(?:ID|编号)?\s*[:：#]?\s*([0-9]{6,40})\s*(?:…|\.{2,})/i.exec(text(root));
-    return match ? match[1] : '';
+    const match = /\bSKC\s*(?:ID|编号)?\s*[:：#]?\s*([0-9]+(?:\s+[0-9]+)?)\s*(?:…|\.{2,})/i.exec(text(root));
+    const digits = match ? match[1].replace(/\s+/g, '') : '';
+    return digits.length >= 6 ? digits : '';
   }
 
   function getContext(root, fallback) {
@@ -572,7 +613,7 @@
     const related = [];
     for (const node of matches) {
       try {
-        const item = backgroundIdentity(node, skc);
+        const item = backgroundIdentity(node, skc, prefix);
         if (!item?.skc) continue;
         if (skc ? item.skc === skc : item.skc.startsWith(prefix)) related.push(item);
       } catch { /* A row containing several SKCs cannot corroborate identity. */ }
@@ -605,12 +646,14 @@
 
   function setInput(input, value) {
     const window = input.ownerDocument.defaultView;
+    input.focus?.();
     Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, value);
     input.dispatchEvent(new window.Event('input', {bubbles:true}));
     input.dispatchEvent(new window.Event('change', {bubbles:true}));
+    input.blur?.();
   }
 
-  const optionSelector = '[role="option"],[role="menuitem"],li,[class*="select-item-option"],[class*="select-option"],[class*="SelectOption"],[class*="dropdown-item"],[class*="dropdownItem"],[class*="menu-item"],[class*="MenuItem"]';
+  const optionSelector = '[role="option"],[role="menuitem"],li,[data-testid*="select-option"],[class*="SEL_option"],[class*="select-item-option"],[class*="select-option"],[class*="SelectOption"],[class*="dropdown-item"],[class*="dropdownItem"],[class*="menu-item"],[class*="MenuItem"]';
   const actionOptions = (label, excludeCell) => {
     const primary = all(document, optionSelector).filter(option => text(option) === label &&
       !panel?.contains(option) && !excludeCell?.contains(option) &&
@@ -638,8 +681,9 @@
       trigger.dispatchEvent(new Event('change', {bubbles:true}));
     } else {
       const before = new Set(actionOptions(label, row.actionCell));
-      trigger.scrollIntoView?.({block:'nearest', inline:'nearest'});
-      trigger.click();
+      const clickTarget = trigger.querySelector?.('[data-testid="beast-core-select-selector"],[class*="SEL_selector"],input:not(:disabled)') || trigger;
+      clickTarget.scrollIntoView?.({block:'nearest', inline:'nearest'});
+      clickTarget.click();
       const option = await waitFor(() => {
         if (!currentRow(session, row.key)) return null;
         const links = [trigger, ...trigger.querySelectorAll('[aria-controls],[aria-owns]')].flatMap(node =>
