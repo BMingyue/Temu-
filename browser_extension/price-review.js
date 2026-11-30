@@ -16,9 +16,26 @@
   const integerCents = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
   const validId = value => /^[0-9]{1,40}$/.test(value || '');
   const text = element => clean(element?.innerText ?? element?.textContent);
-  const visible = element => element.getClientRects().length > 0 &&
-    !element.closest('[hidden],[aria-hidden="true"],[inert]') &&
-    element.ownerDocument.defaultView.getComputedStyle(element).visibility === 'visible';
+  const visible = element => {
+    if (!element || !element.isConnected) return false;
+    if (element.closest('[hidden],[aria-hidden="true"],[inert]')) return false;
+    const view = element.ownerDocument?.defaultView;
+    const style = view?.getComputedStyle?.(element);
+    if (!style || style.display === 'none' || style.visibility !== 'visible' || Number(style.opacity) === 0) return false;
+    if (typeof element.checkVisibility === 'function' && !element.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})) return false;
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const onScreen = element => {
+    if (!visible(element)) return false;
+    const view = element.ownerDocument?.defaultView;
+    const vw = view?.innerWidth || 0;
+    const vh = view?.innerHeight || 0;
+    if (!vw || !vh) return true;
+    const rect = element.getBoundingClientRect();
+    return rect.right > 0 && rect.left < vw && rect.bottom > 0 && rect.top < vh;
+  };
+  const parseCellCents = value => parseCents(clean(value).replace(/[ⓘℹ?？]+$/g, ''));
   const all = (root, selector, isVisible = visible) => [...root.querySelectorAll(selector)].filter(isVisible);
   const unique = values => [...new Set(values.filter(Boolean))];
   const folded = value => [...value].map(character => character === 'ı' ? character :
@@ -178,7 +195,7 @@
   const CONTROL = 'select,[role="combobox"],[aria-haspopup="listbox"],[class*="select-selector"],[class*="SelectSelector"],[class*="select-trigger"],[class*="SelectTrigger"],input[readonly]';
   const PRICE_INPUT = 'input:not([type]),input[type="text"],input[type="number"],input[type="tel"]';
   const EXTRA_CONTROLS = 'input:not([type="hidden"]),select,textarea,[role="combobox"],[role="checkbox"]';
-  const headerKey = label => label.replace(/\s|[*＊]/g, '').replace(/[（(](?:CNY|人民币|元)[)）]$/i, '').toUpperCase();
+  const headerKey = label => label.replace(/\s|[*＊ⓘℹ?？]/g, '').replace(/[（(](?:CNY|人民币|元)[)）]$/i, '').toUpperCase();
 
   function columnFor(cell, isVisible) {
     const candidates = all(cell, CONTROL, isVisible);
@@ -305,9 +322,12 @@
         .filter(row => isVisible(row) && row.cells.length && ![...row.cells].every(cell => cell.tagName === 'TH'));
       if (!bodyRows.length) continue;
       const grid = dataGrid(bodyRows);
-      const compatible = alternatives.filter(({keys}) => grid.every(({cells}) => keys.length === cells.length &&
-        new Set(REQUIRED.map(key => cells[keys.indexOf(key)])).size === REQUIRED.length &&
-        REQUIRED.every(key => cells[keys.indexOf(key)])));
+      const compatible = alternatives.filter(({keys}) => grid.every(({cells}) => {
+        if (cells.length > keys.length) return false;
+        if (cells.length < keys.length && keys.slice(cells.length).some(Boolean)) return false;
+        return new Set(REQUIRED.map(key => cells[keys.indexOf(key)])).size === REQUIRED.length &&
+          REQUIRED.every(key => cells[keys.indexOf(key)]);
+      }));
       const layouts = unique(compatible.map(({keys}) => JSON.stringify(keys)));
       if (layouts.length > 1) throw Error('核价表头与表体存在多种匹配，请人工核对');
       if (layouts.length === 1) matched.push({keys:compatible[0].keys, grid});
@@ -335,11 +355,11 @@
       }
       const row = {
         element, actionCell, priceCell, spec:text(get('spec')).replace(/^SKU属性集\s*[:：]\s*/, ''),
-        site:text(get('site')), adjustCount:text(get('count')), originalCents:parseCents(text(get('original'))),
-        platformCents:parseCents(text(get('platform'))),
+        site:text(get('site')), adjustCount:text(get('count')), originalCents:parseCellCents(text(get('original'))),
+        platformCents:parseCellCents(text(get('platform'))),
         sku_id:sku, identityWarning,
         selectedAction:selectedAction(actionCell, isVisible),
-        enteredPriceCents:priceFields.length === 1 ? parseCents(priceFields[0].value) : null
+        enteredPriceCents:priceFields.length === 1 ? parseCellCents(priceFields[0].value) : null
       };
       if (!row.sku_id && !identityWarning && related.skus?.length) {
         const spec = folded(normalizeSpec(row.spec));
@@ -369,11 +389,20 @@
   }
 
   function drawerDiagnostic(root) {
+    const scope = root || document.body;
     const controls = ['select','input','textarea','[role="combobox"]','[role="listbox"]','[role="option"]'];
     return {
-      tables:[...root.querySelectorAll('table')].slice(0, 12).map(table => ({
+      path: typeof location === 'undefined' ? '' : location.pathname,
+      hasMatchedDrawer: Boolean(root),
+      submitButtons: all(document, 'button,[role="button"],[data-testid*="button" i]')
+        .filter(el => !el.closest('#wbPriceReview,#wbPriceReviewFab') && /提交|确认/.test(text(el)))
+        .slice(0, 10)
+        .map(el => ({tag:el.tagName, text:text(el).slice(0, 24), onScreen:onScreen(el)})),
+      tables:[...scope.querySelectorAll('table')].slice(0, 12).map(table => ({
+        visible: visible(table),
         headers:[...table.querySelectorAll('thead th,thead td')].slice(0, 40).map(cell =>
           Object.values(HEADERS).some(labels => labels.includes(headerKey(text(cell)))) ? headerKey(text(cell)) : '附加列'),
+        bodyRows: [...table.tBodies].reduce((n, b) => n + b.rows.length, 0),
         controls:controls.filter(selector => table.querySelector(selector))
       }))
     };
@@ -471,44 +500,90 @@
     return null;
   }
 
+  const DRAWER_SHELL = '[role="dialog"],[aria-modal="true"],.ant-drawer,.ant-modal,[data-testid*="drawer" i],[data-testid*="modal" i],[class*="DrawerContent"],[class*="drawer-content"],[class*="DRW_"],[class*="MDL_"],[class*="drawer" i],[class*="modal" i]';
+  function isListPageContainer(node) {
+    const sample = text(node);
+    return sample.includes('价格申报中') && (sample.includes('已下架/终止') || sample.includes('未发布到站点'));
+  }
   function findDrawer() {
     if (location.pathname !== PATH) return null;
+    const rawButtons = all(document, 'button,[role="button"],[data-testid*="button" i]', onScreen)
+      .filter(button => !button.closest('#wbPriceReview,#wbPriceReviewFab') && isSubmitButton(text(button)));
+    const buttons = rawButtons.filter(button => !rawButtons.some(other => other !== button && button.contains(other)));
     const matches = new Map();
-    for (const button of all(document, 'button,[role="button"]').filter(button => isSubmitButton(text(button)))) {
-      const shell = button.closest('[role="dialog"],[aria-modal="true"],.ant-drawer,[class*="DrawerContent"],[class*="drawer-content"]');
+    for (const button of buttons) {
+      const shell = button.closest(DRAWER_SHELL);
       for (let root = button.parentElement; root && !['BODY','HTML','MAIN'].includes(root.tagName); root = root.parentElement) {
-        const title = all(root, '[role="heading"],h1,h2,h3,h4,header,p,span,div')
-          .find(node => text(node) === TITLE && !node.closest('button,[role="button"],a'));
-        if (title && (root.querySelector('table') || root === shell)) {
+        if (isListPageContainer(root)) break;
+        const title = all(root, '[role="heading"],h1,h2,h3,h4,header,p,span,div', onScreen)
+          .find(node => {
+            if (node.closest('button,[role="button"],a,td,tr,#wbPriceReview,#wbPriceReviewFab')) return false;
+            const value = text(node);
+            return value === TITLE || (value.startsWith(TITLE) && value.length <= TITLE.length + 4);
+          });
+        if (title && onScreen(root) && (root.querySelector('table,[role="table"]') || root === shell)) {
           matches.set(root, button);
           break;
         }
         if (root === shell && !text(shell).includes(TITLE)) break;
       }
     }
-    if (matches.size !== 1) return null;
-    const [root, submit] = matches.entries().next().value;
+    if (!matches.size) return null;
+    let entries = [...matches.entries()];
+    // Drop outer wrappers if an inner drawer container also matched.
+    entries = entries.filter(([root]) => !entries.some(([other]) => other !== root && root.contains(other)));
+    if (entries.length > 1) {
+      const parsed = entries.filter(([root]) => {
+        try { inspectDrawerFromRoot(root); return true; } catch { return false; }
+      });
+      if (parsed.length) entries = parsed;
+    }
+    if (entries.length > 1) {
+      entries.sort(([a], [b]) => {
+        const za = Number.parseInt(getComputedStyle(a).zIndex, 10) || 0;
+        const zb = Number.parseInt(getComputedStyle(b).zIndex, 10) || 0;
+        return zb - za;
+      });
+    }
+    const [root, submit] = entries[0];
     return {root, submit};
   }
 
+  function truncatedSkcPrefix(root) {
+    if (!root) return '';
+    const match = /\bSKC\s*(?:ID|编号)?\s*[:：#]?\s*([0-9]{6,40})\s*(?:…|\.{2,})/i.exec(text(root));
+    return match ? match[1] : '';
+  }
+
   function getContext(root, fallback) {
-    const skc = identityIn(root, 'SKC');
-    if (!skc || fallback?.skc === skc) return fallback;
-    const matches = all(document, 'tr,[role="row"],[data-skc-id],[data-product-skc-id]').filter(node =>
-      !root.contains(node) && !node.contains(root) && (
-        node.getAttribute('data-skc-id') === skc || node.getAttribute('data-product-skc-id') === skc ||
-        text(node).includes(skc) || [...node.querySelectorAll('[title]')].some(child => child.title.includes(skc))));
+    let skc = '';
+    try { skc = identityIn(root, 'SKC'); } catch {}
+    if (skc && fallback?.skc === skc) return fallback;
+    const prefix = skc ? '' : truncatedSkcPrefix(root);
+    if (!skc && !prefix) return fallback || {};
+    const matches = all(document, 'tr,[role="row"],[data-skc-id],[data-product-skc-id]').filter(node => {
+      if (root.contains(node) || node.contains(root)) return false;
+      const needle = skc || prefix;
+      return node.getAttribute('data-skc-id')?.startsWith(needle) ||
+        node.getAttribute('data-product-skc-id')?.startsWith(needle) ||
+        text(node).includes(needle) ||
+        [...node.querySelectorAll('[title]')].some(child => child.title.includes(needle));
+    });
     const related = [];
     for (const node of matches) {
       try {
         const item = backgroundIdentity(node, skc);
-        if (item?.skc === skc) related.push(item);
+        if (!item?.skc) continue;
+        if (skc ? item.skc === skc : item.skc.startsWith(prefix)) related.push(item);
       } catch { /* A row containing several SKCs cannot corroborate identity. */ }
     }
-    if (!related.length) return {skc};
+    if (!related.length) return fallback?.skc && (!prefix || fallback.skc.startsWith(prefix)) ? fallback : (skc ? {skc} : {});
+    const skcs = unique(related.map(item => item.skc));
+    if (skcs.length !== 1) return fallback || (skc ? {skc} : {});
+    const resolvedSkc = skcs[0];
     const spus = unique(related.map(item => item.spu));
     const titles = unique(related.map(item => item.title));
-    return {skc, spu:spus.length === 1 ? spus[0] : '', title:titles.length === 1 ? titles[0] : '',
+    return {skc:resolvedSkc, spu:spus.length === 1 ? spus[0] : '', title:titles.length === 1 ? titles[0] : '',
       skus:related.flatMap(item => item.skus)};
   }
 
@@ -619,7 +694,7 @@
     panel.setAttribute('aria-label', '上新核价助手');
     panel.innerHTML = `<style>
       #wbPriceReview{position:fixed;left:16px;top:84px;width:356px;max-width:calc(100vw - 32px);
-        max-height:calc(100vh - 104px);overflow:auto;z-index:2147483646;box-sizing:border-box;background:#fff;
+        max-height:calc(100vh - 104px);overflow:auto;z-index:2147483647;box-sizing:border-box;background:#fff;
         color:#25364b;border:1px solid #a0c6c5;border-radius:12px;padding:12px;box-shadow:0 8px 26px #173f4033;
         font:13px/1.5 system-ui,"Microsoft YaHei",sans-serif}
       #wbPriceReview[data-price-review-open="false"],#wbPriceReview [hidden]{display:none}
@@ -680,11 +755,125 @@
     panel.querySelector('[data-sync]').addEventListener('click', () => sync('manual_sync'));
     panel.querySelector('[data-diagnostic]').addEventListener('click', async () => {
       try {
-        await navigator.clipboard.writeText(JSON.stringify(drawerDiagnostic(active.root), null, 2));
+        await navigator.clipboard.writeText(JSON.stringify(drawerDiagnostic(active?.root || null), null, 2));
         status('已复制脱敏结构', 'ok');
       } catch (error) { status(error.message || '复制失败', 'warning'); }
     });
     document.documentElement.appendChild(panel);
+  }
+
+  let fab = null;
+  let openedTriggers = new WeakSet();
+  function listReviewTriggers() {
+    if (location.pathname !== PATH) return [];
+    const nodes = all(document, 'button,[role="button"],a,span,div', visible).filter(node =>
+      !node.closest('#wbPriceReview,#wbPriceReviewFab,[role="dialog"],[aria-modal="true"],.ant-drawer') &&
+      text(node) === TITLE &&
+      Boolean(node.closest('tr,[role="row"]'))
+    );
+    return nodes.filter(node => !nodes.some(other => other !== node && node.contains(other)));
+  }
+
+  function openNextReview() {
+    const triggers = listReviewTriggers();
+    if (!triggers.length) return {ok:false, message:'当前页未找到“查看并确认申报价格”入口，请确认已切到「价格申报中」并等待列表加载'};
+    let next = triggers.find(node => !openedTriggers.has(node));
+    if (!next) {
+      openedTriggers = new WeakSet();
+      next = triggers[0];
+    }
+    openedTriggers.add(next);
+    const context = productFromTrigger(next);
+    if (context) recentProduct = {at:Date.now(), context};
+    next.scrollIntoView?.({block:'center', inline:'nearest'});
+    const clickable = next.closest('button,[role="button"],a') || next;
+    clickable.click();
+    schedule();
+    return {ok:true, count:triggers.length};
+  }
+
+  function updateFab() {
+    if (location.pathname !== PATH) {
+      if (fab) fab.hidden = true;
+      return;
+    }
+    if (!fab) {
+      fab = document.createElement('aside');
+      fab.id = 'wbPriceReviewFab';
+      fab.setAttribute('aria-label', '上新核价快捷入口');
+      fab.innerHTML = `<style>
+        #wbPriceReviewFab{position:fixed;right:18px;bottom:132px;z-index:2147483647;font:12px/1.4 system-ui,"Microsoft YaHei",sans-serif;color:#173d3b}
+        #wbPriceReviewFab[hidden]{display:none}
+        #wbPriceReviewFab .pr-fab{width:48px;height:48px;border:0;border-radius:50%;background:#087b71;color:#fff;font-weight:750;cursor:pointer;box-shadow:0 8px 22px rgba(8,123,113,.38)}
+        #wbPriceReviewFab .pr-card{position:absolute;right:56px;bottom:0;width:248px;padding:10px 12px;border-radius:12px;background:#fff;border:1px solid #9bc9c5;box-shadow:0 12px 32px rgba(18,42,57,.24)}
+        #wbPriceReviewFab .pr-card[hidden]{display:none}
+        #wbPriceReviewFab .pr-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-weight:700;font-size:13px}
+        #wbPriceReviewFab .pr-close{border:0;background:transparent;font-size:16px;cursor:pointer;color:#60717f}
+        #wbPriceReviewFab .pr-meta{margin:0 0 8px;color:#4a6361;font-size:12px}
+        #wbPriceReviewFab .pr-btns{display:flex;flex-direction:column;gap:6px}
+        #wbPriceReviewFab .pr-btns button{border:1px solid #9bc9c5;border-radius:7px;padding:6px 8px;background:#f7ffff;color:#087b71;cursor:pointer;font:inherit;font-weight:600}
+        #wbPriceReviewFab .pr-btns button.pr-primary{background:#087b71;border-color:#087b71;color:#fff}
+        #wbPriceReviewFab .pr-msg{margin:6px 0 0;color:#754900;font-size:11px;min-height:14px}
+      </style>
+      <div class="pr-card" hidden>
+        <div class="pr-head"><span>上新核价助手</span><button type="button" class="pr-close" title="收起">×</button></div>
+        <p class="pr-meta" data-pr-meta>点击下方按钮打开核价弹窗</p>
+        <div class="pr-btns">
+          <button type="button" class="pr-primary" data-pr-next>打开下一件核价</button>
+          <button type="button" data-pr-rescan>重新识别当前弹窗</button>
+          <button type="button" data-pr-diag>复制页面/弹窗诊断</button>
+        </div>
+        <p class="pr-msg" data-pr-msg></p>
+      </div>
+      <button type="button" class="pr-fab" title="上新核价助手：一键打开下一件或诊断弹窗">核价</button>`;
+      const card = fab.querySelector('.pr-card');
+      const msg = fab.querySelector('[data-pr-msg]');
+      fab.querySelector('.pr-fab').addEventListener('click', () => {
+        if (active && panel) {
+          panel.dataset.priceReviewOpen = 'true';
+          panel.style.removeProperty('display');
+          if (collapsed) panel.querySelector('[data-collapse]')?.click();
+          card.hidden = true;
+          return;
+        }
+        card.hidden = !card.hidden;
+        if (!card.hidden) {
+          msg.textContent = '';
+          const count = listReviewTriggers().length;
+          fab.querySelector('[data-pr-meta]').textContent = count ? `当前页可打开 ${count} 件待核价商品` : '未检测到列表“查看并确认申报价格”按钮';
+        }
+      });
+      fab.querySelector('.pr-close').addEventListener('click', () => { card.hidden = true; });
+      fab.querySelector('[data-pr-next]').addEventListener('click', () => {
+        const result = openNextReview();
+        if (result.ok) {
+          card.hidden = true;
+          msg.textContent = '';
+        } else {
+          msg.textContent = result.message;
+        }
+      });
+      fab.querySelector('[data-pr-rescan]').addEventListener('click', () => {
+        scan();
+        if (active) {
+          card.hidden = true;
+          msg.textContent = '';
+        } else {
+          msg.textContent = '尚未识别到已打开的“查看并确认申报价格”弹窗，可点下方复制诊断发给开发者。';
+        }
+      });
+      fab.querySelector('[data-pr-diag]').addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(JSON.stringify(drawerDiagnostic(active?.root || null), null, 2));
+          msg.textContent = '已复制脱敏页面/弹窗诊断，直接粘贴发给助手即可';
+        } catch (error) {
+          msg.textContent = error.message || '复制失败';
+        }
+      });
+      document.documentElement.appendChild(fab);
+    }
+    fab.hidden = false;
+    if (active) fab.querySelector('.pr-card').hidden = true;
   }
 
   function renderOptions() {
@@ -893,9 +1082,11 @@
         active = null;
         panel.dataset.priceReviewOpen = 'false';
       }
+      updateFab();
       return;
     }
     mount();
+    updateFab();
     let opening = active?.root !== shell.root;
     if (!opening && active.switchTarget) {
       try { opening = identityIn(shell.root, 'SKC') === active.switchTarget; }
@@ -938,12 +1129,24 @@
     }
     if (opening) loadPresets(active);
     redraw();
+    updateFab();
+  }
+
+  function findReviewClickTarget(target) {
+    if (!target || typeof target.closest !== 'function') return null;
+    const direct = target.closest('button,[role="button"],a');
+    if (direct && (text(direct) === TITLE || isSubmitButton(text(direct)))) return direct;
+    let node = target;
+    for (let depth = 0; node && depth < 4 && node !== document.body; depth++, node = node.parentElement) {
+      if (text(node) === TITLE || isSubmitButton(text(node))) return node;
+    }
+    return null;
   }
 
   document.addEventListener('click', event => {
     if (!event.isTrusted || location.pathname !== PATH || !event.target.closest) return;
-    const button = event.target.closest('button,[role="button"],a');
-    if (!button) return;
+    const button = findReviewClickTarget(event.target);
+    if (!button || button.closest('#wbPriceReview,#wbPriceReviewFab')) return;
     if (text(button) === TITLE) {
       const context = productFromTrigger(button);
       recentProduct = {at:Date.now(), context};
@@ -965,7 +1168,7 @@
     timer = setTimeout(scan, 70);
   }
   new MutationObserver(mutations => {
-    if (mutations.some(mutation => !panel?.contains(mutation.target))) schedule();
+    if (mutations.some(mutation => !panel?.contains(mutation.target) && !fab?.contains(mutation.target))) schedule();
   }).observe(document.documentElement, {subtree:true, childList:true, characterData:true, attributes:true,
     attributeFilter:['aria-hidden','aria-selected','aria-expanded','hidden','disabled','class','style']});
   window.addEventListener('popstate', schedule);
