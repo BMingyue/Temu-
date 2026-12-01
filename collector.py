@@ -2,6 +2,7 @@
 Unknown time-dimension and currency semantics remain explicit rather than guessed.
 """
 import json,re,math,hashlib
+from unicodedata import category
 from urllib.parse import urlparse
 from datetime import datetime,timezone,date,timedelta
 
@@ -18,16 +19,17 @@ PATHS={
  '/api/client/products/accelerators/upload':('accelerators','rows'),
 }
 LABELS={'products':'商品目录','activities':'活动价格','orders':'订单明细','returns':'退货退款','shipping':'精准物流费用','ads':'广告日报','flow':'店铺流量','daily':'每日必做巡检','accelerators':'商品加速器状态','shop_alerts':'店铺菜单提醒'}
+SITE_JOIN_FIELDS=('siteJoinDate','siteJoinTime','siteJoinSource')
 FIELDS={
  'shop_alerts':['kind','status','count','countLowerBound','evidence','source','sourceUrl','targetUrl'],
- 'products':['spuId','skcId','skuId','skuCode','title','imageUrl','declaredPrice','skuCategory','properties','specification','lifecycleStatus','priceAdjustable','onSale','saleStatusSource','currency','categoryId','categoryName','categoryPath','categoryIds','categorySource'],
+ 'products':['spuId','skcId','skuId','skuCode','title','imageUrl','declaredPrice','skuCategory','properties','specification','lifecycleStatus','priceAdjustable','onSale','saleStatusSource','currency','categoryId','categoryName','categoryPath','categoryIds','categorySource',*SITE_JOIN_FIELDS],
  'activities':['enrollId','spuId','skcId','skuId','skuCode','siteId','siteName','activityType','activityTypeName','activityName','statusKey','sessionStatus','sessionStatusTag','cancelReviewStatus','sessionStartTime','sessionEndTime','enrollTime','activityStock','remainingStock','currency','dailyPrice','activityPrice','discountRate','properties'],
  'orders':['fulfillmentMode','queryType','parentOrderSn','orderSn','skuId','temuSkuId','productSkcId','productSpuId','extCodeList','originQuantity','parentConfirmTimeStr','money','recoveredFromReturnRefund'],
  'returns':['parentAfterSalesSn','afterSalesSn','parentOrderSn','orderSn','productSkuId','temuSkuId','productSkcId','productSpuId','afterSalesType','afterSalesTypeDesc','afterSalesStatus','afterSalesStatusDesc','createdAt','completedAt','applyReturnGoodsNumber','returnGoodsNumber','rejectGoodsNumber','orderGoodsNumber','reasonCode','reasonDesc','goodsName','goodsSpec'],
  'shipping':['parent_order_sn','package_sn','tracking_no','carrier','service_name','lookup_status','online_shipping_amount_usd','source'],
  'ads':['date','response_ok','values'], 'flow':['time_dimension','data'],
  'daily':['date','captured_at','status','traffic','consultations','orders','steps','warnings','source_urls'],
- 'accelerators':['spuId','skcId','skuId','siteName','status','price','currency','priceKind','sourceUrl','evidence','trafficAttention','flowLimitStatus','trafficAttentionSource','trafficAttentionLabel'],
+ 'accelerators':['spuId','skcId','skuId','siteName','status','price','currency','priceKind','sourceUrl','evidence','trafficAttention','flowLimitStatus','trafficAttentionSource','trafficAttentionLabel',*SITE_JOIN_FIELDS],
 }
 
 def sanitize(value,depth=0):
@@ -44,10 +46,30 @@ def timestamp(value):
   return d.astimezone(timezone.utc).isoformat()
  except ValueError:raise ValueError('采集时间需要包含时区')
 
+def parse_site_join_date(value):
+ if isinstance(value,str) and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}',value):
+  try:return date.fromisoformat(value)
+  except ValueError:pass
+ return None
+
+
+def valid_site_join_time(value):
+ if not isinstance(value,str):return False
+ try:datetime.fromisoformat(value.replace('Z','+00:00'))
+ except ValueError:return False
+ return True
+
+
 def key_for(kind,row):
  needed={'products':['spuId','skcId'],'activities':['enrollId','skuId'],'orders':['parentOrderSn','orderSn','skuId'],'returns':['afterSalesSn','productSkuId'],'shipping':['parent_order_sn'],'ads':['date'],'flow':['time_dimension'],'daily':['date'],'accelerators':['spuId','siteName'],'shop_alerts':['kind']}[kind]
  for key in needed:
   if row.get(key) is None or str(row[key]).strip()=='':raise ValueError(f'{LABELS[kind]}缺少标识：{key}')
+ if kind in ('products','accelerators'):
+  join_date,join_time,source=(row.get(field) for field in SITE_JOIN_FIELDS)
+  if join_date not in (None,'') and parse_site_join_date(join_date) is None:raise ValueError('加站日期格式无效')
+  if join_time not in (None,'') and not valid_site_join_time(join_time):raise ValueError('加站时间格式无效')
+  if source not in (None,'') and (not join_date or not isinstance(source,str) or len(source)>100 or any(category(c)=='Cc' for c in source)):
+   raise ValueError('加站时间来源无效')
  if kind=='products' and 'onSale' in row and not isinstance(row['onSale'],bool):raise ValueError('在售状态必须为布尔值')
  if kind=='products':
   if 'title' in row and (not isinstance(row['title'],str) or len(row['title'])>500 or any(ord(c)<32 for c in row['title'])):
@@ -160,6 +182,7 @@ def init(db):
  CREATE TABLE IF NOT EXISTS collector_shops(mall_id TEXT PRIMARY KEY,name TEXT,captured TEXT);
  CREATE TABLE IF NOT EXISTS collector_snapshots(dataset TEXT,mall_id TEXT,batch_id TEXT,captured TEXT,row_count INTEGER,source_total INTEGER,payload TEXT,PRIMARY KEY(dataset,mall_id));
  CREATE TABLE IF NOT EXISTS collector_current_items(dataset TEXT,mall_id TEXT,item_key TEXT,batch_id TEXT,captured TEXT,PRIMARY KEY(dataset,mall_id,item_key));
+ CREATE TABLE IF NOT EXISTS collector_flux_site_joins(mall_id TEXT,spu_id TEXT,join_date TEXT,join_time TEXT,captured TEXT,PRIMARY KEY(mall_id,spu_id));
  CREATE INDEX IF NOT EXISTS collector_payloads_path_obs ON collector_payloads(source_path, observed_at DESC);
  CREATE INDEX IF NOT EXISTS collector_receipts_obs ON collector_receipts(observed_at DESC);
  CREATE INDEX IF NOT EXISTS collector_snapshots_batch ON collector_snapshots(batch_id);''')
@@ -291,6 +314,14 @@ def ingest(envelope,connect):
   if old and json.loads(old['payload']).get('fingerprint')!=fingerprint:raise ValueError('同一同步批次 ID 对应了不同数据')
   if old and old['observed_at']==observed:return {**json.loads(old['payload']),'duplicate':True}
   db.execute('INSERT OR IGNORE INTO collector_payloads VALUES(?,?,?,?)',(cid,observed,envelope['path'],json.dumps(body,ensure_ascii=False,allow_nan=False)))
+  if kind=='accelerators':
+   # Missing dates in later badge reads must not erase the latest dated observation.
+   db.executemany('''INSERT INTO collector_flux_site_joins VALUES(?,?,?,?,?)
+      ON CONFLICT(mall_id,spu_id) DO UPDATE SET join_date=excluded.join_date,
+       join_time=excluded.join_time,captured=excluded.captured
+      WHERE excluded.captured>=collector_flux_site_joins.captured''',
+      ((mall,str(row['spuId']),row['siteJoinDate'],row.get('siteJoinTime') or '',observed)
+       for row in normalized.values() if row.get('siteName')=='美国站' and row.get('siteJoinDate')))
   stale=0
   unrecognized_page_skipped=0
   unrecognized_sidebar=(kind=='shop_alerts' and bool(normalized) and

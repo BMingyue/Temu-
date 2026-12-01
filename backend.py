@@ -11,6 +11,7 @@ import activity_jobs
 import activity_enrollment
 import price_window
 import price_review
+import price_adjustment_sheet
 import feature_tools
 import product_operations
 import patrol_health
@@ -21,7 +22,7 @@ from workbench_version import health_identity
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, quote
 from contextlib import contextmanager
 
 ROOT = Path(__file__).resolve().parent
@@ -423,8 +424,22 @@ class Handler(BaseHTTPRequestHandler):
  def log_message(self,*args): pass
  def reply(self,value,status=200):
   data=json.dumps(value,ensure_ascii=False,allow_nan=False).encode()
+  return self._reply_data(data,'application/json; charset=utf-8',status)
+ def reply_binary(self,data,content_type,filename,ascii_filename=None):
+  fallback=ascii_filename if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}',ascii_filename or '') else 'download.xlsx'
+  disposition=f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{quote(filename,safe="")}'
+  return self._reply_data(data,content_type,200,disposition)
+ def _reply_data(self,data,content_type,status,disposition=None):
   try:
-   self.send_response(status); self.send_header('Content-Type','application/json; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.send_header('Connection','close'); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data); self.close_connection=True
+   self.send_response(status)
+   self.send_header('Content-Type',content_type)
+   self.send_header('Cache-Control','no-store')
+   self.send_header('Connection','close')
+   self.send_header('Content-Length',str(len(data)))
+   if disposition:self.send_header('Content-Disposition',disposition)
+   self.end_headers()
+   self.wfile.write(data)
+   self.close_connection=True
   except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):
    # Page navigation can cancel polling after the database operation committed.
    # Upload retries remain safe through the stored batch ID.
@@ -524,6 +539,10 @@ class Handler(BaseHTTPRequestHandler):
    size=int(self.headers.get('Content-Length','0'))
    if size>16_000_000: raise ValueError('请求过大')
    body=json.loads(self.rfile.read(size)) if size>0 else {}
+   if self.path=='/api/features/price-adjustment-sheet':
+    try:sheet=price_adjustment_sheet.export_sheet(body,connect)
+    except ValueError as e:return self.reply({'error':str(e)},400)
+    return self.reply_binary(sheet['bytes'],price_adjustment_sheet.CONTENT_TYPE,sheet['filename'],sheet['ascii_filename'])
    if self.path=='/api/bridge/force-restart':
     flags=getattr(subprocess,'CREATE_NO_WINDOW',0)|getattr(subprocess,'DETACHED_PROCESS',0)
     subprocess.Popen([sys.executable,str(ROOT/'native_host.py'),'--force-restart'],cwd=ROOT,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True,creationflags=flags)

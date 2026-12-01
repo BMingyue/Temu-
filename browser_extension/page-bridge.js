@@ -437,16 +437,109 @@
     return {categoryId:leaf.id, categoryName:leaf.name,
       categoryPath:suffix("name"), categoryIds:suffix("id"), categorySource:"temu_product_catalog"};
   };
-  const compactProductRows = (pageRows) => pageRows.flatMap((product) => {
+  const SITE_JOIN_KEYS = [
+    "firstJoinSiteTime", "joinSiteTime", "firstAddSiteTime", "addSiteTime", "addedToSiteTime",
+    "firstAddedToSiteTime", "bindSiteTime", "firstBindSiteTime", "firstSiteJoinTime", "siteJoinTime",
+    "firstEnterSiteTime", "enterSiteTime", "firstInSiteTime", "inSiteTime", "firstJoinSiteDate",
+    "joinSiteDate", "firstAddSiteDate", "addSiteDate", "firstOnlineTime", "onlineTime",
+    "firstPublishTime", "publishTime", "joinTime",
+  ];
+  // Keep the standalone catalog and flow parsers in sync. Unzoned strings are
+  // Beijing local time, independent of the browser's own timezone.
+  function parseSiteJoin(value) {
+    const text = typeof value === "string" ? value.trim() : "";
+    const numeric = typeof value === "number" ? value : /^\d{10}(?:\d{3})?$/.test(text) ? Number(text) : NaN;
+    let instant, shape;
+    if (Number.isSafeInteger(numeric) && numeric >= 1514764800000 && numeric <= 2082758400000) {
+      instant = new Date(numeric);
+      shape = "epoch_ms";
+    } else if (Number.isSafeInteger(numeric) && numeric >= 1514764800 && numeric <= 2082758400) {
+      instant = new Date(numeric * 1000);
+      shape = "epoch_s";
+    } else {
+      const match = /^(\d{4})([-/])(\d{2})\2(\d{2})(?:[T ]([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d)(?:\.(\d{1,9}))?)?(Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?)?$/i.exec(text);
+      if (!match || match[1] === "0000") return null;
+      const date = `${match[1]}-${match[3]}-${match[4]}`;
+      const midnight = new Date(date + "T00:00:00Z");
+      if (!Number.isFinite(+midnight) || !midnight.toISOString().startsWith(date + "T")) return null;
+      if (!match[5]) return {siteJoinDate:date, siteJoinTime:"", shape:"date_str"};
+      if (match[2] !== "-") return null;
+      const zone = (match[9] || "+08:00").toUpperCase();
+      const millis = (match[8] || "").padEnd(3,"0").slice(0,3);
+      instant = new Date(`${date}T${match[5]}:${match[6]}:${match[7] || "00"}.${millis}${zone}`);
+      shape = "datetime_str";
+    }
+    if (!Number.isFinite(+instant)) return null;
+    const beijing = new Date(+instant + 8 * 60 * 60 * 1000).toISOString().split("T")[0];
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(beijing) || beijing.startsWith("0000")) return null;
+    return {siteJoinDate:beijing, siteJoinTime:instant.toISOString(), shape};
+  }
+  function readSiteJoin(row, keys, siteJoinSource) {
+    for (const key of keys) {
+      const parsed = parseSiteJoin(row?.[key]);
+      if (parsed) return {siteJoinDate:parsed.siteJoinDate, siteJoinTime:parsed.siteJoinTime, siteJoinSource};
+    }
+    return null;
+  }
+  const CATALOG_SITE_ARRAYS = [
+    "skcSiteStatusList", "siteStatusList", "siteInfoList", "productSiteList", "siteList",
+    "skcSiteInfoList", "productSiteInfoList", "productSiteStatusList", "skcSiteInfoVOList",
+  ];
+  function productSiteJoin(product) {
+    const source = "temu_product_catalog_site_join_v1";
+    const lists = CATALOG_SITE_ARRAYS.map(key => product?.[key]).filter(Array.isArray);
+    for (const list of lists) {
+      for (const site of list) {
+        if (String(site?.siteId) !== "100" &&
+            !/^(?:美国(?:站)?|US|USA|United States(?: of America)?)$/i.test(String(site?.siteName || "").trim())) continue;
+        const parsed = readSiteJoin(site, SITE_JOIN_KEYS, source);
+        if (parsed) return parsed;
+      }
+    }
+    for (const list of lists) {
+      if (list.length !== 1) continue;
+      const parsed = readSiteJoin(list[0], SITE_JOIN_KEYS, source);
+      if (parsed) return parsed;
+    }
+    return readSiteJoin(product, SITE_JOIN_KEYS, source) ||
+      {siteJoinDate:"", siteJoinTime:"", siteJoinSource:""};
+  }
+  function rememberSiteJoinSchema(product, fields) {
+    const walk = (row, prefix = "", depth = 0) => {
+      if (!row || typeof row !== "object") return;
+      if (Array.isArray(row)) {
+        for (const child of row.slice(0,10)) walk(child, prefix + "[]", depth + 1);
+        return;
+      }
+      for (const [key, value] of Object.entries(row).slice(0,150)) {
+        if (!/^[a-z][a-z0-9_]{0,63}$/i.test(key) ||
+            /phone|password|cookie|token|authorization|requestheaders|anti.content/i.test(key)) continue;
+        const name = prefix ? prefix + "." + key : key;
+        if (/(?:site|join|add|bind|online|publish|enter|time|date)/i.test(key) &&
+            (fields.size < 120 || fields.has(name))) {
+          const entry = fields.get(name) || {types:new Set(), shapes:new Set()};
+          entry.types.add(value === null ? "null" : Array.isArray(value) ? "array" : typeof value);
+          entry.shapes.add(parseSiteJoin(value)?.shape || "other");
+          fields.set(name, entry);
+        }
+        if (depth < 2) walk(value,name,depth + 1);
+      }
+    };
+    walk(product);
+  }
+  const compactProductRows = (pageRows, observeSiteJoin) => pageRows.flatMap((product) => {
     const skus = Array.isArray(product?.productSkuSummaries) ? product.productSkuSummaries : [];
     const title = [product?.productName, product?.productTitle, product?.goodsName]
       .find(value => typeof value === 'string' && value.trim())?.replace(/[\u0000-\u001f\s]+/gu, ' ').trim();
+    const siteJoin = productSiteJoin(product);
+    observeSiteJoin?.(product,siteJoin);
     const base = {
       spuId:String(product?.productId || ""),
       skcId:String(product?.productSkcId || ""),
       ...(title ? {title:[...title].slice(0,500).join('')} : {}),
       imageUrl:String(product?.mainImageUrl || ""),
       ...productCategory(product),
+      ...siteJoin,
       onSale:true, lifecycleStatus:"已发布到站点", saleStatusSource:"skcTopStatus:100", currency:"CNY",
     };
     if (!skus.length) return [{...base, skuId:"", skuCode:"", declaredPrice:null, skuCategory:""}];
@@ -464,6 +557,8 @@
   });
   async function products({requestHeaders = {}, capturedMallId = "", pageSize = 100} = {}) {
     const rows = [];
+    const siteJoinFields = new Map();
+    const siteJoinBySkc = new Map();
     const categoryFields = new Set();
     const categoryTypes = new Map();
     const categoryTaxonomies = new Map();
@@ -538,7 +633,11 @@
       total = Math.max(total, productTotalFromPayload(data));
       collectedSkcs += pageRows.length;
       pageRows.forEach(rememberCategorySchema);
-      rows.push(...compactProductRows(pageRows));
+      rows.push(...compactProductRows(pageRows,(product,siteJoin) => {
+        const skc = String(product.productSkcId);
+        siteJoinBySkc.set(skc, Boolean(siteJoin.siteJoinDate) || siteJoinBySkc.get(skc) === true);
+        rememberSiteJoinSchema(product,siteJoinFields);
+      }));
       progress({stage:"products", message:`在售商品：已采集 ${collectedSkcs}${total ? ` / ${total}` : ""} 个 SKC，展开 ${rows.length} 个 SKU`, current:page, total:total ? Math.ceil(total / pageSize) : Math.max(page, 1), items_collected:collectedSkcs, items_total:total, unit:"页", rows:rows.length});
       if (!pageRows.length) {
         complete = !total || collectedSkcs >= total;
@@ -563,7 +662,16 @@
       conflictSkus:rows.filter(row => row.categorySource === "temu_product_catalog_conflict").length};
     categoryDiagnostics.fieldNames = [...categoryFields].sort();
     categoryDiagnostics.fieldTypes = Object.fromEntries([...categoryTypes].sort(([left],[right]) => left.localeCompare(right)).map(([field,types]) => [field,[...types].sort()]));
-    return {success:true, rows, pages:page, total:total || collectedSkcs, collectedSkcs, pageSize, complete, completionReason, categoryCoverage, categoryDiagnostics, categoryTaxonomies:[...categoryTaxonomies.values()], sourceMallId:String(capturedMallId || "")};
+    const matchedSkcs = [...siteJoinBySkc.values()].filter(Boolean).length;
+    const siteJoinCoverage = {matchedSkcs, missingSkcs:siteJoinBySkc.size - matchedSkcs, totalSkcs:siteJoinBySkc.size};
+    const siteJoinDiagnostics = {...siteJoinCoverage,
+      fields:[...siteJoinFields.keys()].sort().map(name => {
+        const {types,shapes} = siteJoinFields.get(name);
+        return {name, types:[...types].sort(), shapes:[...shapes].sort()};
+      })};
+    return {success:true, rows, pages:page, total:total || collectedSkcs, collectedSkcs, pageSize, complete,
+      completionReason, categoryCoverage, categoryDiagnostics, categoryTaxonomies:[...categoryTaxonomies.values()],
+      siteJoinCoverage, siteJoinDiagnostics, sourceMallId:String(capturedMallId || "")};
   }
   const centsPrice = (value) => {
     if (value == null || value === "") return null;

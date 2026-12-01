@@ -165,6 +165,8 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
           ...(dataset === "products" ? {sale_scope:"on_sale",collected_skc_count:result.collectedSkcs,
             category_coverage:result.categoryCoverage || null,
             category_diagnostics:result.categoryDiagnostics || null,
+            site_join_coverage:result.siteJoinCoverage || null,
+            site_join_diagnostics:result.siteJoinDiagnostics || null,
             category_taxonomies:Array.isArray(result.categoryTaxonomies) ? result.categoryTaxonomies : []} : {
             enrollment_scope:result.enrollmentScope || "all",session_status_filter:result.sessionStatusFilter ?? null,
             enrollment_count:result.enrollmentCount})};
@@ -342,6 +344,7 @@ async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", 
           state_rule:result.stateRule,traffic_attention_rule:result.trafficAttentionRule||null,
           traffic_attention_rows:pending.reduce((n,b)=>n+b.trafficAttentionRows,0),
           traffic_attention_known:pending.reduce((n,b)=>n+b.trafficAttentionKnown,0),
+          site_join_diagnostics:pending.find(b=>b.siteJoinDiagnostics)?.siteJoinDiagnostics||null,
           source_url:"https://agentseller-us.temu.com/main/flux-analysis"}
       }});
       const sync=await wbFlush();

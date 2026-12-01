@@ -19,6 +19,64 @@
   };
   const object=value=>value!==null&&typeof value==="object"&&!Array.isArray(value);
   const usSiteName=value=>typeof value==="string"&&/^(?:美国(?:站)?|US|USA|United States(?: of America)?)$/i.test(value.trim());
+  const SITE_JOIN_KEYS = [
+    "firstJoinSiteTime", "joinSiteTime", "firstAddSiteTime", "addSiteTime", "addedToSiteTime",
+    "firstAddedToSiteTime", "bindSiteTime", "firstBindSiteTime", "firstSiteJoinTime", "siteJoinTime",
+    "firstEnterSiteTime", "enterSiteTime", "firstInSiteTime", "inSiteTime", "firstJoinSiteDate",
+    "joinSiteDate", "firstAddSiteDate", "addSiteDate", "firstOnlineTime", "onlineTime",
+    "firstPublishTime", "publishTime", "joinTime",
+  ];
+  // Keep the standalone catalog and flow parsers in sync. Unzoned strings are
+  // Beijing local time, independent of the browser's own timezone.
+  function parseSiteJoin(value) {
+    const text = typeof value === "string" ? value.trim() : "";
+    const numeric = typeof value === "number" ? value : /^\d{10}(?:\d{3})?$/.test(text) ? Number(text) : NaN;
+    let instant, shape;
+    if (Number.isSafeInteger(numeric) && numeric >= 1514764800000 && numeric <= 2082758400000) {
+      instant = new Date(numeric);
+      shape = "epoch_ms";
+    } else if (Number.isSafeInteger(numeric) && numeric >= 1514764800 && numeric <= 2082758400) {
+      instant = new Date(numeric * 1000);
+      shape = "epoch_s";
+    } else {
+      const match = /^(\d{4})([-/])(\d{2})\2(\d{2})(?:[T ]([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d)(?:\.(\d{1,9}))?)?(Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?)?$/i.exec(text);
+      if (!match || match[1] === "0000") return null;
+      const date = `${match[1]}-${match[3]}-${match[4]}`;
+      const midnight = new Date(date + "T00:00:00Z");
+      if (!Number.isFinite(+midnight) || !midnight.toISOString().startsWith(date + "T")) return null;
+      if (!match[5]) return {siteJoinDate:date, siteJoinTime:"", shape:"date_str"};
+      if (match[2] !== "-") return null;
+      const zone = (match[9] || "+08:00").toUpperCase();
+      const millis = (match[8] || "").padEnd(3,"0").slice(0,3);
+      instant = new Date(`${date}T${match[5]}:${match[6]}:${match[7] || "00"}.${millis}${zone}`);
+      shape = "datetime_str";
+    }
+    if (!Number.isFinite(+instant)) return null;
+    const beijing = new Date(+instant + 8 * 60 * 60 * 1000).toISOString().split("T")[0];
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(beijing) || beijing.startsWith("0000")) return null;
+    return {siteJoinDate:beijing, siteJoinTime:instant.toISOString(), shape};
+  }
+  function readSiteJoin(row, keys, siteJoinSource) {
+    for (const key of keys) {
+      const parsed = parseSiteJoin(row?.[key]);
+      if (parsed) return {siteJoinDate:parsed.siteJoinDate, siteJoinTime:parsed.siteJoinTime, siteJoinSource};
+    }
+    return null;
+  }
+  function rememberFlowSiteJoinSchema(item, fields) {
+    if (!object(item)) return;
+    for (const [key, value] of Object.entries(item).slice(0, 120)) {
+      if (!/^[a-z][a-z0-9_]{0,63}$/i.test(key) ||
+          /phone|password|cookie|token|authorization|requestheaders|anti.content/i.test(key)) continue;
+      if (!/(?:site|join|add|bind|online|publish|enter|first|time|date)/i.test(key)) continue;
+      if (fields.size >= 80 && !fields.has(key)) continue;
+      const entry = fields.get(key) || {types:new Set(), shapes:new Set()};
+      entry.types.add(value === null ? "null" : Array.isArray(value) ? "array" : typeof value);
+      entry.shapes.add(parseSiteJoin(value)?.shape || "other");
+      fields.set(key, entry);
+    }
+  }
+  const FLOW_SITE_JOIN_KEYS = [...SITE_JOIN_KEYS, "firstSiteTime", "firstSiteDate", "firstJoinTime", "firstAddTime"];
   async function readBatch(payload={},postFn){
     if(!object(payload)||typeof postFn!=="function")throw Error("加速器查询缺少有效参数或原生请求器");
     const mall=id(payload.mallId),capturedMall=id(payload.capturedMallId),marker=payload.marker;
@@ -92,6 +150,7 @@
     }
     if(items.length!==total)throw Error("加速器小批列表未读全：已返回 "+items.length+" / "+total+"，不能判定未开启");
     const attention=new Map();
+    const siteJoinFields=new Map();
     if(payload.includeTrafficAttention===true){
       // Read native rows without growing/eligibility/warning filters. Membership
       // in the separate enabled set cannot establish this independent badge.
@@ -127,7 +186,9 @@
           if(Object.hasOwn(item,key)&&id(item[key])!==mall)throw Error("流量待关注原生商品行店铺不匹配");
         }
         const code=Object.hasOwn(item,"flowLimitStatus")&&Number.isInteger(item.flowLimitStatus)&&Object.hasOwn(ATTENTION_LABELS,item.flowLimitStatus)?item.flowLimitStatus:null;
-        attention.set(productId,code);
+        rememberFlowSiteJoinSchema(item,siteJoinFields);
+        const siteJoin = readSiteJoin(item,FLOW_SITE_JOIN_KEYS,"temu_flux_list_site_join_v1");
+        attention.set(productId,{code,siteJoin});
       }
     }
     const diagnostics=[];
@@ -136,16 +197,26 @@
         "商品信息存在“流量加速中”标志：原生 flowGrowStatus=1":
         "本批同店美国站完整“流量加速中”集合已核对；商品不在集合，按用户确认的标志规则判为未开启";
       diagnostics.push({spuId:productId,code:enabled?"badge_present":"badge_absent",message});
-      const code=attention.get(productId)??null;
+      const {code=null,siteJoin}=attention.get(productId)||{};
       return {mallId:mall,spuId:productId,skcId:"",skuId:"",siteId:US_SITE,siteName:"美国站",status:enabled?"enabled":"disabled",
         sourceUrl:ORIGIN+PATH,evidence:message,
+        ...siteJoin,
         ...(payload.includeTrafficAttention===true?{trafficAttention:code===null?null:code===2,flowLimitStatus:code,
           trafficAttentionSource:code===null?"":ATTENTION_RULE,trafficAttentionLabel:code===null?"":ATTENTION_LABELS[code]}:{})};
     });
+    const siteJoinDiagnostics = payload.includeTrafficAttention===true ? {
+      matchedSpus:rows.filter(row=>Boolean(row.siteJoinDate)).length,
+      totalSpus:rows.length,
+      fields:[...siteJoinFields.keys()].sort().map(name=>{
+        const {types,shapes}=siteJoinFields.get(name);
+        return {name, types:[...types].sort(), shapes:[...shapes].sort()};
+      }),
+    } : null;
     return {success:true,sourceMallId:mall,stateRule:STATE_RULE,rows,missingIds:[],unknownIds:[],
       rawCount:items.length,total,pages:1,complete:true,detailRequests:0,diagnostics,
       ...(payload.includeTrafficAttention===true?{trafficAttentionRule:ATTENTION_RULE,trafficAttentionRows:attention.size,
-        trafficAttentionKnown:rows.filter(row=>typeof row.trafficAttention==="boolean").length}: {})};
+        trafficAttentionKnown:rows.filter(row=>typeof row.trafficAttention==="boolean").length,
+        siteJoinDiagnostics}: {})};
   }
   const api={readBatch};
   if(typeof module!=="undefined"&&module.exports)module.exports=api;

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
@@ -220,6 +221,35 @@ def _specification(row, evidence_specs):
     return evidence_specs.get(key, ("", "missing"))
 
 
+def _site_join_state(catalog, flux):
+    catalog_date, catalog_time = catalog or ("", "")
+    flux_date, flux_time = flux or ("", "")
+    conflict = bool(catalog_date and flux_date and catalog_date != flux_date)
+    if conflict:
+        source, label = "product_catalog", f"商品列表（流量页为 {flux_date}）"
+    elif catalog_date and catalog_date == flux_date:
+        source, label = "both_matched", "商品列表＋流量页已核对"
+        catalog_time = catalog_time or flux_time
+    elif catalog_date:
+        source, label = "product_catalog", "商品列表"
+    elif flux_date:
+        source, label = "flux_list", "流量页首次入站"
+    else:
+        source, label = "missing", "待采集"
+    return {"siteJoinDate": catalog_date or flux_date,
+            "siteJoinTime": catalog_time if catalog_date else flux_time,
+            "siteJoinSource": source, "siteJoinSourceLabel": label,
+            "siteJoinConflict": conflict, "siteJoinAltDate": flux_date if conflict else ""}
+
+
+def _site_join_observation(row):
+    value = row.get("siteJoinDate")
+    if collector.parse_site_join_date(value) is None:
+        return None
+    instant = row.get("siteJoinTime")
+    return value, instant if collector.valid_site_join_time(instant) else ""
+
+
 def state(connect, mall_id):
     mall = str(mall_id or "").strip()
     if not re.fullmatch(r"\d{1,40}", mall):
@@ -233,6 +263,9 @@ def state(connect, mall_id):
                    for row in _rows(db, "products", mall)]
         activities = _rows(db, "activities", mall)
         boosts = _rows(db, "accelerators", mall)
+        flux_joins = {row["spu_id"]: (row["captured"], (row["join_date"], row["join_time"]))
+                      for row in db.execute("""SELECT spu_id, join_date, join_time, captured
+                          FROM collector_flux_site_joins WHERE mall_id=?""", (mall,))}
         known = {str(json.loads(row["payload"]).get("spuId") or "") for row in db.execute(
             "SELECT payload FROM collector_records WHERE dataset='products' AND mall_id=?", (mall,))}
         known.discard("")
@@ -260,12 +293,17 @@ def state(connect, mall_id):
         })
     by_spu_boost = {}
     for row in boosts:
-        by_spu_boost.setdefault(str(row.get("spuId") or ""), []).append({
+        spu = str(row.get("spuId") or "")
+        by_spu_boost.setdefault(spu, []).append({
             **row, "statusLabel": BOOST_LABELS.get(row.get("status"), "待确认"),
             "freshness": freshness(row["_captured"], now),
         })
+        if row.get("siteName") == "美国站" and (observed := _site_join_observation(row)):
+            if spu not in flux_joins or row["_captured"] > flux_joins[spu][0]:
+                flux_joins[spu] = row["_captured"], observed
 
     grouped = {}
+    catalog_joins = {}
     for row in current:
         spu = str(row.get("spuId") or "")
         if not spu:
@@ -276,6 +314,11 @@ def state(connect, mall_id):
             item["saleStatus"] = sale
         if sale != "on_sale":
             continue
+        observed = _site_join_observation(row)
+        if observed:
+            saved = catalog_joins.get(spu)
+            if not saved or observed[0] < saved[0] or (observed[0] == saved[0] and observed[1] and not saved[1]):
+                catalog_joins[spu] = observed
         image = str(row.get("imageUrl") or "")
         if image.startswith("https://") and image not in item["images"]:
             item["images"].append(image)
@@ -322,6 +365,8 @@ def state(connect, mall_id):
             (trash if sale == "not_on_sale" else pending).append(compact)
             continue
         item["skus"].sort(key=lambda sku: (sku["skcId"], sku["specification"], sku["skuId"]))
+        spu = item["spuId"]
+        item.update(_site_join_state(catalog_joins.get(spu), flux_joins[spu][1] if spu in flux_joins else None))
         item.update(product_rules.classify(item["skus"], category_config))
         item["categoryOverride"] = category_config["overrides"].get(item["spuId"], {}).get("category", "")
         if item["categoryOverride"]:
@@ -369,11 +414,18 @@ def state(connect, mall_id):
                          and not p["platformCategoryConflict"] for p in active)
     official_conflicts = sum(p["platformCategoryConflict"] for p in active)
     official_missing = len(active) - official_count - official_conflicts
+    join_dates = Counter(p["siteJoinDate"] for p in active if p["siteJoinDate"])
+    join_conflicts = sum(p["siteJoinConflict"] for p in active)
+    join_observed = sum(join_dates.values())
     return {
         "success": True, "mallId": mall, "generatedAt": now.isoformat(),
         "products": active, "trash": trash, "pending": pending, "categoryConfig": category_config,
         "categoryCoverage": {"matched": official_count, "missing": official_missing,
                              "conflicts": official_conflicts, "total": len(active)},
+        "siteJoinCoverage": {"matched": join_observed - join_conflicts, "missing": len(active) - join_observed,
+                             "conflicts": join_conflicts, "total": len(active)},
+        "siteJoinNodes": [{"date": value, "count": count, "isBatch": count >= 2}
+                          for value, count in sorted(join_dates.items(), reverse=True)],
         "counts": {"onSale": len(active), "notOnSale": len(trash), "unknown": len(pending),
                    "platformCategorized": official_count, "platformCategoryMissing": official_missing,
                    "platformCategoryConflicts": official_conflicts,

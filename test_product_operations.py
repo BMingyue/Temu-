@@ -58,6 +58,65 @@ class ProductOperationsTests(unittest.TestCase):
                 "activityName": "黑五", "siteName": "美国站", "siteId": "100", "dailyPrice": 80,
                 "activityPrice": 60, "currency": "CNY", "statusKey": "active", "sessionStatus": 2, **patch}
 
+    def test_site_join_reconciles_catalog_and_latest_valid_us_flow_by_spu(self):
+        instant = "2026-11-27T16:03:00Z"
+        self.upload([
+            self.product(siteJoinDate="2026-11-29"),
+            self.product(skc="200002", sku="300002", siteJoinDate="2026-11-28", siteJoinTime=instant),
+            self.product("100002", "200003", "300003", siteJoinDate="2026-11-28"),
+            self.product("100003", "200004", "300004"),
+            self.product("100004", "200005", "300005", siteJoinDate="2026-11-27"),
+            self.product("100005", "200006", "300006"),
+        ])
+        base = datetime.fromisoformat(self.captured)
+        self.upload([
+            self.boost(siteJoinDate="2026-11-28", siteJoinSource="temu_flux_list_site_join_v1"),
+            {**self.boost(siteJoinDate="2026-11-26"), "spuId": "100002"},
+            {**self.boost(siteJoinDate="2026-11-26"), "spuId": "100003"},
+            {**self.boost(siteJoinDate="2026-11-22"), "spuId": "100005", "siteName": "德国站"},
+        ], kind="accelerators")
+        self.upload([{**self.boost(siteJoinDate="2026-11-25"), "spuId": "100003"}],
+                    kind="accelerators", captured=(base + timedelta(minutes=1)).isoformat())
+        self.upload([{**self.boost(), "spuId": "100003"}],
+                    kind="accelerators", captured=(base + timedelta(minutes=2)).isoformat())
+        self.upload([{**self.boost(siteJoinDate="2026-11-30"), "spuId": "100003"}],
+                    kind="accelerators", captured=(base - timedelta(minutes=1)).isoformat())
+        self.upload([{**self.boost(siteJoinDate="2026-11-23"), "spuId": "100005"}],
+                    kind="accelerators", mall="222")
+        result = self.state()
+        first, conflict, flux, catalog, missing = result["products"]
+        self.assertEqual((first["siteJoinDate"], first["siteJoinTime"], first["siteJoinSource"], first["siteJoinSourceLabel"]),
+                         ("2026-11-28", instant, "both_matched", "商品列表＋流量页已核对"))
+        self.assertEqual((conflict["siteJoinDate"], conflict["siteJoinAltDate"], conflict["siteJoinSource"]),
+                         ("2026-11-28", "2026-11-26", "product_catalog"))
+        self.assertTrue(conflict["siteJoinConflict"])
+        self.assertEqual(conflict["siteJoinSourceLabel"], "商品列表（流量页为 2026-11-26）")
+        self.assertEqual((flux["siteJoinDate"], flux["siteJoinSource"]), ("2026-11-25", "flux_list"))
+        self.assertEqual((catalog["siteJoinDate"], catalog["siteJoinSource"]), ("2026-11-27", "product_catalog"))
+        self.assertEqual((missing["siteJoinDate"], missing["siteJoinTime"], missing["siteJoinSource"]), ("", "", "missing"))
+        self.assertEqual(result["siteJoinCoverage"], {"matched": 3, "missing": 1, "conflicts": 1, "total": 5})
+        self.assertEqual(result["siteJoinNodes"], [
+            {"date": "2026-11-28", "count": 2, "isBatch": True},
+            {"date": "2026-11-27", "count": 1, "isBatch": False},
+            {"date": "2026-11-25", "count": 1, "isBatch": False},
+        ])
+
+    def test_site_join_fields_validate_before_products_or_accelerators_are_stored(self):
+        invalid = [
+            {"siteJoinDate": "2026-02-29"}, {"siteJoinDate": "2026/11/28"}, {"siteJoinDate": 20261128},
+            {"siteJoinTime": False}, {"siteJoinTime": "not-time"},
+            {"siteJoinSource": "catalog"},
+            {"siteJoinDate": "2026-11-28", "siteJoinSource": "catalog\u007f"},
+            {"siteJoinDate": "2026-11-28", "siteJoinSource": "a" * 101},
+        ]
+        for kind, row in (("products", self.product()), ("accelerators", self.boost())):
+            for patch in invalid:
+                with self.subTest(kind=kind, patch=patch), self.assertRaisesRegex(ValueError, "加站"):
+                    self.upload([{**row, **patch}], kind=kind)
+            self.upload([{**row, "siteJoinDate": "2024-02-29", "siteJoinTime": "", "siteJoinSource": "observed"}],
+                        kind=kind)
+        self.assertEqual(self.state()["products"][0]["siteJoinDate"], "2024-02-29")
+
     def test_full_on_sale_snapshot_classifies_legacy_blank_status(self):
         self.upload([self.product()])
         data = self.state()
