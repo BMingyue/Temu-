@@ -76,7 +76,7 @@
       fields.set(key, entry);
     }
   }
-  const FLOW_SITE_JOIN_KEYS = [...SITE_JOIN_KEYS, "firstSiteTime", "firstSiteDate", "firstJoinTime", "firstAddTime"];
+  const FLOW_SITE_JOIN_KEYS = [...SITE_JOIN_KEYS, "firstBindSiteTimeStr", "firstSiteTime", "firstSiteDate", "firstJoinTime", "firstAddTime"];
   async function readBatch(payload={},postFn){
     if(!object(payload)||typeof postFn!=="function")throw Error("加速器查询缺少有效参数或原生请求器");
     const mall=id(payload.mallId),capturedMall=id(payload.capturedMallId),marker=payload.marker;
@@ -150,6 +150,7 @@
     }
     if(items.length!==total)throw Error("加速器小批列表未读全：已返回 "+items.length+" / "+total+"，不能判定未开启");
     const attention=new Map();
+    const siteJoinBySpu=new Map();
     const siteJoinFields=new Map();
     if(payload.includeTrafficAttention===true){
       // Read native rows without growing/eligibility/warning filters. Membership
@@ -188,7 +189,40 @@
         const code=Object.hasOwn(item,"flowLimitStatus")&&Number.isInteger(item.flowLimitStatus)&&Object.hasOwn(ATTENTION_LABELS,item.flowLimitStatus)?item.flowLimitStatus:null;
         rememberFlowSiteJoinSchema(item,siteJoinFields);
         const siteJoin = readSiteJoin(item,FLOW_SITE_JOIN_KEYS,"temu_flux_list_site_join_v1");
-        attention.set(productId,{code,siteJoin});
+        attention.set(productId,code);
+        if(siteJoin)siteJoinBySpu.set(productId,siteJoin);
+      }
+      if(payload.includeSiteJoinFallback===true){
+        // timeDimension=1 (近1日) omits zero-view or brand-new today items;
+        // best-effort read firstBindSiteTime from 近30日 (5) then 实时 (0) without touching badges.
+        let missingSiteJoin=productIds.filter(pid=>!siteJoinBySpu.has(pid));
+        for(const [dim,dimLabel] of [[5,"近30日加站时间补查"],[0,"实时加站时间补查"]]){
+          if(!missingSiteJoin.length)break;
+          let fallbackResponse;
+          try{
+            fallbackResponse=await postFn(ENDPOINT,{pageSize:PAGE_SIZE,pageNumber:1,timeDimension:dim,productIdList:missingSiteJoin.map(Number),siteIdList:[US_SITE]},{...headers},{label:dimLabel});
+          }catch{continue;}
+          assertContext();
+          const fval=fallbackResponse?.result;
+          if(!object(fallbackResponse)||fallbackResponse.success!==true||!object(fval)||!Array.isArray(fval.pageItems))continue;
+          let scopeOk=true;
+          for(const scope of [fallbackResponse,fval]){
+            for(const key of ["mallId","mall_id"])if(Object.hasOwn(scope,key)&&id(scope[key])!==mall)scopeOk=false;
+            if((Object.hasOwn(scope,"siteId")&&scope.siteId!==US_SITE)||(Object.hasOwn(scope,"siteName")&&!usSiteName(scope.siteName)))scopeOk=false;
+          }
+          if(!scopeOk)continue;
+          const wanted=new Set(missingSiteJoin);
+          for(const item of fval.pageItems){
+            if(!object(item))continue;
+            const pid=id(item.productId);
+            if(!pid||!wanted.has(pid)||item.siteId!==US_SITE||!usSiteName(item.siteName))continue;
+            if(["mallId","mall_id"].some(key=>Object.hasOwn(item,key)&&id(item[key])!==mall))continue;
+            rememberFlowSiteJoinSchema(item,siteJoinFields);
+            const siteJoin=readSiteJoin(item,FLOW_SITE_JOIN_KEYS,"temu_flux_list_site_join_v1");
+            if(siteJoin)siteJoinBySpu.set(pid,siteJoin);
+          }
+          missingSiteJoin=productIds.filter(pid=>!siteJoinBySpu.has(pid));
+        }
       }
     }
     const diagnostics=[];
@@ -197,7 +231,8 @@
         "商品信息存在“流量加速中”标志：原生 flowGrowStatus=1":
         "本批同店美国站完整“流量加速中”集合已核对；商品不在集合，按用户确认的标志规则判为未开启";
       diagnostics.push({spuId:productId,code:enabled?"badge_present":"badge_absent",message});
-      const {code=null,siteJoin}=attention.get(productId)||{};
+      const code=attention.get(productId)??null;
+      const siteJoin=siteJoinBySpu.get(productId);
       return {mallId:mall,spuId:productId,skcId:"",skuId:"",siteId:US_SITE,siteName:"美国站",status:enabled?"enabled":"disabled",
         sourceUrl:ORIGIN+PATH,evidence:message,
         ...siteJoin,

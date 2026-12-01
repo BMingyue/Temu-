@@ -1,4 +1,5 @@
 """Validate and generate the four-column Temu price adjustment workbook."""
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from io import BytesIO
 import re
@@ -12,7 +13,32 @@ HEADERS = {
 CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 US_SITE = "美国站"
 MAX_PRICE = Decimal("9999999")
+MAX_ROWS_PER_SHEET = 100
 CENT = Decimal("0.01")
+BEIJING = timezone(timedelta(hours=8))
+
+
+def _timestamp(value):
+    if value is None or value == "":
+        return datetime.now(BEIJING).strftime("%Y%m%d%H%M")
+    text = str(value).strip()
+    if not re.fullmatch(r"[0-9]{12}", text):
+        raise ValueError("导出时间命名须为 12 位数字（如 202612011543）")
+    try:
+        datetime.strptime(text, "%Y%m%d%H%M")
+    except ValueError:
+        raise ValueError("导出时间命名格式无效（如 202612011543）") from None
+    return text
+
+
+def _batch_suffix(index_value, total_value):
+    if index_value is None and total_value is None:
+        return ""
+    if (isinstance(index_value, bool) or isinstance(total_value, bool)
+            or not isinstance(index_value, int) or not isinstance(total_value, int)
+            or total_value < 1 or not 1 <= index_value <= total_value or total_value > 100):
+        raise ValueError("导出批次编号无效")
+    return "" if total_value == 1 else f"-{index_value}"
 
 
 def _price(value, item_id):
@@ -34,8 +60,10 @@ def export_sheet(body, connect=None):
         raise ValueError("请先选择非服饰商品或服饰商品")
     product_type = body["product_type"]
     rows = body.get("rows")
-    if not isinstance(rows, list) or not 1 <= len(rows) <= 5000:
-        raise ValueError("每张表须包含 1 至 5000 行商品")
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_ROWS_PER_SHEET:
+        raise ValueError(f"单张调价表须包含 1 至 {MAX_ROWS_PER_SHEET} 行商品（Temu 批量调价单批上限为 {MAX_ROWS_PER_SHEET} 行）")
+    stamp = _timestamp(body.get("timestamp"))
+    suffix = _batch_suffix(body.get("batch_index"), body.get("batch_total"))
     normalized = []
     seen = set()
     for index, row in enumerate(rows, start=1):
@@ -77,6 +105,7 @@ def export_sheet(body, connect=None):
     with BytesIO() as stream:
         workbook.save(stream)
         data = stream.getvalue()
-    return {"bytes": data, "filename": f"Temu-{sheet.title}.xlsx",
-            "ascii_filename": f"temu-price-adjustment-{product_type}.xlsx",
+    file_name = f"{stamp}{suffix}.xlsx"
+    return {"bytes": data, "filename": file_name,
+            "ascii_filename": file_name,
             "row_count": len(normalized), "product_type": product_type}

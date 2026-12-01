@@ -4,7 +4,7 @@ const {test} = require('node:test');
 
 const now = new Date().toISOString();
 const mall = '111';
-const shops = [{mall_id: mall, name: '调价测试店'}, {mall_id: '222', name: '单品日期店'}];
+const shops = [{mall_id: mall, name: '调价测试店'}, {mall_id: '222', name: '单品日期店'}, {mall_id: '333', name: '大批量分批店'}];
 const variant = (skuId, skcId, specification, declaredPrice) => ({skuId, skcId, specification, declaredPrice, activities: []});
 const product = (spuId, siteJoinDate, skus, patch = {}) => ({
   spuId, siteJoinDate, siteJoinSourceLabel: '商品列表',
@@ -58,11 +58,15 @@ async function openPage(t) {
     if (request.method() !== 'GET') {
       writes.push({path: url.pathname, local: request.headers()['x-workbench'], body: request.postDataJSON()});
       if (url.pathname !== '/api/features/price-adjustment-sheet') return route.abort('blockedbyclient');
-      if (writes.length === 1) return route.fulfill({status: 400, json: {error: '测试接口错误，请重试'}});
+      const payload = request.postDataJSON();
+      if (writes.length === 1 && payload.batch_total === 1) return route.fulfill({status: 400, json: {error: '测试接口错误，请重试'}});
+      const stamp = payload.timestamp || '202612011543';
+      const suffix = payload.batch_total > 1 ? `-${payload.batch_index}` : '';
+      const name = `${stamp}${suffix}.xlsx`;
       return route.fulfill({
         contentType: xlsxType,
-        headers: {'Content-Disposition': "attachment; filename=export.xlsx; filename*=UTF-8''" + encodeURIComponent('Temu-非服饰调价.xlsx')},
-        body: Buffer.from('xlsx-download-test'),
+        headers: {'Content-Disposition': `attachment; filename="${name}"; filename*=UTF-8''` + encodeURIComponent(name)},
+        body: Buffer.from('xlsx-download-test-' + name),
       });
     }
     let body = {};
@@ -83,7 +87,15 @@ async function openPage(t) {
         body = {mallId: requestedMall, health: {items: [], unclearedCount: 0}, trafficAttention: {items: []}, window: {active: false}, forceModal: false};
         break;
       case '/api/features/product-status': {
-        const rows = requestedMall === '222' ? [product('22201', '2026-11-24', [variant('301', '201', 'S', 20)])] : products;
+        const rows = requestedMall === '222'
+          ? [product('22201', '2026-11-24', [variant('301', '201', 'S', 20)])]
+          : requestedMall === '333'
+            ? Array.from({length: 35}, (_, i) => product(String(33300 + i), '2026-12-01', [
+                variant(String(400000 + i * 3 + 1), String(500000 + i), '60×40cm', 30),
+                variant(String(400000 + i * 3 + 2), String(500000 + i), '80×50cm', 45),
+                variant(String(400000 + i * 3 + 3), String(500000 + i), '90×60cm', 60),
+              ]))
+            : products;
         body = {mallId: requestedMall, products: rows, trash: [{spuId: '90001', saleStatusLabel: '不在售'}], pending: [],
           categoryConfig: {rules: [], revision: 1}, counts: {onSale: rows.length, notOnSale: 1, unknown: 0, skus: rows.length, enrolled: 1},
           sources: {products: {captured: now}, activities: {captured: now}, accelerators: {captured: now}}};
@@ -250,15 +262,52 @@ test('price wizard chooses type and scope first, supports all pricing modes, and
   const downloadEvent = page.waitForEvent('download');
   await exportButton.click();
   const download = await downloadEvent;
-  assert.equal(download.suggestedFilename(), 'Temu-非服饰调价.xlsx');
+  assert.match(download.suggestedFilename(), /^\d{12}\.xlsx$/);
   assert.equal(await download.failure(), null);
-  const expected = {path: '/api/features/price-adjustment-sheet', local: 'local', body: {
-    product_type: 'non_apparel',
-    rows: [[skuA, '18.05'], [skuB, '9.55'], [skuC, '21.10']].map(([id, daily_price]) => ({id, site: '美国站', daily_price})),
-  }};
-  assert.deepEqual(writes, [expected, expected]);
-  await dialog.getByText('已导出 Temu 调价表格（3 行）', {exact: true}).waitFor();
+  assert.equal(writes.length, 2);
+  for (const write of writes) {
+    assert.equal(write.path, '/api/features/price-adjustment-sheet');
+    assert.equal(write.local, 'local');
+    assert.equal(write.body.product_type, 'non_apparel');
+    assert.match(write.body.timestamp, /^\d{12}$/);
+    assert.equal(write.body.batch_index, 1);
+    assert.equal(write.body.batch_total, 1);
+    assert.deepEqual(write.body.rows, [[skuA, '18.05'], [skuB, '9.55'], [skuC, '21.10']].map(([id, daily_price]) => ({id, site: '美国站', daily_price})));
+  }
+  await dialog.getByText(/已导出 Temu 调价表格 \d{12}\.xlsx（3 行）/).waitFor();
   await page.keyboard.press('Escape');
   await dialog.waitFor({state: 'hidden'});
+  assert.deepEqual(errors, []);
+});
+
+test('price wizard automatically splits >100 rows into 100-row timestamped xlsx batches', async t => {
+  const {page, errors, writes} = await openPage(t);
+  await page.getByLabel('商品状态店铺', {exact: true}).selectOption('333');
+  await page.getByRole('button', {name: '智能生成调价表格（当前筛选 35 个 SPU）', exact: true}).click();
+  const dialog = page.getByRole('dialog', {name: '智能生成调价表格', exact: true});
+  await dialog.getByRole('radio', {name: /^非服饰商品/}).check();
+  await dialog.getByText(/共 105 行可导出.*将自动拆分为 2 个 \.xlsx 文件（每批最多 100 行）/).waitFor();
+  await dialog.getByRole('radio', {name: '统一一口价', exact: true}).check();
+  await dialog.getByLabel('统一日常申报价').fill('29.99');
+  await dialog.getByRole('button', {name: '应用到全部行', exact: true}).click();
+  const exportBtn = dialog.getByRole('button', {name: '导出 Temu 调价表格（共 2 个 .xlsx，每批≤100行）', exact: true});
+  const downloaded = [];
+  page.on('download', d => downloaded.push(d));
+  await exportBtn.click();
+  await dialog.getByText(/已按每批 100 行拆分导出 2 个调价表格（共 105 行）/).waitFor();
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0].body.rows.length, 100);
+  assert.equal(writes[1].body.rows.length, 5);
+  assert.equal(writes[0].body.timestamp, writes[1].body.timestamp);
+  assert.match(writes[0].body.timestamp, /^\d{12}$/);
+  assert.equal(writes[0].body.batch_index, 1);
+  assert.equal(writes[0].body.batch_total, 2);
+  assert.equal(writes[1].body.batch_index, 2);
+  assert.equal(writes[1].body.batch_total, 2);
+  assert.equal(downloaded.length, 2);
+  assert.equal(downloaded[0].suggestedFilename(), `${writes[0].body.timestamp}-1.xlsx`);
+  assert.equal(downloaded[1].suggestedFilename(), `${writes[0].body.timestamp}-2.xlsx`);
+  await dialog.getByRole('button', {name: new RegExp(`重下第 1 批 · ${writes[0].body.timestamp}-1\\.xlsx（100行）`)}).waitFor();
+  await dialog.getByRole('button', {name: new RegExp(`重下第 2 批 · ${writes[0].body.timestamp}-2\\.xlsx（5行）`)}).waitFor();
   assert.deepEqual(errors, []);
 });

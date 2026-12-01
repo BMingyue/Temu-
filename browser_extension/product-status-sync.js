@@ -303,7 +303,7 @@ async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", 
     for(let offset=0;offset<targets.spuIds.length;offset+=20){
       await guard();
       const productIds=targets.spuIds.slice(offset,offset+20),batchIds=new Set(productIds);
-      const result=await wbAutoCall(ownTabId,"ACCELERATORS_QUERY",{mallId:mall,marker,productIds,includeTrafficAttention:true,
+      const result=await wbAutoCall(ownTabId,"ACCELERATORS_QUERY",{mallId:mall,marker,productIds,includeTrafficAttention:true,includeSiteJoinFallback:true,
         skcIdsBySpu:Object.fromEntries(productIds.map(id=>[id,targets.skcIdsBySpu[id]]))},{readyTimeout:0});
       await guard();
       if(String(result.sourceMallId||"")!==mall)throw Error("原生加速器查询店铺不匹配");

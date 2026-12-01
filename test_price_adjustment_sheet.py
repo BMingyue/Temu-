@@ -21,7 +21,7 @@ class WorkbookTests(unittest.TestCase):
         for product_type, (title, id_header) in expected.items():
             with self.subTest(product_type=product_type):
                 ids = ["001234567890", "1234567890123456789012345678901234567890"]
-                result = adjustment.export_sheet({"product_type": product_type, "rows": [
+                result = adjustment.export_sheet({"product_type": product_type, "timestamp": "202612011543", "rows": [
                     {"id": ids[0], "daily_price": "2.675", "activity_price": "1.50"},
                     {"id": ids[1], "site": "美国站", "daily_price": "9999999"},
                 ]})
@@ -47,14 +47,39 @@ class WorkbookTests(unittest.TestCase):
                 workbook.close()
                 self.assertEqual(result["row_count"], 2)
                 self.assertEqual(result["product_type"], product_type)
-                self.assertEqual(result["filename"], f"Temu-{title}.xlsx")
-                self.assertTrue(result["ascii_filename"].isascii())
+                self.assertEqual(result["filename"], "202612011543.xlsx")
+                self.assertEqual(result["ascii_filename"], "202612011543.xlsx")
+
+    def test_timestamp_and_multi_batch_filenames_and_100_row_cap(self):
+        batch1 = adjustment.export_sheet({
+            "product_type": "non_apparel", "timestamp": "202612011543",
+            "batch_index": 1, "batch_total": 2,
+            "rows": [{"id": str(100000 + i), "daily_price": "19.90"} for i in range(100)],
+        })
+        batch2 = adjustment.export_sheet({
+            "product_type": "non_apparel", "timestamp": "202612011543",
+            "batch_index": 2, "batch_total": 2,
+            "rows": [{"id": "200001", "daily_price": "19.90"}],
+        })
+        self.assertEqual(batch1["filename"], "202612011543-1.xlsx")
+        self.assertEqual(batch2["filename"], "202612011543-2.xlsx")
+        self.assertEqual(batch1["row_count"], 100)
+        default_named = adjustment.export_sheet({"product_type": "apparel", "rows": [{"id": "1001", "daily_price": "10"}]})
+        self.assertRegex(default_named["filename"], r"^\d{12}\.xlsx$")
+        with self.assertRaisesRegex(ValueError, "100"):
+            adjustment.export_sheet({
+                "product_type": "non_apparel",
+                "rows": [{"id": str(100000 + i), "daily_price": "10"} for i in range(101)],
+            })
+        for bad in ({"timestamp": "20261201"}, {"timestamp": "202699991543"}, {"batch_index": 2, "batch_total": 1}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                adjustment.export_sheet({"product_type": "apparel", "rows": [{"id": "1", "daily_price": "10"}], **bad})
 
     def test_envelope_id_and_site_validation(self):
         row = {"id": "012345678901", "daily_price": "10.00"}
         for body in ([], {}, {"product_type": "wrong", "rows": [row]},
                      {"product_type": "apparel", "rows": []}, {"product_type": "apparel", "rows": {}},
-                     {"product_type": "apparel", "rows": [row] * 5001}):
+                     {"product_type": "apparel", "rows": [row] * 101}):
             with self.subTest(body_type=type(body)), self.assertRaises(ValueError):
                 adjustment.export_sheet(body)
         for invalid in (None, {**row, "id": "=A1"}, {**row, "id": "1" * 41}, {**row, "id": False},
@@ -81,7 +106,7 @@ class ExportHttpTests(unittest.TestCase):
             thread.start()
             try:
                 endpoint = f"http://127.0.0.1:{server.server_port}/api/features/price-adjustment-sheet"
-                body = {"product_type": "apparel", "rows": [{"id": "000987654321", "daily_price": "12.05"}]}
+                body = {"product_type": "apparel", "timestamp": "202612011543", "rows": [{"id": "000987654321", "daily_price": "12.05"}]}
 
                 def post(payload, local=True, origin=None):
                     headers = {"Content-Type": "application/json"}
@@ -96,8 +121,8 @@ class ExportHttpTests(unittest.TestCase):
                     self.assertEqual(response.headers["Content-Type"], adjustment.CONTENT_TYPE)
                     self.assertEqual(response.headers["Cache-Control"], "no-store")
                     disposition = response.headers["Content-Disposition"]
-                    self.assertIn('attachment; filename="temu-price-adjustment-apparel.xlsx"', disposition)
-                    self.assertEqual(unquote(disposition.split("filename*=UTF-8''")[-1]), "Temu-服饰调价.xlsx")
+                    self.assertIn('attachment; filename="202612011543.xlsx"', disposition)
+                    self.assertEqual(unquote(disposition.split("filename*=UTF-8''")[-1]), "202612011543.xlsx")
                     data = response.read()
                     self.assertEqual(int(response.headers["Content-Length"]), len(data))
                     self.assertEqual(load_workbook(BytesIO(data)).active["A2"].value, "000987654321")
@@ -110,7 +135,7 @@ class ExportHttpTests(unittest.TestCase):
                     post({**body, "rows": []})
                 with invalid.exception as response:
                     self.assertEqual(response.code, 400)
-                    self.assertIn("5000", json.load(response)["error"])
+                    self.assertIn("100", json.load(response)["error"])
             finally:
                 server.shutdown()
                 thread.join(timeout=5)

@@ -21,6 +21,7 @@ type Draft = Record<string, string>;
 
 const US_SITE = '美国站';
 const MAX_PRICE_CENTS = 999999900;
+const BATCH_SIZE = 100;
 const MAX_ROWS = 5000;
 const MISSING_SPEC = '未标注规格';
 const TYPE_LABELS = {non_apparel: 'SKU ID', apparel: 'SKC ID'};
@@ -129,7 +130,13 @@ function adjustedCents(original: number, change: number, adjustment: Adjustment)
   return Number((BigInt(original) * BigInt(change) + BigInt(500000)) / BigInt(1000000));
 }
 
-function downloadName(disposition: string | null, productType: ProductType) {
+function beijingTimestamp(now = new Date()) {
+  const shifted = new Date(now.getTime() + 8 * 60 * 60 * 1000);
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${shifted.getUTCFullYear()}${pad(shifted.getUTCMonth() + 1)}${pad(shifted.getUTCDate())}${pad(shifted.getUTCHours())}${pad(shifted.getUTCMinutes())}`;
+}
+
+function downloadName(disposition: string | null, fallbackName: string) {
   const encoded = /filename\*=UTF-8''([^;\s]+)/i.exec(disposition || '')?.[1];
   if (encoded) {
     try {
@@ -139,7 +146,18 @@ function downloadName(disposition: string | null, productType: ProductType) {
       // Fall through to a predictable filename if the header is malformed.
     }
   }
-  return `temu-price-adjustment-${productType}.xlsx`;
+  return fallbackName;
+}
+
+function triggerDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const download = document.createElement('a');
+  download.href = url;
+  download.download = filename;
+  document.body.appendChild(download);
+  download.click();
+  download.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 
 type ModalProps = {
@@ -221,8 +239,14 @@ function PriceDetails({productType, products, presetState}: {
   const [feedback, setFeedback] = useState('');
   const [error, setError] = useState('');
   const [exporting, setExporting] = useState(false);
+  const [exportedFiles, setExportedFiles] = useState<{index: number; filename: string; count: number; blob: Blob}[]>([]);
   const exportRequest = useRef<AbortController | null>(null);
   useEffect(() => () => exportRequest.current?.abort(), []);
+  const batches = useMemo(() => {
+    const chunks: PriceRow[][] = [];
+    for (let offset = 0; offset < rows.length; offset += BATCH_SIZE) chunks.push(rows.slice(offset, offset + BATCH_SIZE));
+    return chunks;
+  }, [rows]);
 
   const presets = presetState?.items || [];
   const selectedPreset = presets.find(preset => preset.name === (presetName ?? presetState?.active));
@@ -274,34 +298,53 @@ function PriceDetails({productType, products, presetState}: {
     exportRequest.current = controller;
     setExporting(true);
     setError('');
+    setExportedFiles([]);
+    const stamp = beijingTimestamp();
+    const total = batches.length;
+    const generated: {index: number; filename: string; count: number; blob: Blob}[] = [];
     try {
-      const response = await fetch('/api/features/price-adjustment-sheet', {
-        method: 'POST', headers: {'Content-Type': 'application/json', 'X-Workbench': 'local'},
-        signal: controller.signal,
-        body: JSON.stringify({product_type: productType, rows: rows.map(row => ({
-          id: row.id, site: US_SITE, daily_price: centsText(priceInput(prices[row.id])),
-        }))}),
+      for (let index = 0; index < total; index++) {
+        const chunk = batches[index];
+        const fallbackName = total === 1 ? `${stamp}.xlsx` : `${stamp}-${index + 1}.xlsx`;
+        const response = await fetch('/api/features/price-adjustment-sheet', {
+          method: 'POST', headers: {'Content-Type': 'application/json', 'X-Workbench': 'local'},
+          signal: controller.signal,
+          body: JSON.stringify({
+            product_type: productType,
+            timestamp: stamp,
+            batch_index: index + 1,
+            batch_total: total,
+            rows: chunk.map(row => ({
+              id: row.id, site: US_SITE, daily_price: centsText(priceInput(prices[row.id])),
+            })),
+          }),
+        });
+        if (!response.ok) {
+          const body = await response.json().catch(() => ({})) as {error?: string};
+          throw Error(body.error || `导出第 ${index + 1} 批失败（HTTP ${response.status}）`);
+        }
+        if (response.headers.get('Content-Type')?.split(';')[0] !== 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') {
+          throw Error('导出接口未返回 Excel 文件。');
+        }
+        const blob = await response.blob();
+        if (controller.signal.aborted) return;
+        const filename = downloadName(response.headers.get('Content-Disposition'), fallbackName);
+        generated.push({index: index + 1, filename, count: chunk.length, blob});
+        triggerDownload(blob, filename);
+        if (index + 1 < total) await new Promise(resolve => window.setTimeout(resolve, 250));
+      }
+      setExportedFiles(generated);
+      mingyueToast({
+        title: total > 1
+          ? `已按每批 ${BATCH_SIZE} 行拆分导出 ${total} 个调价表格（共 ${rows.length} 行）`
+          : `已导出 Temu 调价表格 ${generated[0]?.filename || ''}（${rows.length} 行）`,
+        tone: 'jade',
       });
-      if (!response.ok) {
-        const body = await response.json().catch(() => ({})) as {error?: string};
-        throw Error(body.error || `导出失败（HTTP ${response.status}）`);
-      }
-      if (response.headers.get('Content-Type')?.split(';')[0] !== 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') {
-        throw Error('导出接口未返回 Excel 文件。');
-      }
-      const blob = await response.blob();
-      if (controller.signal.aborted) return;
-      const url = URL.createObjectURL(blob);
-      const download = document.createElement('a');
-      download.href = url;
-      download.download = downloadName(response.headers.get('Content-Disposition'), productType);
-      document.body.appendChild(download);
-      download.click();
-      download.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 30000);
-      mingyueToast({title: `已导出 Temu 调价表格（${rows.length} 行）`, tone: 'jade'});
     } catch (reason) {
-      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : '导出失败，请稍后重试。');
+      if (!controller.signal.aborted) {
+        if (generated.length) setExportedFiles(generated);
+        setError(reason instanceof Error ? reason.message : '导出失败，请稍后重试。');
+      }
     } finally {
       if (exportRequest.current === controller) exportRequest.current = null;
       if (!controller.signal.aborted) setExporting(false);
@@ -364,8 +407,8 @@ function PriceDetails({productType, products, presetState}: {
         <summary>{invalid.length} 条明细缺少有效数字 {TYPE_LABELS[productType]}，已剔除</summary>
         <ul>{invalid.map((item, index) => <li key={index}>{item}</li>)}</ul>
       </details>}
-      <p role="status">共 {rows.length} 行可导出 · 已填有效价格 {filled} / {rows.length} 行</p>
-      {rows.length > MAX_ROWS && <p role="alert">每张表最多 5000 行，请缩小调价范围后分批导出。</p>}
+      <p role="status">共 {rows.length} 行可导出 · 已填有效价格 {filled} / {rows.length} 行{batches.length > 1 ? ` · 将自动拆分为 ${batches.length} 个 .xlsx 文件（每批最多 ${BATCH_SIZE} 行）` : ''}</p>
+      {rows.length > MAX_ROWS && <p role="alert">单次最多处理 {MAX_ROWS} 行，请缩小调价范围后分批导出。</p>}
       {rows.length > 0 && <div className="tablewrap price-adjustment-preview" tabIndex={0} aria-label="调价明细表">
         <table>
           <thead><tr><th>{TYPE_LABELS[productType]}</th><th>SPU</th><th>规格</th><th>原申报价</th><th>站点</th>
@@ -392,8 +435,14 @@ function PriceDetails({productType, products, presetState}: {
       </div>}
       {error && <p role="alert">{error}</p>}
       <Button disabled={exporting || !rows.length || rows.length > MAX_ROWS || filled !== rows.length} onClick={exportWorkbook}>
-        {exporting ? '正在生成调价表格…' : '导出 Temu 调价表格（.xlsx）'}
+        {exporting ? '正在生成调价表格…' : batches.length > 1 ? `导出 Temu 调价表格（共 ${batches.length} 个 .xlsx，每批≤${BATCH_SIZE}行）` : '导出 Temu 调价表格（.xlsx）'}
       </Button>
+      {exportedFiles.length > 1 && <div className="price-adjustment-options" style={{marginTop: 8}}>
+        <small>如浏览器拦截了连续下载，可单独重下：</small>
+        {exportedFiles.map(file => <Button key={file.index} variant="outline" onClick={() => triggerDownload(file.blob, file.filename)}>
+          重下第 {file.index} 批 · {file.filename}（{file.count}行）
+        </Button>)}
+      </div>}
     </section>
   </>;
 }

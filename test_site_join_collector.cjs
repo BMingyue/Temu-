@@ -142,3 +142,45 @@ test('flow-only aliases use the existing two list requests and do not depend on 
   assert.equal(disabled.requests.length, 1);
   assert.ok(disabled.rows.every(row => !Object.hasOwn(row, 'siteJoinDate')));
 });
+
+test('flow site-join fallback recovers missing SPUs via 30-day (5) and realtime (0) without mutating badges', async () => {
+  const url = 'https://agentseller-us.temu.com/main/flux-analysis?wb_accelerator_status=owned';
+  const context = {URL, location: new URL(url), window: {}};
+  vm.createContext(context);
+  vm.runInContext(readFileSync(require.resolve('./browser_extension/accelerator-query.js'), 'utf8'), context);
+  const calls = [];
+  const post = async (endpoint, body) => {
+    calls.push(plain(body));
+    if (Object.hasOwn(body, 'flowGrowStatus')) return {success: true, result: {pageItems: [], total: 0}};
+    if (body.timeDimension === 1) {
+      return {success: true, result: {pageItems: [
+        {productId: '100001', siteId: 100, siteName: '美国站', flowLimitStatus: 0, firstBindSiteTime: '2026-09-23'},
+      ], total: 1}};
+    }
+    if (body.timeDimension === 5) {
+      return {success: true, result: {pageItems: [
+        {productId: '100002', siteId: 100, siteName: '美国站', flowLimitStatus: 2, firstBindSiteTime: '2026-09-28'},
+      ], total: 1}};
+    }
+    if (body.timeDimension === 0) {
+      return {success: true, result: {pageItems: [
+        {productId: '100003', siteId: 100, siteName: '美国站', firstBindSiteTimeStr: '2026-12-01 09:00:00'},
+      ], total: 1}};
+    }
+    return {success: true, result: {pageItems: [], total: 0}};
+  };
+  const result = await context.window.TemuAcceleratorQuery.readBatch({
+    mallId: '123', capturedMallId: '123', marker: 'owned', requestHeaders: {mallid: '123'},
+    productIds: ['100001', '100002', '100003', '100004'], includeTrafficAttention: true, includeSiteJoinFallback: true,
+  }, post);
+  assert.equal(calls.length, 4);
+  assert.deepEqual(calls[2].productIdList, [100002, 100003, 100004]);
+  assert.equal(calls[2].timeDimension, 5);
+  assert.deepEqual(calls[3].productIdList, [100003, 100004]);
+  assert.equal(calls[3].timeDimension, 0);
+  assert.equal(result.trafficAttentionRows, 1);
+  assert.equal(result.trafficAttentionKnown, 1);
+  assert.deepEqual(plain(result.rows.map(r => r.siteJoinDate || '')), ['2026-09-23', '2026-09-28', '2026-12-01', '']);
+  // Fallback never alters trafficAttention from timeDimension=1.
+  assert.deepEqual(plain(result.rows.map(r => r.trafficAttention)), [false, null, null, null]);
+});
