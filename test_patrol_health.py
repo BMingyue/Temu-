@@ -1,3 +1,5 @@
+import hashlib
+import json
 import sqlite3
 import unittest
 from contextlib import contextmanager
@@ -118,6 +120,32 @@ class PatrolHealthTests(unittest.TestCase):
         item = patrol.health_anomalies(self.connect, '123')[0]
         self.assertEqual(item['imageUrl'], 'https://img.example/a.jpg')
         self.assertEqual(item['activityNames'], ['限时秒杀'])
+
+    def test_alert_skc_ids_keep_legacy_keys_and_clears(self):
+        self.product.update(activityStatus='enrolled', acceleratorStatus='disabled')
+        health_identity = ['1', 'enrolled', 'disabled', False, ['有活动无加速器']]
+        traffic_identity = ['1', 'temu_native_flow_limit_v1', 2]
+        for kind, identity in [('health', health_identity), ('traffic_attention', traffic_identity)]:
+            with self.subTest(kind=kind):
+                if kind == 'traffic_attention':
+                    self.product.update(trafficAttentionStatus='attention',
+                                        trafficAttentionSource='temu_native_flow_limit_v1',
+                                        trafficAttentionFreshness={'stale': False})
+                def get_alert(mall):
+                    if kind == 'health':
+                        return patrol.health_anomalies(self.connect, mall)[0]
+                    return patrol.traffic_attention(self.connect, mall)['items'][0]
+
+                legacy_key = kind + ':' + hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+                self.product.update(skcIds=[], skus=[{'skcId': ' 302 '}, {'skcId': '301'}, {'skcId': '302'}, {}])
+                self.assertEqual(get_alert('123')['skcIds'], ['301', '302'])
+                self.assertEqual(get_alert('123')['alertKey'], legacy_key)
+                patrol.clear_alert({'mall_id': '123', 'kind': kind, 'alert_key': legacy_key, 'spu_id': '1'}, self.connect)
+                self.product['skcIds'] = ['401']
+                self.assertEqual(get_alert('123')['skcIds'], ['401'])
+                self.assertEqual(get_alert('123')['alertKey'], legacy_key)
+                self.assertTrue(get_alert('123')['cleared'])
+                self.assertFalse(get_alert('456')['cleared'])
 
     def test_snapshot_exposes_sources(self):
         self.mock.stop()

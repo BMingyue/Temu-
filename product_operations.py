@@ -266,9 +266,17 @@ def state(connect, mall_id):
         flux_joins = {row["spu_id"]: (row["captured"], (row["join_date"], row["join_time"]))
                       for row in db.execute("""SELECT spu_id, join_date, join_time, captured
                           FROM collector_flux_site_joins WHERE mall_id=?""", (mall,))}
-        known = {str(json.loads(row["payload"]).get("spuId") or "") for row in db.execute(
-            "SELECT payload FROM collector_records WHERE dataset='products' AND mall_id=?", (mall,))}
-        known.discard("")
+        known_skcs_by_spu: dict[str, set[str]] = {}
+        historical = (json.loads(row["payload"]) for row in db.execute(
+            "SELECT payload FROM collector_records WHERE dataset='products' AND mall_id=?", (mall,)))
+        for source in (historical, current):
+            for row in source:
+                spu = str(row.get("spuId") or "").strip()
+                if spu:
+                    skcs = known_skcs_by_spu.setdefault(spu, set())
+                    skc = str(row.get("skcId") or "").strip()
+                    if skc:
+                        skcs.add(skc)
         # A variant identity recovered from exact current SPU/SKC/price evidence
         # may supply its specification; eligibility/price are never copied here.
         evidence_specs = {}
@@ -344,7 +352,7 @@ def state(connect, mall_id):
 
     # A successful full on-sale snapshot is the only absence evidence.
     if product_scope and product_scope["meta"].get("complete") is True and product_scope["meta"].get("source") == "browser_extension" and str(product_scope["meta"].get("source_mall_id") or "") == mall and product_scope["meta"].get("sale_scope", "on_sale") == "on_sale":
-        for spu in known - set(grouped):
+        for spu in known_skcs_by_spu.keys() - grouped.keys():
             grouped[spu] = {"spuId": spu, "saleStatus": "not_on_sale", "skus": [], "images": []}
 
     # Check this shared activity set once, rather than once per on-sale SPU.
@@ -361,10 +369,12 @@ def state(connect, mall_id):
         item["saleStatusLabel"] = SALE_LABELS[sale]
         if sale != "on_sale":
             compact = {"spuId": item["spuId"], "saleStatus": sale, "saleStatusLabel": SALE_LABELS[sale],
-                       "captured": product_scope["captured"] if product_scope else ""}
+                       "captured": product_scope["captured"] if product_scope else "",
+                       "skcIds": sorted(known_skcs_by_spu.get(item["spuId"], set()))}
             (trash if sale == "not_on_sale" else pending).append(compact)
             continue
         item["skus"].sort(key=lambda sku: (sku["skcId"], sku["specification"], sku["skuId"]))
+        item["skcIds"] = sorted({sku["skcId"] for sku in item["skus"] if sku.get("skcId")})
         spu = item["spuId"]
         item.update(_site_join_state(catalog_joins.get(spu), flux_joins[spu][1] if spu in flux_joins else None))
         item.update(product_rules.classify(item["skus"], category_config))

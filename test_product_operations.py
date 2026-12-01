@@ -130,6 +130,7 @@ class ProductOperationsTests(unittest.TestCase):
         data = self.state()
         self.assertEqual(data["counts"]["notOnSale"], 1)
         self.assertEqual(data["trash"][0]["spuId"], "100002")
+        self.assertEqual(data["trash"][0]["skcIds"], ["200002"])
         self.assertNotIn("skus", data["trash"][0])
         self.assertEqual(feature_tools.catalog(self.connect, "123")["productCount"], 1)
         self.upload([self.product(), self.product("100002", "200002", "300002")])
@@ -160,6 +161,30 @@ class ProductOperationsTests(unittest.TestCase):
         self.assertEqual(data["counts"]["onSale"], 1)
         self.assertEqual(data["products"][0]["skuCount"], 1)
         self.assertEqual(data["counts"]["notOnSale"], 2)
+
+    def test_skc_ids_follow_product_status_and_mall(self):
+        self.upload([self.product("100001", "299001", "399001"), self.product("100004", "299004", "399004")],
+                    mall="999")
+        self.upload([
+            self.product("100001", "200002", "300001", onSale=True),
+            self.product("100001", "200002", "300002", onSale=True),
+            self.product("100001", "200001", "300003", onSale=True),
+            self.product("100002", "200003", "300004", lifecycleStatus="已下架/终止"),
+            self.product("100003", "200005", "300005"),
+            self.product("100004", "200004", "300006", onSale=True),
+        ], complete=False)
+        partial = self.state()
+        active = {row["spuId"]: row["skcIds"] for row in partial["products"]}
+        self.assertEqual(active["100001"], ["200001", "200002"])
+        self.assertEqual({row["spuId"]: row["skcIds"] for row in partial["trash"]}, {"100002": ["200003"]})
+        self.assertEqual({row["spuId"]: row["skcIds"] for row in partial["pending"]}, {"100003": ["200005"]})
+
+        self.upload([self.product()])
+        complete = self.state()
+        self.assertEqual(complete["products"][0]["skcIds"], ["200001"])
+        trash = {row["spuId"]: row["skcIds"] for row in complete["trash"]}
+        self.assertEqual(trash["100004"], ["200004"])
+        self.assertEqual(self.state("999")["products"][0]["skcIds"], ["299001"])
 
     def test_activity_join_requires_exact_spu_skc_sku_and_store(self):
         self.upload([self.product()])

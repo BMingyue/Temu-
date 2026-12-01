@@ -108,7 +108,7 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
   cov=coverage({observed:3,fresh:3,attention:0,clear:3,unknown:0});gap='';available=true;await refresh();
   await page.getByText('当前完整快照暂无流量待关注商品。',{exact:true}).filter({visible:true}).waitFor();
   result.checks.push('仅完整新鲜无红标快照才显示暂无');
-  traffic=Array.from({length:55},(_,i)=>alert(300+i));cov=coverage({total:55,observed:55,fresh:55,attention:55,clear:0,unknown:0});await refresh();await dismiss();
+  traffic=Array.from({length:55},(_,i)=>alert(300+i,'traffic_attention',{skcIds:[String(30300+i)]}));cov=coverage({total:55,observed:55,fresh:55,attention:55,clear:0,unknown:0});await refresh();await dismiss();
   trafficPanel=section('商品流量待关注 · 待处理 55');
   const group=page.getByRole('group',{name:'流量待关注批量选择',exact:true});
   assert.equal(await group.getByText('全选包含当前筛选的所有页',{exact:false}).count(),0);
@@ -131,6 +131,15 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
   assert.equal(await trafficPanel.locator('article').count(),5);
   result.checks.push('55条流量红标跨页全选复制，玉兔定位可退出仅看所选并跳到末页，保留此前勾选');
   await page.screenshot({path:path.join(evidence,'traffic-attention.png'),fullPage:false});
+  await group.getByLabel('流量待关注每页条数',{exact:true}).selectOption('20');
+  await page.keyboard.press('Control+k');
+  await search.fill('30354');
+  await guide.getByRole('option',{name:/^SPU 354/}).waitFor();
+  await search.press('Enter');
+  await trafficPanel.locator('[data-guide-highlight]').filter({hasText:'SPU 354'}).waitFor();
+  assert.equal(await group.getByLabel('流量待关注页码筛选',{exact:true}).inputValue(),'3');
+  assert.equal(await trafficPanel.locator('article').count(),15);
+  result.checks.push('玉兔可用 SKC 搜索，按选定的 20 条页长定位到第 3 页');
   traffic=[alert(401)];cov=coverage({total:1,observed:1,fresh:1,attention:1,clear:0,unknown:0});await refresh();await dismiss();
   await page.getByRole('group',{name:'流量待关注批量选择',exact:true}).getByText('已选 0 / 1 条',{exact:true}).waitFor();
   await page.getByLabel('选择流量待关注 SPU 401',{exact:true}).waitFor();

@@ -103,6 +103,8 @@ const products=mall=>mall==='222'?[product('22201',{categoryName:'乙店类目',
   await page.keyboard.press('Escape');
   result.checks.push('缺失、冲突、仅叶子ID均可筛选；搜索与导出包含平台完整类目');
   await page.getByRole('button',{name:'清除筛选',exact:true}).click();
+  await page.keyboard.press('Control+k');
+  await page.getByRole('option',{name:/^切换到专业模式/}).click();
   await page.getByRole('button',{name:'维护类目与规格',exact:true}).click();
   await page.getByLabel('平台类目ID 0',{exact:true}).fill('403\n404');
   await page.getByLabel('平台类目名称 0',{exact:true}).fill('毛毯\n家居 > 软装 > 毛毯');

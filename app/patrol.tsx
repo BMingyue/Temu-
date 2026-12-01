@@ -1,6 +1,6 @@
 'use client';
 import {wakeCollector} from './collector-progress';
-import {type ReactNode,type Ref,useCallback,useEffect,useImperativeHandle,useMemo,useRef,useState} from 'react';
+import {type ReactNode,type Ref,useCallback,useEffect,useImperativeHandle,useRef,useState} from 'react';
 import {Bell,BellOff,BellRing,Volume2,VolumeX} from 'lucide-react';
 import {Button} from '@/components/ui/button';
 import {useWorkbenchMode} from './workbench-mode';
@@ -10,7 +10,6 @@ import {BatchSelectionTools,useBatchSelection} from './batch-selection';
 import {MingyueNumber, MingyueSkeleton} from './mingyue-motion';
 import {playMingyueSound} from './mingyue-sound';
 import workbenchRelease from '../workbench-release.json';
-const PAGE_SIZE = 50;
 const STALE_MINUTES = 12 * 60;
 const NOTICE_SNOOZE_MS = 2 * 60 * 60 * 1000;
 const COLLECTOR_LOGIN_REQUIRED = 'Temu 账号已掉线，请先重新登录商家后台。';
@@ -31,7 +30,7 @@ type Sources = Partial<Record<(typeof CORE_SOURCES)[number][0] | 'trafficAttenti
 type TrafficCoverage = {total: number; observed: number; fresh: number; attention: number; clear: number; unknown: number; stale: number};
 type Alert = {
   alertKey: string; spuId: string; kind: string; reasons: string[]; tags?: string[]; cleared: boolean;
-  title?: string;
+  title?: string; skcIds?: string[];
   imageUrl?: string; images?: string[]; activityNames?: string[];
   activityStatus?: string; activityStatusLabel?: string;
   acceleratorStatus?: string; acceleratorResolved?: string; acceleratorStatusLabel?: string;
@@ -120,18 +119,6 @@ function collectionNotice(sources?: Sources) {
   };
 }
 
-function Pager({page, total, onChange}: {page: number; total: number; onChange: (page: number) => void}) {
-  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  if (total <= PAGE_SIZE) return null;
-  return (
-    <div className="buttons" style={{marginTop: 12, alignItems: 'center', flexWrap: 'wrap', gap: 8}}>
-      <Button variant="outline" disabled={page <= 1} onClick={() => onChange(page - 1)}>上一页</Button>
-      <span className="panelnote">第 {page} / {pages} 页 · 每页 {PAGE_SIZE} 条 · 共 {total} 条</span>
-      <Button variant="outline" disabled={page >= pages} onClick={() => onChange(page + 1)}>下一页</Button>
-    </div>
-  );
-}
-
 export default function Patrol({
   preferredMall = '',
   collectorVersion = '',
@@ -171,8 +158,6 @@ export default function Patrol({
   const [refreshing, setRefreshing] = useState(false);
   const [handled, setHandled] = useState('');
   const [notes, setNotes] = useState<Record<string, string>>({});
-  const [healthPage, setHealthPage] = useState(1);
-  const [trafficPage, setTrafficPage] = useState(1);
   const [expanded, setExpanded] = useState<Partial<Record<PatrolDetail, boolean>>>({});
   const [status, setStatus] = useState('');
   const [dismissal, setDismissal] = useState<{key: string; at: number} | null>(null);
@@ -265,8 +250,6 @@ export default function Patrol({
 
   useEffect(() => {
     scope.current = preferredMall;
-    setHealthPage(1);
-    setTrafficPage(1);
     setStatus('');
     setNotifyNotice('');
     lastFingerprint.current = '';
@@ -384,23 +367,6 @@ export default function Patrol({
   const trafficComplete = !!trafficCoverage && trafficCoverage.fresh === trafficCoverage.total && trafficCoverage.unknown === 0 && trafficCoverage.stale === 0;
   const healthBatch=useBatchSelection(healthItems,preferredMall+'|health',item=>item.alertKey);
   const trafficBatch=useBatchSelection(trafficItems,preferredMall+'|traffic',item=>item.alertKey);
-  const healthVisible=healthBatch.visibleRows,trafficVisible=trafficBatch.visibleRows;
-  const healthPages = Math.max(1, Math.ceil(healthVisible.length / PAGE_SIZE));
-  const trafficPages = Math.max(1, Math.ceil(trafficVisible.length / PAGE_SIZE));
-  const healthSlice = useMemo(() => {
-    const page = Math.min(healthPage, healthPages);
-    return healthVisible.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
-  }, [healthVisible, healthPage, healthPages]);
-  const trafficSlice = useMemo(() => {
-    const page = Math.min(trafficPage, trafficPages);
-    return trafficVisible.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
-  }, [trafficVisible, trafficPage, trafficPages]);
-
-  useEffect(() => { if (healthPage > healthPages) setHealthPage(healthPages); }, [healthPage, healthPages]);
-  useEffect(() => { if (trafficPage > trafficPages) setTrafficPage(trafficPages); }, [trafficPage, trafficPages]);
-
-  useEffect(()=>setHealthPage(1),[healthBatch.onlySelected]);
-  useEffect(()=>setTrafficPage(1),[trafficBatch.onlySelected]);
 
   async function updateNotifySettings(patch: Record<string, unknown>) {
     setNotifyBusy(true);
@@ -470,7 +436,11 @@ export default function Patrol({
     }
   }
 
-  function batchTools(batch:typeof healthBatch,total:number,label:string){return <BatchSelectionTools selection={batch} total={total} label={label} copyFields={[{label:'SPU',value:item=>item.spuId}]} columns={[{label:'SPU',value:item=>item.spuId},{label:'原因',value:item=>item.reasons.join('；')},{label:'状态',value:item=>item.cleared?'已消警':'待处理'},{label:'活动',value:item=>(item.activityNames||[]).join('；')},{label:'加速器',value:item=>item.acceleratorStatusLabel}]}/>;}
+  function batchTools(batch:typeof healthBatch,total:number,label:string) {
+    return <BatchSelectionTools selection={batch} total={total} label={label}
+      copyFields={[{label:'SPU',value:item=>item.spuId},{label:'SKC',value:item=>item.skcIds||[]}]}
+      columns={[{label:'SPU',value:item=>item.spuId},{label:'原因',value:item=>item.reasons.join('；')},{label:'状态',value:item=>item.cleared?'已消警':'待处理'},{label:'活动',value:item=>(item.activityNames||[]).join('；')},{label:'加速器',value:item=>item.acceleratorStatusLabel},{label:'SKC',value:item=>(item.skcIds||[]).join('；')}]}/>;
+  }
   function alerts(items: Alert[],batch:typeof healthBatch,label:string) {
     return items.map((item) => (
       <article key={item.alertKey} className="patrol-alert-item" data-guide-key={item.alertKey} tabIndex={-1}>
@@ -484,6 +454,7 @@ export default function Patrol({
             <strong>SPU {item.spuId}</strong>
             <label className="batch-row-check" style={{marginBottom:0}}><input type="checkbox" aria-label={'选择'+label+' SPU '+item.spuId} checked={batch.isSelected(item)} onChange={e=>batch.toggle(item,e.target.checked)}/>选择</label>
           </div>
+          {!!item.skcIds?.length && <small className="panelnote" style={{overflowWrap:'anywhere'}}>SKC {item.skcIds.join(' / ')}</small>}
           <div style={{display:'flex',gap:6,flexWrap:'wrap',marginTop:6}}>{item.reasons.map((reason) => <span key={reason} className="tag red">{reason}</span>)}</div>
           <p className="panelnote" style={{marginTop:8}}>
             {[item.saleStatusLabel || '在售',
@@ -525,7 +496,7 @@ export default function Patrol({
         const title = item.title || spuTitles.get(item.spuId);
         entries.push({detail, key: item.alertKey, label: `SPU ${item.spuId}${title ? ` · ${title}` : ''}`,
           description: `${label} · ${item.cleared ? '已消警' : item.reasons.join(' · ') || '待处理'}`,
-          keywords: [...item.reasons, ...(item.tags || []), ...(item.activityNames || [])]});
+          keywords: [...item.reasons, ...(item.tags || []), ...(item.activityNames || []), ...(item.skcIds || [])]});
       }
     }
     for (const item of current.shopAttention?.items || []) {
@@ -575,15 +546,15 @@ export default function Patrol({
     }
     const section = detail === 'shop' ? shopList : detail === 'health' ? healthList : trafficList;
     if (detail !== 'shop') {
-      const [batch, items, page, setPage] = detail === 'health'
-        ? [healthBatch, healthItems, healthPage, setHealthPage] : [trafficBatch, trafficItems, trafficPage, setTrafficPage];
-      const index = batch.visibleRows.findIndex(item => item.alertKey === key);
+      const [batch, items] = detail === 'health' ? [healthBatch, healthItems] : [trafficBatch, trafficItems];
+      const index = batch.allVisibleRows.findIndex(item => item.alertKey === key);
       if (index < 0 && batch.onlySelected && items.some(item => item.alertKey === key)) {
         batch.toggleView();
         return;
       }
-      if (index >= 0 && page !== Math.floor(index / PAGE_SIZE) + 1) {
-        setPage(Math.floor(index / PAGE_SIZE) + 1);
+      const targetPage = batch.pageSize > 0 ? Math.floor(index / batch.pageSize) + 1 : 1;
+      if (index >= 0 && batch.page !== targetPage) {
+        batch.setPage(targetPage);
         return;
       }
     }
@@ -597,7 +568,7 @@ export default function Patrol({
     lists.current?.querySelector('[data-guide-highlight]')?.removeAttribute('data-guide-highlight');
     target.setAttribute('data-guide-highlight', '');
     highlightTimer.current = window.setTimeout(() => target.removeAttribute('data-guide-highlight'), 2000);
-  }, [active, current, expanded, guideTarget, healthBatch, healthItems, healthPage, healthFolded, shopItems, showNotice, trafficBatch, trafficItems, trafficPage, trafficFolded]);
+  }, [active, current, expanded, guideTarget, healthBatch, healthItems, healthFolded, shopItems, showNotice, trafficBatch, trafficItems, trafficFolded]);
 
   useEffect(() => () => window.clearTimeout(highlightTimer.current), []);
   function toggleDetail(detail: PatrolDetail) {
@@ -872,9 +843,8 @@ export default function Patrol({
           {ledgerHeading('health', '健康预警', healthUncleared, '当前无待处理异常')}
           <div id="patrol-health-details" hidden={healthFolded}>
             {healthItems.length > 0 && batchTools(healthBatch,healthItems.length,'健康预警')}
-            {alerts(healthSlice,healthBatch,'健康预警')}
+            {alerts(healthBatch.visibleRows,healthBatch,'健康预警')}
             {!healthItems.length && <p className="panelnote">当前快照未发现健康异常。</p>}
-            <Pager page={Math.min(healthPage, healthPages)} total={healthVisible.length} onChange={(page) => { setHealthPage(page); healthList.current?.scrollIntoView({behavior: 'smooth'}); }} />
           </div>
         </section>
         <section className="panel patrol-list" id="patrol-traffic" ref={trafficList}>
@@ -883,8 +853,7 @@ export default function Patrol({
             {trafficItems.length
               ? <>
                   {batchTools(trafficBatch,trafficItems.length,'流量待关注')}
-                  {alerts(trafficSlice,trafficBatch,'流量待关注')}
-                  <Pager page={Math.min(trafficPage, trafficPages)} total={trafficVisible.length} onChange={setTrafficPage} />
+                  {alerts(trafficBatch.visibleRows,trafficBatch,'流量待关注')}
                 </>
               : <p className="panelnote">{trafficEmpty}</p>}
           </div>

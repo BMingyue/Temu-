@@ -11,6 +11,72 @@ from unittest.mock import Mock, patch
 import backend
 
 
+class SnapshotSkcTests(unittest.TestCase):
+    def setUp(self):
+        root = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.object(backend, 'DATA', Path(root)))
+        self.enterContext(patch.object(backend, 'tool_status', return_value={}))
+        backend.init()
+        self.day = '2026-10-29'
+
+    def seed_product(self, db, shop, skc, site='US', level='SPU'):
+        row = {'shop': shop, 'site': site, 'date': self.day, 'product_id': '1001',
+               'level': level, 'currency': 'USD'}
+        db.execute('INSERT INTO facts VALUES (?,?,?,?,?,?,?,?)',
+                   (shop, site, 'USD', level, self.day, '1001', json.dumps(row), 'batch'))
+        if level != 'SPU':
+            return
+        db.execute('INSERT INTO traffic VALUES (?,?,?,?,?,?)',
+                   (shop, site, self.day, '1001', json.dumps(row), self.day))
+        catalog = {'title': '商品', 'todo': '待核对', 'skc': skc}
+        db.execute('INSERT INTO catalog VALUES (?,?,?,?,?)', (shop, site, '1001', json.dumps(catalog), self.day))
+        review = {**row, 'title': '复查', 'followup': self.day}
+        db.execute('INSERT INTO entries VALUES (?,?,?,?)', (f'{shop}/{site}', 'review', self.day, json.dumps(review)))
+
+    def test_state_and_daily_match_skc_by_shop_and_spu(self):
+        with backend.connect() as db:
+            self.seed_product(db, '甲店', '10003')
+            self.seed_product(db, '甲店', ' 10001 ', site='CA')
+            self.seed_product(db, '甲店', '10099', level='SKU')
+            self.seed_product(db, '乙店', '20001')
+            self.seed_product(db, '重名店', '—')
+            self.seed_product(db, '无采集店', '-')
+            db.executemany('INSERT INTO collector_shops VALUES (?,?,?)', [
+                ('11', '甲店', self.day), ('22', '乙店', self.day),
+                ('33', '重名店', self.day), ('44', '重名店', self.day),
+            ])
+            for mall, product, skc, dataset in [
+                ('11', '1001', '10003', 'products'), ('11', '1001', '10002', 'products'),
+                ('11', '1001', ' ', 'products'), ('11', '9999', '99991', 'products'),
+                ('11', '1001', '99992', 'activities'), ('22', '1001', '20002', 'products'),
+                ('33', '1001', '30001', 'products'), ('44', '1001', '40001', 'products'),
+            ]:
+                payload = json.dumps({'spuId': product, 'skcId': skc})
+                db.execute('INSERT INTO collector_records VALUES (?,?,?,?,?)', (dataset, mall, skc, payload, self.day))
+        expected = {'甲店': ['10001', '10002', '10003'], '乙店': ['20001', '20002'], '重名店': [], '无采集店': []}
+        state = backend.snapshot({})
+        for row in state['traffic'] + state['products']:
+            self.assertEqual(row['skcIds'], expected[row['shop']] if row['level'] == 'SPU' else [])
+        self.assertEqual(len(state['traffic']), 5)
+        self.assertEqual(len(state['products']), 6)
+        tasks = backend.operations.snapshot(backend.connect)['tasks']
+        self.assertEqual({kind: sum(task['kind'] == kind for task in tasks) for kind in ('catalog', 'review')},
+                         {'catalog': 5, 'review': 5})
+        for task in tasks:
+            self.assertEqual(task['skcIds'], expected[task['shop']])
+
+    def test_snapshots_accept_catalog_without_collector_tables(self):
+        with backend.connect() as db:
+            self.seed_product(db, '历史店', '9001')
+            db.execute('DROP TABLE collector_shops')
+            db.execute('DROP TABLE collector_records')
+        state = backend.snapshot({})
+        self.assertEqual(state['traffic'][0]['skcIds'], ['9001'])
+        self.assertEqual(state['products'][0]['skcIds'], ['9001'])
+        tasks = backend.operations.snapshot(backend.connect)['tasks']
+        self.assertEqual([task['skcIds'] for task in tasks], [['9001'], ['9001']])
+
+
 class BoundedServerTests(unittest.TestCase):
     def make_server(self, workers=1):
         with patch.object(backend.ThreadingHTTPServer, '__init__', return_value=None):

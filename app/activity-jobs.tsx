@@ -6,6 +6,17 @@ import {BatchSelectionTools,useBatchSelection} from './batch-selection';
 import {activityLineCents,centsText,discountUnits,priceCents} from './price-review-money';
 type Row=Record<string,any>;
 type Rule={spec:string;floor:string;target:string;min:string;max:string};
+type PriceGroup={key:string;items:Row[]};
+const groupCopyFields=[
+ {label:'SPU',value:(group:PriceGroup)=>group.items[0].spuId},
+ {label:'SKC',value:(group:PriceGroup)=>group.items[0].skcId},
+ {label:'SKU',value:(group:PriceGroup)=>group.items.map(row=>row.skuId)},
+];
+const groupColumns=[
+ groupCopyFields[0],groupCopyFields[1],
+ {label:'SKU',value:(group:PriceGroup)=>group.items.map(row=>row.skuId).join('；')},
+ {label:'规格',value:(group:PriceGroup)=>group.items.map(row=>row.specification).join('；')},
+];
 const money=(value:any)=>value==null||value===''?'—':`¥${Number(value).toFixed(2)}`;
 const activityPrice=(bare:unknown,rate:unknown)=>centsText(activityLineCents(priceCents(bare),rate));
 function discountedPrice(target:unknown,rate:unknown){
@@ -32,6 +43,24 @@ function fullReadyGroups(rows:Row[]){
 function priceGroups(rows:Row[]){
  const groups=new Map<string,Row[]>();for(const row of rows){const key=row.spuId+'|'+row.skcId;groups.set(key,[...(groups.get(key)||[]),row])}
  return [...groups.entries()].map(([key,items])=>({key,items}));
+}
+function UnresolvedCandidates({rows,scope,label}:{rows:Row[];scope:string;label:string}){
+ const batch=useBatchSelection(rows,scope,row=>JSON.stringify([row.spuId,row.skcId,row.skuId,row.specification,row.resolutionError]));
+ if(!rows.length)return null;
+ const copyFields=[
+  {label:'SPU',value:(row:Row)=>row.spuId},
+  {label:'SKC',value:(row:Row)=>row.skcId},
+  {label:'SKU',value:(row:Row)=>row.skuId},
+ ];
+ return <>
+  <BatchSelectionTools selection={batch} total={rows.length} label={label} copyFields={copyFields}
+   columns={[...copyFields,{label:'规格',value:row=>row.specification},{label:'原因',value:row=>row.resolutionError}]}/>
+  {batch.visibleRows.map((row,index)=><p key={index}>
+   <label className="batch-row-check"><input type="checkbox" aria-label={'选择'+label+' SPU '+row.spuId}
+    checked={batch.isSelected(row)} onChange={event=>batch.toggle(row,event.target.checked)}/>SPU {row.spuId}</label>
+   {row.skcId&&<> · SKC {row.skcId}</>} · {row.specification}：{row.resolutionError||'SKU 待核对'}
+  </p>)}
+ </>;
 }
 export default function ActivityJobs({preferredMall=''}:{preferredMall?:string}){
  const [data,setData]=useState<Row|null>(null),[mall,setMall]=useState(''),[campaign,setCampaign]=useState(''),[query,setQuery]=useState('');
@@ -80,7 +109,10 @@ export default function ActivityJobs({preferredMall=''}:{preferredMall?:string})
  const shown=safeRows.filter(matches),shownGroups=readyGroups.filter(group=>group.items.some(matches));
  const filteredPriceRows=candidates.filter(row=>(priceView==='all'||row.precheck?.priceState===priceView)&&matches(row));
  const shownPriceGroups=priceGroups(filteredPriceRows);
- const copyBatch=useBatchSelection(shownPriceGroups,JSON.stringify([mall,latest?.id,priceView,query,config.category]),group=>group.key);
+ const candidateScope=JSON.stringify([mall,latest?.id,config.category]);
+ const filteredScope=JSON.stringify([candidateScope,query]);
+ const copyBatch=useBatchSelection(shownPriceGroups,JSON.stringify([filteredScope,priceView]),group=>group.key);
+ const enrollmentCopyBatch=useBatchSelection(shownGroups,filteredScope,group=>group.key);
  const groupSignature=readyGroups.map(group=>group.key).join('|');
  useEffect(()=>{setSelectedProducts(['毛毯','地垫'].includes(config.category)?readyGroups.map(group=>group.key):[]);setEnrollmentPreview(null)},[latest?.id,groupSignature,config.category]);
  const visibleCampaigns=campaigns.filter(row=>showBlocked||(row.payload.evaluated_candidates||[]).length>0);
@@ -126,9 +158,9 @@ export default function ActivityJobs({preferredMall=''}:{preferredMall?:string})
    <div className="buttons">{([['all','全部'],['needs_adjustment','两档均不符'],['bare','裸跑价已就位'],['ready','活动价可报名'],['blocked','不可报名'],['pending','资料不足']] as const).map(([key,label])=><Button key={key} variant={priceView===key?'default':'outline'} onClick={()=>setPriceView(key)}>{label}（{key==='all'?candidates.length:key==='needs_adjustment'?needsAdjustment.length:key==='bare'?bare.length:key==='ready'?passed.length:key==='blocked'?blocked.length:awaiting.length}）</Button>)}</div>
    <div className="tabletools"><input aria-label="搜索 SKU 或尺寸" placeholder="搜索商品、SKU 或尺寸" value={query} onChange={e=>setQuery(e.target.value)}/></div>
  
-   <BatchSelectionTools selection={copyBatch} total={shownPriceGroups.length} label="活动核价" copyFields={[{label:'SPU',value:group=>group.items[0].spuId},{label:'SKC',value:group=>group.items[0].skcId},{label:'SKU',value:group=>group.items.map(row=>row.skuId)}]} columns={[{label:'SPU',value:group=>group.items[0].spuId},{label:'SKC',value:group=>group.items[0].skcId},{label:'SKU',value:group=>group.items.map(row=>row.skuId).join('；')},{label:'规格',value:group=>group.items.map(row=>row.specification).join('；')},{label:'当前价',value:group=>group.items.map(row=>money(row.dailyPrice)).join('；')},{label:'核价状态',value:group=>group.items.map(row=>row.precheck?.priceStateLabel||'待核对').join('；')}]}/>
+   <BatchSelectionTools selection={copyBatch} total={shownPriceGroups.length} label="活动核价" copyFields={groupCopyFields} columns={[...groupColumns,{label:'当前价',value:group=>group.items.map(row=>money(row.dailyPrice)).join('；')},{label:'核价状态',value:group=>group.items.map(row=>row.precheck?.priceStateLabel||'待核对').join('；')}]}/>
    {shownPriceGroups.length?<div className="tablewrap"><table><thead><tr><th>复制</th><th>商品</th><th>SKU / 尺寸</th><th>当前日常价</th><th>应调活动标价</th><th>75 折后 / 裸跑价</th><th>核价结果</th></tr></thead><tbody>{copyBatch.visibleRows.map(group=>{const first=group.items[0],wholeProductReady=readyGroupKeys.has(group.key);return <tr key={group.key}><td><input type="checkbox" aria-label={`复制选择 SPU ${first.spuId} SKC ${first.skcId||'未读取'}`} checked={copyBatch.isSelected(group)} onChange={e=>copyBatch.toggle(group,e.target.checked)}/></td><td><strong>SPU {first.spuId}</strong><small>SKC {first.skcId||'未读取'}</small></td><td>{group.items.map((row,index)=><small key={`${row.skuId||row.specification}-${index}`}>SKU {row.skuId||'未读取'} · {row.specification}</small>)}</td><td>{group.items.map((row,index)=><small key={index}>{money(row.dailyPrice)}</small>)}</td><td>{group.items.map((row,index)=><small key={index}>{money(row.precheck?.targetDailyPrice)}</small>)}</td><td>{group.items.map((row,index)=><small key={index}>{money(row.precheck?.expectedActivityPrice)} / {money(row.precheck?.barePrice)}</small>)}</td><td>{group.items.map((row,index)=>{const reason=[...(row.precheck?.blockedReasons||[]),...(row.precheck?.pendingReasons||[])].join('；'),label=row.precheck?.priceState==='ready'?(wholeProductReady?'可一键报名':'活动价符合，等待同商品其他 SKU'):row.precheck?.priceStateLabel||'待核对',state=row.precheck?.priceState,tagClass=state==='ready'||state==='bare'?'green':state==='needs_adjustment'?'amber':'red';return <small key={index}><span title={reason} className={'tag '+tagClass}>{label}</span>{reason&&<span title={reason}> · {reason}</span>}</small>})}</td></tr>})}</tbody></table></div>:<p className="panelnote">当前类目和筛选条件下没有商品。</p>}
-   <p className="panelnote">复制范围是当前筛选中勾选的商品；编号去重后每行一个。切换店铺、活动或筛选条件时会清空复制勾选。</p>
+   <p className="panelnote">可直接复制本页或复制已选商品；编号去重后每行一个。切换店铺、活动或筛选条件时会清空复制勾选。</p>
    <div className="buttons"><a className="external" href="https://agentseller.temu.com/newon/product-select" target="_blank" rel="noreferrer">打开商品调价页 ↗</a><Button variant="outline" onClick={()=>setPriceView('needs_adjustment')}>筛出两档均不符（{needsAdjustment.length}）</Button><Button variant="outline" onClick={()=>setPriceView('bare')}>筛出裸跑价已就位（{bare.length}）</Button></div>
    <p className="panelnote">在商品调价页打开某个 SKC 的“发起调价”窗口，右上角工具点击“一键调成活动标价”；提交前仍会显示价格确认。</p>
    <h3>第二步：一键报名整件全部 SKU 均符合的商品</h3>
@@ -138,9 +170,25 @@ export default function ActivityJobs({preferredMall=''}:{preferredMall?:string})
    {passed.length>safeRows.length&&<p className="banner">有 {passed.length-safeRows.length} 个 SKU 的活动价已经符合，但同一商品还有其他 SKU 位于裸跑档、两档均不符或不可报名；它们会显示对应 SKU，暂不进入一键报名，避免整件提交时混入错误价格。</p>}
    {enrollmentPreview&&<div className="banner"><div><strong>等待确认：{enrollmentPreview.product_count} 个商品 · {enrollmentPreview.sku_count} 个 SKU</strong><p>活动价使用平台活动参考价，场次共用库存使用参考库存；提交前页面还会逐项复核。</p></div><Button onClick={startEnrollment} disabled={busy}>确认并开始自动报名</Button></div>}
    {latestBatch&&<p className="panelnote">最近报名批次：{latestBatch.status} · {latestBatch.message} · {new Date(latestBatch.updated).toLocaleString('zh-CN')}</p>}
-   {shownGroups.length?<div className="tablewrap"><table><thead><tr><th>报名</th><th>商品</th><th>对应 SKU / 尺寸</th><th>当前价 → 活动价</th><th>共用库存</th></tr></thead><tbody>{shownGroups.map(group=>{const first=group.items[0];return <tr key={group.key}><td><input aria-label={`选择商品 ${first.spuId}`} type="checkbox" checked={selectedProducts.includes(group.key)} onChange={e=>setSelectedProducts(keys=>e.target.checked?[...keys,group.key]:keys.filter(key=>key!==group.key))}/></td><td><strong>SPU {first.spuId}</strong><small>SKC {first.skcId}</small></td><td>{group.items.map(row=><small key={row.skuId}>SKU {row.skuId} · {row.specification}</small>)}</td><td>{group.items.map(row=><small key={row.skuId}>{money(row.dailyPrice)} → {money(row.precheck?.plannedActivityPrice)}</small>)}</td><td>{first.referenceStock??'—'}</td></tr>})}</tbody></table></div>:<p className="panelnote">暂无可整件报名的商品。可展开下方查看原因。</p>}
+   {shownGroups.length?<>
+    <BatchSelectionTools selection={enrollmentCopyBatch} total={shownGroups.length} label="可报名商品" copyFields={groupCopyFields}
+     columns={[...groupColumns,{label:'共用库存',value:group=>group.items[0].referenceStock}]}/>
+    <div className="tablewrap"><table><thead><tr><th>报名</th><th>复制选择</th><th>商品</th><th>对应 SKU / 尺寸</th><th>当前价 → 活动价</th><th>共用库存</th></tr></thead><tbody>
+     {enrollmentCopyBatch.visibleRows.map(group=>{
+      const first=group.items[0];
+      return <tr key={group.key} data-batch-selected={enrollmentCopyBatch.isSelected(group)}>
+       <td><input aria-label={`选择商品 ${first.spuId}`} type="checkbox" checked={selectedProducts.includes(group.key)} onChange={e=>setSelectedProducts(keys=>e.target.checked?[...keys,group.key]:keys.filter(key=>key!==group.key))}/></td>
+       <td><input aria-label={`复制选择可报名商品 SPU ${first.spuId} SKC ${first.skcId}`} className="batch-row-check" type="checkbox" checked={enrollmentCopyBatch.isSelected(group)} onChange={e=>enrollmentCopyBatch.toggle(group,e.target.checked)}/></td>
+       <td><strong>SPU {first.spuId}</strong><small>SKC {first.skcId}</small></td>
+       <td>{group.items.map(row=><small key={row.skuId}>SKU {row.skuId} · {row.specification}</small>)}</td>
+       <td>{group.items.map(row=><small key={row.skuId}>{money(row.dailyPrice)} → {money(row.precheck?.plannedActivityPrice)}</small>)}</td>
+       <td>{first.referenceStock??'—'}</td>
+      </tr>;
+     })}
+    </tbody></table></div>
+   </>:<p className="panelnote">暂无可整件报名的商品。可展开下方查看原因。</p>}
    <details open={passed.length===0&&awaiting.length>0}><summary>待补资料（{awaiting.length}）</summary><p>这里现在只保留当前类目真正缺少尺寸规则、活动页价格或库存的 SKU；其他类目不会再算作资料不足。</p>{[...new Set(awaiting.flatMap(row=>row.precheck?.pendingReasons||['尚未取得后台预检结果']))].map(reason=><p key={String(reason)}>{String(reason)}：{awaiting.filter(row=>(row.precheck?.pendingReasons||['尚未取得后台预检结果']).includes(reason)).length} 个 SKU</p>)}</details>
-   <details><summary>未通过 / 待核对（{blocked.length+pending.length}）</summary>{blocked.filter(matches).map(row=><p key={[row.spuId,row.skcId,row.skuId].join('|')}>SKU {row.skuId} · {row.specification} · 当前 {money(row.dailyPrice)}：{row.precheck?.blockedReasons?.join('；')||'尚未取得后台预检结果，请更新并重启本地服务'}</p>)}{pending.filter(matches).map((row,index)=><p key={index}>{row.spuId} · {row.specification}：{row.resolutionError||'SKU 待核对'}</p>)}</details>
+   <details><summary>未通过 / 待核对（{blocked.length+pending.length}）</summary>{blocked.filter(matches).map(row=><p key={[row.spuId,row.skcId,row.skuId].join('|')}>SKU {row.skuId} · {row.specification} · 当前 {money(row.dailyPrice)}：{row.precheck?.blockedReasons?.join('；')||'尚未取得后台预检结果，请更新并重启本地服务'}</p>)}<UnresolvedCandidates rows={pending.filter(matches)} scope={filteredScope} label="待核对活动商品"/></details>
   </section>
   <section className="panel"><h2>类目与两档价格预设</h2><p className="panelnote">可填写任意商品类目，例如男T恤。尺寸每条边允许 ±2；颜色等文字规格必须精确一致。活动标价和裸跑价允许 ±2 元。</p><p style={{margin:'10px 0'}}>当前插件使用：<strong>{data?.active_preset||'尚未选择'}</strong>。</p><div className="formgrid"><label className="field"><span>已保存的预设</span><select value={selectedPreset} onChange={e=>loadPreset(e.target.value)}><option value="">选择预设</option>{data?.price_presets?.map((p:Row)=><option key={p.name} value={p.name}>{p.name}</option>)}</select></label><label className="field"><span>商品类目</span><input list="activity-category-names" value={config.category==='未分类'?'':config.category||''} maxLength={60} placeholder="不填则使用预设名称" onChange={e=>setConfig({...config,category:e.target.value})}/><datalist id="activity-category-names"><option value="毛毯"/><option value="地垫"/><option value="男T恤"/>{data?.price_presets?.map((p:Row)=><option key={p.name} value={p.config.category||p.name}/>)}</datalist></label><label className="field"><span>保存名称</span><input list="activity-preset-names" value={presetName} maxLength={60} placeholder="例如：毛毯、地垫、男T恤" onChange={e=>setPresetName(e.target.value)}/><datalist id="activity-preset-names"><option value="毛毯"/><option value="地垫"/><option value="男T恤"/></datalist></label></div>
    <div className="buttons"><Button variant="outline" onClick={()=>{setSelectedPreset('');setPresetName('');setConfig({...config,category:'未分类',discount_rate:'0.75'});setRules([{spec:'',floor:'',target:'',min:'',max:''}]);setSaveError('');setError('');setMessage('已打开空白预设。填写名称和规格价格后点击“保存并使用”。')}}>新建空白预设</Button></div>
@@ -151,7 +199,7 @@ export default function ActivityJobs({preferredMall=''}:{preferredMall?:string})
   </section>
   <p className="panelnote">统一助手按浏览器和店铺独立领取任务；活动页也能读取“混合色”等明确标注的文字规格。</p>
   <p className="panelnote">商品目录更新后自动重新匹配活动候选，本页每 15 秒刷新。商品与活动采集中的“活动”是已报名记录；新增可报名商品仍需在对应活动详情页只读采集，资格和参考价保留原采集时间。</p>
-  <details className="panel"><summary>读取详情</summary>{latest?<><p>活动 {latest.campaign_id} · 扩展 {latest.payload.collector_version||'未记录'}</p><p>本次匹配使用商品目录：{latest.payload.product_catalog?.captured?new Date(latest.payload.product_catalog.captured).toLocaleString('zh-CN'):'尚未采集'} · {latest.payload.recovered_sku_count||0} 个 SKU 唯一补全</p>{latest.payload.warnings?.map((warning:string)=><p key={warning}>{warning}</p>)}{pending.map((row:Row,index:number)=><p key={index}>{row.spuId} · {row.specification}：{row.resolutionError}</p>)}</>:<p>暂无记录。</p>}</details>
+  <details className="panel"><summary>读取详情</summary>{latest?<><p>活动 {latest.campaign_id} · 扩展 {latest.payload.collector_version||'未记录'}</p><p>本次匹配使用商品目录：{latest.payload.product_catalog?.captured?new Date(latest.payload.product_catalog.captured).toLocaleString('zh-CN'):'尚未采集'} · {latest.payload.recovered_sku_count||0} 个 SKU 唯一补全</p>{latest.payload.warnings?.map((warning:string)=><p key={warning}>{warning}</p>)}<UnresolvedCandidates rows={pending} scope={candidateScope} label="活动采集待核对"/></>:<p>暂无记录。</p>}</details>
  </>;
 }
 

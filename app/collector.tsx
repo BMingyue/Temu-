@@ -336,7 +336,7 @@ export default function Collector({
           </div>
           <span className="tag">最多预览 {data?.record_limit || 200} 条</span>
         </div>
-        <BatchSelectionTools selection={batch} total={records.length} label={labels[kind]} copyFields={[{label:'SPU',value:(r:Row)=>r.spuId||r.productSpuId},{label:'SKU',value:(r:Row)=>r.skuId||r.productSkuId},{label:'订单号',value:(r:Row)=>r.orderSn||r.parent_order_sn||r.order_sn}]} columns={batchColumns}/>
+        <BatchSelectionTools selection={batch} total={records.length} label={labels[kind]} copyFields={[{label:'SPU',value:(r:Row)=>r.spuId||r.productSpuId},{label:'SKC',value:(r:Row)=>r.skcId||r.productSkcId},{label:'SKU',value:(r:Row)=>r.skuId||r.productSkuId},{label:'订单号',value:(r:Row)=>r.orderSn||r.parent_order_sn||r.order_sn}]} columns={batchColumns}/>
         {!records.length ? (
           <div className="empty">
             <h3>当前类别没有明细记录</h3>

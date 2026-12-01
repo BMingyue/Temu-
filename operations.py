@@ -1,5 +1,6 @@
 """Daily operational checklist based only on locally observed records."""
 import json,hashlib
+from collections import defaultdict
 from datetime import datetime,date,timezone,timedelta
 CHINA=timezone(timedelta(hours=8))
 LABELS={'products':'商品＋活动中的商品目录','activities':'商品＋活动中的活动价格','orders':'订单＋流量中的订单','returns':'订单＋流量中的退款','flow':'订单＋流量中的流量','ads':'广告日报'}
@@ -13,13 +14,37 @@ def moment(value):
   return d.replace(tzinfo=CHINA) if not d.tzinfo else d
  except ValueError:return None
 
+def shop_skc_ids(db, catalog):
+ by_product=defaultdict(set)
+
+ def add(shop, spu, skc):
+  spu=str(spu or '').strip()
+  skc=str(skc or '').strip()
+  if shop and spu not in ('','-','—') and skc not in ('','-','—'):
+   by_product[shop,spu].add(skc)
+
+ for row in catalog:
+  add(row['shop'], row['spu'], row.get('skc'))
+ tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('collector_shops','collector_records')")}
+ if tables == {'collector_shops','collector_records'}:
+  # Historical rows only name the shop. A name must resolve to exactly one mall.
+  for name,payload in db.execute("""SELECT shops.name, records.payload
+      FROM (SELECT name, MIN(mall_id) AS mall_id FROM collector_shops
+            GROUP BY name HAVING COUNT(DISTINCT mall_id)=1) shops
+      JOIN collector_records records ON records.mall_id=shops.mall_id AND records.dataset='products'"""):
+   record=json.loads(payload)
+   add(name, record.get('spuId'), record.get('skcId'))
+ return {key:sorted(ids) for key,ids in by_product.items()}
+
 def snapshot(connect,now=None):
  now=now or datetime.now(CHINA);today=now.astimezone(CHINA).date()
  with connect() as db:
   receipts=[json.loads(r['payload']) for r in db.execute('SELECT payload FROM collector_receipts ORDER BY observed_at DESC')]
-  shops={r['mall_id']:r['name'] for r in db.execute('SELECT * FROM collector_shops')}
+  has_shops=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='collector_shops'").fetchone()
+  shops={r['mall_id']:r['name'] for r in db.execute('SELECT mall_id,name FROM collector_shops')} if has_shops else {}
   for r in receipts:shops.setdefault(r['mall_id'],r.get('shop') or '店铺 '+r['mall_id'])
-  catalog=[{**json.loads(r['payload']),'shop':r['shop'],'site':r['site'],'captured':r['captured']} for r in db.execute('SELECT * FROM catalog')]
+  catalog=[{**json.loads(r['payload']),'shop':r['shop'],'site':r['site'],'spu':r['spu'],'captured':r['captured']} for r in db.execute('SELECT * FROM catalog')]
+  skcs=shop_skc_ids(db,catalog)
   entries=[{**dict(r),'payload':json.loads(r['payload'])} for r in db.execute("SELECT * FROM entries WHERE kind='review'")]
   states={r['key']:dict(r) for r in db.execute('SELECT * FROM daily_task_states')}
  freshness=[]
@@ -48,6 +73,8 @@ def snapshot(connect,now=None):
   except (ValueError,TypeError):continue
   if day>today and not done:continue
   tasks.append({'key':'review:'+e['id'],'kind':'review','title':p.get('title'),'shop':p.get('shop'),'site':p.get('site'),'product_id':p.get('product_id'),'category':'到期复查','priority':0 if day<today else 1,'evidence':p.get('notes') or '按之前记录的动作核对后续变化','action':'核对同口径数据并记录复查结论','due':due,'status':'done' if done else 'pending','note':p.get('outcome',''),'updated':p.get('completed_at')})
+ for task in tasks:
+  task['skcIds']=skcs.get((task['shop'],str(task['product_id'] or '').strip()),[])
  tasks.sort(key=lambda t:(t['status']=='done',t['priority'],t.get('due','9999'),t['key']))
  pending=[t for t in tasks if t['status']=='pending']
  return {'today':today.isoformat(),'has_collector_receipt':bool(receipts),'last_received':receipts[0]['observed_at'] if receipts else None,'freshness':freshness,'tasks':tasks,'counts':{'pending':len(pending),'catalog':sum(t['kind']=='catalog' for t in pending),'reviews':sum(t['kind']=='review' for t in pending),'done':len(tasks)-len(pending)},'requirements':[{'title':'先接收商品＋活动','detail':'在正确扩展执行一次“商品＋活动”，让工作台建立商品、SKU 和活动价格对应关系。','target':'collector'},{'title':'再接收订单＋流量','detail':'执行一次“订单＋流量”，包含订单金额和退款。看到本地回执后才能做经营判断。','target':'collector'},{'title':'补齐你的成本口径','detail':'在数据中心导入商品、履约和广告等成本。金额币种和结算口径未确认前不计算利润。','target':'data'}]}

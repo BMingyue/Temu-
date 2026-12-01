@@ -1174,7 +1174,7 @@ function WorkbenchContent() {
                   onChange={(e) => setSearch(e.target.value)}
                 />
               </div>
-              <BatchSelectionTools selection={csvSelection} total={shown.length} label="CSV商品复盘" copyFields={[{label:'商品ID',value:r=>r.product_id}]} columns={[{label:'商品ID',value:r=>r.product_id},{label:'标题',value:r=>r.title},{label:'店铺',value:r=>r.shop},{label:'曝光',value:r=>r.impressions},{label:'订单',value:r=>r.orders},{label:'观察结果',value:r=>r.reason}]} />
+              <BatchSelectionTools selection={csvSelection} total={shown.length} label="CSV商品复盘" copyFields={[{label:'商品ID',value:r=>r.product_id},{label:'SKC',value:r=>r.skcIds||[]}]} columns={[{label:'商品ID',value:r=>r.product_id},{label:'标题',value:r=>r.title},{label:'店铺',value:r=>r.shop},{label:'曝光',value:r=>r.impressions},{label:'订单',value:r=>r.orders},{label:'观察结果',value:r=>r.reason},{label:'SKC',value:r=>(r.skcIds||[]).join('；')}]} />
               {shown.length ? (
                 <div className="tablewrap">
                   <table>

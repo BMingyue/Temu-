@@ -20,6 +20,44 @@
   font-variant-numeric: tabular-nums;
 }
 
+.batch-pagination-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--moon-hairline);
+  max-width: 100%;
+}
+
+.batch-pagination-bar select,
+.batch-pagination-bar input {
+  height: 32px;
+  max-width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 0 8px;
+  background: var(--moon-input-bg);
+  color: var(--ink-deep);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.batch-pagination-bar select {
+  width: auto;
+}
+
+.batch-pagination-bar input {
+  width: 6em;
+}
+
+.batch-pagination-bar button {
+  max-width: 100%;
+  white-space: normal;
+}
+
 .batch-selection-note {
   font-size: 12px;
   color: var(--ink-muted);
@@ -50,7 +88,7 @@
   background: rgba(15, 23, 42, 0.42);
 }
 
-.batch-selection .batch-selection-actions [data-slot='button'][data-copied='true']:not(:disabled) {
+.batch-selection :is(.batch-selection-actions, .batch-pagination-bar) [data-slot='button'][data-copied='true']:not(:disabled) {
   background: var(--jade-soft) !important;
   border: 1px solid color-mix(in srgb, var(--jade-green) 48%, var(--border)) !important;
   color: var(--heartbeat-green) !important;

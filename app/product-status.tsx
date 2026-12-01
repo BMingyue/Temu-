@@ -15,6 +15,10 @@ const friendlySyncText=(value:any)=>String(value||'')
  .replace(/本地同步未完成，数据保留待补传：\s*/g,'数据已安全暂存扩展中，待自动补传（')
  .replace(/(数据已安全暂存扩展中，待自动补传（[^）]+)$/,'$1）');
 const money=(value:any,currency='CNY')=>value==null||value===''?'待采集':(currency==='CNY'?'¥':currency==='USD'?'$':currency+' ')+Number(value).toFixed(2);
+function skcIdsOf(row:Row) {
+ const ids=[...(row.skcIds||[]),...(row.skus||[]).map((sku:Row)=>sku?.skcId)];
+ return [...new Set(ids.map(id=>String(id??'').trim()).filter(id=>id&&id!=='-'&&id!=='—'))];
+}
 const fresh=(value:Row)=>value?.stale?'快照较旧':'有效期内快照';
 const platformPath=(row:Row):string[]=>Array.isArray(row.platformCategoryPath)?row.platformCategoryPath.map(String).filter(Boolean):[];
 const platformLabel=(row:Row)=>platformPath(row).join(' > ')||row.platformCategoryName||(row.platformCategoryId?'类目 ID '+row.platformCategoryId:'');
@@ -39,7 +43,7 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
  const [joinStart,setJoinStart]=useState(''),[joinEnd,setJoinEnd]=useState('');
  const [showSingleDateNodes,setShowSingleDateNodes]=useState(false);
  const [priceScope,setPriceScope]=useState<{mall:string; filtered:PriceAdjustmentProduct[]; selected:PriceAdjustmentProduct[]}|null>(null);
- const [error,setError]=useState(''),[message,setMessage]=useState(''),[busy,setBusy]=useState(false),[page,setPage]=useState(1);
+ const [error,setError]=useState(''),[message,setMessage]=useState(''),[busy,setBusy]=useState(false);
  const control=useCollectorControl();
  const [reload,setReload]=useState(0);
  const [editingRules,setEditingRules]=useState(false),[editingProduct,setEditingProduct]=useState<Row|null>(null);
@@ -62,7 +66,6 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
   setCategory('');setPlatformCategory('');setBatchCategory('');
   clearJoinFilters();setShowSingleDateNodes(false);setPriceScope(null);
  },[mall,pool,clearJoinFilters]);
- useEffect(()=>setPage(1),[mall,pool,category,platformCategory,query,activity,boost,joinDates,joinStart,joinEnd]);
  const categories=useMemo(()=>{
   if(!data||data.mallId!==mall)return [];
   const counts=new Map<string,number>();
@@ -81,7 +84,7 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
   if(!data||data.mallId!==mall)return [];
   const source:Row[]=pool==='on_sale'?data.products:pool==='not_on_sale'?data.trash:data.pending;
   const term=query.trim().toLowerCase();
-  return (source||[]).filter(row=>(!term||[row.spuId,row.categoryName,platformLabel(row),row.platformCategoryId,...(row.skus||[]).flatMap((sku:Row)=>[sku.skuId,sku.skcId,sku.skuCode,sku.specification]),...(row.activityNames||[])].join(' ').toLowerCase().includes(term))&&(pool!=='on_sale'||(!category||(row.categoryName||'未分类')===category)&&(!platformCategory||platformLeaf(row).key===platformCategory)&&(activity==='all'||row.activityStatus===activity)&&(boost==='all'||row.acceleratorSwitchStatus===boost)));
+  return (source||[]).filter(row=>(!term||[row.spuId,row.categoryName,platformLabel(row),row.platformCategoryId,...skcIdsOf(row),...(row.skus||[]).flatMap((sku:Row)=>[sku.skuId,sku.skcId,sku.skuCode,sku.specification]),...(row.activityNames||[])].join(' ').toLowerCase().includes(term))&&(pool!=='on_sale'||(!category||(row.categoryName||'未分类')===category)&&(!platformCategory||platformLeaf(row).key===platformCategory)&&(activity==='all'||row.activityStatus===activity)&&(boost==='all'||row.acceleratorSwitchStatus===boost)));
  },[data,mall,pool,category,platformCategory,query,activity,boost]);
  const {joinNodes,missingJoins}=useMemo(()=>{
   const counts=new Map<string,number>();
@@ -110,9 +113,6 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
  const toggleJoinDate=(date:string)=>setJoinDates(dates=>dates.includes(date)?dates.filter(value=>value!==date):[...dates,date].sort());
  const batch=useBatchSelection(rows,JSON.stringify([mall,pool,category,platformCategory,query,activity,boost,joinDates,joinStart,joinEnd]),row=>String(row.spuId));
  const selected=batch.selectedRows.map(row=>String(row.spuId));
- useEffect(()=>setPage(1),[batch.onlySelected]);
- const visibleRows=batch.visibleRows;
- const pageCount=Math.max(1,Math.ceil(visibleRows.length/40)),currentPage=Math.min(page,pageCount),shown=visibleRows.slice((currentPage-1)*40,currentPage*40);
  const canBatch=pool==='on_sale'&&data?.mallId===mall&&!!data?.categoryConfig;
  function openPriceAdjustment(){
   const snapshot=(products:Row[]):PriceAdjustmentProduct[]=>products.map(row=>({spuId:String(row.spuId),skus:row.skus||[]}));
@@ -221,7 +221,7 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
     <Button variant={pool==='on_sale'?'default':'outline'} onClick={()=>setPool('on_sale')}>在售 {data?.counts.onSale??'—'}</Button>
     <Button variant={pool==='not_on_sale'?'default':'outline'} onClick={()=>setPool('not_on_sale')}>垃圾堆 · 不在售 {data?.counts.notOnSale??'—'}</Button>
     {!!data?.counts.unknown&&<Button variant={pool==='unknown'?'default':'outline'} onClick={()=>setPool('unknown')}>状态待确认 {data.counts.unknown}</Button>}
-    <input aria-label="搜索商品状态" style={{width:240,maxWidth:'100%'}} placeholder="搜索类目、SPU、SKU、货号或活动" value={query} onChange={event=>setQuery(event.target.value)}/>
+    <input aria-label="搜索商品状态" style={{width:240,maxWidth:'100%'}} placeholder="搜索类目、SPU、SKC、SKU、货号或活动" value={query} onChange={event=>setQuery(event.target.value)}/>
     {pool==='on_sale'&&<>
      <select aria-label="平台类目筛选" style={{width:300,maxWidth:'100%'}} title={platformCategories.find(item=>item.key===platformCategory)?.label||'按商品所属的末级平台类目筛选，保留完整路径区分同名类目'} value={platformCategory} onChange={event=>setPlatformCategory(event.target.value)}><option value="">全部平台类目（{data?.products?.length??0}）</option>{platformCategories.map(item=><option key={item.key} value={item.key}>{item.label}（{item.count}）</option>)}</select>
      <select aria-label="商品类目筛选" style={{width:180,maxWidth:'100%'}} value={category} onChange={event=>setCategory(event.target.value)}><option value="">全部业务类目（{data?.products?.length??0}）</option>{categories.map(item=><option key={item.name} value={item.name}>{item.name}（{item.count}）</option>)}</select>
@@ -253,7 +253,7 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
     {missingJoins>0&&<small className="panelnote" style={{display:'block',marginTop:6}}>当前有 {missingJoins} 个商品加站时间待采集；扩展重载至 0.27.1 后点击「更新加速器状态」即可从近 1 日 / 近 30 日 / 实时流量页自动补查。</small>}
    </fieldset>}
    {pool==='on_sale'&&data?.mallId===mall&&<><p className="panelnote" aria-label="类目筛选结果">当前{category?'「'+category+'」':'全部类目'}{platformCategory?' · '+(platformCategories.find(item=>item.key===platformCategory)?.label||'所选平台类目'):''} · 符合筛选 {rows.length} / {data.products.length} 个 SPU。优先按平台类目归类；本地映射可合并业务类目，人工归类保留优先。缺少平台类目时使用货号或规格规则。{(category||platformCategory||query||activity!=='all'||boost!=='all'||joinTimeActive)&&<Button variant="ghost" onClick={()=>{setCategory('');setPlatformCategory('');setQuery('');setActivity('all');setBoost('all');clearJoinFilters()}}>清除筛选</Button>}</p><p className="panelnote" aria-label="筛选商品报名情况">当前筛选：有报名 {rows.filter(row=>row.activityStatus==='enrolled').length} · 当前无生效活动 {rows.filter(row=>row.activityStatus==='none').length} · 待确认 {rows.filter(row=>row.activityStatus==='unknown').length}。报名按同店 SPU、SKC、SKU 编号核对；活动快照较旧时以采集时间为准。</p></>}
-   <BatchSelectionTools selection={batch} total={rows.length} label="商品状态" copyFields={[{label:'SPU',value:row=>row.spuId}]} columns={[{label:'SPU',value:row=>row.spuId},{label:'类目',value:row=>row.categoryName},{label:'平台类目',value:row=>platformLabel(row)},{label:'平台类目ID',value:row=>row.platformCategoryId},{label:'归类依据',value:row=>row.categorySourceLabel},{label:'在售状态',value:row=>row.saleStatusLabel},{label:'活动',value:row=>row.activityStatusLabel},{label:'活动名称',value:row=>(row.activityNames||[]).join('；')},{label:'加速器',value:row=>row.acceleratorSwitchStatusLabel},{label:'采集时间',value:row=>stamp(row.freshness?.captured||row.captured)},{label:'加站时间',value:row=>pool==='on_sale'?(row.siteJoinDate||'待采集'):''}]}/>
+   <BatchSelectionTools selection={batch} total={rows.length} label="商品状态" copyFields={[{label:'SPU',value:row=>row.spuId},{label:'SKC',value:row=>skcIdsOf(row)}]} columns={[{label:'SPU',value:row=>row.spuId},{label:'类目',value:row=>row.categoryName},{label:'平台类目',value:row=>platformLabel(row)},{label:'平台类目ID',value:row=>row.platformCategoryId},{label:'归类依据',value:row=>row.categorySourceLabel},{label:'在售状态',value:row=>row.saleStatusLabel},{label:'活动',value:row=>row.activityStatusLabel},{label:'活动名称',value:row=>(row.activityNames||[]).join('；')},{label:'加速器',value:row=>row.acceleratorSwitchStatusLabel},{label:'采集时间',value:row=>stamp(row.freshness?.captured||row.captured)},{label:'加站时间',value:row=>pool==='on_sale'?(row.siteJoinDate||'待采集'):''},{label:'SKC',value:row=>skcIdsOf(row).join('；')}]}/>
    {pool==='on_sale'&&<div className="buttons">
     <Button disabled={!rows.length} onClick={openPriceAdjustment}>
      智能生成调价表格（{selected.length?`已选 ${selected.length}`:`当前筛选 ${rows.length}`} 个 SPU）
@@ -264,12 +264,12 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
     <div className="buttons"><select aria-label="批量归类目标" value={batchCategory} disabled={!selected.length||busy||!canBatch} onChange={event=>setBatchCategory(event.target.value)}><option value="">恢复自动匹配</option>{data?.categoryConfig?.rules.map((rule:Row)=><option key={rule.name} value={rule.name}>{rule.name}</option>)}</select><Button disabled={!selected.length||selected.length>500||busy||!canBatch} onClick={categorize}>批量归类（{selected.length}）</Button></div>
     <p className="panelnote">已勾选 {selected.length} 个 SPU，每批最多 500 个。仅维护本地类目，保留已维护规格。切换店铺或筛选条件会清空勾选。</p>
    </>}
-    {pool==='not_on_sale'&&<p className="panelnote">只显示 SPU 与不在售状态。未出现在最新完整在售快照中的已知商品归入此处，再次上架后自动回到在售池。</p>}
+    {pool==='not_on_sale'&&<p className="panelnote">显示 SPU、已知 SKC 与不在售状态。未出现在最新完整在售快照中的已知商品归入此处，再次上架后自动回到在售池。</p>}
    {!data?<p>{mall?'正在读取商品状态…':'请先选择店铺。'}</p>:!rows.length?<p>当前筛选没有商品。</p>:<>
     <div className="tablewrap"><table><thead><tr><th>选择</th><th>SPU</th><th>在售状态</th>{pool==='on_sale'?<><th>活动</th><th>流量加速器</th><th>规格与价格</th></>:<th>状态更新时间</th>}</tr></thead><tbody>
-    {shown.map(row=><tr key={row.spuId} data-spu-id={row.spuId} data-category={row.categoryName||undefined} data-batch-selected={batch.isSelected(row)}>
+    {batch.visibleRows.map(row=>{const skcIds=skcIdsOf(row);return <tr key={row.spuId} data-spu-id={row.spuId} data-category={row.categoryName||undefined} data-batch-selected={batch.isSelected(row)}>
      <td><input className="batch-row-check" type="checkbox" aria-label={`选择商品状态 SPU ${row.spuId}`} checked={batch.isSelected(row)} onChange={event=>batch.toggle(row,event.target.checked)}/></td>
-     <td>{row.images?.[0]&&<img className="feature-thumb" src={row.images[0]} alt="" loading="lazy"/>}<div>{row.spuId}</div>{pool==='on_sale'&&<><span className="tag" title={row.categorySourceLabel}>{row.categoryName||'未分类'}</span><small className="panelnote" style={{display:'block'}}>{row.categorySourceLabel}</small><small className="panelnote" style={{display:'block',maxWidth:300,overflowWrap:'anywhere'}}>{row.platformCategoryConflict?'平台类目冲突，待核对':platformLabel(row)?'平台：'+platformLabel(row):'平台类目待采集'}{row.platformCategoryId?<><br/>类目 ID {row.platformCategoryId}</>:null}</small><small className="site-join-source">加站时间：{row.siteJoinDate||'待采集'}{row.siteJoinDate&&row.siteJoinSourceLabel&&<> · {row.siteJoinSourceLabel}{row.siteJoinConflict&&'，待核对'}</>}</small><Button variant="ghost" onClick={()=>setEditingProduct(row)}>维护商品</Button></>}</td>
+     <td>{row.images?.[0]&&<img className="feature-thumb" src={row.images[0]} alt="" loading="lazy"/>}<div>{row.spuId}</div>{skcIds.length>0&&<small className="panelnote" style={{display:'block',overflowWrap:'anywhere'}}>SKC {skcIds.join(' / ')}</small>}{pool==='on_sale'&&<><span className="tag" title={row.categorySourceLabel}>{row.categoryName||'未分类'}</span><small className="panelnote" style={{display:'block'}}>{row.categorySourceLabel}</small><small className="panelnote" style={{display:'block',maxWidth:300,overflowWrap:'anywhere'}}>{row.platformCategoryConflict?'平台类目冲突，待核对':platformLabel(row)?'平台：'+platformLabel(row):'平台类目待采集'}{row.platformCategoryId?<><br/>类目 ID {row.platformCategoryId}</>:null}</small><small className="site-join-source">加站时间：{row.siteJoinDate||'待采集'}{row.siteJoinDate&&row.siteJoinSourceLabel&&<> · {row.siteJoinSourceLabel}{row.siteJoinConflict&&'，待核对'}</>}</small><Button variant="ghost" onClick={()=>setEditingProduct(row)}>维护商品</Button></>}</td>
      <td><span className={'tag '+(pool==='on_sale'?'green':'')}>{row.saleStatusLabel}</span>{row.freshness?.stale&&<p className="panelnote">在售快照较旧</p>}</td>
      {pool==='on_sale'?<>
       <td><span className={'tag '+(row.activityStatus==='enrolled'?'green':'amber')}>{row.activityStatusLabel}</span>{row.activityNames.map((name:string)=><div key={name}>{name}</div>)}</td>
@@ -285,9 +285,9 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
        </tbody></table>
       </details></td>
      </>:<td>{stamp(row.captured)}</td>}
-    </tr>)}
+    </tr>})}
     </tbody></table></div>
-    <div className="buttons"><Button variant="outline" disabled={currentPage<=1} onClick={()=>setPage(currentPage-1)}>上一页</Button><span>{currentPage} / {pageCount} 页 · 当前显示 {visibleRows.length} 个 SPU</span><Button variant="outline" disabled={currentPage>=pageCount} onClick={()=>setPage(currentPage+1)}>下一页</Button></div>
+    {batch.pageCount>1&&<div className="buttons"><Button variant="outline" aria-label="底部上一页" disabled={batch.page<=1} onClick={()=>batch.setPage(batch.page-1)}>上一页</Button><span>第 {batch.page} / {batch.pageCount} 页 · {batch.pageStart}–{batch.pageEnd} / {batch.totalVisible} 个 SPU</span><Button variant="outline" aria-label="底部下一页" disabled={batch.page>=batch.pageCount} onClick={()=>batch.setPage(batch.page+1)}>下一页</Button></div>}
    </>}
   </section>
   {professional&&<section className="panel"><h3>后续待办</h3><p>逐商品流量诊断与长期跟踪：共同确定指标、采样频率和保存周期后再做。</p><p className="panelnote">后续一键开启加速器将使用这里的商品、活动与实际报价状态。</p></section>}

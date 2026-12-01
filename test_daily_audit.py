@@ -65,6 +65,9 @@ class DailyAuditTests(unittest.TestCase):
         self.assertEqual(snapshot['latest']['orders']['overdue_shipment_count'], 0)
 
     def test_daily_command_is_claimed_only_by_target_browser(self):
+        edge = {'client_id': 'edgeclient01', 'mall_id': '10001', 'browser': 'Edge',
+                'store_name': 'shop', 'version': '0.18.3'}
+        collector_control.bridge(self.data, edge)
         collector_control.request(self.data, {
             'mall_id': '10001',
             'client_id': 'edgeclient01',
@@ -74,10 +77,7 @@ class DailyAuditTests(unittest.TestCase):
             'client_id': 'chromeclient1', 'mall_id': '10001', 'browser': 'Chrome',
             'store_name': 'shop', 'version': '0.18.3', 'claim': True,
         })
-        right = collector_control.bridge(self.data, {
-            'client_id': 'edgeclient01', 'mall_id': '10001', 'browser': 'Edge',
-            'store_name': 'shop', 'version': '0.18.3', 'claim': True,
-        })
+        right = collector_control.bridge(self.data, {**edge, 'claim': True})
         self.assertIsNone(wrong['command'])
         self.assertEqual(right['command']['kind'], 'daily_audit')
         self.assertEqual(right['command']['claimed_by'], 'edgeclient01')

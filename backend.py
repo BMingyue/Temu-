@@ -291,11 +291,14 @@ def snapshot(query):
   cfg=rules(db)
   entries=[dict(r) for r in db.execute('SELECT * FROM entries ORDER BY created DESC')]
   batches=[dict(r) for r in db.execute('SELECT * FROM batches ORDER BY created DESC LIMIT 30')]
-  catalog=[{**json.loads(r['payload']),'shop':r['shop'],'site':r['site'],'captured':r['captured']} for r in db.execute('SELECT * FROM catalog ORDER BY captured DESC,spu')]
+  catalog=[{**json.loads(r['payload']),'shop':r['shop'],'site':r['site'],'spu':r['spu'],'captured':r['captured']} for r in db.execute('SELECT * FROM catalog ORDER BY captured DESC,spu')]
+  skcs=operations.shop_skc_ids(db,catalog)
   collections=[{**json.loads(r['payload']),'created':r['created']} for r in db.execute('SELECT * FROM collections ORDER BY created DESC LIMIT 20')]
   traffic=[json.loads(r['payload']) for r in db.execute('SELECT payload FROM traffic ORDER BY day DESC,spu')]
   traffic_captures=[json.loads(r['payload']) for r in db.execute('SELECT payload FROM traffic_captures ORDER BY captured DESC LIMIT 100')]
-  for row in traffic: diagnose(row,cfg)
+  for row in traffic:
+   row['skcIds']=skcs.get((row.get('shop'),clean(row.get('product_id'))),[])
+   diagnose(row,cfg)
  for e in entries: e['payload']=json.loads(e['payload'])
  selected=[r for r in all_rows if all(not query.get(k) or r[k]==query[k] for k in ['shop','site','currency','level']) and (not query.get('start') or r['date']>=query['start']) and (not query.get('end') or r['date']<=query['end'])]
  groups={}
@@ -307,6 +310,7 @@ def snapshot(query):
   row=max(rows,key=lambda x:x['date']).copy()
   for key in NUMBERS: row[key]=sum(r[key] for r in rows) if all(r.get(key) is not None for r in rows) else None
   row['days']=len(rows)
+  row['skcIds']=skcs.get((row['shop'],clean(row['product_id'])),[]) if row.get('level')=='SPU' else []
   products.append(diagnose(row,cfg))
  products.sort(key=lambda r:(r['reason']!='贡献亏损',r['reason']=='继续观察',-(r.get('orders') or 0)))
  coverage={}

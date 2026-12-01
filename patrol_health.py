@@ -88,6 +88,13 @@ def resolve_traffic_attention(product):
     return result['status'], True
 
 
+def _product_skc_ids(product):
+    return list(product.get('skcIds') or sorted({
+        skc for sku in (product.get('skus') or [])
+        if (skc := str(sku.get('skcId') or '').strip())
+    }))
+
+
 def health_anomalies(connect, mall_id, data=None):
     mall = _mall(mall_id)
     data = data or product_operations.state(connect, mall)
@@ -118,6 +125,7 @@ def health_anomalies(connect, mall_id, data=None):
         images = [url for url in (product.get('images') or []) if isinstance(url, str) and url.startswith('https://')]
         items.append({k: product.get(k) for k in ('spuId', 'tags', 'activityStatus', 'acceleratorStatus', 'saleStatus')} | {
             'alertKey': key, 'kind': 'health', 'reasons': reasons, 'adsStatus': 'not_available',
+            'skcIds': _product_skc_ids(product),
             'acceleratorResolved': boost, 'acceleratorFromStale': from_stale, 'cleared': key in cleared,
             'imageUrl': images[0] if images else '', 'images': images[:3],
             'activityNames': product.get('activityNames') or [],
@@ -152,6 +160,7 @@ def traffic_attention(connect, mall_id, data=None):
         boost, from_stale = resolve_accelerator(product)
         items.append({k: product.get(k) for k in ('spuId', 'tags', 'activityStatus', 'acceleratorStatus', 'saleStatus')} | {
             'alertKey': key, 'kind': 'traffic_attention', 'reasons': ['商品流量待关注'],
+            'skcIds': _product_skc_ids(product),
             'cleared': key in cleared, 'imageUrl': images[0] if images else '', 'images': images[:3],
             'activityNames': product.get('activityNames') or [], 'acceleratorResolved': boost,
             'acceleratorFromStale': from_stale,
