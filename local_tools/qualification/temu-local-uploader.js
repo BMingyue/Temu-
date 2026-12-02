@@ -24,11 +24,13 @@ function writableStateRoot() {
   throw lastError || new Error('没有可写的本机状态目录。');
 }
 
-const STATE_ROOT = writableStateRoot();
+const STATE_ROOT = require.main === module ? writableStateRoot() : PRIMARY_STATE_ROOT;
 const USING_FALLBACK_STATE = STATE_ROOT !== PRIMARY_STATE_ROOT;
 
 const CONFIG = Object.freeze({
-  version: '2.3.6',
+  version: '2.4.0',
+  defaultConcurrency: 2,
+  photoRetryMs: 10000,
   pageUrl: 'https://agentseller.temu.com/govern/upload-qualifications',
   debugPort: 9337,
   materialFolder: path.join(__dirname, 'assets'),
@@ -63,11 +65,312 @@ const PRIMARY_LOCK_FILE = path.join(PRIMARY_STATE_ROOT, 'uploader.lock');
 const FALLBACK_LOCK_FILE = path.join(LOG_FOLDER, 'uploader.lock');
 let activeLockFile = '';
 let lockHeld = false;
-try {
-  fs.mkdirSync(LOG_FOLDER, { recursive: true });
-  fs.writeFileSync(ACTIVE_LOG, `Temu uploader started: ${new Date().toISOString()}\r\n`, 'utf8');
-} catch (_error) {
-  // Logging must never prevent the uploader from running.
+function initializeLog() {
+  try {
+    fs.mkdirSync(LOG_FOLDER, { recursive: true });
+    fs.writeFileSync(ACTIVE_LOG, 'Temu uploader started: ' + new Date().toISOString() + '\r\n', 'utf8');
+  } catch (_error) {
+    // Logging must never prevent the uploader from running.
+  }
+}
+
+function parseConcurrency(args = process.argv.slice(2), env = process.env) {
+  if (args.includes('--test-one') || args.includes('--test-one-confirmed')) return 1;
+  const cli = args.find((arg) => arg.startsWith('--concurrency='));
+  const value = cli ? cli.slice('--concurrency='.length) : env.TEMU_UPLOAD_CONCURRENCY;
+  if (!/^[+-]?\d+$/.test(String(value ?? '').trim())) return CONFIG.defaultConcurrency;
+  return Math.min(3, Math.max(1, Number(value)));
+}
+
+function browserRendered(el) {
+  if (!el?.isConnected || !el.getClientRects().length) return false;
+  for (let node = el; node; node = node.parentElement) {
+    const style = getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0'
+      || node.getAttribute('aria-hidden') === 'true') return false;
+  }
+  return true;
+}
+
+function browserLabel(root, matches) {
+  const labels = root.querySelectorAll('h1,h2,h3,h4,h5,p,span,div,label,strong,b');
+  // In document order, a matching descendant comes after its matching container.
+  let label = null;
+  for (const el of labels) {
+    if (el.childElementCount > 8 || el.closest('svg')) continue;
+    const text = (el.textContent || '').replace(/\s+/g, '');
+    if (text.length <= 80 && matches(text) && browserRendered(el)) {
+      if (!label || label.contains(el)) label = el;
+    }
+  }
+  return label;
+}
+
+function browserAlertNodes() {
+  return [...document.querySelectorAll('[role="alert"], .rocket-message, .rocket-notification, [class*="toast"], [class*="message"], [class*="notification"]')]
+    .filter((el) => !el.closest('table, [role="table"], nav')
+      && (el.textContent || '').trim().length <= 500 && browserRendered(el));
+}
+
+function browserAlerts(freshOnly = false) {
+  const baseline = freshOnly ? window.__mingyueSubmitAlerts : null;
+  return browserAlertNodes().map((el) => [el, String(el.innerText || '').replace(/\s+/g, '')])
+    .filter(([el, text]) => !baseline || baseline.get(el) !== text)
+    .map(([, text]) => text);
+}
+
+function browserMarkSubmit() {
+  window.__mingyueSubmitAlerts = new WeakMap(browserAlertNodes()
+    .map((el) => [el, String(el.innerText || '').replace(/\s+/g, '')]));
+}
+
+function browserGuard({ store, path, unpublished }) {
+  const compact = (value) => String(value || '').replace(/\s+/g, '');
+  if (location.pathname.replace(/\/$/, '') !== path) throw new Error('Temu 页面已离开本次任务地址，已停止。');
+  const currentStore = compact(document.querySelector('.agentseller-userinfo span')?.innerText);
+  if (store && currentStore !== store) {
+    throw new Error('店铺校验失败：预期“' + store + '”，当前“' + (currentStore || '无法识别') + '”，已停止。');
+  }
+  if (unpublished && !browserUnpublishedSelected()) throw new Error('未发布商品筛选已失效，已停止。');
+  const failure = browserAlerts().find((text) =>
+    /上传失败|识别失败|提交失败|确认失败|保存失败|操作失败|系统异常|系统错误|网络异常|系统繁忙|操作频繁|请求频繁|请求过多|限流|超限|[已到]达.{0,8}上限|格式错误|文件失败/.test(text)
+    || /^失败[！!。]?$/.test(text));
+  if (failure) throw new Error(failure);
+}
+
+function browserUnpublishedSelected() {
+  const field = document.querySelector('#goodsStatusList')?.closest('.rocket-form-field-item');
+  const selector = document.querySelector('#goodsStatusList')?.closest('.rocket-select')
+    ?.querySelector('.rocket-select-selector');
+  const items = selector ? [...selector.querySelectorAll('.rocket-select-selection-item')]
+    .map((el) => String(el.getAttribute('title') || el.innerText || '').replace(/[\s×✕✖]+/g, ''))
+    .filter(Boolean) : [];
+  if (items.length) return items.length === 1 && items[0] === '未发布到站点';
+  const text = String((selector || field)?.innerText || '').replace(/[\s×✕✖]+/g, '');
+  return text === '未发布到站点' || (Boolean(field) && !selector && text.includes('未发布到站点'));
+}
+
+function browserWarningState(text) {
+  const warning = text.match(/小地(?:垫|毯)易燃警示声明(.*)/)?.[1]?.split(/加州\s*65|包装材料|包装回收/)[0] || '';
+  const status = warning.match(/待确认|上传成功|已确认|已完成/)?.[0] || '';
+  return { warning, status };
+}
+
+function browserCurrentPage() {
+  const active = [...document.querySelectorAll('.rocket-pagination-item-active, [aria-current="page"]')]
+    .find(browserRendered);
+  return Number(active?.getAttribute('title') || active?.innerText) || 0;
+}
+
+function browserPendingSpus(mode, excludedSpus, selectedSpu) {
+  const compact = (text) => String(text || '').replace(/\s+/g, '');
+  const spuPattern = /SPU(?:ID)?[：:]?(\d{6,})/i;
+  const compliance = mode === 'compliance';
+  if (!compliance && !browserUnpublishedSelected()) throw new Error('未发布商品筛选已失效，已停止。');
+  if (browserPageLoading()) return selectedSpu ? { clicked: false, spu: '' } : null;
+  if (!browserHasProductList()) throw new Error('未找到商品列表，页面结构与预期不一致。');
+  const excluded = new Set(excludedSpus || []);
+  const spus = new Set();
+  for (const row of document.querySelectorAll('tr, [role="row"]')) {
+    const rowText = compact(row.innerText);
+    const spu = rowText.match(spuPattern)?.[1];
+    if (excluded.has(spu) || (selectedSpu && spu !== selectedSpu)) continue;
+    let text = rowText;
+    if (compliance) {
+      for (let sibling = row.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
+        const siblingText = compact(sibling.innerText);
+        if (spuPattern.test(siblingText)) break;
+        text += siblingText;
+      }
+    }
+    if (!/(地垫|地毯)/.test(text) || text.includes('已删除')) continue;
+    const eligible = compliance
+      ? browserWarningState(text).status === '待确认'
+      : text.includes('GCC') && text.includes('待上传') && text.includes('16CFRpart1631');
+    if (!eligible || !browserRendered(row)) continue;
+    if (!spu) {
+      // Compliance can render the warning in a continuation row following the SPU.
+      if (compliance && !/SPU/i.test(rowText)) continue;
+      throw new Error('待处理商品缺少可核对的 SPU，已停止。');
+    }
+    const button = [...row.querySelectorAll('button, a, [role="button"]')]
+      .find((el) => compact(el.innerText) === (compliance ? '编辑' : '上传资质')
+        && !el.disabled && el.getAttribute('aria-disabled') !== 'true' && browserRendered(el));
+    if (!button) continue;
+    if (selectedSpu) {
+      button.scrollIntoView({ block: 'center', inline: 'nearest' });
+      button.click();
+      return { clicked: true, spu };
+    }
+    spus.add(spu);
+  }
+  return selectedSpu ? { clicked: false, spu: '' } : [...spus];
+}
+
+function browserPhotoSlots(specs, tag = false) {
+  const compact = (value) => String(value || '').replace(/\s+/g, '');
+  const before = (a, b) => Boolean(a && b && a !== b
+    && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
+  const failure = browserAlerts().find((text) => /上传失败|识别失败|网络异常|系统异常|操作频繁|超限/.test(text)) || '';
+  const submit = [...document.querySelectorAll('button, a, [role="button"]')]
+    .find((el) => compact(el.innerText) === '上传并识别' && browserRendered(el));
+  if (!submit) return { open: false, failure };
+  const hasBothSections = (el) => {
+    const text = compact(el?.textContent);
+    return text.includes('商品主体实拍图') && text.includes('商品外包装实拍图');
+  };
+  let modal = submit.closest('[role="dialog"], [class*="drawer"], [class*="modal"]');
+  if (!hasBothSections(modal)) {
+    modal = submit.parentElement;
+    while (modal && modal !== document.body && !hasBothSections(modal)) modal = modal.parentElement;
+  }
+  if (!modal || modal === document.body) return { open: false, failure };
+
+  const mainHeader = browserLabel(modal, (text) => text === '商品主体实拍图');
+  const packageHeader = browserLabel(modal, (text) => text === '商品外包装实拍图');
+  const inputs = [...modal.querySelectorAll('input[type="file"]')];
+  const info = {
+    open: true, hasMain: Boolean(mainHeader), hasPackage: Boolean(packageHeader),
+    fileInputCount: inputs.length, spu: compact(modal.innerText).match(/SPU(?:ID)?[：:]?(\d{6,})/i)?.[1] || '',
+    submitReady: !submit.disabled && submit.getAttribute('aria-disabled') !== 'true', failure,
+  };
+  if (!specs.length || !mainHeader || !packageHeader || failure) return info;
+
+  const sections = { main: [mainHeader, packageHeader], package: [packageHeader, submit] };
+  const labels = [...modal.querySelectorAll('h1,h2,h3,h4,h5,p,span,div,label,strong,b')]
+    .filter((el) => el.childElementCount <= 8 && !el.closest('svg'))
+    .map((el) => ({ el, match: compact(el.textContent).match(/^([^()]+)\((\d+)\/(\d+)\)$/) }))
+    .filter(({ el, match }) => match && browserRendered(el));
+  const taggedInputs = new Set();
+  const targets = specs.map(({ sectionName, label, fallbackIndex }) => {
+    const [start, end] = sections[sectionName];
+    const inSection = (el) => before(start, el) && before(el, end);
+    const sectionInputs = inputs.filter(inSection);
+    const countLabel = labels.find(({ el, match }) => match[1] === compact(label) && inSection(el));
+    const count = countLabel ? Number(countLabel.match[2]) : null;
+    const target = tag && count === 0 ? sectionInputs.find((input) => {
+      for (let current = input.parentElement, depth = 0; current && depth < 8;
+        current = current.parentElement, depth += 1) {
+        if (current.querySelectorAll('input[type="file"]').length > 1) break;
+        if (compact(current.innerText).includes(compact(label))) return true;
+      }
+      return false;
+    }) || sectionInputs[fallbackIndex] : null;
+    if (tag && count === 0) {
+      if (!target || taggedInputs.has(target)) throw new Error('无法唯一定位实拍图槽位：' + sectionName + '/' + label);
+      taggedInputs.add(target);
+    }
+    return { count, target };
+  });
+  if (tag) {
+    modal.querySelectorAll('[data-codex-upload-token]').forEach((el) => el.removeAttribute('data-codex-upload-token'));
+    targets.forEach(({ target }, index) => {
+      if (!target) return;
+      if (specs[index].retry) target.value = '';
+      target.setAttribute('data-codex-upload-token', specs[index].token);
+    });
+  }
+  return { ...info, counts: targets.map(({ count }) => count) };
+}
+
+function browserPageSignature() {
+  const ids = [...document.querySelectorAll('tr, [role="row"]')]
+    .slice(0, 16).map((row) => row.textContent.replace(/\s+/g, '').match(/SPU(?:ID)?[：:]?(\d{6,})/i)?.[1])
+    .filter(Boolean);
+  return 'page=' + (browserCurrentPage() || 'unknown') + '|' + ids.join('|');
+}
+
+function browserPageLoading() {
+  return [...document.querySelectorAll('.rocket-table .rocket-spin-spinning, .rocket-spin-spinning, table[aria-busy="true"], [role="table"][aria-busy="true"]')]
+    .some(browserRendered);
+}
+
+function browserHasProductList() {
+  return Boolean(document.querySelector('table, [role="table"], [role="row"], .rocket-table'));
+}
+
+function browserClickPoint(el) {
+  el.scrollIntoView({ block: 'center', inline: 'nearest' });
+  const rect = el.getBoundingClientRect();
+  return rect.width && rect.height ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 } : null;
+}
+
+function browserNextPagePoint() {
+  const currentPage = browserCurrentPage();
+  const semantic = [...document.querySelectorAll(
+    '.rocket-pagination-next, [title="下一页"], [aria-label="下一页"], [aria-label="Next Page"]',
+  )];
+  const textMatches = [...document.querySelectorAll('button, a, li, [role="button"]')]
+    .filter((el) => (el.textContent || '').replace(/\s+/g, '') === '下一页');
+  const numeric = currentPage ? document.querySelector(
+    'li.rocket-pagination-item-' + (currentPage + 1) + ', .rocket-pagination li[title="' + (currentPage + 1) + '"]',
+  ) : null;
+  for (const el of new Set([...semantic, ...textMatches, numeric])) {
+    if (!el || !browserRendered(el) || el.closest('[aria-disabled="true"], .rocket-pagination-disabled')) continue;
+    const target = el.matches('button,a,[role="button"]') ? el : el.querySelector('button,a,[role="button"]') || el;
+    if (target.disabled || target.getAttribute('aria-disabled') === 'true'
+      || /disabled/i.test(String(el.className))) continue;
+    const point = browserClickPoint(target);
+    if (point) return { available: true, currentPage, point };
+  }
+  return { available: false, currentPage, point: null };
+}
+
+function browserPageNavigationInfo(options = {}) {
+  const { targetPage = 1, action = 'inspect' } = typeof options === 'number' ? { targetPage: options } : options;
+  const button = [...document.querySelectorAll('li.rocket-pagination-item-' + targetPage + ', li[title="' + targetPage + '"]')]
+    .find((el) => browserRendered(el) && !el.matches('[aria-disabled="true"], .rocket-pagination-disabled'));
+  const input = [...document.querySelectorAll('.rocket-pagination-options-quick-jumper input')]
+    .find((el) => browserRendered(el) && !el.disabled && !el.readOnly);
+  if (action === 'button') {
+    if (!button) return false;
+    button.click();
+    return true;
+  }
+  if (action === 'jumper') {
+    if (!input) return false;
+    input.focus();
+    // Use the native setter so React sees the change through its input listener.
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, String(targetPage));
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  }
+  const next = [...document.querySelectorAll('.rocket-pagination-next')].find(browserRendered);
+  return {
+    currentPage: browserCurrentPage(),
+    signature: browserPageSignature(),
+    loading: browserPageLoading(),
+    hasProductList: browserHasProductList(),
+    lastPage: Math.max(0, ...[...document.querySelectorAll('li.rocket-pagination-item')]
+      .filter(browserRendered).map((el) => Number(el.title || el.textContent) || 0)),
+    nextDisabled: Boolean(next && (next.matches('.rocket-pagination-disabled, [aria-disabled="true"], button:disabled')
+      || next.querySelector('button[disabled], [aria-disabled="true"]'))),
+    hasButton: Boolean(button),
+    hasQuickJumper: Boolean(input),
+  };
+}
+
+function browserPageSizeInfo(action) {
+  const changer = [...document.querySelectorAll('.rocket-pagination-options-size-changer')].find(browserRendered);
+  if (!changer) return null;
+  const control = changer.querySelector('.rocket-select-selector, [role="combobox"]') || changer;
+  const label = changer.querySelector('.rocket-select-selection-item') || control;
+  const readSize = (text) => Number(String(text || '').match(/(\d+)\s*(?:条\s*[/／]\s*页|\/\s*page)/i)?.[1]) || 0;
+  const currentSize = readSize(label.innerText || label.title);
+  if (action === 'open') return browserClickPoint(control);
+  if (action === 'largest') {
+    const controlledId = changer.querySelector('[aria-controls]')?.getAttribute('aria-controls');
+    // In virtual Rocket Select lists, the aria-controls node can be a hidden mirror of the options.
+    const dropdown = (controlledId && document.getElementById(controlledId)?.closest('.rocket-select-dropdown'))
+      || [...document.querySelectorAll('.rocket-select-dropdown')].find(browserRendered);
+    const largest = [...(dropdown?.querySelectorAll('.rocket-select-item-option, [role="option"]') || [])]
+      .filter((el) => browserRendered(el) && !el.matches('[aria-disabled="true"], .rocket-select-item-option-disabled'))
+      .map((el) => ({ el, size: readSize(el.title || el.innerText) }))
+      .filter(({ size }) => size > currentSize)
+      .sort((a, b) => b.size - a.size)[0];
+    return largest ? { size: largest.size, point: browserClickPoint(largest.el) } : null;
+  }
+  return { currentSize, loading: browserPageLoading(), signature: browserPageSignature() };
 }
 
 const PAGE = Object.freeze({
@@ -116,66 +419,35 @@ const PAGE = Object.freeze({
     });
     const uploadCount = eligibleRows.filter((row) => [...row.querySelectorAll('button, a, [role="button"]')]
       .some((el) => compact(el.innerText) === '上传资质' && !el.disabled)).length;
-    const totalText = [...document.querySelectorAll('*')]
+    const totalText = [...document.querySelectorAll(
+      '.rocket-pagination-total-text, [class*="pagination"] li, [class*="pagination"] span',
+    )]
       .map((el) => compact(el.innerText)).find((text) => /^总共\d+条数据$/.test(text)) || '';
     return {
       productRowCount: productRows.length,
       eligibleRowCount: eligibleRows.length,
       uploadCount,
       totalCount: Number(totalText.match(/\d+/)?.[0] || 0),
-      selectedUnpublished: compact(document.querySelector('#goodsStatusList')
-        ?.closest('.rocket-form-field-item')?.innerText).includes('未发布到站点'),
+      selectedUnpublished: browserUnpublishedSelected(),
     };
   },
 
-  firstPage() {
-    const first = document.querySelector('li.rocket-pagination-item-1, li[title="1"]');
-    if (!first) return { moved: false, reason: 'not-found' };
-    const classes = String(first.className || '').toLowerCase();
-    if (classes.includes('active')) return { moved: false, reason: 'already-first' };
-    first.scrollIntoView({ block: 'center', inline: 'nearest' });
-    first.click();
-    return { moved: true, reason: '' };
+  listPendingSpus(excludedSpus) {
+    return browserPendingSpus('qualification', excludedSpus);
   },
 
-  nextPending(skippedSpus) {
-    const compact = (value) => String(value || '').replace(/\s+/g, '');
-    const rendered = (el) => {
-      if (!el || !el.isConnected) return false;
-      const style = getComputedStyle(el);
-      return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0'
-        && el.getClientRects().length > 0;
-    };
-    const extractSpu = (text) => String(text || '').match(/SPU(?:ID)?[：:]?(\d{6,})/i)?.[1] || '';
-    const skipped = new Set(Array.isArray(skippedSpus) ? skippedSpus.map(String) : []);
-    const candidates = [...document.querySelectorAll('button, a, [role="button"]')]
-      .filter((el) => rendered(el) && compact(el.innerText) === '上传资质' && !el.disabled);
-    for (const button of candidates) {
-      const row = button.closest('tr, [role="row"]');
-      if (!row) continue;
-      const spu = extractSpu(compact(row.innerText));
-      if (spu && skipped.has(spu)) continue;
-      const groupText = compact(row.innerText);
-      if (!groupText.includes('GCC') || !groupText.includes('待上传')
-        || !groupText.includes('16CFRpart1631') || !/(地垫|地毯)/.test(groupText)
-        || groupText.includes('已删除')) continue;
-      button.scrollIntoView({ block: 'center', inline: 'nearest' });
-      button.click();
-      return { clicked: true, spu };
-    }
-    return { clicked: false, spu: '' };
+  clickPendingSpu(spu) {
+    return browserPendingSpus('qualification', [], spu);
   },
 
   statusFilterState() {
-    const compact = (value) => String(value || '').replace(/\s+/g, '');
-    const field = document.querySelector('#goodsStatusList')?.closest('.rocket-form-field-item');
     const selector = document.querySelector('#goodsStatusList')?.closest('.rocket-select')
       ?.querySelector('.rocket-select-selector');
     if (!selector) return { ready: false, selected: false };
     const rect = selector.getBoundingClientRect();
     return {
       ready: true,
-      selected: compact(field?.innerText).includes('未发布到站点'),
+      selected: browserUnpublishedSelected(),
       point: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 },
     };
   },
@@ -199,12 +471,7 @@ const PAGE = Object.freeze({
 
   qualificationModalInfo() {
     const compact = (value) => String(value || '').replace(/\s+/g, '');
-    const rendered = (el) => {
-      if (!el || !el.isConnected) return false;
-      const style = getComputedStyle(el);
-      return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0'
-        && el.getClientRects().length > 0;
-    };
+    const rendered = browserRendered;
     const body = [...document.querySelectorAll('.rocket-drawer-body')]
       .filter(rendered).find((el) => {
         const text = compact(el.innerText);
@@ -214,12 +481,8 @@ const PAGE = Object.freeze({
     const text = compact(body.innerText);
     const pdfInput = [...body.querySelectorAll('input[type="file"]')]
       .find((el) => String(el.accept || '').toLowerCase().includes('.pdf'));
-    const productHeader = [...body.querySelectorAll('*')]
-      .filter((el) => rendered(el) && compact(el.innerText) === '商品实拍图')
-      .sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length)[0];
-    const gccHeader = [...body.querySelectorAll('*')]
-      .filter((el) => rendered(el) && compact(el.innerText).startsWith('GCC资质'))
-      .sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length)[0];
+    const productHeader = browserLabel(body, (text) => text === '商品实拍图');
+    const gccHeader = browserLabel(body, (text) => text.startsWith('GCC资质'));
     const before = (a, b) => Boolean(a && b
       && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
     const inPhotoSection = (el) => before(productHeader, el) && before(el, gccHeader);
@@ -244,18 +507,13 @@ const PAGE = Object.freeze({
 
   clickPhotoUpload() {
     const compact = (value) => String(value || '').replace(/\s+/g, '');
-    const rendered = (el) => el && el.isConnected && getComputedStyle(el).display !== 'none'
-      && getComputedStyle(el).visibility !== 'hidden' && el.getClientRects().length > 0;
+    const rendered = browserRendered;
     const body = [...document.querySelectorAll('.rocket-drawer-body')]
       .filter(rendered).find((el) => compact(el.innerText).includes('GCC资质')
         && compact(el.innerText).includes('检测报告'));
     if (!body) return false;
-    const headers = [...body.querySelectorAll('*')]
-      .filter((el) => rendered(el) && ['商品实拍图'].includes(compact(el.innerText)));
-    const productHeader = headers.sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length)[0];
-    const gccHeader = [...body.querySelectorAll('*')]
-      .filter((el) => rendered(el) && compact(el.innerText).startsWith('GCC资质'))
-      .sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length)[0];
+    const productHeader = browserLabel(body, (text) => text === '商品实拍图');
+    const gccHeader = browserLabel(body, (text) => text.startsWith('GCC资质'));
     const before = (a, b) => Boolean(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
     const candidates = [...body.querySelectorAll('button')].filter((el) => rendered(el)
       && ['+点击上传', '编辑图片'].includes(compact(el.innerText))
@@ -269,15 +527,7 @@ const PAGE = Object.freeze({
 
   photoAcknowledgement() {
     const compact = (value) => String(value || '').replace(/\s+/g, '');
-    const rendered = (el) => {
-      if (!el || !el.isConnected || el.getClientRects().length === 0) return false;
-      // Temu retains the completed drawer with opacity:0 on a parent wrapper.
-      for (let node = el; node; node = node.parentElement) {
-        const style = getComputedStyle(node);
-        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-      }
-      return true;
-    };
+    const rendered = browserRendered;
     const alerts = [...document.querySelectorAll('[role="alert"], [class*="toast"], [class*="message"], [class*="notification"]')]
       .filter(rendered).map((el) => compact(el.innerText));
     const failure = alerts.find((text) => ['上传失败', '识别失败', '图片上传失败', '网络异常']
@@ -296,8 +546,7 @@ const PAGE = Object.freeze({
 
   tagQualificationPdf(token) {
     const compact = (value) => String(value || '').replace(/\s+/g, '');
-    const rendered = (el) => el && el.isConnected && getComputedStyle(el).display !== 'none'
-      && getComputedStyle(el).visibility !== 'hidden' && el.getClientRects().length > 0;
+    const rendered = browserRendered;
     const body = [...document.querySelectorAll('.rocket-drawer-body')]
       .filter(rendered).find((el) => compact(el.innerText).includes('GCC资质')
         && compact(el.innerText).includes('检测报告'));
@@ -311,8 +560,7 @@ const PAGE = Object.freeze({
 
   qualificationPdfStatus(fileName) {
     const compact = (value) => String(value || '').replace(/\s+/g, '');
-    const rendered = (el) => el && el.isConnected && getComputedStyle(el).display !== 'none'
-      && getComputedStyle(el).visibility !== 'hidden' && el.getClientRects().length > 0;
+    const rendered = browserRendered;
     const body = [...document.querySelectorAll('.rocket-drawer-body')]
       .filter(rendered).find((el) => compact(el.innerText).includes('GCC资质')
         && compact(el.innerText).includes('检测报告'));
@@ -333,8 +581,7 @@ const PAGE = Object.freeze({
 
   qualificationSubmitReady() {
     const compact = (value) => String(value || '').replace(/\s+/g, '');
-    const rendered = (el) => el && el.isConnected && getComputedStyle(el).display !== 'none'
-      && getComputedStyle(el).visibility !== 'hidden' && el.getClientRects().length > 0;
+    const rendered = browserRendered;
     const footer = [...document.querySelectorAll('.rocket-drawer-footer')]
       .filter(rendered).find((el) => compact(el.innerText) === '确认取消'
         && compact(el.parentElement?.innerText).includes('GCC资质'));
@@ -343,187 +590,57 @@ const PAGE = Object.freeze({
     return Boolean(button && !button.disabled && button.getAttribute('aria-disabled') !== 'true');
   },
 
-  clickQualificationSubmit() {
+  clickQualificationSubmit(expectedSpu) {
     const compact = (value) => String(value || '').replace(/\s+/g, '');
-    const rendered = (el) => el && el.isConnected && getComputedStyle(el).display !== 'none'
-      && getComputedStyle(el).visibility !== 'hidden' && el.getClientRects().length > 0;
+    const rendered = browserRendered;
     const footer = [...document.querySelectorAll('.rocket-drawer-footer')]
       .filter(rendered).find((el) => compact(el.innerText) === '确认取消'
         && compact(el.parentElement?.innerText).includes('GCC资质'));
+    const currentSpu = compact(footer?.parentElement?.innerText).match(/SPU(?:ID)?[：:]?(\d{6,})/i)?.[1];
+    if (expectedSpu && currentSpu && expectedSpu !== currentSpu) throw new Error('资质窗口中的 SPU 已变更。');
     const button = footer && [...footer.querySelectorAll('button')]
-      .find((el) => compact(el.innerText) === '确认' && !el.disabled);
+      .find((el) => compact(el.innerText) === '确认' && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
     if (!button) return false;
     button.scrollIntoView({ block: 'center', inline: 'nearest' });
+    browserMarkSubmit();
     button.click();
     return true;
   },
 
   qualificationResult(spu) {
     const compact = (value) => String(value || '').replace(/\s+/g, '');
-    const rendered = (el) => el && el.isConnected && getComputedStyle(el).display !== 'none'
-      && getComputedStyle(el).visibility !== 'hidden' && el.getClientRects().length > 0;
-    const alerts = [...document.querySelectorAll('[role="alert"], [class*="toast"], [class*="message"], [class*="notification"]')]
-      .filter(rendered).map((el) => compact(el.innerText));
-    const failure = alerts.find((text) => ['上传失败', '提交失败', '网络异常', '系统异常']
-      .some((part) => text.includes(part))) || '';
-    const row = [...document.querySelectorAll('tr,[role="row"]')]
-      .find((el) => compact(el.innerText).includes(String(spu || '')));
+    const alerts = browserAlerts();
+    const failure = alerts.find((text) => /上传失败|提交失败|操作失败|识别失败|网络异常|系统异常|限流|操作频繁|请求频繁|超限/.test(text)) || '';
+    const row = [...document.querySelectorAll('tr, [role="row"]')]
+      .find((el) => compact(el.innerText).match(/SPU(?:ID)?[：:]?(\d{6,})/i)?.[1] === String(spu)
+        && browserRendered(el));
     const rowText = compact(row?.innerText);
-    const done = Boolean(row && (rowText.includes('GCC上传完成')
-      || (rowText.includes('查看资质') && !rowText.includes('上传资质'))));
-    const outerOpen = [...document.querySelectorAll('.rocket-drawer-body')]
-      .filter(rendered).some((el) => compact(el.innerText).includes('GCC资质')
+    const drawerOpen = [...document.querySelectorAll('.rocket-drawer-body')]
+      .some((el) => browserRendered(el) && compact(el.innerText).includes('GCC资质')
         && compact(el.innerText).includes('检测报告'));
     return {
-      done,
-      acknowledged: !outerOpen && alerts.some((text) => text.includes('成功')),
+      done: Boolean(row && (rowText.includes('GCC上传完成')
+        || (rowText.includes('查看资质') && !rowText.includes('上传资质')))),
+      acknowledged: browserAlerts(true).some((text) => /^(?:成功[！!。]?$)|(?:提交成功|上传成功|保存成功|操作成功|确认成功|资质上传成功)/.test(text)),
+      drawerOpen,
       rowFound: Boolean(row),
+      currentPage: browserCurrentPage() || 1,
       failure,
       rowText: rowText.slice(0, 500),
     };
   },
 
   modalInfo() {
-    const compact = (value) => String(value || '').replace(/\s+/g, '');
-    const rendered = (el) => {
-      if (!el || !el.isConnected) return false;
-      const style = getComputedStyle(el);
-      return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0'
-        && el.getClientRects().length > 0;
-    };
-    const deepestExact = (root, text) => [...root.querySelectorAll('*')]
-      .filter((el) => rendered(el) && compact(el.innerText) === compact(text))
-      .sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length)[0] || null;
-    const submit = [...document.querySelectorAll('button, a, [role="button"]')]
-      .find((el) => rendered(el) && compact(el.innerText) === '上传并识别');
-    if (!submit) return { open: false };
-    let modal = submit.closest('[role="dialog"], [class*="drawer"], [class*="modal"]');
-    if (!modal || !compact(modal.innerText).includes('商品主体实拍图')) {
-      modal = submit.parentElement;
-      while (modal && modal !== document.body) {
-        const text = compact(modal.innerText);
-        if (text.includes('商品主体实拍图') && text.includes('商品外包装实拍图')) break;
-        modal = modal.parentElement;
-      }
-    }
-    if (!modal || modal === document.body) return { open: false };
-    const text = compact(modal.innerText);
-    const mainHeader = deepestExact(modal, '商品主体实拍图');
-    const packageHeader = deepestExact(modal, '商品外包装实拍图');
-    return {
-      open: true,
-      hasMain: Boolean(mainHeader),
-      hasPackage: Boolean(packageHeader),
-      fileInputCount: modal.querySelectorAll('input[type="file"]').length,
-      spu: text.match(/SPU(?:ID)?[：:]?(\d{6,})/i)?.[1] || '',
-    };
+    const { open, hasMain, hasPackage, fileInputCount, spu, failure } = browserPhotoSlots([]);
+    return { open, hasMain, hasPackage, fileInputCount, spu, failure };
   },
 
-  tagSlot(args) {
-    const { sectionName, label, fallbackIndex, token } = args;
-    const compact = (value) => String(value || '').replace(/\s+/g, '');
-    const rendered = (el) => {
-      if (!el || !el.isConnected) return false;
-      const style = getComputedStyle(el);
-      return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0'
-        && el.getClientRects().length > 0;
-    };
-    const deepestExact = (root, text) => [...root.querySelectorAll('*')]
-      .filter((el) => rendered(el) && compact(el.innerText) === compact(text))
-      .sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length)[0] || null;
-    const exactAction = (root, text) => [...root.querySelectorAll('button, a, [role="button"]')]
-      .find((el) => rendered(el) && compact(el.innerText) === compact(text)) || deepestExact(root, text);
-    const before = (a, b) => Boolean(a && b && a !== b
-      && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
-    const submit = exactAction(document, '上传并识别');
-    if (!submit) return { ok: false, reason: '未找到上传并识别按钮' };
-    let modal = submit.closest('[role="dialog"], [class*="drawer"], [class*="modal"]');
-    if (!modal || !compact(modal.innerText).includes('商品主体实拍图')) {
-      modal = submit.parentElement;
-      while (modal && modal !== document.body) {
-        const text = compact(modal.innerText);
-        if (text.includes('商品主体实拍图') && text.includes('商品外包装实拍图')) break;
-        modal = modal.parentElement;
-      }
-    }
-    if (!modal || modal === document.body) return { ok: false, reason: '未找到上传窗口' };
-    const mainHeader = deepestExact(modal, '商品主体实拍图');
-    const packageHeader = deepestExact(modal, '商品外包装实拍图');
-    if (!mainHeader || !packageHeader) return { ok: false, reason: '实拍图区块不完整' };
-    const start = sectionName === 'main' ? mainHeader : packageHeader;
-    const end = sectionName === 'main' ? packageHeader : submit;
-    const inputs = [...modal.querySelectorAll('input[type="file"]')]
-      .filter((input) => before(start, input) && before(input, end));
-    let target = null;
-    for (const input of inputs) {
-      let current = input.parentElement;
-      for (let depth = 0; current && depth < 8; depth += 1, current = current.parentElement) {
-        if (current.querySelectorAll('input[type="file"]').length > 1) break;
-        if (compact(current.innerText).includes(compact(label))) {
-          target = input;
-          break;
-        }
-      }
-      if (target) break;
-    }
-    target ||= inputs[fallbackIndex] || null;
-    if (!target) return { ok: false, reason: `找不到${sectionName}/${label}上传槽`, count: inputs.length };
-    document.querySelectorAll('[data-codex-upload-token]').forEach((el) => el.removeAttribute('data-codex-upload-token'));
-    target.setAttribute('data-codex-upload-token', token);
-    return { ok: true, inputCount: inputs.length };
+  inspectAndTagPhotoSlots(specsWithTokens) {
+    return browserPhotoSlots(specsWithTokens, true);
   },
 
-  fireFileEvents(token) {
-    const input = document.querySelector(`[data-codex-upload-token="${CSS.escape(token)}"]`);
-    if (!input) return false;
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-    return true;
-  },
-
-  slotStatus(args) {
-    const { sectionName, label } = args;
-    const compact = (value) => String(value || '').replace(/\s+/g, '');
-    const rendered = (el) => {
-      if (!el || !el.isConnected) return false;
-      const style = getComputedStyle(el);
-      return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0'
-        && el.getClientRects().length > 0;
-    };
-    const deepestExact = (root, text) => [...root.querySelectorAll('*')]
-      .filter((el) => rendered(el) && compact(el.innerText) === compact(text))
-      .sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length)[0] || null;
-    const before = (a, b) => Boolean(a && b && a !== b
-      && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
-    const submit = [...document.querySelectorAll('button, a, [role="button"]')]
-      .find((el) => rendered(el) && compact(el.innerText) === '上传并识别');
-    if (!submit) return { modalOpen: false, count: null, failure: '' };
-    let modal = submit.closest('[role="dialog"], [class*="drawer"], [class*="modal"]');
-    if (!modal || !compact(modal.innerText).includes('商品主体实拍图')) {
-      modal = submit.parentElement;
-      while (modal && modal !== document.body) {
-        const text = compact(modal.innerText);
-        if (text.includes('商品主体实拍图') && text.includes('商品外包装实拍图')) break;
-        modal = modal.parentElement;
-      }
-    }
-    if (!modal || modal === document.body) return { modalOpen: false, count: null, failure: '' };
-    const mainHeader = deepestExact(modal, '商品主体实拍图');
-    const packageHeader = deepestExact(modal, '商品外包装实拍图');
-    const start = sectionName === 'main' ? mainHeader : packageHeader;
-    const end = sectionName === 'main' ? packageHeader : submit;
-    const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const pattern = new RegExp(`^${escaped}\\((\\d+)\\/(\\d+)\\)$`);
-    const matches = [...modal.querySelectorAll('*')]
-      .filter((el) => before(start, el) && before(el, end))
-      .map((el) => ({ el, match: compact(el.innerText).match(pattern) }))
-      .filter((item) => item.match)
-      .sort((a, b) => a.el.querySelectorAll('*').length - b.el.querySelectorAll('*').length);
-    const alerts = [...document.querySelectorAll('[role="alert"], [class*="toast"], [class*="message"], [class*="notification"]')]
-      .filter(rendered)
-      .map((el) => compact(el.innerText));
-    const failure = alerts.find((text) => ['上传失败', '识别失败', '图片上传失败', '网络异常'].some((x) => text.includes(x))) || '';
-    return { modalOpen: true, count: matches.length ? Number(matches[0].match[1]) : null, failure };
+  photoSlotsStatus(specs) {
+    return browserPhotoSlots(specs);
   },
 
   submitReady() {
@@ -542,7 +659,7 @@ const PAGE = Object.freeze({
   clickSubmit() {
     const compact = (value) => String(value || '').replace(/\s+/g, '');
     const button = [...document.querySelectorAll('button, a, [role="button"]')]
-      .find((el) => compact(el.innerText) === '上传并识别' && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+      .find((el) => browserRendered(el) && compact(el.innerText) === '上传并识别' && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
     if (!button) return false;
     button.scrollIntoView({ block: 'center', inline: 'nearest' });
     button.click();
@@ -617,108 +734,19 @@ const PAGE = Object.freeze({
     };
   },
 
-  pageSignature() {
-    const compact = (value) => String(value || '').replace(/\s+/g, '');
-    const rendered = (el) => {
-      if (!el || !el.isConnected) return false;
-      const style = getComputedStyle(el);
-      return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0'
-        && el.getClientRects().length > 0;
-    };
-    const ids = [...document.querySelectorAll('tr, [role="row"]')]
-      .map((row) => compact(row.innerText).match(/SPU(?:ID)?[：:]?(\d{6,})/i)?.[1] || '')
-      .filter(Boolean);
-    const active = [...document.querySelectorAll('li.rocket-pagination-item-active, .rocket-pagination-item-active, [aria-current="page"]')]
-      .find(rendered);
-    const page = compact(active?.getAttribute('title') || active?.innerText) || 'unknown';
-    return `page=${page}|${ids.slice(0, 5).join('|') || `${location.href}|${document.title}`}`;
-  },
+  pageSignature: browserPageSignature,
+  nextPagePoint: browserNextPagePoint,
+  pageNavigationInfo: browserPageNavigationInfo,
 
-  nextPagePoint() {
-    const compact = (value) => String(value || '').replace(/\s+/g, '');
-    const rendered = (el) => {
-      if (!el || !el.isConnected) return false;
-      const style = getComputedStyle(el);
-      return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0'
-        && el.getClientRects().length > 0;
-    };
-    const enabled = (el) => {
-      if (!rendered(el)) return false;
-      const classes = `${el.className || ''} ${el.parentElement?.className || ''}`.toLowerCase();
-      const button = el.matches('button,a,[role="button"]') ? el : el.querySelector('button,a,[role="button"]');
-      return el.getAttribute('aria-disabled') !== 'true' && !classes.includes('disabled') && !el.disabled
-        && (!button || (!button.disabled && button.getAttribute('aria-disabled') !== 'true'));
-    };
-    const active = [...document.querySelectorAll('li.rocket-pagination-item-active, .rocket-pagination-item-active, [aria-current="page"]')]
-      .find(rendered);
-    const currentPage = Number(compact(active?.getAttribute('title') || active?.innerText)) || 0;
-    const semantic = [...document.querySelectorAll(
-      'li.rocket-pagination-next, button.rocket-pagination-next, [title="下一页"], [aria-label="下一页"], [aria-label="Next Page"]',
-    )];
-    const textMatches = [...document.querySelectorAll('button, a, li, [role="button"]')]
-      .filter((el) => compact(el.innerText) === '下一页');
-    let candidates = [...new Set([...semantic, ...textMatches])];
-
-    // Some Temu builds render a disabled/hidden next-arrow clone. In that case,
-    // use the next numeric page inside the same pagination component.
-    if (currentPage > 0 && active) {
-      const pagination = active.closest('ul, nav, [class*="pagination"]') || active.parentElement;
-      const wanted = String(currentPage + 1);
-      const numeric = pagination ? [...pagination.querySelectorAll('button, a, li, [role="button"]')]
-        .filter((el) => compact(el.getAttribute('title') || el.innerText) === wanted) : [];
-      candidates = [...candidates, ...numeric];
-    }
-
-    const next = [...new Set(candidates)]
-      .sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length)
-      .find(enabled);
-    if (!next) return { available: false, point: null, currentPage };
-    const target = next.matches('button,a,[role="button"]') ? next
-      : next.querySelector('button:not([disabled]),a,[role="button"]') || next;
-    target.scrollIntoView({ block: 'center', inline: 'nearest' });
-    const rect = target.getBoundingClientRect();
-    if (!rect.width || !rect.height) return { available: false, point: null, currentPage };
-    return {
-      available: true,
-      currentPage,
-      point: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 },
-    };
-  },
-
-  nextPage() {
-    const compact = (value) => String(value || '').replace(/\s+/g, '');
-    const rendered = (el) => {
-      if (!el || !el.isConnected) return false;
-      const style = getComputedStyle(el);
-      return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0'
-        && el.getClientRects().length > 0;
-    };
-    const semantic = [...document.querySelectorAll('li.rocket-pagination-next, [title="下一页"], [aria-label="下一页"], [aria-label="Next Page"]')];
-    const textMatches = [...document.querySelectorAll('button, a, li, [role="button"], div')]
-      .filter((el) => compact(el.innerText) === '下一页');
-    const candidates = [...new Set([...semantic, ...textMatches])]
-      .sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length);
-    const next = candidates.find((el) => {
-      const classes = `${el.className || ''} ${el.parentElement?.className || ''}`.toLowerCase();
-      const button = el.matches('button,a,[role="button"]') ? el : el.querySelector('button,a,[role="button"]');
-      return rendered(el) && el.getAttribute('aria-disabled') !== 'true' && !classes.includes('disabled')
-        && !el.disabled && (!button || (!button.disabled && button.getAttribute('aria-disabled') !== 'true'));
-    });
-    if (!next) return false;
-    const target = next.matches('button,a,[role="button"]') ? next
-      : next.querySelector('button:not([disabled]),a,[role="button"]') || next;
-    target.scrollIntoView({ block: 'center', inline: 'nearest' });
-    target.click();
-    return true;
-  },
 });
 
 const COMPLIANCE_PAGE = Object.freeze({
   ready() {
     const compact = (value) => String(value || '').replace(/\s+/g, '');
     const text = compact(document.body?.innerText);
-    return location.pathname.includes('/govern/information-supplementation')
-      && text.includes('商品合规信息') && text.includes('商品信息') && text.includes('编辑');
+    return location.pathname.replace(/\/$/, '') === '/govern/information-supplementation'
+      && text.includes('商品合规信息') && text.includes('商品信息')
+      && Boolean(document.querySelector('table, [role="table"], .rocket-table'));
   },
 
   summary() {
@@ -746,12 +774,14 @@ const COMPLIANCE_PAGE = Object.freeze({
     };
     const eligible = rows.filter((row) => {
       const text = groupText(row);
-      return /(地垫|地毯)/.test(text) && /小地(?:垫|毯)易燃警示声明/.test(text)
-        && text.includes('待确认') && !text.includes('已删除');
+      return /(地垫|地毯)/.test(text) && browserWarningState(text).status === '待确认'
+        && !text.includes('已删除');
     });
     const editable = eligible.filter((row) => [...row.querySelectorAll('button,a,[role="button"]')]
       .some((el) => compact(el.innerText) === '编辑' && !el.disabled));
-    const totalText = [...document.querySelectorAll('*')]
+    const totalText = [...document.querySelectorAll(
+      '.rocket-pagination-total-text, [class*="pagination"] li, [class*="pagination"] span',
+    )]
       .map((el) => compact(el.innerText)).find((text) => /^(?:总共|共)\d+条数据$/.test(text)) || '';
     return {
       productRowCount: rows.length,
@@ -761,45 +791,12 @@ const COMPLIANCE_PAGE = Object.freeze({
     };
   },
 
-  firstPage() {
-    const first = document.querySelector('li.rocket-pagination-item-1, li[title="1"]');
-    if (!first) return { moved: false, reason: 'not-found' };
-    const classes = String(first.className || '').toLowerCase();
-    if (classes.includes('active')) return { moved: false, reason: 'already-first' };
-    first.scrollIntoView({ block: 'center', inline: 'nearest' });
-    first.click();
-    return { moved: true, reason: '' };
+  listPendingSpus(excludedSpus) {
+    return browserPendingSpus('compliance', excludedSpus);
   },
 
-  nextPending(skippedSpus) {
-    const compact = (value) => String(value || '').replace(/\s+/g, '');
-    const rendered = (el) => {
-      if (!el || !el.isConnected) return false;
-      const style = getComputedStyle(el);
-      return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0'
-        && el.getClientRects().length > 0;
-    };
-    const skipped = new Set(Array.isArray(skippedSpus) ? skippedSpus.map(String) : []);
-    const buttons = [...document.querySelectorAll('button,a,[role="button"]')]
-      .filter((el) => rendered(el) && compact(el.innerText) === '编辑' && !el.disabled);
-    for (const button of buttons) {
-      const row = button.closest('tr, [role="row"]');
-      if (!row) continue;
-      let text = compact(row.innerText);
-      let sibling = row.nextElementSibling;
-      while (sibling && !/SPU(?:ID)?[：:]?\d{6,}/i.test(compact(sibling.innerText))) {
-        text += compact(sibling.innerText);
-        sibling = sibling.nextElementSibling;
-      }
-      const spu = text.match(/SPU(?:ID)?[：:]?(\d{6,})/i)?.[1] || '';
-      if (spu && skipped.has(spu)) continue;
-      if (!/(地垫|地毯)/.test(text) || !/小地(?:垫|毯)易燃警示声明/.test(text)
-        || !text.includes('待确认') || text.includes('已删除')) continue;
-      button.scrollIntoView({ block: 'center', inline: 'nearest' });
-      button.click();
-      return { clicked: true, spu };
-    }
-    return { clicked: false, spu: '' };
+  clickPendingSpu(spu) {
+    return browserPendingSpus('compliance', [], spu);
   },
 
   modalInfo() {
@@ -828,8 +825,8 @@ const COMPLIANCE_PAGE = Object.freeze({
     const selectedStatement = text.includes('我同意和授权平台在商品详情页面展示该警示声明');
     return {
       open: true,
-      spu: text.match(/SPU[：:]?(\d{6,})/i)?.[1] || '',
-      pending: /小地(?:垫|毯)易燃警示声明/.test(text) && text.includes('待确认'),
+      spu: text.match(/SPU(?:ID)?[：:]?(\d{6,})/i)?.[1] || '',
+      pending: browserWarningState(text).status === '待确认',
       selectedStatement,
       responsibilityChecked: checked,
       confirmReady: Boolean(confirm && !confirm.disabled),
@@ -837,7 +834,7 @@ const COMPLIANCE_PAGE = Object.freeze({
     };
   },
 
-  clickConfirm() {
+  clickConfirm(expectedSpu) {
     const compact = (value) => String(value || '').replace(/\s+/g, '');
     const rendered = (el) => {
       if (!el || !el.isConnected || el.getClientRects().length === 0) return false;
@@ -849,10 +846,18 @@ const COMPLIANCE_PAGE = Object.freeze({
     };
     const drawer = [...document.querySelectorAll('.rocket-drawer-content, [role="dialog"]')]
       .filter(rendered).find((el) => /小地(?:垫|毯)易燃警示声明/.test(compact(el.innerText)));
+    const text = compact(drawer?.innerText);
+    const currentSpu = text.match(/SPU(?:ID)?[：:]?(\d{6,})/i)?.[1];
+    if (expectedSpu && currentSpu && currentSpu !== expectedSpu) throw new Error('合规编辑窗口中的 SPU 已变更。');
+    if (browserWarningState(text).status !== '待确认'
+      || !text.includes('我同意和授权平台在商品详情页面展示该警示声明')
+      || !([...drawer.querySelectorAll('input[type="checkbox"]')].some((el) => el.checked)
+        || drawer.querySelector('.rocket-checkbox-checked, [aria-checked="true"]'))) return false;
     const button = drawer && [...drawer.querySelectorAll('button')]
       .find((el) => rendered(el) && compact(el.innerText) === '确认' && !el.disabled);
     if (!button) return false;
     button.scrollIntoView({ block: 'center', inline: 'nearest' });
+    browserMarkSubmit();
     button.click();
     return true;
   },
@@ -869,8 +874,7 @@ const COMPLIANCE_PAGE = Object.freeze({
     };
     const drawerOpen = [...document.querySelectorAll('.rocket-drawer-content, [role="dialog"]')]
       .some((el) => rendered(el) && /小地(?:垫|毯)易燃警示声明/.test(compact(el.innerText)));
-    const alerts = [...document.querySelectorAll('[role="alert"], .rocket-message, .rocket-notification')]
-      .filter(rendered).map((el) => compact(el.innerText));
+    const alerts = browserAlerts();
     const failure = alerts.find((text) => /(提交失败|确认失败|操作失败|系统异常|网络异常)/.test(text)) || '';
     const rows = [...document.querySelectorAll('tr, [role="row"]')].filter(rendered);
     const row = rows.find((el) => compact(el.innerText).match(/SPU(?:ID)?[：:]?(\d{6,})/i)?.[1] === String(spu || ''));
@@ -881,11 +885,10 @@ const COMPLIANCE_PAGE = Object.freeze({
       sibling = sibling.nextElementSibling;
     }
     // Other requirements (for example California 65) have independent pending states.
-    const warningText = group.map((el) => compact(el.innerText))
-      .map((text) => text.match(/小地(?:垫|毯)易燃警示声明(.*)/)?.[1] || '').join('');
-    const stillPending = warningText.includes('待确认');
-    const confirmed = /上传成功|已确认|已完成/.test(warningText) && !stillPending;
-    const toastSuccess = alerts.some((text) => /确认成功|提交成功|上传成功|操作成功|已确认/.test(text));
+    const { warning: warningText, status } = browserWarningState(group.map((el) => compact(el.innerText)).join(''));
+    const stillPending = status === '待确认';
+    const confirmed = /上传成功|已确认|已完成/.test(status);
+    const toastSuccess = browserAlerts(true).some((text) => /^(?:成功[！!。]?$)|确认成功|提交成功|上传成功|操作成功|已确认/.test(text));
     return {
       done: !drawerOpen && Boolean(row) && confirmed,
       acknowledged: !drawerOpen && toastSuccess,
@@ -897,43 +900,40 @@ const COMPLIANCE_PAGE = Object.freeze({
     };
   },
 
-  pageSignature() {
-    const compact = (value) => String(value || '').replace(/\s+/g, '');
-    const ids = [...document.querySelectorAll('tr, [role="row"]')]
-      .map((row) => compact(row.innerText).match(/SPU(?:ID)?[：:]?(\d{6,})/i)?.[1] || '')
-      .filter(Boolean);
-    const active = document.querySelector('li.rocket-pagination-item-active, .rocket-pagination-item-active, [aria-current="page"]');
-    const page = compact(active?.getAttribute('title') || active?.innerText) || 'unknown';
-    return `page=${page}|${ids.slice(0, 5).join('|') || `${location.href}|${document.title}`}`;
-  },
+  pageSignature: browserPageSignature,
+  nextPagePoint: browserNextPagePoint,
+  pageNavigationInfo: browserPageNavigationInfo,
 
-  nextPage() {
-    const compact = (value) => String(value || '').replace(/\s+/g, '');
-    const rendered = (el) => {
-      if (!el || !el.isConnected) return false;
-      const style = getComputedStyle(el);
-      return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0'
-        && el.getClientRects().length > 0;
-    };
-    const semantic = [...document.querySelectorAll('li.rocket-pagination-next, [title="下一页"], [aria-label="下一页"], [aria-label="Next Page"]')];
-    const textMatches = [...document.querySelectorAll('button,a,li,[role="button"],div')]
-      .filter((el) => compact(el.innerText) === '下一页');
-    const candidates = [...new Set([...semantic, ...textMatches])]
-      .sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length);
-    const next = candidates.find((el) => {
-      const classes = `${el.className || ''} ${el.parentElement?.className || ''}`.toLowerCase();
-      const button = el.matches('button,a,[role="button"]') ? el : el.querySelector('button,a,[role="button"]');
-      return rendered(el) && el.getAttribute('aria-disabled') !== 'true' && !classes.includes('disabled')
-        && !el.disabled && (!button || (!button.disabled && button.getAttribute('aria-disabled') !== 'true'));
-    });
-    if (!next) return false;
-    const target = next.matches('button,a,[role="button"]') ? next
-      : next.querySelector('button:not([disabled]),a,[role="button"]') || next;
-    target.scrollIntoView({ block: 'center', inline: 'nearest' });
-    target.click();
-    return true;
-  },
 });
+
+const pendingDependencies = [
+  browserPendingSpus, browserUnpublishedSelected, browserWarningState, browserPageLoading, browserHasProductList,
+];
+const pageDependencies = new Map([
+  [PAGE.listPendingSpus, pendingDependencies],
+  [PAGE.clickPendingSpu, pendingDependencies],
+  [COMPLIANCE_PAGE.listPendingSpus, pendingDependencies],
+  [COMPLIANCE_PAGE.clickPendingSpu, pendingDependencies],
+  [PAGE.listState, [browserUnpublishedSelected]],
+  [PAGE.statusFilterState, [browserUnpublishedSelected]],
+  [COMPLIANCE_PAGE.listState, [browserWarningState]],
+  [COMPLIANCE_PAGE.modalInfo, [browserWarningState]],
+  [PAGE.qualificationModalInfo, [browserLabel]],
+  [PAGE.clickPhotoUpload, [browserLabel]],
+  [PAGE.qualificationResult, [browserAlerts, browserAlertNodes, browserCurrentPage]],
+  [COMPLIANCE_PAGE.result, [browserAlerts, browserAlertNodes, browserWarningState]],
+  [PAGE.clickQualificationSubmit, [browserMarkSubmit, browserAlertNodes]],
+  [COMPLIANCE_PAGE.clickConfirm, [browserMarkSubmit, browserAlertNodes, browserWarningState]],
+  [PAGE.modalInfo, [browserPhotoSlots, browserLabel, browserAlerts, browserAlertNodes]],
+  [PAGE.inspectAndTagPhotoSlots, [browserPhotoSlots, browserLabel, browserAlerts, browserAlertNodes]],
+  [PAGE.photoSlotsStatus, [browserPhotoSlots, browserLabel, browserAlerts, browserAlertNodes]],
+  [browserPageSignature, [browserCurrentPage]],
+  [browserNextPagePoint, [browserCurrentPage, browserClickPoint]],
+  [browserPageNavigationInfo, [browserPageSignature, browserCurrentPage, browserPageLoading, browserHasProductList]],
+  [browserPageSizeInfo, [browserPageSignature, browserCurrentPage, browserPageLoading, browserClickPoint]],
+]);
+
+const workerContext = new WeakMap();
 
 class CdpClient {
   constructor(webSocketUrl) {
@@ -959,13 +959,17 @@ class CdpClient {
     this.ws.addEventListener('message', (event) => {
       const message = JSON.parse(String(event.data));
       if (!message.id || !this.pending.has(message.id)) return;
-      const { resolve, reject } = this.pending.get(message.id);
+      const { resolve, reject, timer } = this.pending.get(message.id);
       this.pending.delete(message.id);
+      clearTimeout(timer);
       if (message.error) reject(new Error(`${message.error.message}${message.error.data ? `：${message.error.data}` : ''}`));
       else resolve(message.result || {});
     });
     this.ws.addEventListener('close', () => {
-      for (const { reject } of this.pending.values()) reject(new Error('Chrome 窗口已关闭'));
+      for (const { reject, timer } of this.pending.values()) {
+        clearTimeout(timer);
+        reject(new Error('Chrome 窗口已关闭'));
+      }
       this.pending.clear();
     });
   }
@@ -974,13 +978,23 @@ class CdpClient {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error('Chrome 尚未连接'));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error('Chrome 自动化接口响应超时：' + method));
+      }, 15000);
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error);
+      }
     });
   }
 
   close() {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.close();
+    if (this.ws && this.ws.readyState < WebSocket.CLOSING) this.ws.close();
   }
 }
 
@@ -989,28 +1003,31 @@ const stamp = () => new Date().toLocaleTimeString('zh-CN', { hour12: false });
 const log = (message) => {
   const line = `[${stamp()}] ${message}`;
   console.log(line);
-  try { fs.appendFileSync(ACTIVE_LOG, `${line}\r\n`, 'utf8'); } catch (_error) { /* ignore */ }
+  if (require.main === module) try { fs.appendFileSync(ACTIVE_LOG, `${line}\r\n`, 'utf8'); } catch (_error) { /* ignore */ }
 };
-const complianceStatusContext = {};
+const runStatusContext = {};
 const writeStatus = (stage, details = {}) => {
+  if (require.main !== module) return;
+  const temporary = STATUS_FILE + '.' + process.pid + '.tmp';
   try {
-    if (COMPLIANCE_MODE) {
-      for (const key of ['store', 'processed', 'processedSpus', 'lastSpu']) {
-        if (Object.prototype.hasOwnProperty.call(details, key)) complianceStatusContext[key] = details[key];
-      }
+    for (const key of ['store', 'processed', 'processedSpus', 'lastSpu', 'concurrency', 'activeSpus', 'avgSecPerItem', 'elapsedSec']) {
+      if (Object.prototype.hasOwnProperty.call(details, key)) runStatusContext[key] = details[key];
     }
-    fs.writeFileSync(STATUS_FILE, JSON.stringify({
-      ...(COMPLIANCE_MODE ? complianceStatusContext : {}),
+    fs.writeFileSync(temporary, JSON.stringify({
+      ...runStatusContext,
       updatedAt: new Date().toISOString(),
       stage,
       ...details,
     }, null, 2), 'utf8');
-  } catch (_error) { /* ignore */ }
+    fs.renameSync(temporary, STATUS_FILE);
+  } catch (_error) {
+    try { fs.unlinkSync(temporary); } catch (_cleanupError) { /* ignore */ }
+  }
 };
 const logError = (error) => {
   const message = error?.stack || error?.message || String(error);
   console.error(message);
-  try { fs.appendFileSync(ACTIVE_LOG, `[${stamp()}] ERROR: ${message}\r\n`, 'utf8'); } catch (_error) { /* ignore */ }
+  if (require.main === module) try { fs.appendFileSync(ACTIVE_LOG, `[${stamp()}] ERROR: ${message}\r\n`, 'utf8'); } catch (_error) { /* ignore */ }
 };
 
 function acquireRunLockAt(lockFile) {
@@ -1063,19 +1080,23 @@ function releaseRunLock() {
   lockHeld = false;
 }
 
-async function waitUntil(check, timeoutMs, label, intervalMs = 400) {
+class WaitTimeout extends Error {}
+
+async function pollUntil(check, timeoutMs, intervalMs) {
   const deadline = Date.now() + timeoutMs;
-  let lastError;
-  while (Date.now() < deadline) {
-    try {
-      const result = await check();
-      if (result) return result;
-    } catch (error) {
-      lastError = error;
-    }
-    await delay(intervalMs);
+  while (true) {
+    const result = await check();
+    if (result) return result;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return null;
+    await delay(Math.min(intervalMs, remaining));
   }
-  throw new Error(`等待${label}超时${lastError ? `：${lastError.message}` : ''}`);
+}
+
+async function waitUntil(check, timeoutMs, label, intervalMs = 150) {
+  const result = await pollUntil(check, timeoutMs, intervalMs);
+  if (!result) throw new WaitTimeout('等待' + label + '超时');
+  return result;
 }
 
 function findChrome() {
@@ -1217,6 +1238,9 @@ async function ensureChrome(chromePath, pageUrl = CONFIG.pageUrl, pagePath = '/g
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-gpu',
+      '--disable-background-timer-throttling',
+      '--disable-renderer-backgrounding',
+      '--disable-backgrounding-occluded-windows',
       '--disable-features=TranslateUI',
       '--enable-logging=stderr',
       'about:blank',
@@ -1276,32 +1300,31 @@ async function ensureChrome(chromePath, pageUrl = CONFIG.pageUrl, pagePath = '/g
   }, 20000, 'Temu 页面打开', 500);
 }
 
-async function evaluate(client, pageFunction, argument) {
+async function evaluate(client, pageFunction, argument, { mutate = false, withoutPageGuard = false } = {}) {
+  const worker = workerContext.get(client);
+  worker?.coordinator.check();
   let functionSource = pageFunction.toString();
-  // Methods stored on PAGE stringify as "name() {...}", which is not a standalone expression.
-  // Convert method shorthand to an ordinary function before sending it to Chrome.
-  if (/^[A-Za-z_$][\w$]*\s*\(/.test(functionSource)) functionSource = `function ${functionSource}`;
-  const expression = `(${functionSource})(${argument === undefined ? '' : JSON.stringify(argument)})`;
+  if (/^[A-Za-z_$][\w$]*\s*\(/.test(functionSource)) functionSource = 'function ' + functionSource;
+  const dependencies = new Set([browserRendered, ...(pageDependencies.get(pageFunction) || [])]);
+  let guard = '';
+  if (worker && !withoutPageGuard) {
+    for (const helper of [browserGuard, browserAlerts, browserAlertNodes, browserUnpublishedSelected]) dependencies.add(helper);
+    guard = 'browserGuard(' + JSON.stringify(worker.guard) + ');';
+  }
+  const source = [...dependencies].map((dependency) => dependency.toString()).join('\n');
+  const args = argument === undefined ? '' : JSON.stringify(argument);
+  const expression = '(() => {\n' + source + '\n' + guard + 'return (' + functionSource + ')(' + args + ');\n})()';
+  const request = () => client.send('Runtime.evaluate', {
+    expression, returnByValue: true, awaitPromise: true, userGesture: mutate,
+  });
   let response;
   try {
-    response = await client.send('Runtime.evaluate', {
-      expression,
-      returnByValue: true,
-      awaitPromise: true,
-      userGesture: true,
-    });
+    response = await request();
   } catch (error) {
-    if (/context|Cannot find context|Inspected target navigated/i.test(error.message)) {
-      await delay(500);
-      response = await client.send('Runtime.evaluate', {
-        expression,
-        returnByValue: true,
-        awaitPromise: true,
-        userGesture: true,
-      });
-    } else {
-      throw error;
-    }
+    if (mutate || !/Cannot find context|Execution context was destroyed|Inspected target navigated/i.test(error.message)) throw error;
+    await delay(150);
+    worker?.coordinator.check();
+    response = await request();
   }
   if (response.exceptionDetails) {
     const detail = response.exceptionDetails.exception?.description
@@ -1310,6 +1333,20 @@ async function evaluate(client, pageFunction, argument) {
     throw new Error(detail);
   }
   return response.result?.value;
+}
+
+function mutatePage(client, fn, argument) {
+  return evaluate(client, fn, argument, { mutate: true });
+}
+
+function checkWorker(client) {
+  workerContext.get(client)?.coordinator.check();
+}
+
+function reportItem(client, stage, details) {
+  const worker = workerContext.get(client);
+  if (worker) worker.coordinator.report(stage, details);
+  else writeStatus(stage, details);
 }
 
 async function waitForQualificationPage(client) {
@@ -1351,17 +1388,18 @@ async function waitForQualificationPage(client) {
 }
 
 async function setLocalFile(client, selector, filePath) {
-  const documentResult = await client.send('DOM.getDocument', { depth: 1, pierce: true });
-  const rootNodeId = documentResult.root.nodeId;
-  const query = await client.send('DOM.querySelector', { nodeId: rootNodeId, selector });
-  if (!query.nodeId) throw new Error(`找不到文件输入框：${selector}`);
-  await client.send('DOM.setFileInputFiles', { nodeId: query.nodeId, files: [filePath] });
+  const { root } = await client.send('DOM.getDocument', { depth: 1, pierce: true });
+  const nodeId = await resolveFileInput(client, root.nodeId, selector);
+  await evaluate(client, () => true);
+  checkWorker(client);
+  await client.send('DOM.setFileInputFiles', { nodeId, files: [filePath] });
 }
 
 async function clickPagePoint(client, point) {
   if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
     throw new Error('页面点击位置无效');
   }
+  checkWorker(client);
   await client.send('Input.dispatchMouseEvent', {
     type: 'mousePressed', x: point.x, y: point.y, button: 'left', clickCount: 1,
   });
@@ -1370,35 +1408,161 @@ async function clickPagePoint(client, point) {
   });
 }
 
-async function ensureUnpublishedFilter(client) {
-  let state = await waitUntil(async () => {
-    const current = await evaluate(client, PAGE.statusFilterState);
-    return current?.ready && current?.point ? current : null;
-  }, 90000, '商品状态筛选器', 600);
-  if (!state.selected) {
-    await clickPagePoint(client, state.point);
-    // Rocket Select 会先播放展开动画；动画期间点选项会偶发被吞掉。
-    await delay(400);
-    const optionPoint = await waitUntil(() => evaluate(client, PAGE.unpublishedOptionPoint), 10000, '“未发布到站点”选项', 250);
-    await clickPagePoint(client, optionPoint);
-    state = await waitUntil(async () => {
-      const current = await evaluate(client, PAGE.statusFilterState);
-      return current?.selected ? current : null;
-    }, 10000, '商品状态选择生效', 300);
+async function withWorkerUi(client, action) {
+  const worker = workerContext.get(client);
+  if (!worker) return action();
+  return worker.coordinator.withUi(async () => {
+    if (worker.coordinator.snapshot().concurrency > 1) {
+      await client.send('Page.bringToFront').catch(() => {});
+    }
+    return action();
+  });
+}
+
+async function pressKey(client, key, virtualKeyCode) {
+  checkWorker(client);
+  const event = { key, code: key, windowsVirtualKeyCode: virtualKeyCode };
+  await client.send('Input.dispatchKeyEvent', { ...event, type: 'rawKeyDown' });
+  await client.send('Input.dispatchKeyEvent', { ...event, type: 'keyUp' });
+}
+
+async function clickGuardedPoint(client, point) {
+  // Position lookup and the resulting CDP input belong to the same tab and UI lock.
+  await evaluate(client, () => true);
+  await clickPagePoint(client, point);
+}
+
+async function trySelectLargerPageSize(client) {
+  const initial = await evaluate(client, browserPageSizeInfo);
+  if (!initial) return false;
+  const selected = await withWorkerUi(client, async () => {
+    const point = await evaluate(client, browserPageSizeInfo, 'open');
+    if (!point) return null;
+    await clickGuardedPoint(client, point);
+    const option = await pollUntil(() => evaluate(client, browserPageSizeInfo, 'largest'), 750, 150);
+    if (!option?.point) {
+      await pressKey(client, 'Escape', 27);
+      return null;
+    }
+    await clickGuardedPoint(client, option.point);
+    return option.size;
+  });
+  if (!selected) return false;
+  return Boolean(await pollUntil(async () => {
+    const current = await evaluate(client, browserPageSizeInfo);
+    return current && !current.loading && current.currentSize === selected;
+  }, 4000, 150));
+}
+
+async function waitForPageMove(client, before, expectedPage, timeoutMs) {
+  let settledSince = null;
+  return pollUntil(async () => {
+    const current = await evaluate(client, PAGE.pageNavigationInfo, expectedPage);
+    const fellPastEnd = current.currentPage > 0 && current.currentPage < expectedPage
+      && current.nextDisabled && !current.hasButton;
+    const reachedTarget = current.signature !== before.signature
+      && (!current.currentPage || current.currentPage === expectedPage);
+    if (current.loading || !current.hasProductList || (!reachedTarget && !fellPastEnd)) {
+      settledSince = null;
+      return null;
+    }
+    const rows = (signature) => signature.slice(signature.indexOf('|'));
+    if (reachedTarget && rows(current.signature) !== rows(before.signature)) return current;
+    settledSince ??= Date.now();
+    return Date.now() - settledSince >= 300 ? { ...current, unavailable: fellPastEnd } : null;
+  }, timeoutMs, 150);
+}
+
+async function navigateToPage(client, targetPage, { currentPage = 1, allowReset = true } = {}) {
+  if (!Number.isInteger(targetPage) || targetPage < 1 || targetPage > 501) throw new Error('翻页次数异常，程序已停止以避免循环');
+  let before = await waitUntil(async () => {
+    const info = await evaluate(client, PAGE.pageNavigationInfo, { targetPage });
+    return !info.loading && info;
+  }, 30000, '分页列表就绪', 150);
+  let page = before.currentPage || currentPage;
+  if (page === targetPage) return true;
+  if (page < targetPage && before.nextDisabled && !before.hasButton) return false;
+
+  const action = before.hasButton ? 'button' : before.hasQuickJumper ? 'jumper' : '';
+  if (action) {
+    const issued = await withWorkerUi(client, async () => {
+      if (!(await mutatePage(client, PAGE.pageNavigationInfo, { targetPage, action }))) return false;
+      if (action === 'jumper') await pressKey(client, 'Enter', 13);
+      return true;
+    });
+    const moved = issued && await waitForPageMove(client, before, targetPage, 4000);
+    if (moved) return !moved.unavailable;
   }
+  before = await waitUntil(async () => {
+    const info = await evaluate(client, PAGE.pageNavigationInfo);
+    return !info.loading && info;
+  }, 30000, '直跳后的分页列表', 150);
+  page = before.currentPage || page;
+  if (page > targetPage) {
+    if (allowReset && targetPage !== 1 && await navigateToPage(client, 1, { currentPage: page })) {
+      return navigateToPage(client, targetPage, { allowReset: false });
+    }
+    throw new Error('无法返回目标页 ' + targetPage + '，已停止以免漏检商品。');
+  }
+
+  while (page < targetPage) {
+    let moved = null;
+    for (const timeoutMs of [15000, 20000]) {
+      const issued = await withWorkerUi(client, async () => {
+        const control = await evaluate(client, PAGE.nextPagePoint);
+        if (!control.available || !control.point) return false;
+        await clickGuardedPoint(client, control.point);
+        return true;
+      });
+      if (!issued) {
+        if (timeoutMs === 15000) return false;
+        break;
+      }
+      moved = await waitForPageMove(client, before, page + 1, timeoutMs);
+      if (moved) break;
+      log('第 ' + page + ' 页翻页未生效，将重新检查分页器。');
+    }
+    if (!moved) throw new Error('已点击“下一页”，但列表未更新，已停止以免漏检后续商品。');
+    if (moved.unavailable) return false;
+    before = moved;
+    page = moved.currentPage || page + 1;
+  }
+  return true;
+}
+
+async function waitForProductList(client, page) {
+  return waitUntil(async () => {
+    const info = await evaluate(client, PAGE.pageNavigationInfo);
+    if (info.loading || !info.hasProductList) return null;
+    const list = await evaluate(client, page.listState);
+    return (list.productRowCount > 0 || list.totalCount === 0) && list;
+  }, 90000, '商品列表加载完成', 150);
+}
+
+async function ensureUnpublishedFilter(client) {
   const signatureBefore = await evaluate(client, PAGE.pageSignature);
-  const queryPoint = await waitUntil(() => evaluate(client, PAGE.queryButtonPoint), 10000, '查询按钮', 300);
-  await clickPagePoint(client, queryPoint);
-  // 已有列表会在查询请求返回前短暂保留；稍等一次，避免把旧页误当成新结果。
+  await withWorkerUi(client, async () => {
+    const state = await waitUntil(async () => {
+      const current = await evaluate(client, PAGE.statusFilterState);
+      return current?.ready && current?.point ? current : null;
+    }, 90000, '商品状态筛选器', 150);
+    if (!state.selected) {
+      await clickGuardedPoint(client, state.point);
+      const optionPoint = await waitUntil(() => evaluate(client, PAGE.unpublishedOptionPoint), 10000,
+        '“未发布到站点”选项', 150);
+      await clickGuardedPoint(client, optionPoint);
+      await waitUntil(async () => (await evaluate(client, PAGE.statusFilterState))?.selected,
+        10000, '商品状态选择生效', 150);
+    }
+    const queryPoint = await waitUntil(() => evaluate(client, PAGE.queryButtonPoint), 10000, '查询按钮', 150);
+    await clickGuardedPoint(client, queryPoint);
+  });
+  // Keep the existing grace period for builds that briefly retain old rows without a loading indicator.
   await delay(1200);
-  const listState = await waitUntil(async () => {
-    const current = await evaluate(client, PAGE.listState);
-    if (!current?.selectedUnpublished) return null;
-    if (current.productRowCount > 0 || current.totalCount === 0) return current;
-    return null;
-  }, 90000, '未发布商品列表加载完成', 700);
+  const listState = await waitForProductList(client, PAGE);
+  if (!listState.selectedUnpublished) throw new Error('未发布商品筛选未生效，已停止。');
   const signatureAfter = await evaluate(client, PAGE.pageSignature);
-  log(`商品状态已限定为“未发布到站点”${signatureBefore !== signatureAfter ? '，列表已更新' : ''}。`);
+  log('商品状态已限定为“未发布到站点”' + (signatureBefore !== signatureAfter ? '，列表已更新。' : '。'));
   return listState;
 }
 
@@ -1433,7 +1597,9 @@ async function runModalCheck(chromePath) {
   await client.connect();
   await client.send('Runtime.enable');
   try {
-    const next = await evaluate(client, PAGE.nextPending);
+    await ensureUnpublishedFilter(client);
+    const [spu] = await evaluate(client, PAGE.listPendingSpus);
+    const next = spu && await evaluate(client, PAGE.clickPendingSpu, spu);
     if (!next?.clicked) throw new Error('当前页没有可用于预检的待传图商品');
     const modal = await waitUntil(async () => {
       const info = await evaluate(client, PAGE.modalInfo);
@@ -1445,14 +1611,10 @@ async function runModalCheck(chromePath) {
       { sectionName: 'main', label: '标签图', fallbackIndex: 2 },
       { sectionName: 'package', label: '正视图', fallbackIndex: 0 },
     ];
-    const slots = [];
-    for (const [index, spec] of specs.entries()) {
-      const tagged = await evaluate(client, PAGE.tagSlot, { ...spec, token: `modal-check-${index}` });
-      const status = await evaluate(client, PAGE.slotStatus, spec);
-      slots.push({ spec, tagged, status });
-    }
-    if (!slots.every((slot) => slot.tagged?.ok)) throw new Error(`上传槽预检失败：${JSON.stringify(slots)}`);
-    log(`上传窗口预检通过：${JSON.stringify({ modal, slots })}`);
+    const slots = await evaluate(client, PAGE.inspectAndTagPhotoSlots,
+      specs.map((spec, index) => ({ ...spec, token: 'modal-check-' + index })));
+    readPhotoSlots(slots, specs);
+    log('上传窗口预检通过：' + JSON.stringify({ modal, slots }));
     await evaluate(client, PAGE.closeModal);
     await waitUntil(async () => !(await evaluate(client, PAGE.modalInfo)).open, 10000, '关闭预检窗口');
     return { modal, slots };
@@ -1461,26 +1623,74 @@ async function runModalCheck(chromePath) {
   }
 }
 
-async function uploadSlot(client, files, spec) {
-  const before = await evaluate(client, PAGE.slotStatus, spec);
-  if (Number.isFinite(before?.count) && before.count > 0) {
-    log(`${spec.sectionName === 'main' ? '商品主体' : '外包装'} / ${spec.label} 已有图片，跳过重复上传。`);
-    return;
-  }
-  const token = `codex-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-  const tagged = await evaluate(client, PAGE.tagSlot, { ...spec, token });
-  if (!tagged?.ok) throw new Error(tagged?.reason || `无法定位${spec.label}上传槽`);
-  await setLocalFile(client, `[data-codex-upload-token="${token}"]`, files[spec.fileKey]);
-  log(`${spec.sectionName === 'main' ? '商品主体' : '外包装'} / ${spec.label} ← ${path.basename(files[spec.fileKey])}`);
+const PHOTO_SLOTS = Object.freeze([
+  { sectionName: 'main', label: '正视图', fallbackIndex: 0, fileKey: 'productFront' },
+  { sectionName: 'main', label: '侧视图', fallbackIndex: 1, fileKey: 'productSide' },
+  { sectionName: 'main', label: '标签图', fallbackIndex: 2, fileKey: 'washLabel' },
+  { sectionName: 'package', label: '正视图', fallbackIndex: 0, fileKey: 'packageFront' },
+]);
 
-  await waitUntil(async () => {
-    const status = await evaluate(client, PAGE.slotStatus, spec);
-    if (status?.failure) throw new Error(status.failure);
-    if (!status?.modalOpen) throw new Error('上传窗口意外关闭');
-    if (before?.count !== null && status?.count !== null) return status.count > before.count;
-    return true;
-  }, 60000, `${path.basename(files[spec.fileKey])}上传完成`, 500);
-  await delay(350);
+function readPhotoSlots(info, specs) {
+  if (info?.failure) throw new Error(info.failure);
+  if (!info?.open) throw new Error('实拍图上传窗口意外关闭');
+  if (!info.hasMain || !info.hasPackage || info.counts?.length !== specs.length
+    || info.counts.some((count) => !Number.isInteger(count) || count < 0)) {
+    throw new Error('无法核实四个实拍图槽位的状态，已停止上传。');
+  }
+  return info.counts;
+}
+
+async function resolveFileInput(client, rootNodeId, selector) {
+  checkWorker(client);
+  const query = await client.send('DOM.querySelector', { nodeId: rootNodeId, selector });
+  if (!query.nodeId) throw new Error('找不到文件输入框：' + selector);
+  return query.nodeId;
+}
+
+async function setPhotoInput(client, nodeId, files, spec) {
+  checkWorker(client);
+  await client.send('DOM.setFileInputFiles', { nodeId, files: [files[spec.fileKey]] });
+  log((spec.sectionName === 'main' ? '商品主体' : '外包装') + ' / ' + spec.label + ' ← ' + path.basename(files[spec.fileKey]));
+}
+
+async function uploadMissingPhotoSlots(client, files, specs) {
+  const tagged = await mutatePage(client, PAGE.inspectAndTagPhotoSlots, specs);
+  const counts = readPhotoSlots(tagged, specs);
+  const missing = specs.filter((_, index) => counts[index] === 0);
+  if (!missing.length) return;
+  const { root } = await client.send('DOM.getDocument', { depth: 1, pierce: true });
+  const findInput = (spec) => resolveFileInput(client, root.nodeId, '[data-codex-upload-token="' + spec.token + '"]');
+  const nodeIds = await Promise.all(missing.map(findInput));
+  await evaluate(client, () => true);
+  // Observe every CDP response before returning so a failing tab can close safely.
+  const injections = await Promise.allSettled(missing.map((spec, index) => setPhotoInput(client, nodeIds[index], files, spec)));
+  const failed = injections.find((injection) => injection.status === 'rejected');
+  if (failed) throw failed.reason;
+
+  const pending = new Set(missing);
+  const refreshPending = async () => {
+    const status = await evaluate(client, PAGE.photoSlotsStatus, missing);
+    const current = readPhotoSlots(status, missing);
+    missing.forEach((spec, index) => {
+      if (current[index] > 0) pending.delete(spec);
+    });
+    return pending.size === 0;
+  };
+  if (await pollUntil(refreshPending, CONFIG.photoRetryMs, 150)) return;
+
+  for (const spec of pending) {
+    const taggedAgain = await mutatePage(client, PAGE.inspectAndTagPhotoSlots, [{ ...spec, retry: true }]);
+    if (readPhotoSlots(taggedAgain, [spec])[0] > 0) continue;
+    const nodeId = await findInput(spec);
+    const current = await evaluate(client, PAGE.photoSlotsStatus, [spec]);
+    if (readPhotoSlots(current, [spec])[0] > 0) continue;
+    log('实拍图未更新，补传一次：' + spec.sectionName + ' / ' + spec.label);
+    await setPhotoInput(client, nodeId, files, spec);
+    await waitUntil(async () => {
+      const status = await evaluate(client, PAGE.photoSlotsStatus, [spec]);
+      return readPhotoSlots(status, [spec])[0] > 0;
+    }, 60000, '实拍图补传完成', 150);
+  }
 }
 
 async function waitForNestedPhotos(client, expectedSpu) {
@@ -1503,10 +1713,10 @@ async function waitForNestedPhotos(client, expectedSpu) {
     }
     if (Date.now() >= nextNotice) {
       log('实拍图仍在识别或保存中，继续等待；本次不会重复上传图片。');
-      writeStatus('uploading-qualification', { spu: expectedSpu, phase: 'recognizing-photos' });
+      reportItem(client, 'uploading-qualification', { spu: expectedSpu, phase: 'recognizing-photos' });
       nextNotice = Date.now() + 15000;
     }
-    await delay(700);
+    await delay(180);
   }
   throw new Error('实拍图识别或保存超过 5 分钟；已保留当前窗口，未重复提交，请检查网络或平台提示后继续。');
 }
@@ -1514,6 +1724,7 @@ async function waitForNestedPhotos(client, expectedSpu) {
 async function processNestedPhotos(client, files, expectedSpu) {
   const modal = await waitUntil(async () => {
     const info = await evaluate(client, PAGE.modalInfo);
+    if (info?.failure) throw new Error(info.failure);
     return info?.open && info.fileInputCount >= 8 ? info : null;
   }, 30000, '商品实拍图上传窗口加载');
   if (!modal.hasMain || !modal.hasPackage) throw new Error('商品实拍图上传窗口结构与预期不一致');
@@ -1521,16 +1732,16 @@ async function processNestedPhotos(client, files, expectedSpu) {
     throw new Error(`商品校验失败：资质 SPU ${expectedSpu}，实拍图 SPU ${modal.spu}`);
   }
 
-  const slots = [
-    { sectionName: 'main', label: '正视图', fallbackIndex: 0, fileKey: 'productFront' },
-    { sectionName: 'main', label: '侧视图', fallbackIndex: 1, fileKey: 'productSide' },
-    { sectionName: 'main', label: '标签图', fallbackIndex: 2, fileKey: 'washLabel' },
-    { sectionName: 'package', label: '正视图', fallbackIndex: 0, fileKey: 'packageFront' },
-  ];
-  for (const slot of slots) await uploadSlot(client, files, slot);
-
-  await waitUntil(() => evaluate(client, PAGE.submitReady), 60000, '上传并识别按钮可用', 500);
-  if (!(await evaluate(client, PAGE.clickSubmit))) throw new Error('无法点击“上传并识别”');
+  const slots = PHOTO_SLOTS.map((slot, index) => ({ ...slot, token: 'codex-photo-' + index }));
+  await uploadMissingPhotoSlots(client, files, slots);
+  await waitUntil(async () => {
+    const status = await evaluate(client, PAGE.photoSlotsStatus, slots);
+    if (readPhotoSlots(status, slots).some((count) => count === 0)) {
+      throw new Error('实拍图槽位在提交前丢失图片，已停止。');
+    }
+    return status.submitReady;
+  }, 60000, '上传并识别按钮可用', 150);
+  if (!(await mutatePage(client, PAGE.clickSubmit))) throw new Error('无法点击“上传并识别”');
   log('四张实拍图已提交，等待 Temu 识别…');
   await waitForNestedPhotos(client, expectedSpu);
   log('商品实拍图识别成功，已返回资质窗口。');
@@ -1540,12 +1751,14 @@ async function uploadQualificationPdf(client, files) {
   const pdfPath = files.qualificationPdf;
   const fileName = path.basename(pdfPath);
   const existing = await evaluate(client, PAGE.qualificationPdfStatus, fileName);
-  if (existing?.ready) {
+  if (existing?.failure) throw new Error(existing.failure);
+  if (!existing?.modalOpen) throw new Error('资质窗口意外关闭');
+  if (existing.ready) {
     log(`检测报告已存在：${fileName}，跳过重复上传。`);
     return;
   }
   const token = `codex-pdf-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-  const tagged = await evaluate(client, PAGE.tagQualificationPdf, token);
+  const tagged = await mutatePage(client, PAGE.tagQualificationPdf, token);
   if (!tagged?.ok) throw new Error(tagged?.reason || '无法定位检测报告上传槽');
   await setLocalFile(client, `[data-codex-pdf-token="${token}"]`, pdfPath);
   log(`GCC 检测报告 ← ${fileName}`);
@@ -1554,7 +1767,7 @@ async function uploadQualificationPdf(client, files) {
     if (status?.failure) throw new Error(status.failure);
     if (!status?.modalOpen) throw new Error('资质窗口意外关闭');
     return status?.ready ? status : null;
-  }, 120000, `${fileName}上传完成`, 600);
+  }, 120000, `${fileName}上传完成`, 150);
 }
 
 async function processQualificationOne(client, files, listSpu) {
@@ -1567,169 +1780,50 @@ async function processQualificationOne(client, files, listSpu) {
   if (listSpu && modal.spu && listSpu !== modal.spu) {
     throw new Error(`商品校验失败：列表 SPU ${listSpu}，资质窗口 SPU ${modal.spu}`);
   }
-  writeStatus('uploading-qualification', { spu, phase: 'live-photos' });
+  reportItem(client, 'uploading-qualification', { spu, phase: 'live-photos' });
   log(`开始处理 GCC 资质${spu ? ` SPU ${spu}` : ''}。`);
 
   if (modal.photoReady) {
     log(`商品实拍图已完整存在（${modal.photoImageCount} 张），跳过图片编辑，直接补齐 GCC PDF。`);
   } else {
-    if (!modal.photoAction || !(await evaluate(client, PAGE.clickPhotoUpload))) {
+    if (!modal.photoAction || !(await mutatePage(client, PAGE.clickPhotoUpload))) {
       throw new Error('商品实拍图尚未完整，但无法打开上传或编辑窗口');
     }
     if (modal.photoEdit) log('检测到部分或待复核实拍图，进入编辑窗口并仅补齐缺少的槽位。');
     await processNestedPhotos(client, files, spu);
     await waitUntil(async () => (await evaluate(client, PAGE.qualificationModalInfo))?.open,
-      30000, '返回上传资质窗口', 500);
+      30000, '返回上传资质窗口', 150);
   }
 
-  writeStatus('uploading-qualification', { spu, phase: 'qualification-pdf' });
+  reportItem(client, 'uploading-qualification', { spu, phase: 'qualification-pdf' });
   await uploadQualificationPdf(client, files);
-  await waitUntil(() => evaluate(client, PAGE.qualificationSubmitReady), 60000, '资质确认按钮可用', 500);
-  if (!(await evaluate(client, PAGE.clickQualificationSubmit))) throw new Error('无法点击资质“确认”按钮');
+  await waitUntil(() => evaluate(client, PAGE.qualificationSubmitReady), 60000, '资质确认按钮可用', 150);
+  if (!(await mutatePage(client, PAGE.clickQualificationSubmit, spu))) throw new Error('无法点击资质“确认”按钮');
   log('实拍图和 GCC PDF 已提交，等待资质状态更新…');
 
-  const acknowledgement = await waitUntil(async () => {
+  const readResult = async () => {
     const current = await evaluate(client, PAGE.qualificationResult, spu);
     if (current?.failure) throw new Error(current.failure);
-    return current?.done || current?.acknowledged ? current : null;
-  }, 180000, `${spu ? `SPU ${spu}` : '商品'}资质提交结果`, 700);
+    return current;
+  };
+  const acknowledgement = await waitUntil(async () => {
+    const current = await readResult();
+    return current && !current.drawerOpen && (current.done || current.acknowledged) ? current : null;
+  }, 180000, 'SPU ' + spu + ' 资质提交结果', 180);
 
-  if (!acknowledgement.done) {
-    const synced = await waitUntil(async () => {
-      const current = await evaluate(client, PAGE.qualificationResult, spu);
-      if (current?.failure) throw new Error(current.failure);
-      return current?.done ? current : null;
-    }, 30000, '资质列表状态同步', 700).catch(() => null);
+  if (!acknowledgement.done && !acknowledgement.rowFound) {
+    await pollUntil(async () => {
+      await readResult();
+      return false;
+    }, 400, 180);
+  } else if (!acknowledgement.done) {
+    const synced = await pollUntil(async () => {
+      const current = await readResult();
+      return current && !current.drawerOpen && (current.done || !current.rowFound);
+    }, 4000, 180);
     if (!synced) log('Temu 已确认提交；列表状态仍在同步，本次运行不会重复处理该 SPU。');
   }
   log(`${spu ? `SPU ${spu}` : '该商品'}：实拍图及 GCC PDF 提交成功。`);
-}
-
-async function processOne(client, files, listSpu) {
-  const modal = await waitUntil(async () => {
-    const info = await evaluate(client, PAGE.modalInfo);
-    return info?.open ? info : null;
-  }, 20000, '上传窗口打开');
-  if (!modal.open || !modal.hasMain || !modal.hasPackage) throw new Error('上传窗口结构与预期不一致');
-  const spu = modal.spu || listSpu;
-  const pendingBefore = (await evaluate(client, PAGE.listState))?.pendingCount;
-  writeStatus('uploading', { spu, processed: null });
-  log(`开始处理${spu ? ` SPU ${spu}` : '当前商品'}。`);
-
-  const slots = [
-    { sectionName: 'main', label: '正视图', fallbackIndex: 0, fileKey: 'productFront' },
-    { sectionName: 'main', label: '侧视图', fallbackIndex: 1, fileKey: 'productSide' },
-    { sectionName: 'main', label: '标签图', fallbackIndex: 2, fileKey: 'washLabel' },
-    { sectionName: 'package', label: '正视图', fallbackIndex: 0, fileKey: 'packageFront' },
-  ];
-  for (const slot of slots) await uploadSlot(client, files, slot);
-
-  await waitUntil(() => evaluate(client, PAGE.submitReady), 60000, '上传并识别按钮可用', 500);
-  const clicked = await evaluate(client, PAGE.clickSubmit);
-  if (!clicked) throw new Error('无法点击“上传并识别”');
-  log('已提交，等待 Temu 返回识别结果…');
-
-  const acknowledgement = await waitUntil(async () => {
-    const result = await evaluate(client, PAGE.result, spu);
-    if (result?.failure) throw new Error(result.failure);
-    return result?.done || result?.acknowledged ? result : null;
-  }, 180000, `${spu ? `SPU ${spu}` : '商品'}识别确认`, 700);
-
-  if (!acknowledgement.done) {
-    log('Temu 已返回成功提示，等待该 SPU 的列表状态同步…');
-    const synced = await waitUntil(async () => {
-      const result = await evaluate(client, PAGE.result, spu);
-      if (result?.failure) throw new Error(result.failure);
-      return result?.done ? true : null;
-    }, 20000, '列表状态同步', 700).catch(() => false);
-
-    if (!synced) {
-      log('列表状态仍未同步，刷新专用页面并复核，期间不会再次上传该 SPU。');
-      await client.send('Page.reload', { ignoreCache: false });
-      await waitUntil(() => evaluate(client, PAGE.ready), 90000, '刷新商品实拍图页面', 800);
-      await waitUntil(async () => {
-        const list = await evaluate(client, PAGE.listState);
-        if (!list?.productRowCount && !(list?.pendingLabelFound && list.pendingCount === 0)) return null;
-        const result = await evaluate(client, PAGE.result, spu);
-        if (result?.failure) throw new Error(result.failure);
-        const pendingDecreased = Number.isFinite(pendingBefore)
-          && list.pendingLabelFound
-          && list.pendingCount < pendingBefore;
-        return result?.done || pendingDecreased ? true : null;
-      }, 90000, `${spu ? `SPU ${spu}` : '商品'}刷新后确认成功`, 800);
-    }
-  }
-  log(`${spu ? `SPU ${spu}` : '该商品'}：识别成功。`);
-}
-
-async function runAutomation(client, files, limit = Infinity) {
-  let processed = 0;
-  const visited = new Set();
-  const processedSpus = new Set();
-  let pageMoves = 0;
-  while (true) {
-    const resumed = await evaluate(client, PAGE.qualificationModalInfo);
-    if (resumed?.open) {
-      const resumedSpu = resumed.spu || '';
-      if (resumedSpu && processedSpus.has(resumedSpu)) {
-        throw new Error(`重复保护触发：SPU ${resumedSpu} 已在本次运行处理过，程序已停止。`);
-      }
-      log(`${resumedSpu ? `SPU ${resumedSpu}` : '当前商品'}的资质窗口已打开，从页面现状继续补齐。`);
-      await processQualificationOne(client, files, resumedSpu);
-      if (resumedSpu) processedSpus.add(resumedSpu);
-      processed += 1;
-      writeStatus('running', { processed, lastSpu: resumedSpu, processedSpus: [...processedSpus] });
-      if (processed >= limit) return processed;
-      continue;
-    }
-    const next = await evaluate(client, PAGE.nextPending, [...processedSpus]);
-    if (next?.clicked) {
-      if (next.spu && processedSpus.has(next.spu)) {
-        throw new Error(`重复保护触发：SPU ${next.spu} 已在本次运行处理过，程序已停止。`);
-      }
-      await processQualificationOne(client, files, next.spu);
-      if (next.spu) processedSpus.add(next.spu);
-      processed += 1;
-      writeStatus('running', { processed, lastSpu: next.spu, processedSpus: [...processedSpus] });
-      if (processed >= limit) return processed;
-      continue;
-    }
-
-    const signature = await evaluate(client, PAGE.pageSignature);
-    visited.add(signature);
-    writeStatus('running', { processed, phase: 'turning-page', page: signature.split('|')[0] });
-    let control = await evaluate(client, PAGE.nextPagePoint);
-    if (!control?.available || !control.point) {
-      log(`已检查到最后一页（${signature.split('|')[0]}），没有更多可处理商品。`);
-      return processed;
-    }
-    await clickPagePoint(client, control.point);
-    pageMoves += 1;
-    if (pageMoves > 500) throw new Error('翻页次数异常，程序已停止以避免循环');
-    let nextSignature = await waitUntil(async () => {
-      const current = await evaluate(client, PAGE.pageSignature);
-      return current !== signature ? current : '';
-    }, 15000, '下一页加载', 500).catch(() => '');
-    if (!nextSignature) {
-      log(`第 ${control.currentPage || '?'} 页首次翻页未生效，正在重新定位分页按钮并重试。`);
-      control = await evaluate(client, PAGE.nextPagePoint);
-      if (control?.available && control.point) {
-        await clickPagePoint(client, control.point);
-        nextSignature = await waitUntil(async () => {
-          const current = await evaluate(client, PAGE.pageSignature);
-          return current !== signature ? current : '';
-        }, 20000, '重试下一页加载', 500).catch(() => '');
-      }
-    }
-    if (!nextSignature) {
-      throw new Error(`已点击“下一页”，但商品列表没有更新（${signature.split('|')[0]}）。程序已停止，避免漏检后续页面。`);
-    }
-    if (visited.has(nextSignature)) {
-      log(`平台返回了已检查页面（${nextSignature.split('|')[0]}），自动越过并继续向后翻页。`);
-      continue;
-    }
-    log(`当前页已处理完，已进入下一页（${nextSignature.split('|')[0]}）。`);
-  }
 }
 
 async function runComplianceReadOnlyPageCheck(chromePath) {
@@ -1764,10 +1858,10 @@ async function waitForComplianceResult(client, spu) {
     if (Date.now() >= nextNotice) {
       const detail = JSON.stringify(lastResult || {});
       log('警示声明已点击确认，仍在等待平台保存或列表同步；不重复点击。状态：' + detail);
-      writeStatus('confirming-warning', { spu, phase: 'waiting-confirmation', lastResult });
+      reportItem(client, 'confirming-warning', { spu, phase: 'waiting-confirmation', lastResult });
       nextNotice = Date.now() + 15000;
     }
-    await delay(700);
+    await delay(180);
   }
   throw new Error('SPU ' + spu + ' 确认后超过 5 分钟仍无法核实结果；未再次点击。请检查平台状态后继续。最后状态：'
     + JSON.stringify(lastResult || {}));
@@ -1777,7 +1871,7 @@ async function processComplianceOne(client, listSpu) {
   let modal = await waitUntil(async () => {
     const current = await evaluate(client, COMPLIANCE_PAGE.modalInfo);
     return current?.open ? current : null;
-  }, 30000, '编辑合规信息窗口打开', 500);
+  }, 30000, '编辑合规信息窗口打开', 150);
 
   if (!(modal.pending && modal.selectedStatement && modal.responsibilityChecked && modal.confirmReady)) {
     log('编辑窗口内容仍在加载，等待警示声明和确认状态稳定。');
@@ -1791,7 +1885,10 @@ async function processComplianceOne(client, listSpu) {
         && current.confirmReady
         ? current
         : null;
-    }, 20000, '编辑合规信息内容加载', 500).catch(() => initialModal);
+    }, 20000, '编辑合规信息内容加载', 150).catch((error) => {
+      if (!(error instanceof WaitTimeout)) throw error;
+      return initialModal;
+    });
   }
 
   const spu = modal.spu || listSpu;
@@ -1803,9 +1900,9 @@ async function processComplianceOne(client, listSpu) {
   if (!modal.responsibilityChecked) throw new Error('责任确认框未勾选，程序已停止，避免替您接受新的责任条款。');
   if (!modal.confirmReady) throw new Error('“确认”按钮当前不可用');
 
-  writeStatus('confirming-warning', { spu });
+  reportItem(client, 'confirming-warning', { spu });
   log(`SPU ${spu || '（页面商品）'}：声明和责任勾选均已存在，正在点击“确认”。`);
-  if (!(await evaluate(client, COMPLIANCE_PAGE.clickConfirm))) throw new Error('无法点击合规信息“确认”按钮');
+  if (!(await mutatePage(client, COMPLIANCE_PAGE.clickConfirm, spu))) throw new Error('无法点击合规信息“确认”按钮');
 
   const acknowledgement = await waitForComplianceResult(client, spu);
   if (!acknowledgement.done) {
@@ -1815,68 +1912,350 @@ async function processComplianceOne(client, listSpu) {
   return spu;
 }
 
-async function runComplianceAutomation(client, limit = Infinity) {
-  let processed = 0;
-  const visited = new Set();
+function createCoordinator({ concurrency = CONFIG.defaultConcurrency, store, limit = Infinity, onStatus = writeStatus } = {}) {
+  const claimedSpus = new Set();
   const processedSpus = new Set();
-  let pageMoves = 0;
-  while (true) {
-    const resumed = await evaluate(client, COMPLIANCE_PAGE.modalInfo);
-    if (resumed?.open) {
-      const resumedSpu = resumed.spu || '';
-      if (resumedSpu && processedSpus.has(resumedSpu)) {
-        throw new Error(`重复保护触发：SPU ${resumedSpu} 已在本次运行确认过，程序已停止。`);
+  const activeWorkers = new Set();
+  const startedAt = Date.now();
+  let fatalError = null;
+  let lastSpu = '';
+  let uiTail = Promise.resolve();
+
+  const check = () => {
+    if (fatalError) throw fatalError;
+  };
+  const atLimit = () => processedSpus.size >= limit;
+  const snapshot = () => {
+    const elapsedSec = Math.max(0, Date.now() - startedAt) / 1000;
+    return {
+      store, concurrency, elapsedSec, lastSpu,
+      processed: processedSpus.size, processedSpus: [...processedSpus], activeSpus: [...claimedSpus],
+      avgSecPerItem: processedSpus.size ? elapsedSec / processedSpus.size : null,
+    };
+  };
+  const report = (stage, details) => onStatus(stage, { ...snapshot(), ...details });
+
+  return {
+    claimedSpus, processedSpus, activeWorkers, startedAt, snapshot, report, check, atLimit,
+    get processed() { return processedSpus.size; },
+    get fatalError() { return fatalError; },
+    claim(candidates) {
+      check();
+      if (processedSpus.size + claimedSpus.size >= limit) return '';
+      const spu = candidates.find((candidate) => !claimedSpus.has(candidate) && !processedSpus.has(candidate));
+      if (!spu) return '';
+      claimedSpus.add(spu);
+      report('running', { spu });
+      return spu;
+    },
+    finish(spu) {
+      claimedSpus.delete(spu);
+      processedSpus.add(spu);
+      lastSpu = spu;
+      if (!fatalError) report('running');
+    },
+    release(spu) {
+      claimedSpus.delete(spu);
+      if (!fatalError) report('running');
+    },
+    fail(error, spu) {
+      if (!fatalError) {
+        const cause = error instanceof Error ? error : new Error(String(error));
+        fatalError = spu ? new Error('SPU ' + spu + '：' + cause.message, { cause }) : cause;
+        report('error', { message: fatalError.message, spu });
       }
-      log(`${resumedSpu ? `SPU ${resumedSpu}` : '当前商品'}的编辑窗口已打开，从页面现状继续。`);
-      const confirmedSpu = await processComplianceOne(client, resumedSpu);
-      if (confirmedSpu) processedSpus.add(confirmedSpu);
-      processed += 1;
-      writeStatus('running', { processed, lastSpu: confirmedSpu, processedSpus: [...processedSpus] });
-      if (processed >= limit) return processed;
-      continue;
+    },
+    async withUi(action) {
+      const turn = uiTail.then(() => {
+        check();
+        return action();
+      });
+      uiTail = turn.catch(() => {});
+      return turn;
+    },
+  };
+}
+
+const QUALIFICATION_RUN = {
+  page: PAGE, path: '/govern/upload-qualifications', url: CONFIG.pageUrl, unpublished: true,
+  drawer: PAGE.qualificationModalInfo, process: processQualificationOne,
+};
+const COMPLIANCE_RUN = {
+  page: COMPLIANCE_PAGE, path: COMPLIANCE.path, url: COMPLIANCE.pageUrl, unpublished: false,
+  drawer: COMPLIANCE_PAGE.modalInfo, process: (client, _files, spu) => processComplianceOne(client, spu),
+};
+
+async function waitForWorkerPage(client, mode, store) {
+  await waitUntil(async () => {
+    const summary = await evaluate(client, mode.page.summary, undefined, { withoutPageGuard: true });
+    if (summary.store && summary.store !== store) {
+      throw new Error('店铺校验失败：预期“' + store + '”，当前“' + summary.store + '”，已停止。');
+    }
+    if (!await evaluate(client, mode.page.ready, undefined, { withoutPageGuard: true })) return false;
+    return summary.store === store;
+  }, 90000, '工作标签页就绪并核对店铺', 150);
+}
+
+async function resumeMainDrawer(client, mode, files, coordinator) {
+  const drawer = await evaluate(client, mode.drawer);
+  if (!drawer?.open) return;
+  if (mode.unpublished && (await evaluate(client, PAGE.modalInfo))?.open) {
+    throw new Error('实拍图编辑窗口仍打开，请等待识别保存或关闭编辑窗口后再继续。');
+  }
+  const candidates = await waitUntil(() => evaluate(client, mode.page.listPendingSpus, []), 30000, '核对保留窗口的商品列表');
+  if (!drawer.spu || !candidates.includes(drawer.spu)) {
+    throw new Error('已有编辑窗口打开，无法核对其 SPU 或待处理状态，请核对并关闭该窗口后重新启动。');
+  }
+  workerContext.get(client).guard.unpublished = mode.unpublished;
+  const spu = coordinator.claim([drawer.spu]);
+  if (!spu) return;
+  try {
+    log('保留窗口中的 SPU ' + spu + ' 已核对，从页面现状继续。');
+    await mode.process(client, files, spu);
+    coordinator.finish(spu);
+  } catch (error) {
+    coordinator.fail(error, spu);
+    throw coordinator.fatalError;
+  } finally {
+    if (coordinator.claimedSpus.has(spu)) coordinator.release(spu);
+  }
+}
+
+async function prepareWorker(client, mode, store) {
+  await waitForWorkerPage(client, mode, store);
+  const list = mode.unpublished ? await ensureUnpublishedFilter(client) : await waitForProductList(client, mode.page);
+  workerContext.get(client).guard.unpublished = mode.unpublished;
+  await trySelectLargerPageSize(client);
+  return list;
+}
+
+async function scanWorker(client, workerIndex, mode, files, coordinator) {
+  coordinator.activeWorkers.add(workerIndex);
+  let spu = '';
+  try {
+    await navigateToPage(client, 1);
+    let workingPage = 1;
+    const startPage = workerIndex + 1;
+    if (startPage > 1) {
+      const controls = await evaluate(client, PAGE.pageNavigationInfo, { targetPage: startPage });
+      // Start on the indicated page only when its existence is visible in the paginator.
+      if ((controls.hasButton || controls.lastPage >= startPage) && await navigateToPage(client, startPage)) workingPage = startPage;
+    }
+    let missingClicks = 0;
+    while (!coordinator.atLimit()) {
+      coordinator.check();
+      const excluded = [...coordinator.processedSpus, ...coordinator.claimedSpus];
+      const candidates = await waitUntil(() => evaluate(client, mode.page.listPendingSpus, excluded), 30000, '待处理商品列表');
+      spu = coordinator.claim(candidates);
+      if (!spu) {
+        const next = await evaluate(client, PAGE.nextPagePoint);
+        const currentPage = next.currentPage || workingPage;
+        if (!next.available) return;
+        coordinator.report('running', { phase: 'turning-page', page: currentPage });
+        if (!await navigateToPage(client, currentPage + 1, { currentPage })) return;
+        workingPage = currentPage + 1;
+        missingClicks = 0;
+        continue;
+      }
+      const opened = await mutatePage(client, mode.page.clickPendingSpu, spu);
+      if (!opened?.clicked) {
+        coordinator.release(spu);
+        spu = '';
+        missingClicks += 1;
+        if (missingClicks >= 5) throw new Error('商品列表持续刷新，无法稳定打开待处理商品，已停止。');
+        await delay(150);
+        continue;
+      }
+      if (opened.spu !== spu) throw new Error('打开的商品与已认领 SPU 不一致，已停止。');
+      missingClicks = 0;
+      await mode.process(client, files, spu);
+      coordinator.finish(spu);
+      spu = '';
+      if (coordinator.atLimit()) return;
+      const position = await evaluate(client, PAGE.pageNavigationInfo);
+      if (workingPage > 1 && position.currentPage === 1
+        && !await navigateToPage(client, workingPage)) return;
+    }
+  } catch (error) {
+    coordinator.fail(error, spu);
+  } finally {
+    if (spu && coordinator.claimedSpus.has(spu)) coordinator.release(spu);
+    coordinator.activeWorkers.delete(workerIndex);
+  }
+}
+
+async function refreshMainList(client, mode, store) {
+  if (mode.unpublished) {
+    await ensureUnpublishedFilter(client);
+  } else {
+    checkWorker(client);
+    await client.send('Page.reload', { ignoreCache: false });
+    await waitForWorkerPage(client, mode, store);
+    await waitForProductList(client, mode.page);
+  }
+}
+
+async function runConcurrentMode(clients, mode, files, {
+  store, limit = Infinity, coordinator = createCoordinator({ concurrency: clients.length, store, limit }),
+} = {}) {
+  if (!clients.length) throw new Error('缺少主工作标签页。');
+  if (!store) throw new Error('无法读取已确认的店铺名称，已停止。');
+  for (const client of clients) {
+    workerContext.set(client, { coordinator, guard: { store, path: mode.path, unpublished: false } });
+  }
+  try {
+    await resumeMainDrawer(clients[0], mode, files, coordinator);
+    if (coordinator.atLimit()) return coordinator.snapshot();
+    const prepared = await Promise.allSettled(clients.map(async (client) => {
+      try {
+        return await prepareWorker(client, mode, store);
+      } catch (error) {
+        coordinator.fail(error);
+        throw error;
+      }
+    }));
+    coordinator.check();
+    coordinator.report('running', { listState: prepared[0].value });
+    const before = coordinator.processed;
+    await Promise.all(clients.map((client, index) => scanWorker(client, index, mode, files, coordinator)));
+    coordinator.check();
+
+    // A successful write in another tab can move unprocessed rows to a page
+    // that has already been scanned. Reconcile from page 1 after writers stop.
+    let previousCount = before;
+    while (!coordinator.atLimit() && coordinator.processed > previousCount) {
+      previousCount = coordinator.processed;
+      log('并行处理已收尾，正在从第一页复核随列表刷新移动的商品。');
+      await refreshMainList(clients[0], mode, store);
+      await scanWorker(clients[0], 0, mode, files, coordinator);
+      coordinator.check();
+    }
+    return coordinator.snapshot();
+  } catch (error) {
+    coordinator.fail(error);
+    throw coordinator.fatalError;
+  } finally {
+    coordinator.report(coordinator.fatalError ? 'error' : 'running',
+      coordinator.fatalError ? { message: coordinator.fatalError.message } : {});
+    for (const client of clients) workerContext.delete(client);
+  }
+}
+
+function runConcurrentQualification(clients, files, options) {
+  return runConcurrentMode(clients, QUALIFICATION_RUN, files, options);
+}
+
+function runConcurrentCompliance(clients, options) {
+  return runConcurrentMode(clients, COMPLIANCE_RUN, null, options);
+}
+
+async function connectTarget(target) {
+  const client = new CdpClient(target.webSocketDebuggerUrl);
+  try {
+    await client.connect();
+    await client.send('Runtime.enable');
+    await client.send('DOM.enable');
+    await client.send('Page.enable');
+    return client;
+  } catch (error) {
+    client.close();
+    throw error;
+  }
+}
+
+async function closeWorkerTarget(id) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const response = await fetch('http://127.0.0.1:' + CONFIG.debugPort + '/json/close/' + encodeURIComponent(id),
+      { signal: AbortSignal.timeout(3000) }).catch(() => null);
+    if (response?.ok || response?.status === 404) return;
+  }
+  throw new Error('无法关闭本次打开的 Chrome 工作标签页 ' + id);
+}
+
+async function runWithWorkerTabs(mainClient, mode, files, coordinator, store, concurrency, limit) {
+  const clients = [mainClient];
+  const extraTargets = [];
+  const requestStop = () => coordinator.fail(new Error('用户已停止运行。'));
+  process.on('SIGINT', requestStop);
+  process.on('SIGTERM', requestStop);
+  process.on('SIGHUP', requestStop);
+  try {
+    for (let index = 1; index < concurrency; index += 1) {
+      coordinator.check();
+      const response = await fetch('http://127.0.0.1:' + CONFIG.debugPort + '/json/new?' + encodeURIComponent(mode.url),
+        { method: 'PUT', signal: AbortSignal.timeout(10000) });
+      if (!response.ok) throw new Error('无法创建 Chrome 工作标签页。');
+      const target = await response.json();
+      if (!target.id) throw new Error('Chrome 未返回工作标签页编号。');
+      extraTargets.push(target.id);
+      clients.push(await connectTarget(target));
+    }
+    const options = { store, limit, coordinator };
+    return mode.unpublished
+      ? await runConcurrentQualification(clients, files, options)
+      : await runConcurrentCompliance(clients, options);
+  } catch (error) {
+    coordinator.fail(error);
+    throw coordinator.fatalError;
+  } finally {
+    for (const client of clients.slice(1)) client.close();
+    const closed = await Promise.allSettled(extraTargets.map(closeWorkerTarget));
+    process.off('SIGINT', requestStop);
+    process.off('SIGTERM', requestStop);
+    process.off('SIGHUP', requestStop);
+    for (const result of closed) {
+      if (result.status === 'rejected') {
+        logError(result.reason);
+        coordinator.fail(result.reason);
+      }
+    }
+    coordinator.check();
+  }
+}
+
+async function startConfirmedRun(chrome, mode, files) {
+  acquireRunLock();
+  process.on('exit', releaseRunLock);
+  let client;
+  try {
+    await ensureChrome(chrome, mode.url, mode.path);
+    if (process.argv.includes('--test-one-confirmed')) {
+      log('本次单商品测试已由用户在当前会话确认目标店铺。');
+    } else if (!confirmStoreBeforeUpload()) {
+      return;
     }
 
-    const next = await evaluate(client, COMPLIANCE_PAGE.nextPending, [...processedSpus]);
-    if (next?.clicked) {
-      if (next.spu && processedSpus.has(next.spu)) {
-        throw new Error(`重复保护触发：SPU ${next.spu} 已在本次运行确认过，程序已停止。`);
-      }
-      const confirmedSpu = await processComplianceOne(client, next.spu);
-      if (confirmedSpu) processedSpus.add(confirmedSpu);
-      processed += 1;
-      writeStatus('running', { processed, lastSpu: confirmedSpu, processedSpus: [...processedSpus] });
-      if (processed >= limit) return processed;
-      continue;
+    // Switching stores can recreate the main tab. Resolve the live tab only after confirmation.
+    const target = await ensureChrome(chrome, mode.url, mode.path);
+    writeStatus('chrome-connected', { targetUrl: target.url });
+    client = await connectTarget(target);
+    if (mode.unpublished) {
+      await waitForQualificationPage(client);
+    } else {
+      if (!await evaluate(client, mode.page.ready)) log('请在专用 Chrome 中完成 Temu 登录。');
+      await waitUntil(() => evaluate(client, mode.page.ready), 15 * 60 * 1000, '登录并进入商品合规信息页面', 1000);
     }
-
-    const signature = await evaluate(client, COMPLIANCE_PAGE.pageSignature);
-    visited.add(signature);
-    writeStatus('running', { processed, phase: 'turning-page', page: signature.split('|')[0] });
-    const moved = await evaluate(client, COMPLIANCE_PAGE.nextPage);
-    if (!moved) {
-      log(`已检查到最后一页（${signature.split('|')[0]}），没有更多待确认声明。`);
-      return processed;
-    }
-    pageMoves += 1;
-    if (pageMoves > 500) throw new Error('翻页次数异常，程序已停止以避免循环');
-    const nextSignature = await waitUntil(async () => {
-      const current = await evaluate(client, COMPLIANCE_PAGE.pageSignature);
-      return current !== signature ? current : '';
-    }, 30000, '下一页加载', 500).catch(() => '');
-    if (!nextSignature) {
-      throw new Error(`已点击“下一页”，但合规列表没有更新（${signature.split('|')[0]}）。程序已停止，避免漏检后续页面。`);
-    }
-    if (visited.has(nextSignature)) {
-      log(`平台返回了已检查页面（${nextSignature.split('|')[0]}），自动越过并继续向后翻页。`);
-      continue;
-    }
-    log(`当前页已检查完，继续检查下一页（${nextSignature.split('|')[0]}）。`);
+    const { store } = await evaluate(client, mode.page.summary);
+    if (!store) throw new Error('无法读取已确认的店铺名称，已停止。');
+    const concurrency = parseConcurrency();
+    const testOne = process.argv.includes('--test-one') || process.argv.includes('--test-one-confirmed');
+    const limit = testOne ? 1 : Infinity;
+    const coordinator = createCoordinator({ concurrency, store, limit });
+    coordinator.report('running');
+    log('店铺“' + store + '”已确认，使用 ' + concurrency + ' 路处理。');
+    const result = await runWithWorkerTabs(client, mode, files, coordinator, store, concurrency, limit);
+    writeStatus(testOne ? 'test-complete' : 'complete', result);
+    log((testOne ? '单商品测试结束' : '全部完成') + '，本次成功处理 ' + result.processed + ' 件。');
+    console.log('可以关闭此窗口；专用 Chrome 会保留登录状态。');
+  } finally {
+    client?.close();
+    releaseRunLock();
   }
 }
 
 async function mainCompliance() {
   console.log('==============================================');
-  console.log(` Temu 小地垫警示声明自动确认 v${CONFIG.version}`);
+  console.log(' Temu 小地垫警示声明自动确认 v' + CONFIG.version);
   console.log('==============================================');
   const environment = verifyComplianceEnvironment();
   if (!IS_DIAGNOSTIC) writeStatus('environment-ok', { mode: 'compliance-warning-confirmation' });
@@ -1890,57 +2269,7 @@ async function mainCompliance() {
     await runComplianceReadOnlyPageCheck(environment.chrome);
     return;
   }
-
-  acquireRunLock();
-  process.on('exit', releaseRunLock);
-  await ensureChrome(environment.chrome, COMPLIANCE.pageUrl, COMPLIANCE.path);
-  if (process.argv.includes('--test-one-confirmed')) {
-    log('本次单商品测试已由用户在当前会话确认目标店铺。');
-  } else if (!confirmStoreBeforeUpload()) {
-    releaseRunLock();
-    return;
-  }
-
-  const target = await ensureChrome(environment.chrome, COMPLIANCE.pageUrl, COMPLIANCE.path);
-  writeStatus('chrome-connected', { targetUrl: target.url });
-  const client = new CdpClient(target.webSocketDebuggerUrl);
-  await client.connect();
-  await client.send('Runtime.enable');
-  await client.send('DOM.enable');
-  await client.send('Page.enable');
-  try {
-    const initial = await evaluate(client, COMPLIANCE_PAGE.summary);
-    if (initial.loginPage || !(await evaluate(client, COMPLIANCE_PAGE.ready))) {
-      log('请在专用 Chrome 中完成 Temu 登录；登录后程序会自动进入商品合规信息页面。');
-    }
-    await waitUntil(() => evaluate(client, COMPLIANCE_PAGE.ready), 15 * 60 * 1000,
-      '登录并进入商品合规信息页面', 1000);
-    const signatureBeforeFirst = await evaluate(client, COMPLIANCE_PAGE.pageSignature);
-    const firstPage = await evaluate(client, COMPLIANCE_PAGE.firstPage);
-    if (firstPage?.moved) {
-      log('检测到列表停留在后续页，正在返回第 1 页。');
-      await waitUntil(async () => {
-        const current = await evaluate(client, COMPLIANCE_PAGE.pageSignature);
-        return current !== signatureBeforeFirst ? current : '';
-      }, 30000, '返回第 1 页', 500);
-    }
-    const listState = await waitUntil(async () => {
-      const current = await evaluate(client, COMPLIANCE_PAGE.listState);
-      return current.productRowCount > 0 || current.totalCount === 0 ? current : null;
-    }, 90000, '商品合规信息列表加载', 700);
-    const summary = await evaluate(client, COMPLIANCE_PAGE.summary);
-    log(`店铺 ${summary.store || '（页面已确认）'}；当前页 ${listState.eligibleRowCount} 个地垫声明待确认。`);
-    writeStatus('running', { processed: 0, store: summary.store, listState });
-    await delay(1200);
-    const testOne = process.argv.includes('--test-one') || process.argv.includes('--test-one-confirmed');
-    const processed = await runComplianceAutomation(client, testOne ? 1 : Infinity);
-    writeStatus(testOne ? 'test-complete' : 'complete', { processed, store: summary.store });
-    log(`${testOne ? '单商品实测完成' : '全部完成'}，本次成功确认 ${processed} 个小地垫警示声明。`);
-    console.log('可以关闭此窗口；专用 Chrome 会保留登录状态。');
-  } finally {
-    client.close();
-    releaseRunLock();
-  }
+  await startConfirmedRun(environment.chrome, COMPLIANCE_RUN);
 }
 
 async function main() {
@@ -1975,79 +2304,24 @@ async function main() {
     return;
   }
 
-  acquireRunLock();
-  process.on('exit', releaseRunLock);
-  await ensureChrome(environment.chrome);
-  const confirmedDevelopmentTest = process.argv.includes('--test-one-confirmed');
-  if (confirmedDevelopmentTest) {
-    log('本次测试已由用户在当前会话确认目标店铺。');
-  } else if (!confirmStoreBeforeUpload()) {
-    releaseRunLock();
-    return;
-  }
-  // The store switch can navigate or recreate the page, so select the live target again
-  // only after the user has explicitly confirmed the destination store.
-  const target = await ensureChrome(environment.chrome);
-  writeStatus('chrome-connected', { targetUrl: target.url });
-  const client = new CdpClient(target.webSocketDebuggerUrl);
-  await client.connect();
-  await client.send('Runtime.enable');
-  await client.send('DOM.enable');
-  await client.send('Page.enable');
-
-  try {
-    await waitForQualificationPage(client);
-    log('登录及商品资质页面已确认，正在查询“未发布到站点”商品…');
-    let recovered = 0;
-    const openQualification = await evaluate(client, PAGE.qualificationModalInfo);
-    if (openQualification?.open) {
-      if ((await evaluate(client, PAGE.modalInfo))?.open) {
-        throw new Error('实拍图编辑窗口仍打开，请等待识别保存或关闭编辑窗口后再继续；未重复提交。');
-      }
-      log('检测到上次中止后保留的资质窗口，先补齐当前商品，再重新检查全部分页。');
-      recovered = await runAutomation(client, environment.files, 1);
-    }
-    let listState = await ensureUnpublishedFilter(client);
-    const signatureBeforeFirstPage = await evaluate(client, PAGE.pageSignature);
-    const firstPageResult = await evaluate(client, PAGE.firstPage);
-    if (firstPageResult?.moved) {
-      log('检测到页面停留在后续页，正在返回第 1 页后再开始。');
-      await waitUntil(async () => {
-        const current = await evaluate(client, PAGE.pageSignature);
-        return current !== signatureBeforeFirstPage ? current : '';
-      }, 30000, '返回第 1 页', 500);
-      listState = await waitUntil(async () => {
-        const current = await evaluate(client, PAGE.listState);
-        return current?.productRowCount > 0 ? current : null;
-      }, 30000, '第 1 页商品加载', 500);
-    }
-    const summary = await evaluate(client, PAGE.summary);
-    log(`店铺 ${summary.store || '（页面已确认）'}；未发布商品共 ${listState.totalCount} 条，当前页 ${listState.eligibleRowCount} 个待传 GCC 地垫、${listState.uploadCount} 个可上传入口。`);
-    writeStatus('running', { processed: 0, store: summary.store, listState });
-    await delay(1500);
-    const testOne = process.argv.includes('--test-one');
-    const processed = recovered + (testOne && recovered ? 0
-      : await runAutomation(client, environment.files, testOne ? 1 : Infinity));
-    writeStatus(testOne ? 'test-complete' : 'complete', { processed, store: summary.store });
-    log(`${testOne ? '单商品测试完成' : '全部完成'}，本次成功处理 ${processed} 个商品资质。`);
-    console.log('可以关闭此窗口；专用 Chrome 会保留登录状态，供下次继续使用。');
-  } finally {
-    client.close();
-    releaseRunLock();
-  }
+  await startConfirmedRun(environment.chrome, QUALIFICATION_RUN, environment.files);
 }
 
-process.on('unhandledRejection', (error) => {
-  writeStatus('error', { message: error?.message || String(error) });
-  console.error('\n自动上传已停止：');
-  logError(error);
-  process.exitCode = 1;
-});
-
-main().catch((error) => {
-  writeStatus('error', { message: error?.message || String(error) });
-  console.error('\n自动上传已停止：');
-  logError(error);
-  console.error(`请不要手动跳过当前失败商品；修正问题后重新双击“${COMPLIANCE_MODE ? 'START-COMPLIANCE.cmd' : 'START.cmd'}”。`);
-  process.exitCode = 1;
-});
+if (require.main === module) {
+  initializeLog();
+  const stop = (error) => {
+    writeStatus('error', { message: error?.message || String(error) });
+    console.error('\n自动处理已停止：');
+    logError(error);
+    console.error('请核对当前失败商品，修正问题后重新启动工具。');
+    process.exitCode = 1;
+  };
+  process.on('unhandledRejection', stop);
+  main().catch(stop);
+} else {
+  module.exports = {
+    CONFIG, PAGE, COMPLIANCE_PAGE, parseConcurrency, createCoordinator,
+    evaluate, processNestedPhotos, processQualificationOne, processComplianceOne,
+    navigateToPage, trySelectLargerPageSize, runConcurrentQualification, runConcurrentCompliance, runWithWorkerTabs,
+  };
+}

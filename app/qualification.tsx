@@ -9,6 +9,32 @@ const stageLabels:Record<string,string>={
  'complete':'全部处理完成','test-complete':'单商品测试成功','cancelled':'已取消，未开始','error':'运行遇到问题',
 };
 
+type QualificationTool = 'qualification' | 'compliance_confirmation';
+type Concurrency = 1 | 2 | 3;
+const concurrencyOptions = [
+ [1, '1 路（单窗稳妥）'],
+ [2, '2 路（推荐提速）'],
+ [3, '3 路（高速并行）'],
+] as const;
+
+function ConcurrencySelect({tool, disabled}:{tool:QualificationTool, disabled:boolean}){
+ const [value,setValue]=useState<Concurrency>(2);
+ const storageKey=`mingyue.${tool}.concurrency`;
+ useEffect(()=>{
+  try{
+   const saved=Number(localStorage.getItem(storageKey));
+   if(saved===1||saved===2||saved===3)setValue(saved);
+  }catch{/* The default still works when storage is unavailable. */}
+ },[storageKey]);
+ return <label style={{display:'inline-flex',alignItems:'center',gap:8,fontSize:13,color:'var(--ink-secondary)',whiteSpace:'nowrap'}}><span>并发路数</span><select name="concurrency" style={{width:'auto'}} value={value} disabled={disabled} onChange={event=>{
+  const selected=Number(event.target.value) as Concurrency;
+  setValue(selected);
+  try{localStorage.setItem(storageKey,String(selected))}catch{/* Keep the current selection. */}
+ }}>
+  {concurrencyOptions.map(([count,label])=><option key={count} value={count}>{label}</option>)}
+ </select></label>;
+}
+
 function RunStatus({state,kind}:{state:any,kind:'upload'|'confirm'}){
  const status=state.status||{},stage=String(status.stage||''),completed=stage==='complete'||stage==='test-complete',failed=stage==='error';
  const needsDesktopRestart=failed&&String(status.message||'').includes('专用 Chrome 启动失败');
@@ -18,7 +44,11 @@ function RunStatus({state,kind}:{state:any,kind:'upload'|'confirm'}){
   <div className="sectionhead"><h2>{kind==='upload'?'上传工具最近状态':'确认工具最近状态'}</h2><span className={'tag '+(completed?'green':failed?'red':stage?'amber':'')}>{stageLabels[stage]||'暂无运行'}</span></div>
   <div className="statusrow"><span>目标店铺</span><strong>{status.store||'等待确认'}</strong></div>
   <div className="statusrow"><span>已完成商品</span><strong>{status.processed??0} 个</strong></div>
-  <div className="statusrow"><span>当前商品</span><strong>{status.spu||status.lastSpu||'—'}</strong></div>
+  {typeof status.concurrency==='number'&&<div className="statusrow"><span>并发路数</span><strong>{status.concurrency} 路</strong></div>}
+  {typeof status.avgSecPerItem==='number'&&<div className="statusrow"><span>平均耗时</span><strong>约 {status.avgSecPerItem.toFixed(1)} 秒/件</strong></div>}
+  {Array.isArray(status.activeSpus)
+   ?<div className="statusrow"><span>处理中</span><strong>{status.activeSpus.map((spu:string)=>`SPU ${spu}`).join('、')||'—'}</strong></div>
+   :<div className="statusrow"><span>当前商品</span><strong>{status.spu||status.lastSpu||'—'}</strong></div>}
   <div className="statusrow"><span>当前步骤</span><strong>{phase}</strong></div>
   <div className="statusrow"><span>更新时间</span><span>{updated}</span></div>
   {status.message&&<div role={failed?'alert':'status'} className={'banner '+(failed?'danger':'')}>{status.message}</div>}
@@ -34,10 +64,10 @@ export default function Qualification(){
   if(!a.ok||!b.ok)throw Error('无法读取工具状态');setUpload(await a.json());setConfirm(await b.json());
  }
  useEffect(()=>{load().catch(e=>setMessage(e.message));const tick=()=>{if(!document.hidden)load().catch(()=>{})};const t=setInterval(tick,3000);document.addEventListener('visibilitychange',tick);return()=>{clearInterval(t);document.removeEventListener('visibilitychange',tick)}},[]);
- async function start(tool:'qualification'|'compliance_confirmation'){
+ async function start(tool:QualificationTool, concurrency:number){
   setBusy(tool);setMessage('');
   try{
-   const r=await fetch('/api/launch',{method:'POST',headers:{'Content-Type':'application/json','X-Workbench':'local'},body:JSON.stringify({tool})});
+   const r=await fetch('/api/launch',{method:'POST',headers:{'Content-Type':'application/json','X-Workbench':'local'},body:JSON.stringify({tool,concurrency})});
    const v=await r.json() as any;if(!r.ok)throw Error(v.error);
    setMessage(tool==='qualification'
     ?'上方上传工具已打开。请在专用 Chrome 选好店铺，再点击“确认店铺并开始”。'
@@ -54,7 +84,13 @@ export default function Qualification(){
      ['03','补齐实拍图','已有四张图时跳过，缺图时只补空位'],['04','提交资质','上传 GCC PDF，完成后自动翻页'],
     ].map(([n,title,detail])=><div key={n}><b>{n}</b><p><strong>{title}</strong><br/><small>{detail}</small></p></div>)}
    </div>
-   <div className="buttons"><Button onClick={()=>start('qualification')} disabled={!!busy||!upload.available}>{busy==='qualification'?'正在打开…':'开始上传实拍图和 GCC'}</Button></div>
+   <form className="buttons" onSubmit={event=>{
+    event.preventDefault();
+    void start('qualification',Number(new FormData(event.currentTarget).get('concurrency')));
+   }}>
+    <ConcurrencySelect tool="qualification" disabled={!!busy}/>
+    <Button type="submit" disabled={!!busy||!upload.available}>{busy==='qualification'?'正在打开…':'开始上传实拍图和 GCC'}</Button>
+   </form>
    <p className="panelnote">工作台内置四张图片和 GCC 检测报告。使用前请核对材料与商品一致。</p>
   </section>
   <RunStatus state={upload} kind="upload"/>
@@ -66,7 +102,13 @@ export default function Qualification(){
      ['03','核对页面','声明已选、责任框已勾选后才继续'],['04','确认并翻页','点击确认，处理完当前页后自动下一页'],
     ].map(([n,title,detail])=><div key={n}><b>{n}</b><p><strong>{title}</strong><br/><small>{detail}</small></p></div>)}
    </div>
-   <div className="buttons"><Button onClick={()=>start('compliance_confirmation')} disabled={!!busy||!confirm.available}>{busy==='compliance_confirmation'?'正在打开…':'开始确认警示声明'}</Button></div>
+   <form className="buttons" onSubmit={event=>{
+    event.preventDefault();
+    void start('compliance_confirmation',Number(new FormData(event.currentTarget).get('concurrency')));
+   }}>
+    <ConcurrencySelect tool="compliance_confirmation" disabled={!!busy}/>
+    <Button type="submit" disabled={!!busy||!confirm.available}>{busy==='compliance_confirmation'?'正在打开…':'开始确认警示声明'}</Button>
+   </form>
    <p className="panelnote">此工具不会上传图片或 PDF，也不会填写加州 65 或包装材料；它只确认页面上已经选好的小地垫警示声明。</p>
   </section>
   <RunStatus state={confirm} kind="confirm"/>

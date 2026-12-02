@@ -126,6 +126,58 @@ class BoundedServerTests(unittest.TestCase):
             thread.join(timeout=3)
 
 
+class QualificationLaunchTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(backend, 'DATA', root))
+        self.enterContext(patch.object(backend, 'launches', {}))
+        self.enterContext(patch.object(backend, 'tool_status', return_value={'available': True}))
+        self.popen = self.enterContext(patch.object(backend.subprocess, 'Popen'))
+        self.popen.return_value.wait.return_value = 0
+        self.popen.return_value.poll.return_value = 0
+        self.server = backend.BoundedThreadingHTTPServer(('127.0.0.1', 0), backend.Handler, max_workers=2)
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def request(self, payload):
+        request = urllib.request.Request(
+            f'http://127.0.0.1:{self.server.server_port}/api/launch',
+            data=json.dumps(payload).encode(),
+            headers={'Content-Type': 'application/json', 'X-Workbench': 'local'},
+            method='POST',
+        )
+        return urllib.request.urlopen(request, timeout=3)
+
+    def test_qualification_launch_passes_supported_values_and_preserves_omission(self):
+        for tool in ('qualification', 'compliance_confirmation'):
+            for concurrency in (1, 2, 3, None):
+                with self.subTest(tool=tool, concurrency=concurrency):
+                    payload = {'tool': tool}
+                    if concurrency is not None:
+                        payload['concurrency'] = concurrency
+                    with self.request(payload) as response:
+                        self.assertEqual(response.status, 200)
+                    folder, script, python = backend.TOOLS[tool]
+                    expected = [str(python), str(folder / script)]
+                    if concurrency is not None:
+                        expected.append(f'--concurrency={concurrency}')
+                    self.assertEqual(self.popen.call_args.args[0], expected)
+
+    def test_qualification_launch_rejects_invalid_values_before_starting(self):
+        for tool in ('qualification', 'compliance_confirmation'):
+            for concurrency in (0, 4, '2', 'two', 2.0, True):
+                with self.subTest(tool=tool, concurrency=concurrency):
+                    with self.assertRaises(urllib.error.HTTPError) as raised:
+                        self.request({'tool': tool, 'concurrency': concurrency})
+                    with raised.exception as response:
+                        self.assertEqual(response.code, 400)
+                        self.assertEqual(json.load(response)['error'], '并发路数仅支持 1 到 3 路')
+        self.popen.assert_not_called()
+
+
 class ExtensionBootstrapTests(unittest.TestCase):
     def start_server(self):
         server = backend.BoundedThreadingHTTPServer(

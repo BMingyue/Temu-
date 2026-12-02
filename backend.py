@@ -361,8 +361,13 @@ def save_entry(body):
   db.execute('INSERT INTO entries VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload',(eid,kind,datetime.now().isoformat(timespec='seconds'),json.dumps(payload,ensure_ascii=False)))
  return {'id':eid}
 
-def launch_tool(key):
+def launch_tool(key, concurrency=None):
  if key not in TOOLS: raise ValueError('未知工具')
+ launch_args=[]
+ if key in ('qualification','compliance_confirmation') and concurrency is not None:
+  if type(concurrency) is not int or not 1<=concurrency<=3:
+   raise ValueError('并发路数仅支持 1 到 3 路')
+  launch_args.append(f'--concurrency={concurrency}')
  folder,script,python=TOOLS[key]
  info=tool_status(key)
  if not info['available']:raise ValueError(info.get('message') or '工具或运行环境路径不存在')
@@ -376,7 +381,7 @@ def launch_tool(key):
   # GUI tools must use their own Python/Tcl runtime, not inherited app settings.
   for name in ('TCL_LIBRARY','TK_LIBRARY','PYTHONHOME','PYTHONPATH'):env.pop(name,None)
   try:
-   command=([str(python)] if python is not None else [])+[str(folder/script)]
+   command=([str(python)] if python is not None else [])+[str(folder/script)]+launch_args
    launches[key]=subprocess.Popen(command,cwd=folder,env=env,stdout=log,stderr=log,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
    try:
     code=launches[key].wait(timeout=1.5)
@@ -631,7 +636,7 @@ class Handler(BaseHTTPRequestHandler):
    if self.path=='/api/import': return self.reply(import_rows(body))
    if self.path=='/api/catalog': return self.reply(ingest_catalog(body))
    if self.path=='/api/entry': return self.reply(save_entry(body))
-   if self.path=='/api/launch': return self.reply(launch_tool(body.get('tool')))
+   if self.path=='/api/launch': return self.reply(launch_tool(body.get('tool'),concurrency=body.get('concurrency')))
    if self.path=='/api/rules':
     rule={k:float(body[k]) for k in DEFAULT_RULES}
     if any(not math.isfinite(v) or v<0 for v in rule.values()) or rule['ctr']>100 or rule['order_ratio']>100: raise ValueError('观察线必须为非负有效数字，比例不能超过 100%')
