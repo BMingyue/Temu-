@@ -86,6 +86,20 @@ test('price review presets editor supports shared templates, store overrides, re
     const status = text => editor.getByRole('status').getByText(text,{exact:true}).waitFor();
 
     await field('保存范围').waitFor();
+    assert.deepEqual(
+      await page.locator('main section.panel > .sectionhead h2, main section.panel > h2').allTextContents(),
+      ['核价价格预设管理','核价档位汇总','核价记录','核价策略速查'],
+    );
+    const toggleRecords = page.getByRole('button',{name:'展开核价记录',exact:true});
+    assert.equal(await toggleRecords.getAttribute('aria-expanded'),'false');
+    assert.equal(await page.getByLabel('搜索核价记录',{exact:true}).count(),0);
+    await toggleRecords.click();
+    await page.getByLabel('搜索核价记录',{exact:true}).waitFor();
+    const collapseRecords = page.getByRole('button',{name:'收起核价记录',exact:true});
+    assert.equal(await collapseRecords.getAttribute('aria-expanded'),'true');
+    await collapseRecords.click();
+    assert.equal(await page.getByLabel('搜索核价记录',{exact:true}).count(),0);
+
     assert.equal(await field('保存范围').inputValue(),'shared');
     assert.equal(await field('保存范围').locator('option').count(),1);
     await button('预填 T恤（全规格 30 / 18）').click();

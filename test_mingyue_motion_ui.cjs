@@ -292,6 +292,7 @@ async function main() {
 
     await page.getByRole('navigation', {name: '工作板块'}).getByRole('button', {name: '上新', exact: true}).click();
     await page.getByRole('navigation', {name: '板块工具'}).getByRole('button', {name: '上新核价分类', exact: true}).click();
+    await page.getByRole('button', {name: '展开核价记录', exact: true}).click();
     await page.getByText('正在读取核价记录…', {exact: true}).waitFor();
     assert.equal(await page.locator('.price-review-skeleton .mingyue-skeleton').count(), 3);
     releasePrice();

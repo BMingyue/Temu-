@@ -96,6 +96,9 @@ const priceReviewState = {ok:true,mall_id:'111',counts:{activity_eligible:0,bare
     result.checks.push('点击上新直达上新工作台画布，板块提供上新工作台和核价分类入口');
     await page.getByRole('navigation', {name:'板块工具',exact:true}).getByRole('button',{name:'上新核价分类',exact:true}).click();
     await page.getByRole('heading',{name:'上新核价分类',exact:true}).waitFor();
+    assert.equal(await page.getByRole('button',{name:'展开核价记录',exact:true}).getAttribute('aria-expanded'),'false');
+    assert.equal(await page.getByText('测试核价商品',{exact:true}).count(),0);
+    await page.getByRole('button',{name:'展开核价记录',exact:true}).click();
     await page.getByText('测试核价商品',{exact:true}).waitFor();
     await page.getByText('已点击提交，待平台确认',{exact:false}).waitFor();
     await page.getByLabel('搜索核价记录',{exact:true}).fill('不匹配');

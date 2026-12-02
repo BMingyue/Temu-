@@ -1401,7 +1401,7 @@ td small {
 .field > span {
   font-size: 13px;
   font-weight: 550;
-  color: #334155;
+  color: var(--ink-secondary);
 }
 
 .formstack {

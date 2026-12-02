@@ -108,6 +108,7 @@ function PriceReviewScope({preferredMall}:{preferredMall:string}) {
   const [classification,setClassification] = useState<Classification|''>('');
   const [followUp,setFollowUp] = useState<FollowUp|''>('');
   const [search,setSearch] = useState('');
+  const [recordsOpen,setRecordsOpen] = useState(false);
   const refresh = () => setVersion(previous => previous + 1);
   useEffect(() => {
     const controller = new AbortController();
@@ -174,6 +175,15 @@ function PriceReviewScope({preferredMall}:{preferredMall:string}) {
   ] as const;
 
   return <>
+    {scoped ? <PresetEditor key={mall} mall={mall} preferredMall={preferredMall} data={scoped} busyMall={busy}
+      onSwitchMall={switchMall} onSave={refresh}/> :
+      <section className="panel">
+        <div className="sectionhead">
+          <div><h2>核价价格预设管理</h2><p>全店通用模板可在任意店铺使用，同名时优先使用本店覆盖。</p></div>
+        </div>
+        <p className="panelnote">正在读取价格预设…</p>
+      </section>}
+
     <section className="panel" aria-label="上新核价汇总">
       <div className="sectionhead">
         <div><h2>核价档位汇总</h2><p>同店按 SPU 汇总，缺少 SPU 时按 SKC 展示。档位依据弹窗实际选择和价格计算。</p></div>
@@ -190,78 +200,85 @@ function PriceReviewScope({preferredMall}:{preferredMall:string}) {
       {message && <p className="banner success" role="status">{message}</p>}
     </section>
 
-    <section className="panel">
-      <div className="sectionhead"><h2>核价记录</h2><span className="tag">{results.length} 款</span></div>
-      <div className="buttons price-review-filters" aria-label="核价分类筛选">
-        <Button aria-pressed={!classification} variant={classification ? 'outline' : 'default'} onClick={() => chooseClassification('')}>全部</Button>
-        {(Object.entries(labels) as [Classification,string][]).map(([key,label]) =>
-          <Button key={key} aria-pressed={classification === key} variant={classification === key ? 'default' : 'outline'}
-            onClick={() => chooseClassification(key)}>{label}（{scoped?.counts[key] || 0}）</Button>)}
+    <section className="panel" aria-label="核价记录">
+      <div className="sectionhead">
+        <div>
+          <h2>核价记录</h2>
+          <p>{recordsOpen ? '支持按档位、类目与跟进状态筛选，并批量复制 SPU / SKC / SKU 或导出 CSV。' : '默认收起，需要核对历史核价明细、复制编号或导出 CSV 时点击右侧展开。'}</p>
+        </div>
+        <div className="buttons">
+          <span className="tag">{loading && !scoped ? '读取中' : results.length + ' 款'}</span>
+          <Button type="button" variant="outline" aria-expanded={recordsOpen}
+            onClick={() => setRecordsOpen(open => !open)}>{recordsOpen ? '收起核价记录' : '展开核价记录'}</Button>
+        </div>
       </div>
-      <div className="formgrid">
-        {!preferredMall && <label className="field"><span>店铺</span><select aria-label="店铺" value={mall} disabled={busy} onChange={event => switchMall(event.target.value)}>
-          <option value="">全部店铺</option>{data?.shops.map(shop => <option key={shop.mall_id} value={shop.mall_id}>{shop.name}</option>)}
-        </select></label>}
-        <label className="field"><span>类目预设</span><select value={category} onChange={event => setCategory(event.target.value)}>
-          <option value="">全部类目预设</option>{[...presetFilters].map(([key,label]) => <option key={key} value={key}>{label}</option>)}
-        </select></label>
-        <label className="field"><span>跟进状态</span><select value={followUp} onChange={event => setFollowUp(event.target.value as FollowUp|'')}>
-          <option value="">全部跟进状态</option><option value="pending">待处理</option><option value="done">已处理</option>
-        </select></label>
-        <label className="field"><span>搜索核价记录</span><input value={search} onChange={event => setSearch(event.target.value)} placeholder="标题、SPU、SKC、SKU 或规格"/></label>
-      </div>
-      <BatchSelectionTools selection={batch} total={results.length} label="上新核价"
-        copyFields={[
-          {label:'SPU',value:product => product.spu_id}, {label:'SKC',value:product => product.records.map(record => record.skc_id)},
-          {label:'SKU',value:product => product.records.flatMap(record => record.rows.map(sku => sku.sku_id))},
-        ]} columns={[
-          {label:'商品',value:product => product.title}, {label:'SPU',value:product => product.spu_id},
-          {label:'SKC',value:product => product.records.map(record => record.skc_id).join('；')},
-          {label:'SKU',value:product => product.records.flatMap(record => record.rows.map(sku => sku.sku_id)).filter(Boolean).join('；')},
-          {label:'核价分类',value:product => labels[product.classification]},
-        ]}/>
-      <div className="buttons"><Button variant="outline" disabled={!batch.selectedRows.length}
-        onClick={() => exportCsv(batch.selectedRows)}>导出所选 CSV</Button></div>
-      {!results.length ? <>
-        <p className="panelnote">{loading ? '正在读取核价记录…' : '当前筛选下暂无核价记录。'}</p>
-        {loading && !scoped && <div className="price-review-skeleton">
-          {[0, 1, 2].map(row => <MingyueSkeleton key={row} />)}
-        </div>}
-      </> :
-        <div className="tablewrap"><table className="price-review-table"><thead><tr>
-          <th>选择</th><th>商品 / 核价分类</th><th>SKC 与 SKU 明细</th>
-        </tr></thead><tbody>{batch.visibleRows.map(product => <tr key={product.key} data-batch-selected={batch.isSelected(product)}>
-          <td><input type="checkbox" className="batch-row-check" aria-label={'选择商品 ' + (product.spu_id || product.records[0].skc_id)}
-            checked={batch.isSelected(product)} onChange={event => batch.toggle(product,event.target.checked)}/></td>
-          <td>
-            <strong>{product.title || '商品标题待补全'}</strong>
-            <small>{data?.shops.find(shop => shop.mall_id === product.mall_id)?.name || product.mall_id}</small>
-            <small>SPU {product.spu_id || '待补全'}</small>
-            <span className={'tag' + (product.classification === 'activity_eligible' ? '' : ' amber')}>{labels[product.classification]}</span>
-            {product.partial_passed && <small>部分通过 · {product.passed_sku_count}/{product.sku_count} 个 SKU</small>}
-            <small>{timestamp(product.captured_at)}</small>
-          </td>
-          <td>{product.records.map(record => <details key={record.skc_id} open={product.records.length === 1}>
-            <summary>SKC {record.skc_id} · {record.preset_name} · {record.rows.length} 个 SKU</summary>
-            <p className="panelnote">{collected(record.capture_kind)} · {timestamp(record.captured_at)} · {record.follow_up === 'done' ? '已处理' : '待处理'}</p>
-            {record.rows.map((sku,index) => <div key={sku.sku_id + ':' + sku.site + ':' + index} style={{marginBlock:8}}>
-              <strong>{sku.spec || '规格待确认'}</strong> · {sku.site || '站点待确认'} · SKU {sku.sku_id || '待补全'} · <span className="tag">{tiers[sku.tier]}</span>
-              <small>原申报 {money(sku.originalCents)} · 平台价 {money(sku.platformCents)} · 最终报价 {money(finalPrice(sku))} · 改价 {sku.adjustCount ?? '待核对'} 次</small>
-              <small>{sku.selectedAction ? actions[sku.selectedAction] : '尚未确认操作'} · 希望出单价 {money(sku.bareCents)} · 活动线 {money(sku.activityLineCents)}</small>
-              {sku.captured_at && sku.captured_at !== record.captured_at &&
-                <small>{collected(sku.capture_kind || record.capture_kind)} · {timestamp(sku.captured_at)}</small>}
-              {(sku.reason || sku.warning) && <small>{sku.reason || sku.warning}</small>}
-            </div>)}
-            <div className="buttons">
-              <Button variant="outline" disabled={busy} onClick={() => changeRecord(record)}>{record.follow_up === 'done' ? '恢复待处理' : '标记已处理'}</Button>
-              <Button variant="ghost" disabled={busy} onClick={() => changeRecord(record,true)}>删除记录</Button>
-            </div>
-          </details>)}</td>
-        </tr>)}</tbody></table></div>}
+      {recordsOpen && <>
+        <div className="buttons price-review-filters" aria-label="核价分类筛选">
+          <Button aria-pressed={!classification} variant={classification ? 'outline' : 'default'} onClick={() => chooseClassification('')}>全部</Button>
+          {(Object.entries(labels) as [Classification,string][]).map(([key,label]) =>
+            <Button key={key} aria-pressed={classification === key} variant={classification === key ? 'default' : 'outline'}
+              onClick={() => chooseClassification(key)}>{label}（{scoped?.counts[key] || 0}）</Button>)}
+        </div>
+        <div className="formgrid">
+          <label className="field"><span>类目预设</span><select value={category} onChange={event => setCategory(event.target.value)}>
+            <option value="">全部类目预设</option>{[...presetFilters].map(([key,label]) => <option key={key} value={key}>{label}</option>)}
+          </select></label>
+          <label className="field"><span>跟进状态</span><select value={followUp} onChange={event => setFollowUp(event.target.value as FollowUp|'')}>
+            <option value="">全部跟进状态</option><option value="pending">待处理</option><option value="done">已处理</option>
+          </select></label>
+          <label className="field"><span>搜索核价记录</span><input value={search} onChange={event => setSearch(event.target.value)} placeholder="标题、SPU、SKC、SKU 或规格"/></label>
+        </div>
+        <BatchSelectionTools selection={batch} total={results.length} label="上新核价"
+          copyFields={[
+            {label:'SPU',value:product => product.spu_id}, {label:'SKC',value:product => product.records.map(record => record.skc_id)},
+            {label:'SKU',value:product => product.records.flatMap(record => record.rows.map(sku => sku.sku_id))},
+          ]} columns={[
+            {label:'商品',value:product => product.title}, {label:'SPU',value:product => product.spu_id},
+            {label:'SKC',value:product => product.records.map(record => record.skc_id).join('；')},
+            {label:'SKU',value:product => product.records.flatMap(record => record.rows.map(sku => sku.sku_id)).filter(Boolean).join('；')},
+            {label:'核价分类',value:product => labels[product.classification]},
+          ]}/>
+        <div className="buttons"><Button variant="outline" disabled={!batch.selectedRows.length}
+          onClick={() => exportCsv(batch.selectedRows)}>导出所选 CSV</Button></div>
+        {!results.length ? <>
+          <p className="panelnote">{loading ? '正在读取核价记录…' : '当前筛选下暂无核价记录。'}</p>
+          {loading && !scoped && <div className="price-review-skeleton">
+            {[0, 1, 2].map(row => <MingyueSkeleton key={row} />)}
+          </div>}
+        </> :
+          <div className="tablewrap"><table className="price-review-table"><thead><tr>
+            <th>选择</th><th>商品 / 核价分类</th><th>SKC 与 SKU 明细</th>
+          </tr></thead><tbody>{batch.visibleRows.map(product => <tr key={product.key} data-batch-selected={batch.isSelected(product)}>
+            <td><input type="checkbox" className="batch-row-check" aria-label={'选择商品 ' + (product.spu_id || product.records[0].skc_id)}
+              checked={batch.isSelected(product)} onChange={event => batch.toggle(product,event.target.checked)}/></td>
+            <td>
+              <strong>{product.title || '商品标题待补全'}</strong>
+              <small>{data?.shops.find(shop => shop.mall_id === product.mall_id)?.name || product.mall_id}</small>
+              <small>SPU {product.spu_id || '待补全'}</small>
+              <span className={'tag' + (product.classification === 'activity_eligible' ? '' : ' amber')}>{labels[product.classification]}</span>
+              {product.partial_passed && <small>部分通过 · {product.passed_sku_count}/{product.sku_count} 个 SKU</small>}
+              <small>{timestamp(product.captured_at)}</small>
+            </td>
+            <td>{product.records.map(record => <details key={record.skc_id} open={product.records.length === 1}>
+              <summary>SKC {record.skc_id} · {record.preset_name} · {record.rows.length} 个 SKU</summary>
+              <p className="panelnote">{collected(record.capture_kind)} · {timestamp(record.captured_at)} · {record.follow_up === 'done' ? '已处理' : '待处理'}</p>
+              {record.rows.map((sku,index) => <div key={sku.sku_id + ':' + sku.site + ':' + index} style={{marginBlock:8}}>
+                <strong>{sku.spec || '规格待确认'}</strong> · {sku.site || '站点待确认'} · SKU {sku.sku_id || '待补全'} · <span className="tag">{tiers[sku.tier]}</span>
+                <small>原申报 {money(sku.originalCents)} · 平台价 {money(sku.platformCents)} · 最终报价 {money(finalPrice(sku))} · 改价 {sku.adjustCount ?? '待核对'} 次</small>
+                <small>{sku.selectedAction ? actions[sku.selectedAction] : '尚未确认操作'} · 希望出单价 {money(sku.bareCents)} · 活动线 {money(sku.activityLineCents)}</small>
+                {sku.captured_at && sku.captured_at !== record.captured_at &&
+                  <small>{collected(sku.capture_kind || record.capture_kind)} · {timestamp(sku.captured_at)}</small>}
+                {(sku.reason || sku.warning) && <small>{sku.reason || sku.warning}</small>}
+              </div>)}
+              <div className="buttons">
+                <Button variant="outline" disabled={busy} onClick={() => changeRecord(record)}>{record.follow_up === 'done' ? '恢复待处理' : '标记已处理'}</Button>
+                <Button variant="ghost" disabled={busy} onClick={() => changeRecord(record,true)}>删除记录</Button>
+              </div>
+            </details>)}</td>
+          </tr>)}</tbody></table></div>}
+      </>}
     </section>
 
-    {scoped ? <PresetEditor key={mall} mall={mall} data={scoped} onSave={refresh}/> :
-      <section className="panel"><h2>核价价格预设管理</h2><p className="panelnote">正在读取价格预设…</p></section>}
     <section className="panel">
       <h2>核价策略速查</h2>
       <ul>
@@ -344,7 +361,9 @@ function roundPreview(bare:number|null, line:number|null, original:number|null) 
   return [first,candidate([line + 100,line,...bounds]),candidate(bounds)];
 }
 
-function PresetEditor({mall,data,onSave}:{mall:string; data:ReviewState; onSave:()=>void}) {
+function PresetEditor({mall,preferredMall,data,busyMall,onSwitchMall,onSave}:{
+  mall:string; preferredMall:string; data:ReviewState; busyMall:boolean; onSwitchMall:(value:string)=>void; onSave:()=>void;
+}) {
   const [draft,setDraft] = useState(() => fromPreset(mall,data.price_presets.find(preset => preset.name === data.active_preset)));
   const [reference,setReference] = useState('');
   const [result,setResult] = useState({text:'', success:false});
@@ -500,7 +519,11 @@ function PresetEditor({mall,data,onSave}:{mall:string; data:ReviewState; onSave:
             一键保存 T恤＋毛毯 为全店通用模板
           </Button>}
         </div>
-        <div className="formgrid">
+        <div className="formgrid" style={{gridTemplateColumns:'repeat(auto-fit, minmax(220px, 1fr))'}}>
+          {!preferredMall && <label className="field"><span>店铺</span><select aria-label="店铺" value={mall} disabled={busy || busyMall}
+            onChange={event => onSwitchMall(event.target.value)}>
+            <option value="">全部店铺</option>{data.shops.map(shop => <option key={shop.mall_id} value={shop.mall_id}>{shop.name}</option>)}
+          </select></label>}
           <label className="field"><span>载入已有预设</span><select aria-label="载入已有预设" value={source ? optionKey(source) : ''}
             onChange={event => load(presets.find(preset => optionKey(preset) === event.target.value))}>
             <option value="">新建预设</option>{presets.map(preset => <option key={optionKey(preset)} value={optionKey(preset)}>
