@@ -22,12 +22,31 @@ function catalog(items) {
       return {success: true, result: {total: items.length, pageItems: items}};
     },
     progress: () => {},
-    networkSpec: () => '',
   });
-  vm.runInContext(bridge.slice(bridge.indexOf('  function productRowsFromPayload'), bridge.indexOf('  const cleanShopName')) +
+  vm.runInContext(bridge.slice(bridge.indexOf('  const networkSpec'), bridge.indexOf('  const networkPrice')) +
+    bridge.slice(bridge.indexOf('  function productRowsFromPayload'), bridge.indexOf('  const cleanShopName')) +
     ';globalThis.productSiteJoin = productSiteJoin;globalThis.products = products;', context);
   return {requests, products: options => context.products(options), extract: input => plain(context.productSiteJoin(input))};
 }
+
+test('product pageQuery collects both SKU spec-list schemas without leaking numeric identifiers', async () => {
+  const {products} = catalog([product(1, {
+    productSkuSummaries: [
+      {productSkuId: '300001', supplierPrice: 10700, properties: {Color: 'Navy'},
+        productSkuSpecList: [
+          {specName: '  60×80   in  '}, {specValue: '7890123456789'}, {specValue: ' Navy ', specName: 'Color'},
+          {valueName: ''}, {value: '5'},
+        ]},
+      {productSkuId: '300002', supplierPrice: 9800, skuSpecList: [
+        {specValue: '987654321012', propertyValue: ' 50×60in '}, {valueName: 'Ivory'}, {name: '  XL '},
+      ]},
+      {productSkuId: '300003', specification: '  M  ', skuSpecList: [{name: 'ignored'}]},
+    ],
+  })]);
+  const {rows} = await products();
+  assert.deepEqual(plain(rows.map(({specification, declaredPrice}) => [specification, declaredPrice])),
+    [['60×80 in / Navy / 5', 107], ['50×60in / Ivory / XL', 98], ['M', null]]);
+});
 
 async function flow(items, includeTrafficAttention = true) {
   const requests = [];

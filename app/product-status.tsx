@@ -3,7 +3,7 @@ import {useCallback,useEffect,useMemo,useState} from 'react';
 import {AlertCircle,CheckCircle2,Clock3,Zap} from 'lucide-react';
 import {Button} from '@/components/ui/button';
 import ProductRuleEditor,{ProductMaintenance} from './product-rule-editor';
-import PriceAdjustmentModal,{type PriceAdjustmentProduct} from './price-adjustment-modal';
+import PriceAdjustmentModal,{priceTierLabels,type PriceAdjustmentProduct,type PriceTier} from './price-adjustment-modal';
 import {useWorkbenchMode} from './workbench-mode';
 
 import {BatchSelectionTools,useBatchSelection} from './batch-selection';
@@ -15,6 +15,12 @@ const friendlySyncText=(value:any)=>String(value||'')
  .replace(/本地同步未完成，数据保留待补传：\s*/g,'数据已安全暂存扩展中，待自动补传（')
  .replace(/(数据已安全暂存扩展中，待自动补传（[^）]+)$/,'$1）');
 const money=(value:any,currency='CNY')=>value==null||value===''?'待采集':(currency==='CNY'?'¥':currency==='USD'?'$':currency+' ')+Number(value).toFixed(2);
+const priceTiers=Object.keys(priceTierLabels) as PriceTier[];
+function declaredPriceRange(row:Row){
+ if(row.minDeclaredPrice==null||row.maxDeclaredPrice==null)return '待采集';
+ const low=money(row.minDeclaredPrice);
+ return row.minDeclaredPrice===row.maxDeclaredPrice?low:low+' ～ '+money(row.maxDeclaredPrice);
+}
 function skcIdsOf(row:Row) {
  const ids=[...(row.skcIds||[]),...(row.skus||[]).map((sku:Row)=>sku?.skcId)];
  return [...new Set(ids.map(id=>String(id??'').trim()).filter(id=>id&&id!=='-'&&id!=='—'))];
@@ -42,6 +48,9 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
  const [joinDates,setJoinDates]=useState<string[]>([]);
  const [joinStart,setJoinStart]=useState(''),[joinEnd,setJoinEnd]=useState('');
  const [showSingleDateNodes,setShowSingleDateNodes]=useState(false);
+ const [selectedPriceTiers,setSelectedPriceTiers]=useState<PriceTier[]>([]);
+ const [needsAdjustment,setNeedsAdjustment]=useState(false);
+ const [minPrice,setMinPrice]=useState(''),[maxPrice,setMaxPrice]=useState('');
  const [priceScope,setPriceScope]=useState<{mall:string; filtered:PriceAdjustmentProduct[]; selected:PriceAdjustmentProduct[]}|null>(null);
  const [error,setError]=useState(''),[message,setMessage]=useState(''),[busy,setBusy]=useState(false);
  const control=useCollectorControl();
@@ -62,10 +71,13 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
  },[mall,reload]);
  useEffect(()=>{setMessage('');setEditingRules(false);setEditingProduct(null)},[mall]);
  const clearJoinFilters=useCallback(()=>{setJoinDates([]);setJoinStart('');setJoinEnd('')},[]);
+ const clearPriceFilters=useCallback(()=>{
+  setSelectedPriceTiers([]);setNeedsAdjustment(false);setMinPrice('');setMaxPrice('');
+ },[]);
  useEffect(()=>{
   setCategory('');setPlatformCategory('');setBatchCategory('');
-  clearJoinFilters();setShowSingleDateNodes(false);setPriceScope(null);
- },[mall,pool,clearJoinFilters]);
+  clearJoinFilters();clearPriceFilters();setShowSingleDateNodes(false);setPriceScope(null);
+ },[mall,pool,clearJoinFilters,clearPriceFilters]);
  const categories=useMemo(()=>{
   if(!data||data.mallId!==mall)return [];
   const counts=new Map<string,number>();
@@ -102,20 +114,52 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
  const joinRangeActive=Boolean(joinStart||joinEnd);
  const joinTimeActive=Boolean(joinDates.length||joinRangeActive);
  const joinRangeInvalid=Boolean(joinStart&&joinEnd&&joinStart>joinEnd);
- const rows=useMemo(()=>{
+ const joinCandidates=useMemo(()=>{
   if(pool!=='on_sale'||!joinTimeActive)return candidates;
+  if(joinRangeInvalid)return [];
   return candidates.filter(row=>{
    const date=row.siteJoinDate||'';
    if(joinDates.length&&!joinDates.includes(date||'missing'))return false;
    return !joinRangeActive||Boolean(date&&(!joinStart||date>=joinStart)&&(!joinEnd||date<=joinEnd));
   });
- },[candidates,pool,joinDates,joinStart,joinEnd,joinRangeActive,joinTimeActive]);
+ },[candidates,pool,joinDates,joinStart,joinEnd,joinRangeActive,joinTimeActive,joinRangeInvalid]);
+ const low=minPrice.trim()===''?null:Number(minPrice);
+ const high=maxPrice.trim()===''?null:Number(maxPrice);
+ const invalidPriceFormat=[minPrice,maxPrice].some(value=>
+  value.trim()!==''&&(!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value.trim())||!Number.isFinite(Number(value))));
+ const invalidPriceOrder=low!==null&&high!==null&&low>high;
+ const priceFilterActive=Boolean(minPrice||maxPrice||selectedPriceTiers.length||needsAdjustment);
+ const {rows,priceTierCounts,needsAdjustmentCount}=useMemo(()=>{
+  const priceTierCounts=new Map<PriceTier,number>();
+  let needsAdjustmentCount=0;
+  if(pool!=='on_sale')return {rows:joinCandidates,priceTierCounts,needsAdjustmentCount};
+  const rows:Row[]=[];
+  if(!invalidPriceFormat&&!invalidPriceOrder)for(const row of joinCandidates){
+   if((low!==null||high!==null)&&(row.minDeclaredPrice==null||row.maxDeclaredPrice==null
+      ||(low!==null&&row.maxDeclaredPrice<low)||(high!==null&&row.minDeclaredPrice>high)))continue;
+   const tier=row.priceTier as PriceTier;
+   const matchesTier=!selectedPriceTiers.length||selectedPriceTiers.includes(tier);
+   const shouldAdjust=row.needsPriceAdjustment===true;
+   const matchesAdjustment=!needsAdjustment||shouldAdjust;
+   if(matchesAdjustment)priceTierCounts.set(tier,(priceTierCounts.get(tier)||0)+1);
+   if(matchesTier&&shouldAdjust)needsAdjustmentCount++;
+   if(matchesTier&&matchesAdjustment)rows.push(row);
+  }
+  return {rows,priceTierCounts,needsAdjustmentCount};
+ },[joinCandidates,pool,low,high,invalidPriceFormat,invalidPriceOrder,selectedPriceTiers,needsAdjustment]);
  const toggleJoinDate=(date:string)=>setJoinDates(dates=>dates.includes(date)?dates.filter(value=>value!==date):[...dates,date].sort());
- const batch=useBatchSelection(rows,JSON.stringify([mall,pool,category,platformCategory,query,activity,boost,joinDates,joinStart,joinEnd]),row=>String(row.spuId));
+ const togglePriceTier=(tier:PriceTier)=>setSelectedPriceTiers(tiers=>tiers.includes(tier)?tiers.filter(value=>value!==tier):[...tiers,tier]);
+ const batch=useBatchSelection(rows,JSON.stringify([mall,pool,category,platformCategory,query,activity,boost,
+  joinDates,joinStart,joinEnd,selectedPriceTiers,needsAdjustment,minPrice,maxPrice]),row=>String(row.spuId));
  const selected=batch.selectedRows.map(row=>String(row.spuId));
  const canBatch=pool==='on_sale'&&data?.mallId===mall&&!!data?.categoryConfig;
  function openPriceAdjustment(){
-  const snapshot=(products:Row[]):PriceAdjustmentProduct[]=>products.map(row=>({spuId:String(row.spuId),skus:row.skus||[]}));
+  const snapshot=(products:Row[]):PriceAdjustmentProduct[]=>products.map(row=>({
+   spuId:String(row.spuId),skus:row.skus||[],priceTier:row.priceTier,priceTierLabel:row.priceTierLabel,
+   priceTargetTier:row.priceTargetTier,priceTierReason:row.priceTierReason,matchedPresetName:row.matchedPresetName,
+   matchedPresetScope:row.matchedPresetScope,needsPriceAdjustment:row.needsPriceAdjustment,
+   priceAdjustSkuCount:row.priceAdjustSkuCount,minDeclaredPrice:row.minDeclaredPrice,maxDeclaredPrice:row.maxDeclaredPrice,
+  }));
   setPriceScope({mall,filtered:snapshot(rows),selected:snapshot(batch.selectedRows)});
  }
  async function categorize(){
@@ -252,7 +296,25 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
     </div>
     {missingJoins>0&&<small className="panelnote" style={{display:'block',marginTop:6}}>当前有 {missingJoins} 个商品加站时间待采集；扩展重载至 0.27.1 后点击「更新加速器状态」即可从近 1 日 / 近 30 日 / 实时流量页自动补查。</small>}
    </fieldset>}
-   {pool==='on_sale'&&data?.mallId===mall&&<><p className="panelnote" aria-label="类目筛选结果">当前{category?'「'+category+'」':'全部类目'}{platformCategory?' · '+(platformCategories.find(item=>item.key===platformCategory)?.label||'所选平台类目'):''} · 符合筛选 {rows.length} / {data.products.length} 个 SPU。优先按平台类目归类；本地映射可合并业务类目，人工归类保留优先。缺少平台类目时使用货号或规格规则。{(category||platformCategory||query||activity!=='all'||boost!=='all'||joinTimeActive)&&<Button variant="ghost" onClick={()=>{setCategory('');setPlatformCategory('');setQuery('');setActivity('all');setBoost('all');clearJoinFilters()}}>清除筛选</Button>}</p><p className="panelnote" aria-label="筛选商品报名情况">当前筛选：有报名 {rows.filter(row=>row.activityStatus==='enrolled').length} · 当前无生效活动 {rows.filter(row=>row.activityStatus==='none').length} · 待确认 {rows.filter(row=>row.activityStatus==='unknown').length}。报名按同店 SPU、SKC、SKU 编号核对；活动快照较旧时以采集时间为准。</p></>}
+   {pool==='on_sale'&&data?.mallId===mall&&<fieldset className="site-join-filter" aria-label="价格筛选">
+    <legend>价格筛选 · 整款活动/裸跑档位与价格区间</legend>
+    <div className="site-join-controls">
+     {priceTiers.filter(tier=>tier!=='missing_price'||priceTierCounts.get(tier)||selectedPriceTiers.includes(tier)).map(tier=>
+      <button type="button" className="site-join-chip" key={tier} aria-pressed={selectedPriceTiers.includes(tier)}
+       onClick={()=>togglePriceTier(tier)}>{priceTierLabels[tier]}（{priceTierCounts.get(tier)||0}个）</button>)}
+     <button type="button" className="site-join-chip" aria-pressed={needsAdjustment}
+      onClick={()=>setNeedsAdjustment(value=>!value)}>待降价对齐（{needsAdjustmentCount}个）</button>
+    </div>
+    <div className="site-join-controls">
+     <label>最低申报价 <input inputMode="decimal" value={minPrice} onChange={event=>setMinPrice(event.target.value)}/></label>
+     <span aria-hidden="true">～</span>
+     <label>最高申报价 <input inputMode="decimal" value={maxPrice} onChange={event=>setMaxPrice(event.target.value)}/></label>
+     <Button variant="ghost" disabled={!priceFilterActive} onClick={clearPriceFilters}>清空价格</Button>
+     {invalidPriceOrder?<small role="alert">最低申报价不能高于最高申报价。</small>:
+      invalidPriceFormat&&<small role="alert">请输入有效的非负申报价。</small>}
+    </div>
+   </fieldset>}
+   {pool==='on_sale'&&data?.mallId===mall&&<><p className="panelnote" aria-label="类目筛选结果">当前{category?'「'+category+'」':'全部类目'}{platformCategory?' · '+(platformCategories.find(item=>item.key===platformCategory)?.label||'所选平台类目'):''} · 符合筛选 {rows.length} / {data.products.length} 个 SPU。优先按平台类目归类；本地映射可合并业务类目，人工归类保留优先。缺少平台类目时使用货号或规格规则。{(category||platformCategory||query||activity!=='all'||boost!=='all'||joinTimeActive||priceFilterActive)&&<Button variant="ghost" onClick={()=>{setCategory('');setPlatformCategory('');setQuery('');setActivity('all');setBoost('all');clearJoinFilters();clearPriceFilters()}}>清除筛选</Button>}</p><p className="panelnote" aria-label="筛选商品报名情况">当前筛选：有报名 {rows.filter(row=>row.activityStatus==='enrolled').length} · 当前无生效活动 {rows.filter(row=>row.activityStatus==='none').length} · 待确认 {rows.filter(row=>row.activityStatus==='unknown').length}。报名按同店 SPU、SKC、SKU 编号核对；活动快照较旧时以采集时间为准。</p></>}
    <BatchSelectionTools selection={batch} total={rows.length} label="商品状态" copyFields={[{label:'SPU',value:row=>row.spuId},{label:'SKC',value:row=>skcIdsOf(row)}]} columns={[{label:'SPU',value:row=>row.spuId},{label:'类目',value:row=>row.categoryName},{label:'平台类目',value:row=>platformLabel(row)},{label:'平台类目ID',value:row=>row.platformCategoryId},{label:'归类依据',value:row=>row.categorySourceLabel},{label:'在售状态',value:row=>row.saleStatusLabel},{label:'活动',value:row=>row.activityStatusLabel},{label:'活动名称',value:row=>(row.activityNames||[]).join('；')},{label:'加速器',value:row=>row.acceleratorSwitchStatusLabel},{label:'采集时间',value:row=>stamp(row.freshness?.captured||row.captured)},{label:'加站时间',value:row=>pool==='on_sale'?(row.siteJoinDate||'待采集'):''},{label:'SKC',value:row=>skcIdsOf(row).join('；')}]}/>
    {pool==='on_sale'&&<div className="buttons">
     <Button disabled={!rows.length} onClick={openPriceAdjustment}>
@@ -277,9 +339,20 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
        {(row.accelerators||[]).map((entry:Row,index:number)=><p className="panelnote" key={index}>{entry.siteName} · {entry.statusLabel}{entry.freshness.stale?'（较旧）':''}<br/>{entry.status==='unknown'&&entry.evidence?<>{entry.evidence}<br/></>:null}{entry.priceKind==='offer'?'开启报价':'开启后价格'}：{money(entry.price,entry.currency)}{entry.skuId?' · SKU '+entry.skuId:''}<br/>{stamp(entry.freshness.captured)}</p>)}
        {!row.accelerators.length&&<p className="panelnote">开启后价格待采集</p>}
       </td>
-      <td><details><summary>{row.skuCount} 个规格 · 展开</summary>
-       <table><thead><tr><th>规格 / SKU</th><th>申报价</th><th>报名活动与活动价</th><th>开启后价格 / 报价</th></tr></thead><tbody>
-        {row.skus.map((sku:Row)=><tr key={sku.skcId+'|'+sku.skuId}><td>{sku.specification||'规格待采集'}{sku.specificationSource==='local_maintenance'&&<small> · 本地维护</small>}<br/><small>SKC {sku.skcId}<br/>SKU {sku.skuId||'待确认'}{sku.skuCode?<><br/>{sku.skuCode}</>:null}</small></td><td>{money(sku.declaredPrice,sku.currency)}</td><td>
+      <td>{row.priceTierLabel&&<>
+       <span className={'tag '+(row.priceTier==='below_bare'?'red':row.priceTier==='activity_eligible'?'green':'amber')}
+        title={row.priceTierReason}>{row.priceTierLabel}</span>
+       <small className="site-join-source">申报价：{declaredPriceRange(row)}{row.needsPriceAdjustment&&' · 待降价对齐'}</small>
+       {row.priceTier==='below_bare'&&<small className="red">整款跳过，待人工处理</small>}
+      </>}
+      <details><summary>{row.skuCount} 个规格 · 展开</summary>
+       {row.matchedPresetName&&<p className="panelnote">价格预设：{row.matchedPresetName}</p>}
+       {row.priceTierReason&&<p className="panelnote">{row.priceTierReason}</p>}
+       <table><thead><tr><th>规格 / SKU</th><th>申报价</th><th>整款档位 / 标准价</th><th>报名活动与活动价</th><th>开启后价格 / 报价</th></tr></thead><tbody>
+        {row.skus.map((sku:Row,skuIndex:number)=><tr key={sku.skcId+'|'+sku.skuId+'|'+skuIndex}><td>{sku.specification||'规格待采集'}{sku.specificationSource==='local_maintenance'&&<small> · 本地维护</small>}{sku.specificationSource==='price_review_record'&&<small> · 核价记录补齐</small>}<br/><small>SKC {sku.skcId}<br/>SKU {sku.skuId||'待确认'}{sku.skuCode?<><br/>{sku.skuCode}</>:null}</small></td><td>{money(sku.declaredPrice,sku.currency)}</td><td>
+         {row.priceTierLabel&&<div className={row.priceTier==='below_bare'?'red':undefined}>{row.priceTierLabel}</div>}
+         <small>标准活动价：{sku.activityPrice==null?'—':money(sku.activityPrice)}<br/>标准裸跑价：{sku.barePrice==null?'—':money(sku.barePrice)}</small>
+        </td><td>
          {sku.activities.length?sku.activities.map((item:Row,index:number)=><div key={index}>{item.activityName||item.activityTypeName||item.enrollId} · {item.siteName||'站点待确认'}<br/>{item.statusLabel} · {money(item.activityPrice,item.currency||'CNY')}<br/><small>{stamp(item.freshness.captured)}{item.freshness.stale?' · 较旧':''}</small></div>):'未读到当前报名记录'}
         </td><td>{row.accelerators.filter((entry:Row)=>entry.skuId===sku.skuId&&entry.price!=null).length?row.accelerators.filter((entry:Row)=>entry.skuId===sku.skuId&&entry.price!=null).map((entry:Row,index:number)=><div key={index}>{entry.siteName} · {money(entry.price,entry.currency)}<br/><small>{entry.priceKind==='offer'?'开启报价':'开启后价格'}{entry.freshness.stale?' · 较旧':''}</small></div>):'待采集'}</td></tr>)}
        </tbody></table>

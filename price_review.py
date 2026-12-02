@@ -111,6 +111,18 @@ def match_review_rule(spec, size_prices):
     return matched, None, "", False
 
 
+def rule_price_lines(rule, discount_rate):
+    bare = parse_cents(rule.get("floor"))
+    explicit = rule.get("activity_price")
+    if explicit not in (None, ""):
+        line = parse_cents(explicit)
+        if not line or not bare or line < bare:
+            raise ValueError("活动价格无效或低于裸跑价格")
+    else:
+        line = calc_activity_line_cents(bare, discount_rate)
+    return bare, line
+
+
 def evaluate_review_row(row, size_prices, discount_rate="0.75"):
     result = {
         "action": None, "tier": "manual", "manualRequired": True, "newPriceCents": None,
@@ -130,17 +142,10 @@ def evaluate_review_row(row, size_prices, discount_rate="0.75"):
     matched, rule, error, _ = match_review_rule(row.get("spec"), size_prices)
     if rule is None:
         return manual(error or "未匹配预设规格")
-    bare = parse_cents(rule.get("floor"))
-    explicit = rule.get("activity_price")
-    if explicit not in (None, ""):
-        line = parse_cents(explicit)
-        if not line or not bare or line < bare:
-            return manual("活动价格无效或低于裸跑价格")
-    else:
-        try:
-            line = calc_activity_line_cents(bare, discount_rate)
-        except ValueError as error:
-            return manual(str(error))
+    try:
+        bare, line = rule_price_lines(rule, discount_rate)
+    except ValueError as error:
+        return manual(str(error))
     result.update(bareCents=bare, activityLineCents=line, matchedSpec=matched)
     platform = _cents(row.get("platformCents"))
     if platform is None:
@@ -283,12 +288,12 @@ def _setting(db, key, default=None):
     return json.loads(row["payload"]) if row else default
 
 
-def _presets(db, mall):
+def _presets(db, mall, *, include_global=True):
     prefix = f"preset:{mall}:"
     shared = db.execute("SELECT id, updated, payload FROM activity_settings WHERE id GLOB 'price_review_shared:*'")
     presets = {}
     layers = []
-    if mall:
+    if mall and include_global:
         legacy = db.execute("""SELECT id, updated, payload FROM activity_settings
             WHERE id GLOB 'preset:*' AND instr(substr(id,8), ':')=0""")
         layers.append(("global", "preset:", legacy))
@@ -307,6 +312,85 @@ def _presets(db, mall):
                 presets[name]["has_shared_base"] = True
     active = _setting(db, f"active_preset:{mall}", _setting(db, "active_preset", "")) if mall else ""
     return {"mall_id": mall, "active_preset": active, "price_presets": sorted(presets.values(), key=lambda p: p["name"])}
+
+
+def effective_presets(db, mall):
+    return _presets(db, mall, include_global=False)["price_presets"]
+
+
+def _keyword_matches(keyword, value):
+    word, candidate = (" ".join(_text(text).lower().split()) for text in (keyword, value))
+    if not word:
+        return False
+    if re.fullmatch(r"[ -~]+", word):
+        return bool(re.search(r"(?<![a-z0-9])" + re.escape(word) + r"(?![a-z0-9])", candidate))
+    return word in candidate
+
+
+def _preset_category_tier(preset, product, linked_rules):
+    config = preset["config"]
+    category = config.get("category", "")
+    if category == "未分类":
+        category = ""
+    linked = linked_rules.get(category, {}) if category else {}
+    match = config.get("category_match") or {}
+    ids = {*match.get("platform_category_ids", []), *linked.get("platformCategoryIds", [])}
+    keywords = [*match.get("keywords", []), *linked.get("platformCategoryNames", []), category]
+    trusted_category = product.get("categorySource") in ("platform_category_rule", "local_maintenance")
+    if category and trusted_category and product.get("categoryName") == category:
+        return 3
+    if not product.get("platformCategoryConflict"):
+        path = product.get("platformCategoryPath", [])
+        category_texts = [product.get("platformCategoryName"), *path, " > ".join(path)]
+        category_ids = {product.get("platformCategoryId"), *product.get("platformCategoryIds", [])}
+        if (ids & (category_ids - {"", None})
+                or any(_keyword_matches(word, text) for word in keywords for text in category_texts)):
+            return 3
+    sku_codes = [sku.get("skuCode") for sku in product["skus"]]
+    if (any(_keyword_matches(word, text) for word in keywords for text in [product.get("title"), *sku_codes])
+            or any(_keyword_matches(word, code) for word in linked.get("codeKeywords", []) for code in sku_codes)):
+        return 2
+    return 0
+
+
+def match_product_preset(product, presets, category_rules):
+    """Match the whole product using the automatic review preset precedence."""
+    if not presets:
+        return None, [], "当前店铺没有价格预设"
+    linked_rules = {rule["name"]: rule for rule in category_rules}
+    candidates = [(preset, _preset_category_tier(preset, product, linked_rules)) for preset in presets]
+    category_tier = max(tier for _, tier in candidates)
+    top_presets = [preset for preset, tier in candidates if tier == category_tier]
+    specs = [sku["specification"] for sku in product["skus"]]
+    complete = []
+    errors = []
+    for preset in top_presets:
+        size_prices = preset["config"].get("size_prices", {})
+        if category_tier < 2:
+            size_prices = {spec: rule for spec, rule in size_prices.items() if spec not in (UNIFORM_SPEC, "*")}
+        matches = [match_review_rule(spec, size_prices) for spec in specs]
+        errors.extend(error for _, _, error, _ in matches if error and error not in errors)
+        if not matches or any(rule is None for _, rule, _, _ in matches):
+            continue
+        exact = sum(not uniform and product_rules.matches(spec, matched, 0)
+                    for spec, (matched, _, _, uniform) in zip(specs, matches))
+        specific = sum(not uniform for _, _, _, uniform in matches)
+        score = (exact, specific, preset["scope"] == "shop")
+        complete.append((score, preset, [rule for _, rule, _, _ in matches]))
+    if not complete:
+        reason = "没有价格预设覆盖整款全部规格"
+        if errors:
+            reason = errors[0]
+        elif category_tier and len(top_presets) == 1:
+            reason = f"已匹配「{top_presets[0]['name']}」，但未覆盖全部规格"
+        return None, [], reason
+    best_score = max(score for score, _, _ in complete)
+    best = [(preset, rules) for score, preset, rules in complete if score == best_score]
+    if len(best) > 1:
+        return None, [], "店铺预设匹配冲突：" + "、".join(preset["name"] for preset, _ in best)
+    preset, rules = best[0]
+    basis = {3: "类目", 2: "标题或货号", 0: "规格"}[category_tier]
+    return preset, rules, f"已按{basis}匹配「{preset['name']}」"
 
 
 def bridge_presets(body, connect):
@@ -329,6 +413,19 @@ def bridge_presets(body, connect):
 
 def _has_table(db, name):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def recorded_sku_specifications(db, mall):
+    if not _has_table(db, "price_review_records"):
+        return {}
+    specs = defaultdict(set)
+    for saved in db.execute("SELECT skc_id, payload FROM price_review_records WHERE mall_id=?", (mall,)):
+        for row in json.loads(saved["payload"]).get("rows", []):
+            sku = _text(row.get("sku_id"))
+            spec = activity_jobs.normalize_variant(row.get("spec"))
+            if sku and spec and row.get("identityAmbiguous") is not True:
+                specs[(saved["skc_id"], sku)].add(spec)
+    return {key: next(iter(values)) for key, values in specs.items() if len(values) == 1}
 
 
 def _catalog(db, mall, identity, *, by_spu=False):

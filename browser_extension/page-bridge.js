@@ -52,11 +52,25 @@
     return /^\d{5,}$/.test(String(value ?? "").trim()) ? String(value).trim() : "";
   };
   const networkSpec = (object) => {
-    const direct = firstValue(object, ["specification","specName","skuSpec","spec","specText","propertyText","variationName","variantName"]);
-    if (direct != null && String(direct).trim()) return String(direct).replace(/\s+/g," ").trim();
-    const properties = object?.properties ?? object?.propertyList ?? object?.skuProperties;
-    if (Array.isArray(properties)) return properties.map((item) => firstValue(item,["value","valueName","propertyValue","name","text"])).filter(Boolean).join(" / ");
-    if (properties && typeof properties === "object") return Object.values(properties).map(String).filter(Boolean).join(" / ");
+    const clean = (value) => {
+      if (typeof value !== "string" && typeof value !== "number") return "";
+      const spec = String(value).replace(/\s+/g, " ").trim();
+      return /^\d{8,}$/.test(spec) ? "" : spec;
+    };
+    const direct = ["specification","specName","skuSpec","spec","specText","propertyText","variationName","variantName"]
+      .map(key => clean(object?.[key])).find(Boolean);
+    if (direct) return direct;
+    const fields = ["productSkuSpecList","skuSpecList","specList","productSpecList","skuSpecs","specs",
+      "properties","propertyList","skuProperties"];
+    for (const field of fields) {
+      const properties = object?.[field];
+      const parts = Array.isArray(properties) ? properties.map(item =>
+        clean(item) || ["specValue","value","valueName","propertyValue","specName","name","text"]
+          .map(key => clean(item?.[key])).find(Boolean)) :
+        (properties && typeof properties === "object" ? Object.values(properties).map(clean) : []);
+      const spec = parts.filter(Boolean).join(" / ");
+      if (spec) return spec;
+    }
     return "";
   };
   const networkPrice = (object, keys) => {

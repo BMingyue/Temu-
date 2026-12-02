@@ -7,15 +7,30 @@ import {centsText, priceCents} from './price-review-money';
 
 type ProductType = 'non_apparel' | 'apparel';
 type Scope = 'selected' | 'filtered';
-type PriceMode = 'spec' | 'uniform' | 'original';
+type PriceMode = 'spec' | 'uniform' | 'original' | 'smart';
 type Adjustment = 'amount' | 'percent';
-type Variant = {skuId?: unknown; skcId?: unknown; specification?: string; declaredPrice?: unknown; currency?: string};
-export type PriceAdjustmentProduct = {spuId: string; skus: Variant[]};
+export const priceTierLabels = {
+  activity_eligible: '可报活动', mixed_to_bare: '混合档·需统一裸跑', bare_only: '仅裸跑',
+  below_bare: '含低于裸跑价', unmatched: '待匹配预设/规格', missing_price: '价格待采集',
+};
+export type PriceTier = keyof typeof priceTierLabels;
+type Variant = {
+  skuId?: unknown; skcId?: unknown; specification?: string; declaredPrice?: unknown; currency?: string;
+  priceTier?: PriceTier; activityPrice?: number | null; barePrice?: number | null;
+  smartTargetPrice?: number | null; smartAction?: string; smartReason?: string;
+};
+export type PriceAdjustmentProduct = {
+  spuId: string; skus: Variant[]; priceTier?: PriceTier; priceTierLabel?: string;
+  priceTargetTier?: 'activity' | 'bare' | 'skip'; matchedPresetName?: string; matchedPresetScope?: string;
+  priceTierReason?: string; needsPriceAdjustment?: boolean; priceAdjustSkuCount?: number;
+  minDeclaredPrice?: number | null; maxDeclaredPrice?: number | null;
+};
 type PriceRule = {floor?: string; target_daily?: string; activity_price?: string};
 type Preset = {name: string; scope: string; config: {size_prices: Record<string, PriceRule>}};
 type PresetResponse = {ok?: boolean; error?: string; mall_id?: string; active_preset?: string; price_presets?: Preset[]};
 type PriceRow = {
   id: string; spus: Set<string>; specifications: Set<string>; originals: Set<number | null>;
+  variants: {variant: Variant; product: PriceAdjustmentProduct; original: number | null}[];
 };
 type Draft = Record<string, string>;
 
@@ -29,7 +44,9 @@ const priceModes: {value: PriceMode; label: string}[] = [
   {value: 'spec', label: '按规格分填'},
   {value: 'uniform', label: '统一一口价'},
   {value: 'original', label: '按原申报价批量调价'},
+  {value: 'smart', label: '按整款档位智能调价'},
 ];
+const smartStrategies = {activity_eligible: '活动价', mixed_to_bare: '统一裸跑价', bare_only: '裸跑价'} as const;
 
 function validCents(price: number | null): price is number {
   return price !== null && Number.isSafeInteger(price) && price > 0 && price <= MAX_PRICE_CENTS;
@@ -90,15 +107,67 @@ function prepareRows(products: PriceAdjustmentProduct[], productType: ProductTyp
         invalid.push(`SPU ${product.spuId} · 第 ${index + 1} 个规格 · ${spec || MISSING_SPEC}`);
         continue;
       }
-      const row = rows.get(id) || {id, spus: new Set<string>(), specifications: new Set<string>(), originals: new Set<number | null>()};
+      const row = rows.get(id) || {
+        id, spus: new Set<string>(), specifications: new Set<string>(), originals: new Set<number | null>(), variants: [],
+      };
       row.spus.add(product.spuId);
       row.specifications.add(spec);
       const original = !variant.currency || variant.currency === 'CNY' ? priceCents(variant.declaredPrice) : null;
       row.originals.add(validCents(original) ? original : null);
+      row.variants.push({variant, product, original});
       rows.set(id, row);
     }
   }
   return {rows: [...rows.values()], invalid};
+}
+
+function smartRows(rows: PriceRow[], productType: ProductType) {
+  const targets = new Map<string, {cents: number; strategies: string; presets: string}>();
+  const skipped: {row: PriceRow; reason: string; belowBare: boolean}[] = [];
+  const aligned: PriceRow[] = [];
+  for (const row of rows) {
+    const belowBare = row.variants.some(({product, variant}) =>
+      product.priceTier === 'below_bare' || variant.smartAction === 'skip_below_bare');
+    if (belowBare) {
+      skipped.push({row, belowBare, reason: '同一商品整款含低于裸跑价的规格，已整款跳过，待人工处理。'});
+      continue;
+    }
+    const standards = new Set<number>();
+    const strategies = new Set<string>();
+    const presets = new Set<string>();
+    let needsDecrease = false;
+    let reason = '';
+    for (const {variant, product, original} of row.variants) {
+      const tier = product.priceTier;
+      if (!tier || tier === 'unmatched' || tier === 'missing_price' || tier === 'below_bare') {
+        reason = product.priceTierReason || variant.smartReason || '整款价格档位待核对。';
+        break;
+      }
+      const standard = priceCents(tier === 'activity_eligible' ? variant.activityPrice : variant.barePrice);
+      const target = priceCents(variant.smartTargetPrice);
+      const alignedAtStandard = variant.smartAction === 'already_aligned' && original === standard;
+      const decreases = variant.smartAction === 'adjust' && target === standard && original !== null &&
+        standard !== null && standard < original;
+      if (!validCents(standard) || (!alignedAtStandard && !decreases)) {
+        reason = variant.smartReason || '当前申报价和标准价无法核对，请核对商品价格。';
+        break;
+      }
+      if (decreases) needsDecrease = true;
+      standards.add(standard);
+      strategies.add((product.priceTierLabel || priceTierLabels[tier]) + ' → ' + smartStrategies[tier]);
+      if (product.matchedPresetName) presets.add(product.matchedPresetName);
+    }
+    if (!reason && standards.size !== 1) reason = productType === 'apparel'
+      ? '同一 SKC 下规格目标价冲突，请改选非服饰商品按 SKU 导出。'
+      : '同一 SKU 的目标价冲突，请核对商品规格。';
+    if (!reason && productType === 'non_apparel' && row.originals.size > 1) reason = '同一 SKU 的原申报价不一致，请核对。';
+    if (reason) skipped.push({row, reason, belowBare: false});
+    else if (needsDecrease) targets.set(row.id, {
+      cents: [...standards][0], strategies: [...strategies].join(' / '), presets: [...presets].join(' / '),
+    });
+    else aligned.push(row);
+  }
+  return {targets, skipped, aligned};
 }
 
 function originalCents(row: PriceRow) {
@@ -241,20 +310,35 @@ function PriceDetails({productType, products, presetState}: {
   const [error, setError] = useState('');
   const [exporting, setExporting] = useState(false);
   const [exportedFiles, setExportedFiles] = useState<{index: number; filename: string; count: number; blob: Blob}[]>([]);
+  const [smartPlan, setSmartPlan] = useState<ReturnType<typeof smartRows> | null>(null);
   const exportRequest = useRef<AbortController | null>(null);
   useEffect(() => () => exportRequest.current?.abort(), []);
+  const smartMode = mode === 'smart';
+  const exportRows = useMemo(() => smartMode ? rows.filter(row => smartPlan?.targets.has(row.id)) : rows,
+    [rows, smartMode, smartPlan]);
   const batches = useMemo(() => {
     const chunks: PriceRow[][] = [];
-    for (let offset = 0; offset < rows.length; offset += BATCH_SIZE) chunks.push(rows.slice(offset, offset + BATCH_SIZE));
+    for (let offset = 0; offset < exportRows.length; offset += BATCH_SIZE) {
+      chunks.push(exportRows.slice(offset, offset + BATCH_SIZE));
+    }
     return chunks;
-  }, [rows]);
+  }, [exportRows]);
 
   const presets = presetState?.items || [];
   const selectedPreset = presets.find(preset => preset.name === (presetName ?? presetState?.active));
-  const filled = rows.filter(row => validCents(priceInput(prices[row.id]))).length;
+  const priceFor = (row: PriceRow) => smartMode ? smartPlan?.targets.get(row.id)?.cents ?? null : priceInput(prices[row.id]);
+  const filled = exportRows.filter(row => validCents(priceFor(row))).length;
   const missingOriginals = rows.filter(row => originalCents(row) === null).length;
   const uniformCents = priceInput(uniform);
   const units = adjustmentUnits(changes[adjustment], adjustment);
+
+  function calculateSmartPlan() {
+    const plan = smartRows(rows, productType);
+    setSmartPlan(plan);
+    setFeedback('已计算 ' + plan.targets.size + ' 行待降价明细。');
+    setError('');
+    setExportedFiles([]);
+  }
 
   function apply(targets: PriceRow[], calculate: (row: PriceRow) => {value: string; issue?: string}) {
     const updated: Draft = {};
@@ -297,7 +381,7 @@ function PriceDetails({productType, products, presetState}: {
   }
 
   async function exportWorkbook() {
-    if (!rows.length || rows.length > MAX_ROWS || filled !== rows.length || exportRequest.current) return;
+    if (!exportRows.length || exportRows.length > MAX_ROWS || filled !== exportRows.length || exportRequest.current) return;
     const controller = new AbortController();
     exportRequest.current = controller;
     setExporting(true);
@@ -319,7 +403,7 @@ function PriceDetails({productType, products, presetState}: {
             batch_index: index + 1,
             batch_total: total,
             rows: chunk.map(row => ({
-              id: row.id, site: US_SITE, daily_price: centsText(priceInput(prices[row.id])),
+              id: row.id, site: US_SITE, daily_price: centsText(priceFor(row)),
             })),
           }),
         });
@@ -340,8 +424,8 @@ function PriceDetails({productType, products, presetState}: {
       setExportedFiles(generated);
       mingyueToast({
         title: total > 1
-          ? `已按每批 ${BATCH_SIZE} 行拆分导出 ${total} 个调价表格（共 ${rows.length} 行）`
-          : `已导出 Temu 调价表格 ${generated[0]?.filename || ''}（${rows.length} 行）`,
+          ? `已按每批 ${BATCH_SIZE} 行拆分导出 ${total} 个调价表格（共 ${exportRows.length} 行）`
+          : `已导出 Temu 调价表格 ${generated[0]?.filename || ''}（${exportRows.length} 行）`,
         tone: 'jade',
       });
     } catch (reason) {
@@ -356,11 +440,24 @@ function PriceDetails({productType, products, presetState}: {
   }
 
   return <>
-    <fieldset className="price-adjustment-step" disabled={exporting || !rows.length}>
+    <fieldset className="price-adjustment-step" disabled={exporting || !products.length}>
       <legend>第 2 步 · 填写日常申报价</legend>
       <div className="price-adjustment-options">{priceModes.map(option =>
         <label key={option.value}><input type="radio" name="adjustment-price-mode" checked={mode === option.value}
-          onChange={() => {setMode(option.value);setFeedback('')}}/> {option.label}</label>)}</div>
+          onChange={() => {
+            setMode(option.value);
+            setFeedback('');
+            setError('');
+            setExportedFiles([]);
+            if (option.value === 'smart') calculateSmartPlan();
+          }}/> {option.label}</label>)}</div>
+
+      {smartMode && <>
+        <p aria-label="整款档位分布">{Object.entries(priceTierLabels).map(([tier, label]) =>
+          `${tier === 'below_bare' ? label + '整款跳过' : label} ${products.filter(product => (product.priceTier || 'unmatched') === tier).length} 个 SPU`
+        ).join(' · ')}</p>
+        <Button variant="outline" onClick={calculateSmartPlan}>按整款档位自动计算并筛选待降价行</Button>
+      </>}
 
       {mode === 'uniform' && <div className="price-adjustment-options">
         <label>统一日常申报价 <input inputMode="decimal" value={uniform} onChange={event => setUniform(event.target.value)}/></label>
@@ -411,13 +508,15 @@ function PriceDetails({productType, products, presetState}: {
         <summary>{invalid.length} 条明细缺少有效数字 {TYPE_LABELS[productType]}，已剔除</summary>
         <ul>{invalid.map((item, index) => <li key={index}>{item}</li>)}</ul>
       </details>}
-      <p role="status">共 {rows.length} 行可导出 · 已填有效价格 {filled} / {rows.length} 行{batches.length > 1 ? ` · 将自动拆分为 ${batches.length} 个 .xlsx 文件（每批最多 ${BATCH_SIZE} 行）` : ''}</p>
-      {rows.length > MAX_ROWS && <p role="alert">单次最多处理 {MAX_ROWS} 行，请缩小调价范围后分批导出。</p>}
-      {rows.length > 0 && <div className="tablewrap price-adjustment-preview" tabIndex={0} aria-label="调价明细表">
+      {smartMode && smartPlan && <SmartExclusions plan={smartPlan}/>}
+      <p role="status">共 {exportRows.length} 行可导出 · 已填有效价格 {filled} / {exportRows.length} 行{batches.length > 1 ? ` · 将自动拆分为 ${batches.length} 个 .xlsx 文件（每批最多 ${BATCH_SIZE} 行）` : ''}</p>
+      {exportRows.length > MAX_ROWS && <p role="alert">单次最多处理 {MAX_ROWS} 行，请缩小调价范围后分批导出。</p>}
+      {exportRows.length > 0 && <div className="tablewrap price-adjustment-preview" tabIndex={0} aria-label="调价明细表">
         <table>
           <thead><tr><th>{TYPE_LABELS[productType]}</th><th>SPU</th><th>规格</th><th>原申报价</th><th>站点</th>
-            <th>调整后日常申报价</th><th>活动申报价</th></tr></thead>
-          <tbody>{rows.map(row => {
+            {smartMode && <th>整款档位与目标策略</th>}<th>调整后日常申报价</th><th>活动申报价</th></tr></thead>
+          <tbody>{exportRows.map(row => {
+            const smart = smartMode ? smartPlan?.targets.get(row.id) : undefined;
             const price = prices[row.id] || '';
             const original = originalCents(row);
             const invalidPrice = Boolean(price) && !validCents(priceInput(price));
@@ -425,20 +524,22 @@ function PriceDetails({productType, products, presetState}: {
               issues[row.id] || (mode === 'original' && original === null && !price ? '原申报价缺失或不一致，请手动填写。' : '');
             return <tr key={row.id} data-needs-price={Boolean(issue)}>
               <td>{row.id}</td><td>{[...row.spus].join('、')}</td><td>{specificationLabel(row.specifications)}</td>
-              <td>{original === null ? (row.originals.size > 1 ? '待核对' : '待采集') : centsText(original)}</td><td>{US_SITE}</td>
-              <td><input aria-label={`调整后日常申报价 ${row.id}`} inputMode="decimal" value={price} disabled={exporting}
+              <td>{smart && original === null ? smartOriginalRange(row) :
+                original === null ? (row.originals.size > 1 ? '待核对' : '待采集') : centsText(original)}</td><td>{US_SITE}</td>
+              {smart && <td>{smart.strategies}{smart.presets && <small>{smart.presets}</small>}</td>}
+              <td>{smart ? centsText(smart.cents) : <><input aria-label={`调整后日常申报价 ${row.id}`} inputMode="decimal" value={price} disabled={exporting}
                 aria-invalid={invalidPrice} aria-describedby={issue ? `price-issue-${row.id}` : undefined} onChange={event => {
                   setPrices({...prices, [row.id]: event.target.value});
                   setIssues({...issues, [row.id]: ''});
                   setError('');
-                }}/>{issue && <small id={`price-issue-${row.id}`}>{issue}</small>}</td>
+                }}/>{issue && <small id={`price-issue-${row.id}`}>{issue}</small>}</>}</td>
               <td>留空</td>
             </tr>;
           })}</tbody>
         </table>
       </div>}
       {error && <p role="alert">{error}</p>}
-      <Button disabled={exporting || !rows.length || rows.length > MAX_ROWS || filled !== rows.length} onClick={exportWorkbook}>
+      <Button disabled={exporting || !exportRows.length || exportRows.length > MAX_ROWS || filled !== exportRows.length} onClick={exportWorkbook}>
         {exporting ? '正在生成调价表格…' : batches.length > 1 ? `导出 Temu 调价表格（共 ${batches.length} 个 .xlsx，每批≤${BATCH_SIZE}行）` : '导出 Temu 调价表格（.xlsx）'}
       </Button>
       {exportedFiles.length > 1 && <div className="price-adjustment-options" style={{marginTop: 8}}>
@@ -448,5 +549,30 @@ function PriceDetails({productType, products, presetState}: {
         </Button>)}
       </div>}
     </section>
+  </>;
+}
+
+function smartOriginalRange(row: PriceRow) {
+  const prices = row.variants.flatMap(({original}) => original === null ? [] : [original]);
+  return prices.length ? centsText(Math.min(...prices)) + ' ～ ' + centsText(Math.max(...prices)) : '待采集';
+}
+
+function SmartExclusions({plan}: {plan: ReturnType<typeof smartRows>}) {
+  const belowBare = plan.skipped.filter(item => item.belowBare);
+  const needsReview = plan.skipped.filter(item => !item.belowBare);
+  const label = (row: PriceRow) => 'SPU ' + [...row.spus].join('、') + ' · ' + row.id;
+  return <>
+    {belowBare.length > 0 && <details>
+      <summary className="red">含低于裸跑价 · 整款跳过（{belowBare.length} 行）</summary>
+      <ul>{belowBare.map(({row, reason}) => <li key={row.id}>{label(row)} · {reason}</li>)}</ul>
+    </details>}
+    {needsReview.length > 0 && <details>
+      <summary>待核对 · 已跳过（{needsReview.length} 行）</summary>
+      <ul>{needsReview.map(({row, reason}) => <li key={row.id}>{label(row)} · {reason}</li>)}</ul>
+    </details>}
+    {plan.aligned.length > 0 && <details>
+      <summary>无需调价（已对齐标准价）· {plan.aligned.length} 行</summary>
+      <ul>{plan.aligned.map(row => <li key={row.id}>{label(row)}</li>)}</ul>
+    </details>}
   </>;
 }

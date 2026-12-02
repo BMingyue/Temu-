@@ -1,10 +1,15 @@
 const assert = require('node:assert/strict');
+const {mkdtemp, realpath, rm} = require('node:fs/promises');
+const {basename, dirname, join} = require('node:path');
 const {chromium} = require(process.env.WORKBENCH_TEST_PLAYWRIGHT || './local_tools/dxm-uploader/_internal/playwright/driver/package');
-const {test} = require('node:test');
+const {after, before, test} = require('node:test');
 
 const now = new Date().toISOString();
 const mall = '111';
-const shops = [{mall_id: mall, name: '调价测试店'}, {mall_id: '222', name: '单品日期店'}, {mall_id: '333', name: '大批量分批店'}];
+const shops = [
+  {mall_id: mall, name: '调价测试店'}, {mall_id: '222', name: '单品日期店'},
+  {mall_id: '333', name: '大批量分批店'}, {mall_id: '444', name: '整款档位测试店'},
+];
 const variant = (skuId, skcId, specification, declaredPrice) => ({skuId, skcId, specification, declaredPrice, activities: []});
 const product = (spuId, siteJoinDate, skus, patch = {}) => ({
   spuId, siteJoinDate, siteJoinSourceLabel: '商品列表',
@@ -34,23 +39,116 @@ const products = [
   product('11104', '', [variant('302', '202', '', 40)]),
   product('11105', '2026-11-25', [variant('303', '203', '', 40)]),
 ];
+const tierLabels = {
+  activity_eligible: '可报活动', mixed_to_bare: '混合档·需统一裸跑', bare_only: '仅裸跑',
+  below_bare: '含低于裸跑价', unmatched: '待匹配预设/规格', missing_price: '价格待采集',
+};
+const skipReasons = {
+  below_bare: '整款含低于标准裸跑价，已整款跳过待人工处理',
+  unmatched: '没有价格预设覆盖整款全部规格',
+  missing_price: '整款含未采集申报价',
+};
+function tierProduct(spu, date, tier, skc, specs, patch = {}) {
+  const skus = specs.map(([sku, spec, price, activityPrice, barePrice, targetOverride]) => {
+    const target = targetOverride ?? (tier === 'activity_eligible' ? activityPrice : barePrice);
+    const skipped = {below_bare: 'skip_below_bare', unmatched: 'skip_unmatched', missing_price: 'skip_missing_price'}[tier];
+    const smartAction = skipped || (price === target ? 'already_aligned' : 'adjust');
+    return {
+      ...variant(String(sku), String(skc), spec, price), priceTier: tier, currency: 'CNY',
+      activityPrice, barePrice, smartAction, smartReason: skipReasons[tier],
+      smartTargetPrice: smartAction === 'adjust' ? target : null,
+    };
+  });
+  const observed = skus.map(sku => sku.declaredPrice).filter(value => value !== null);
+  const count = skus.filter(sku => sku.smartAction === 'adjust').length;
+  return product(String(spu), date, skus, {
+    priceTier: tier, priceTierLabel: tierLabels[tier], priceTierReason: skipReasons[tier],
+    matchedPresetName: tier === 'unmatched' ? '' : '测试预设',
+    minDeclaredPrice: observed.length ? Math.min(...observed) : null,
+    maxDeclaredPrice: observed.length ? Math.max(...observed) : null,
+    needsPriceAdjustment: count > 0, priceAdjustSkuCount: count, ...patch,
+  });
+}
+const smartProducts = [
+  tierProduct(44101, '2026-11-28', 'activity_eligible', 61001, [
+    [71001, '60×80in', 120, 107, 80], [71002, '50×60in', 98, 98, 74],
+  ]),
+  tierProduct(44102, '2026-11-28', 'mixed_to_bare', 61002, [
+    [71003, '60×80in', 125, 107, 80], [71004, '50×60in', 90, 98, 74], [71005, '40×50in', 56, 75, 56],
+  ]),
+  tierProduct(44103, '2026-11-27', 'bare_only', 61003, [[71006, 'S', 18, 30, 18]]),
+  tierProduct(44104, '2026-11-26', 'below_bare', 61004, [[71007, 'S', 17, 30, 18], [71008, 'M', 50, 30, 18]]),
+  tierProduct(44105, '2026-11-26', 'unmatched', 61005, [[71009, 'M', 22, null, null]]),
+  tierProduct(44106, '', 'missing_price', 61006, [[71010, 'L', null, 30, 18]]),
+  tierProduct(44107, '2026-11-27', 'activity_eligible', 61007, [[71011, 'S', 38, 30, 18], [71012, 'L', 30, 30, 18]]),
+  tierProduct(44108, '2026-11-27', 'mixed_to_bare', 61008, [
+    [71013, 'S', 38, 30, 18], [71014, 'M', 21, 30, 18], [71015, 'XL', 18, 30, 18],
+  ]),
+  tierProduct(44109, '2026-11-25', 'activity_eligible', 61009, [[71016, 'S', 29, 30, 18]], {needsPriceAdjustment: false}),
+  tierProduct(44110, '2026-11-25', 'activity_eligible', 61004, [[71017, 'XL', 38, 30, 18]]),
+];
+const bulkProducts = Array.from({length: 35}, (_, index) => tierProduct(
+  33300 + index, '2026-12-01', 'activity_eligible', 500000 + index, [
+    [400001 + index * 3, '60×40cm', 30, 28, 21],
+    [400002 + index * 3, '80×50cm', 45, 40, 30],
+    [400003 + index * 3, '90×60cm', 60, index < 3 ? 60 : 52, 39],
+  ],
+));
 const xlsxType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const preset = {name: '地垫预设', scope: 'shop', config: {size_prices: {
   '60.2×40cm': {target_daily: '35.25', floor: '25.00'},
   '80×50cm': {floor: '30.00'},
 }}};
 
-async function openPage(t) {
+let webServer;
+let webUrl;
+let cacheDir;
+const cachePrefix = '.workbench-product-status-';
+before(async () => {
+  const override = process.env.WORKBENCH_TEST_BASE_URL;
+  if (override) {
+    webUrl = new URL(override);
+    assert.equal(webUrl.hostname, '127.0.0.1');
+    assert.ok(webUrl.port && !['5173', '18769'].includes(webUrl.port), 'UI tests require an isolated port');
+    return;
+  }
+  const {createServer, loadConfigFromFile} = await import('vite');
+  const {config} = await loadConfigFromFile({command: 'serve', mode: 'development'}, join(__dirname, 'vite.config.ts'));
+  cacheDir = await mkdtemp(join(__dirname, 'node_modules', cachePrefix));
+  webServer = await createServer({
+    ...config, root: __dirname, configFile: false, cacheDir,
+    plugins: config.plugins.filter(plugin => plugin.name !== 'sites'),
+    server: {...config.server, port: 5199, proxy: {}, watch: null},
+  });
+  await webServer.listen();
+  webUrl = new URL('http://127.0.0.1:' + webServer.httpServer.address().port);
+  assert.ok(!['5173', '18769'].includes(webUrl.port));
+});
+after(async () => {
+  await webServer?.close();
+  if (cacheDir) {
+    const resolved = await realpath(cacheDir);
+    assert.equal(dirname(resolved), await realpath(join(__dirname, 'node_modules')));
+    assert.ok(basename(resolved).startsWith(cachePrefix));
+    await rm(resolved, {recursive: true, force: true});
+  }
+});
+
+async function openPage(t, {rejectFirstExport = false} = {}) {
   const browser = await chromium.launch({
     executablePath: process.env.WORKBENCH_TEST_CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe',
     headless: true,
   });
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport: {width: 1420, height: 1000}, locale: 'zh-CN', acceptDownloads: true});
+  const page = await browser.newPage({
+    viewport: {width: 1420, height: 1000}, locale: 'zh-CN', acceptDownloads: true, serviceWorkers: 'block',
+  });
   page.setDefaultTimeout(12000);
   const errors = [], writes = [], presetReads = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.addInitScript(() => localStorage.setItem('workbench.quickstart.v20261029', 'seen'));
+  await page.route('**/*', route => new URL(route.request().url()).origin === webUrl.origin
+    ? route.continue() : route.abort('blockedbyclient'));
   await page.route('**/api/**', async route => {
     const request = route.request();
     const url = new URL(request.url());
@@ -59,7 +157,9 @@ async function openPage(t) {
       writes.push({path: url.pathname, local: request.headers()['x-workbench'], body: request.postDataJSON()});
       if (url.pathname !== '/api/features/price-adjustment-sheet') return route.abort('blockedbyclient');
       const payload = request.postDataJSON();
-      if (writes.length === 1 && payload.batch_total === 1) return route.fulfill({status: 400, json: {error: '测试接口错误，请重试'}});
+      if (rejectFirstExport && writes.length === 1 && payload.batch_total === 1) {
+        return route.fulfill({status: 400, json: {error: '测试接口错误，请重试'}});
+      }
       const stamp = payload.timestamp || '202612011543';
       const suffix = payload.batch_total > 1 ? `-${payload.batch_index}` : '';
       const name = `${stamp}${suffix}.xlsx`;
@@ -87,15 +187,9 @@ async function openPage(t) {
         body = {mallId: requestedMall, health: {items: [], unclearedCount: 0}, trafficAttention: {items: []}, window: {active: false}, forceModal: false};
         break;
       case '/api/features/product-status': {
-        const rows = requestedMall === '222'
+        const rows = requestedMall === '444' ? smartProducts : requestedMall === '222'
           ? [product('22201', '2026-11-24', [variant('301', '201', 'S', 20)])]
-          : requestedMall === '333'
-            ? Array.from({length: 35}, (_, i) => product(String(33300 + i), '2026-12-01', [
-                variant(String(400000 + i * 3 + 1), String(500000 + i), '60×40cm', 30),
-                variant(String(400000 + i * 3 + 2), String(500000 + i), '80×50cm', 45),
-                variant(String(400000 + i * 3 + 3), String(500000 + i), '90×60cm', 60),
-              ]))
-            : products;
+          : requestedMall === '333' ? bulkProducts : products;
         body = {mallId: requestedMall, products: rows, trash: [{spuId: '90001', saleStatusLabel: '不在售'}], pending: [],
           categoryConfig: {rules: [], revision: 1}, counts: {onSale: rows.length, notOnSale: 1, unknown: 0, skus: rows.length, enrolled: 1},
           sources: {products: {captured: now}, activities: {captured: now}, accelerators: {captured: now}}};
@@ -110,8 +204,9 @@ async function openPage(t) {
     }
     return route.fulfill({json: body});
   });
-  await page.goto(process.env.WORKBENCH_TEST_BASE_URL || 'http://127.0.0.1:5173/?client_id=ui&mall_id=111&browser=Chrome',
-    {waitUntil: 'domcontentloaded', timeout: 45000});
+  const pageUrl = new URL(webUrl);
+  pageUrl.search = new URLSearchParams({client_id: 'ui', mall_id: mall, browser: 'Chrome'});
+  await page.goto(pageUrl.href, {waitUntil: 'domcontentloaded', timeout: 45000});
   await page.locator('.connection.connected').waitFor();
   await page.getByRole('navigation', {name: '工作板块', exact: true}).getByRole('button', {name: '维护', exact: true}).click();
   await page.getByRole('navigation', {name: '板块工具', exact: true}).getByRole('button', {name: '商品状态', exact: true}).click();
@@ -185,7 +280,7 @@ test('date nodes group by SPU, combine with dates and existing filters, and clea
 });
 
 test('price wizard chooses type and scope first, supports all pricing modes, and downloads a validated payload', async t => {
-  const {page, errors, writes, presetReads} = await openPage(t);
+  const {page, errors, writes, presetReads} = await openPage(t, {rejectFirstExport: true});
   await page.getByRole('button', {name: '2026-11-28（2个）', exact: true}).click();
   await page.getByRole('button', {name: '智能生成调价表格（当前筛选 2 个 SPU）', exact: true}).waitFor();
   await page.getByLabel('选择商品状态 SPU 11101', {exact: true}).check();
@@ -309,5 +404,146 @@ test('price wizard automatically splits >100 rows into 100-row timestamped xlsx 
   assert.equal(downloaded[1].suggestedFilename(), `${writes[0].body.timestamp}-2.xlsx`);
   await dialog.getByRole('button', {name: new RegExp(`重下第 1 批 · ${writes[0].body.timestamp}-1\\.xlsx（100行）`)}).waitFor();
   await dialog.getByRole('button', {name: new RegExp(`重下第 2 批 · ${writes[0].body.timestamp}-2\\.xlsx（5行）`)}).waitFor();
+  assert.deepEqual(errors, []);
+});
+
+test('price tiers, alignment and overlapping ranges combine with other product filters', async t => {
+  const {page, errors, writes} = await openPage(t);
+  const shop = page.getByLabel('商品状态店铺', {exact: true});
+  await shop.selectOption('444');
+  const prices = page.getByRole('group', {name: '价格筛选', exact: true});
+  const chip = label => prices.getByRole('button', {name: new RegExp('^' + label + '（\\d+个）$')});
+  const result = page.getByLabel('类目筛选结果', {exact: true});
+  const count = size => result.getByText(new RegExp('符合筛选 ' + size + ' /')).waitFor();
+  const min = prices.getByLabel('最低申报价');
+  const max = prices.getByLabel('最高申报价');
+  await chip('价格待采集').waitFor();
+  assert.equal(await chip('可报活动').textContent(), '可报活动（4个）');
+  assert.equal(await chip('待降价对齐').textContent(), '待降价对齐（5个）');
+  await count(10);
+
+  await chip('待降价对齐').click();
+  await count(5);
+  await chip('混合档·需统一裸跑').click();
+  await count(2);
+  await chip('可报活动').click();
+  await count(5);
+  await page.getByLabel('选择商品状态 SPU 44101').check();
+  await min.fill('108');
+  await max.fill('109');
+  await count(2);
+  assert.equal(await page.getByLabel('选择商品状态 SPU 44101').isChecked(), false);
+  assert.equal(await chip('待降价对齐').textContent(), '待降价对齐（2个）');
+  assert.equal(await chip('价格待采集').count(), 0);
+  const mixed = page.locator('tr[data-spu-id="44102"]');
+  await mixed.getByText('申报价：¥56.00 ～ ¥125.00 · 待降价对齐').waitFor();
+  await mixed.getByText('3 个规格 · 展开').click();
+  await mixed.getByText('标准活动价：¥107.00', {exact: false}).first().waitFor();
+  await mixed.getByText('标准裸跑价：¥80.00', {exact: false}).first().waitFor();
+
+  await min.fill('111');
+  await prices.getByRole('alert').getByText('最低申报价不能高于最高申报价。').waitFor();
+  await count(0);
+  await prices.getByRole('button', {name: '清空价格'}).click();
+  await count(10);
+  assert.equal(await min.inputValue(), '');
+  assert.equal(await max.inputValue(), '');
+  assert.equal(await chip('待降价对齐').getAttribute('aria-pressed'), 'false');
+  await chip('价格待采集').click();
+  await count(1);
+  const time = page.getByRole('group', {name: '加站时间筛选'});
+  await time.getByRole('button', {name: '2026-11-28（2个）', exact: true}).click();
+  await count(0);
+  assert.equal(await chip('价格待采集').textContent(), '价格待采集（0个）');
+  await page.getByRole('button', {name: '清除筛选', exact: true}).click();
+  await count(10);
+
+  await chip('含低于裸跑价').click();
+  await count(1);
+  await page.getByText('整款跳过，待人工处理', {exact: true}).waitFor();
+  await page.getByRole('button', {name: '垃圾堆 · 不在售 1', exact: true}).click();
+  assert.equal(await prices.count(), 0);
+  await page.getByRole('button', {name: '在售 10', exact: true}).click();
+  await count(10);
+  await chip('可报活动').click();
+  await count(4);
+  await shop.selectOption('222');
+  await count(1);
+  assert.equal(await chip('可报活动').getAttribute('aria-pressed'), 'false');
+  assert.deepEqual(errors, []);
+  assert.deepEqual(writes, []);
+});
+
+test('smart export only lowers SKU and SKC prices, and omits entire below-bare products and conflicts', async t => {
+  const {page, writes, errors} = await openPage(t);
+  await page.getByLabel('商品状态店铺', {exact: true}).selectOption('444');
+  await page.getByRole('button', {name: '智能生成调价表格（当前筛选 10 个 SPU）', exact: true}).click();
+  const dialog = page.getByRole('dialog', {name: '智能生成调价表格', exact: true});
+  const smart = dialog.getByRole('radio', {name: '按整款档位智能调价', exact: true});
+  const preview = dialog.getByLabel('调价明细表');
+  const exportButton = dialog.getByRole('button', {name: '导出 Temu 调价表格（.xlsx）', exact: true});
+  const expectedRows = pairs => pairs.map(([id, daily_price]) => ({id, site: '美国站', daily_price}));
+  async function exportOne(type, rows) {
+    const downloadEvent = page.waitForEvent('download');
+    await exportButton.click();
+    assert.match((await downloadEvent).suggestedFilename(), /^\d{12}\.xlsx$/);
+    assert.equal(writes.at(-1).body.product_type, type);
+    assert.deepEqual(writes.at(-1).body.rows, expectedRows(rows));
+  }
+
+  await dialog.getByRole('radio', {name: /^非服饰商品/}).check();
+  await smart.check();
+  await dialog.getByLabel('整款档位分布').getByText(/含低于裸跑价整款跳过 1 个 SPU/).waitFor();
+  await dialog.getByRole('button', {name: '按整款档位自动计算并筛选待降价行'}).click();
+  await preview.getByText('可报活动 → 活动价', {exact: false}).first().waitFor();
+  await preview.getByText('混合档·需统一裸跑 → 统一裸跑价', {exact: false}).first().waitFor();
+  assert.equal(await preview.locator('tbody tr').count(), 7);
+  assert.equal(await preview.getByText('留空', {exact: true}).count(), 7);
+  assert.equal(await preview.getByRole('textbox').count(), 0);
+  const below = dialog.getByText('含低于裸跑价 · 整款跳过（2 行）', {exact: true});
+  assert.ok((await below.getAttribute('class')).includes('red'));
+  await below.click();
+  for (const id of ['71007', '71008']) {
+    await dialog.getByText(new RegExp('SPU 44104 · ' + id + ' · .*整款跳过')).waitFor();
+  }
+  await dialog.getByText(/无需调价（已对齐标准价）/).click();
+  await dialog.getByText('SPU 44101 · 71002', {exact: true}).waitFor();
+  await dialog.getByText('待核对 · 已跳过（3 行）', {exact: true}).click();
+  await dialog.getByText(/SPU 44105 · 71009 · .*没有价格预设/).waitFor();
+  await dialog.getByText(/SPU 44106 · 71010 · .*未采集申报价/).waitFor();
+  await dialog.getByText(/SPU 44109 · 71016 · .*无法核对/).waitFor();
+  await exportOne('non_apparel', [
+    ['71001', '107.00'], ['71003', '80.00'], ['71004', '74.00'],
+    ['71011', '30.00'], ['71013', '18.00'], ['71014', '18.00'], ['71017', '30.00'],
+  ]);
+
+  await dialog.getByRole('radio', {name: /^服饰商品/}).check();
+  assert.equal(await dialog.getByRole('radio', {name: '统一一口价', exact: true}).isChecked(), true);
+  await smart.check();
+  assert.equal(await preview.locator('tbody tr').count(), 2);
+  await preview.getByText('30.00 ～ 38.00', {exact: true}).waitFor();
+  await dialog.getByText('待核对 · 已跳过（5 行）', {exact: true}).click();
+  await dialog.getByText(/SPU 44101 · 61001 · .*目标价冲突.*改选非服饰/).waitFor();
+  await dialog.getByText(/SPU 44102 · 61002 · .*目标价冲突.*改选非服饰/).waitFor();
+  await dialog.getByText('含低于裸跑价 · 整款跳过（1 行）', {exact: true}).click();
+  await dialog.getByText(/SPU 44104、44110 · 61004 · .*整款跳过/).waitFor();
+  await exportOne('apparel', [['61007', '30.00'], ['61008', '18.00']]);
+  assert.equal(writes.length, 2);
+  assert.deepEqual(errors, []);
+});
+
+test('smart export batches only the rows that still need a decrease', async t => {
+  const {page, errors, writes} = await openPage(t);
+  await page.getByLabel('商品状态店铺', {exact: true}).selectOption('333');
+  await page.getByRole('button', {name: '智能生成调价表格（当前筛选 35 个 SPU）', exact: true}).click();
+  const dialog = page.getByRole('dialog', {name: '智能生成调价表格', exact: true});
+  await dialog.getByRole('radio', {name: /^非服饰商品/}).check();
+  await dialog.getByRole('radio', {name: '按整款档位智能调价', exact: true}).check();
+  await dialog.getByText(/共 102 行可导出.*将自动拆分为 2 个/).waitFor();
+  await dialog.getByRole('button', {name: '导出 Temu 调价表格（共 2 个 .xlsx，每批≤100行）'}).click();
+  await dialog.getByText(/已按每批 100 行拆分导出 2 个调价表格（共 102 行）/).waitFor();
+  assert.deepEqual(writes.map(write => write.body.rows.length), [100, 2]);
+  assert.deepEqual(writes.flatMap(write => write.body.rows).map(row => row.id),
+    bulkProducts.flatMap(product => product.skus.filter(sku => sku.smartAction === 'adjust').map(sku => sku.skuId)));
   assert.deepEqual(errors, []);
 });

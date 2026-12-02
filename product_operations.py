@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 import activity_jobs
 import collector
+import price_review
 import product_rules
 
 SALE_LABELS = {"on_sale": "在售", "not_on_sale": "不在售", "unknown": "在售状态待确认"}
@@ -21,6 +22,11 @@ BOOST_LABELS = {"enabled": "加速中", "eligible": "待开启", "max_eligible":
 BOOST_SWITCH_LABELS = {"enabled": "已开启", "disabled": "未开启", "unknown": "待确认"}
 ACTIVITY_LABELS = {"active": "活动中", "scheduled": "待生效", "exit_review": "退出审核中",
                    "ended": "已结束", "cancelled": "已退出", "unknown": "状态待确认"}
+PRICE_TIER_LABELS = {
+    "activity_eligible": "可报活动", "mixed_to_bare": "混合档·需统一裸跑",
+    "bare_only": "仅裸跑", "below_bare": "含低于裸跑价",
+    "unmatched": "待匹配预设/规格", "missing_price": "价格待采集",
+}
 
 
 def _time(value):
@@ -210,15 +216,81 @@ def traffic_attention_state(observations, now=None):
             "reason": "官方商品流量待关注标记" if flag else "官方列表明确无此特定标记"}
 
 
-def _specification(row, evidence_specs):
+def _specification(row, evidence_specs, review_specs, maintained=""):
     direct = activity_jobs.normalize_variant(row.get("specification") or row.get("properties"))
     if direct:
         return direct, "product_catalog"
     matched = re.search(r"\d+(?:\.\d+)?\s*[×*xX]\s*\d+(?:\.\d+)?\s*(?:cm|in|inch)", str(row.get("skuCode") or ""), re.I)
     if matched:
         return activity_jobs.normalize_variant(matched.group()), "sku_code"
-    key = (str(row.get("spuId")), str(row.get("skcId")), str(row.get("skuId")))
-    return evidence_specs.get(key, ("", "missing"))
+    key = tuple(str(row.get(field) or "") for field in ("spuId", "skcId", "skuId"))
+    if key in evidence_specs:
+        return evidence_specs[key]
+    if not maintained and key[1] and key[2] and (spec := review_specs.get(key[1:])):
+        return spec, "price_review_record"
+    return "", "missing"
+
+
+def _price_amount(cents):
+    return cents / 100 if cents is not None else None
+
+
+def _evaluate_prices(item, presets, category_rules):
+    skus = item["skus"]
+    declared = [price_review.parse_cents(sku["declaredPrice"]) if sku["currency"] == "CNY" else None
+                for sku in skus]
+    observed = [price for price in declared if price is not None]
+    preset, rules, match_reason = price_review.match_product_preset(item, presets, category_rules)
+    lines = [(None, None)] * len(skus)
+    invalid_rule = ""
+    if preset:
+        for index, rule in enumerate(rules):
+            try:
+                lines[index] = price_review.rule_price_lines(rule, preset["config"]["discount_rate"])
+            except ValueError as error:
+                invalid_rule = str(error)
+
+    target_tier = "skip"
+    if len(observed) != len(skus):
+        tier, action, reason = "missing_price", "skip_missing_price", "整款含未采集或无有效人民币申报价的规格，待更新商品采集"
+    elif not preset or invalid_rule:
+        tier, action, reason = "unmatched", "skip_unmatched", invalid_rule or match_reason
+    elif any(price < bare for price, (bare, _) in zip(declared, lines)):
+        tier, action, reason = "below_bare", "skip_below_bare", "整款含低于标准裸跑价的规格，已整款跳过，待人工处理"
+    else:
+        at_activity = [price >= activity for price, (_, activity) in zip(declared, lines)]
+        if all(at_activity):
+            tier, target_tier = "activity_eligible", "activity"
+            reason = "所有规格均达到标准活动价，高于标准活动价的规格可降至活动价"
+        elif any(at_activity):
+            tier, target_tier = "mixed_to_bare", "bare"
+            reason = "仅部分规格达到标准活动价，整款按各规格的标准裸跑价对齐"
+        else:
+            tier, target_tier = "bare_only", "bare"
+            reason = "所有规格均低于标准活动价且达到裸跑价，按各规格的标准裸跑价对齐"
+        action = ""
+
+    adjust_count = 0
+    for sku, price, (bare, activity) in zip(skus, declared, lines):
+        target = None
+        sku_action, sku_reason = action, reason
+        if target_tier != "skip":
+            standard = activity if target_tier == "activity" else bare
+            if price > standard:
+                sku_action, target = "adjust", standard
+                adjust_count += 1
+            else:
+                sku_action, sku_reason = "already_aligned", "申报价已对齐标准价"
+        sku.update(priceTier=tier, activityPrice=_price_amount(activity), barePrice=_price_amount(bare),
+                   smartAction=sku_action, smartTargetPrice=_price_amount(target), smartReason=sku_reason)
+    item.update(
+        priceTier=tier, priceTierLabel=PRICE_TIER_LABELS[tier], priceTargetTier=target_tier,
+        needsPriceAdjustment=adjust_count > 0, priceAdjustSkuCount=adjust_count,
+        matchedPresetName=preset["name"] if preset else "", matchedPresetScope=preset["scope"] if preset else "",
+        priceTierReason=f"{match_reason}；{reason}" if preset else reason,
+        minDeclaredPrice=_price_amount(min(observed, default=None)),
+        maxDeclaredPrice=_price_amount(max(observed, default=None)),
+    )
 
 
 def _site_join_state(catalog, flux):
@@ -257,6 +329,7 @@ def state(connect, mall_id):
     now = datetime.now(timezone.utc)
     with connect() as db:
         category_config = product_rules.load(db, mall)
+        presets = price_review.effective_presets(db, mall)
         product_scope = snapshot_scope(db, "products", mall)
         activity_scope = snapshot_scope(db, "activities", mall)
         current = [product_rules.enrich_platform_category(row, product_scope, mall)
@@ -290,6 +363,7 @@ def state(connect, mall_id):
                 key = (row["spuId"], row["skcId"], row["skuId"])
                 if row.get("specification") and key not in evidence_specs:
                     evidence_specs[key] = (row["specification"], "activity_identity_evidence")
+        review_specs = price_review.recorded_sku_specifications(db, mall)
 
     by_sku = {}
     for row in activities:
@@ -317,6 +391,8 @@ def state(connect, mall_id):
         if not spu:
             continue
         item = grouped.setdefault(spu, {"spuId": spu, "saleStatus": "unknown", "skus": [], "images": []})
+        if not item.get("title"):
+            item["title"] = str(row.get("title") or "").strip()
         sale = sale_state(row, product_scope)
         if sale == "on_sale" or (sale == "not_on_sale" and item["saleStatus"] == "unknown"):
             item["saleStatus"] = sale
@@ -332,10 +408,10 @@ def state(connect, mall_id):
             item["images"].append(image)
         key = tuple(str(row.get(k) or "") for k in ("spuId", "skcId", "skuId"))
         linked = by_sku.get(key, [])
-        specification, spec_source = _specification(row, evidence_specs)
-        observed_specification = specification
         override = category_config["overrides"].get(spu, {})
         maintained_specification = override.get("specifications", {}).get(key[1] + "|" + key[2], "")
+        specification, spec_source = _specification(row, evidence_specs, review_specs, maintained_specification)
+        observed_specification = specification
         if maintained_specification:
             specification, spec_source = maintained_specification, "local_maintenance"
         item["skus"].append({
@@ -381,6 +457,7 @@ def state(connect, mall_id):
         item["categoryOverride"] = category_config["overrides"].get(item["spuId"], {}).get("category", "")
         if item["categoryOverride"]:
             item.update(categoryName=item["categoryOverride"], categorySource="local_maintenance", categorySourceLabel="手动归类")
+        _evaluate_prices(item, presets, category_config["rules"])
         linked = [a for sku in item["skus"] for a in sku["activities"]]
         current_activities = [a for a in linked if a["status"] in {"active", "scheduled", "exit_review"}]
         item["activityNames"] = sorted({a.get("activityName") or a.get("activityTypeName") or a["enrollId"] for a in current_activities})
@@ -427,9 +504,13 @@ def state(connect, mall_id):
     join_dates = Counter(p["siteJoinDate"] for p in active if p["siteJoinDate"])
     join_conflicts = sum(p["siteJoinConflict"] for p in active)
     join_observed = sum(join_dates.values())
+    price_tiers = Counter(p["priceTier"] for p in active)
     return {
         "success": True, "mallId": mall, "generatedAt": now.isoformat(),
         "products": active, "trash": trash, "pending": pending, "categoryConfig": category_config,
+        "priceSummary": {**{tier: price_tiers[tier] for tier in PRICE_TIER_LABELS},
+                         "needsPriceAdjustment": sum(p["needsPriceAdjustment"] for p in active),
+                         "priceAdjustSkuCount": sum(p["priceAdjustSkuCount"] for p in active), "total": len(active)},
         "categoryCoverage": {"matched": official_count, "missing": official_missing,
                              "conflicts": official_conflicts, "total": len(active)},
         "siteJoinCoverage": {"matched": join_observed - join_conflicts, "missing": len(active) - join_observed,

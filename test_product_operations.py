@@ -8,6 +8,8 @@ from datetime import datetime, timezone, timedelta
 import activity_jobs
 import collector
 import product_operations
+import product_rules
+import price_review
 import feature_tools
 
 
@@ -48,6 +50,132 @@ class ProductOperationsTests(unittest.TestCase):
 
     def state(self, mall="123"):
         return product_operations.state(self.connect, mall)
+
+    def price_preset(self, name, size_prices, *, category="未分类", category_match=None, scope="shared"):
+        config = {"category": category, "size_prices": size_prices}
+        if category_match:
+            config["category_match"] = category_match
+        return price_review.save_preset({"preset_name": name, "scope": scope, "mall_id": "123", "config": config},
+                                        self.connect)
+
+    def test_whole_product_price_tiers_and_per_sku_targets(self):
+        self.price_preset("毛毯", {"60×80in": {"floor": "80", "activity_price": "107"},
+                                  "50×60in": {"floor": "74", "activity_price": "98"},
+                                  "40×50in": {"floor": "56"}}, category="毛毯")
+        # A2 also covers variants in a different SKC belonging to the same SPU.
+        tiers = [
+            ("activity_eligible", "activity", (120, 98, 75), (107, None, 74.67)),
+            ("mixed_to_bare", "bare", (120, 74, 65), (80, None, 56)),
+            ("bare_only", "bare", (90, 74, 56), (80, None, None)),
+            ("below_bare", "skip", (120, 73.99, 76), (None, None, None)),
+            ("missing_price", "skip", (120, None, 76), (None, None, None)),
+            ("bare_only", "bare", (80, 74, 56), (None, None, None)),
+        ]
+        rows = []
+        sizes = ("60 x 80 英寸", "50×60in", "40×50in")
+        for index, (_, _, prices, _) in enumerate(tiers):
+            for variant, (spec, price) in enumerate(zip(sizes, prices)):
+                rows.append(self.product(str(100001+index), str(200001+index*3+variant), str(300001+index*3+variant),
+                                         specification=spec, declaredPrice=price))
+        self.upload(rows)
+        result = self.state()
+        for spu, (tier, target_tier, prices, targets) in zip(result["products"], tiers, strict=True):
+            with self.subTest(tier=tier, prices=prices):
+                self.assertEqual((spu["priceTier"], spu["priceTargetTier"], spu["matchedPresetName"], spu["matchedPresetScope"]),
+                                 (tier, target_tier, "毛毯", "shared"))
+                self.assertEqual(spu["priceAdjustSkuCount"], sum(target is not None for target in targets))
+                self.assertEqual(spu["needsPriceAdjustment"], any(target is not None for target in targets))
+                observed = [price for price in prices if price is not None]
+                self.assertEqual((spu["minDeclaredPrice"], spu["maxDeclaredPrice"]), (min(observed), max(observed)))
+                for sku, target, bare, activity in zip(spu["skus"], targets, (80, 74, 56), (107, 98, 74.67), strict=True):
+                    action = {"below_bare": "skip_below_bare", "missing_price": "skip_missing_price"}.get(
+                        tier, "adjust" if target is not None else "already_aligned")
+                    self.assertEqual((sku["priceTier"], sku["smartAction"], sku["smartTargetPrice"],
+                                      sku["barePrice"], sku["activityPrice"]), (tier, action, target, bare, activity))
+                    if tier == "below_bare":
+                        self.assertIn("整款跳过", sku["smartReason"])
+        self.assertEqual(result["priceSummary"], {
+            "activity_eligible": 1, "mixed_to_bare": 1, "bare_only": 2, "below_bare": 1, "unmatched": 0,
+            "missing_price": 1, "needsPriceAdjustment": 3, "priceAdjustSkuCount": 5, "total": 6,
+        })
+
+    def test_uniform_price_needs_category_title_or_sku_code_and_ignores_global(self):
+        self.price_preset("T恤", {"全部规格": {"floor": "18", "activity_price": "30"}}, category="T恤",
+                          category_match={"keywords": ["t-shirt"]})
+        with self.db:
+            self.db.execute("INSERT INTO activity_settings VALUES (?, ?, ?)", (
+                "preset:雕塑旧全局模板", self.captured, json.dumps({"category": "雕塑", "size_prices": {"S": {"floor": "10"}}})))
+        self.upload([
+            self.product(specification="M", declaredPrice=38, categoryName="男士新奇睡衣上衣", title="  "),
+            self.product(sku="300002", specification="L", declaredPrice=30, categoryName="男士新奇睡衣上衣",
+                         title="  Unisex T-Shirt  "),
+            self.product("100002", "200002", "300003", specification="S", categoryName="雕塑", title="Stone Statue"),
+            self.product("100003", "200003", "300004", specification="M", categoryName="未知类目",
+                         declaredPrice=50, currency="USD"),
+        ])
+        shirt, unknown, other_currency = self.state()["products"]
+        self.assertEqual((shirt["title"], shirt["matchedPresetName"], shirt["priceTier"]),
+                         ("Unisex T-Shirt", "T恤", "activity_eligible"))
+        self.assertIn("标题或货号", shirt["priceTierReason"])
+        self.assertEqual({sku["skuId"]: sku["smartTargetPrice"] for sku in shirt["skus"]}, {"300001": 30, "300002": None})
+        self.assertEqual((unknown["priceTier"], unknown["matchedPresetName"], unknown["minDeclaredPrice"],
+                          unknown["maxDeclaredPrice"]), ("unmatched", "", 80, 80))
+        self.assertEqual(unknown["skus"][0]["smartAction"], "skip_unmatched")
+        self.assertEqual((other_currency["priceTier"], other_currency["minDeclaredPrice"],
+                          other_currency["maxDeclaredPrice"]), ("missing_price", None, None))
+
+    def test_preset_precedence_and_conflicts_require_whole_sku_coverage(self):
+        mat = {"60×40cm": {"floor": "30", "activity_price": "40"}}
+        self.price_preset("尺寸", mat, scope="shop")
+        self.price_preset("商品标题", {"全部规格": {"floor": "18"}}, category_match={"keywords": ["mat"]}, scope="shop")
+        self.price_preset("类目", {"59×41cm": {"floor": "38", "activity_price": "50"}}, category="门垫")
+        self.price_preset("类目", {"59×41cm": {"floor": "40", "activity_price": "55"}}, category="门垫", scope="shop")
+        product_rules.save({"mall_id": "123", "revision": 0,
+                            "rules": [{"name": "门垫", "platformCategoryNames": ["Entry Rugs"],
+                                       "codeKeywords": ["mymat"], "specifications": ["60×40cm"]}]}, self.connect)
+        base = self.product(specification="60.0×40cm", title="Outdoor Mat", categoryName="Entry Rugs", categoryId="22")
+        self.upload([base])
+        row = self.state()["products"][0]
+        self.assertEqual((row["matchedPresetName"], row["matchedPresetScope"], row["skus"][0]["smartTargetPrice"]),
+                         ("类目", "shop", 55))
+        self.price_preset("同分模板", {"59×41cm": {"floor": "39"}}, category_match={"platform_category_ids": ["22"]},
+                          scope="shop")
+        row = self.state()["products"][0]
+        self.assertEqual(row["priceTier"], "unmatched")
+        self.assertIn("匹配冲突", row["priceTierReason"])
+        self.upload([base, {**base, "skuId": "300002", "specification": "60×40in"}])
+        row = self.state()["products"][0]
+        self.assertEqual(row["priceTier"], "unmatched")
+        self.assertTrue(all(sku["smartAction"] == "skip_unmatched" for sku in row["skus"]))
+        self.upload([self.product(specification="62×40cm", title="Outdoor rug")])
+        row = self.state()["products"][0]
+        self.assertEqual(row["matchedPresetName"], "尺寸")
+        self.assertIn("按规格匹配", row["priceTierReason"])
+
+    def test_price_review_spec_fallback_is_exact_same_shop_and_does_not_copy_price(self):
+        price_review.init(self.db)
+        self.price_preset("毛毯", {"40×50in": {"floor": "56", "activity_price": "75"}})
+        for mall in ("123", "999"):
+            price_review.bridge_record({"source_url": "https://agentseller.temu.com/newon/product-select",
+                                        "mall_id": mall, "skc_id": "200001", "preset_name": "毛毯",
+                                        "rows": [{"spec": "40 x 50 in" if mall == "123" else "60×80in",
+                                                  "site": "美国站", "sku_id": "300001", "originalCents": 12000,
+                                                  "platformCents": 7500}]}, self.connect)
+        rows = [self.product(declaredPrice=80), self.product(skc="200002", sku="300001", declaredPrice=90)]
+        self.upload(rows)
+        item = self.state()["products"][0]
+        match, other = item["skus"]
+        self.assertEqual((match["specification"], match["specificationSource"], match["declaredPrice"], match["activities"]),
+                         ("40×50in", "price_review_record", 80, []))
+        self.assertEqual(other["specificationSource"], "missing")
+        self.upload([self.product(declaredPrice=None)])
+        item = self.state()["products"][0]
+        self.assertEqual((item["priceTier"], item["skus"][0]["declaredPrice"]), ("missing_price", None))
+        product_rules.save({"mall_id": "123", "action": "product", "revision": 0, "spuId": "100001",
+                            "category": "", "specifications": {"200001|300001": "50×60in"}}, self.connect)
+        sku = self.state()["products"][0]["skus"][0]
+        self.assertEqual((sku["specification"], sku["specificationSource"], sku["observedSpecification"]),
+                         ("50×60in", "local_maintenance", ""))
 
     def boost(self, status="enabled", **patch):
         return {"spuId": "100001", "skuId": "", "siteName": "美国站", "status": status,
