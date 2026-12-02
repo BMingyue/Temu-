@@ -423,26 +423,13 @@
     return found[0] || '';
   }
 
-  function productTitle(root) {
-    const labels = [root.getAttribute?.('data-product-title'), ...[...root.querySelectorAll(
-      '[data-product-title],[data-field="title"],[data-column-key="productName"],[class*="product-title"],[class*="productTitle"],[class*="goods-name"],[class*="goodsName"]'
-    )].map(node => node.getAttribute('data-product-title') || node.getAttribute('title') || text(node))];
-    if (!labels.some(Boolean)) {
-      const lines = String(root.innerText || '').split(/[\r\n]+/);
-      for (const line of lines) {
-        const match = /(?:商品名称|商品标题)\s*[:：]\s*(.*?)(?=\s+(?:SPU|SKC|SKU)\b|$)/.exec(line);
-        if (match) labels.push(match[1]);
-      }
-    }
-    const found = unique(labels.map(clean).filter(value => value.length <= 500));
-    return found.length === 1 ? found[0] : '';
-  }
-
   const CATEGORY_ATTRIBUTES = ['data-category-name', 'data-category', 'data-cat-name', 'data-leaf-category'];
   const METADATA_NOISE = '[hidden],[aria-hidden="true"],#wbPriceReview,#wbPriceReviewFab,#wbPriceReviewNotice,[id*="wawang" i],[class*="wawang" i],[id*="frog" i],[class*="蛙网"]';
   const PRODUCT_NOISE = `button,a,script,style,[role="button"],[role="link"],${METADATA_NOISE}`;
+  const TITLE_NOISE = `button,script,style,[role="button"],${METADATA_NOISE}`;
   const CATEGORY_LABEL = /^(?:商品)?类目\s*[:：]\s*/;
   const PRODUCT_META = /^(?:站点|SPU|SKC|SKU(?:货号)?|货号)(?=\s|[:：]|$)/i;
+  const CATEGORY_PATH = /…|\.{2,}|[>＞›→/]/;
 
   function productInfoRoot(root) {
     if (!root.matches('tr,[role="row"]')) return root;
@@ -452,9 +439,10 @@
     return cells[position] || cells.find(cell => !cell.querySelector('input[type="checkbox"],[role="checkbox"]'));
   }
 
-  function productInfoLines(root, skipTables = false) {
+  function productInfoLines(root, skipTables = false, allowLinks = false) {
     const lines = [];
     let fragments = [];
+    const noise = allowLinks ? TITLE_NOISE : PRODUCT_NOISE;
     function flush() {
       const value = clean(fragments.map(part => part.value).join(' '));
       if (value) lines.push({value, nodes:unique(fragments.map(part => part.node))});
@@ -469,7 +457,7 @@
         });
         return;
       }
-      if (node.nodeType !== 1 || node.matches(PRODUCT_NOISE) ||
+      if (node.nodeType !== 1 || node.matches(noise) ||
           (skipTables && node.matches('table,[role="table"],[role="grid"]'))) return;
       const block = node.matches('div,p,li,section,header,article,br,td,th,tr,dt,dd,h1,h2,h3,h4');
       if (block) flush();
@@ -479,6 +467,56 @@
     visit(root);
     flush();
     return lines;
+  }
+
+  function completeTooltip({value, nodes}, scope, stripCategoryLabel = false) {
+    const base = (stripCategoryLabel ? value.replace(CATEGORY_LABEL, '') : value)
+      .split(/\s+(?=(?:站点|SPU|SKC|SKU|货号)\s*[:：])/i)[0];
+    const visibleParts = base.split(/(?:…+|\.{2,})/).map(clean).filter(Boolean);
+    for (const node of nodes) {
+      for (let candidate = node; candidate && scope.contains(candidate); candidate = candidate.parentElement) {
+        const raw = clean(candidate.getAttribute('title'));
+        const tooltip = stripCategoryLabel ? raw.replace(CATEGORY_LABEL, '') : raw;
+        if (tooltip && visibleParts.length && visibleParts.every(part => tooltip.includes(part))) return tooltip;
+      }
+    }
+    return base;
+  }
+
+  function productTitle(root) {
+    if (!root) return '';
+    const labels = [root.getAttribute?.('data-product-title'), ...[...root.querySelectorAll(
+      '[data-product-title],[data-field="title"],[data-column-key="productName"],[class*="product-title"],[class*="productTitle"],[class*="goods-name"],[class*="goodsName"]'
+    )].map(node => node.getAttribute('data-product-title') || node.getAttribute('title') || text(node))];
+    if (!labels.some(Boolean)) {
+      const lines = String(root.innerText || '').split(/[\r\n]+/);
+      for (const line of lines) {
+        const match = /(?:商品名称|商品标题)\s*[:：]\s*(.*?)(?=\s+(?:SPU|SKC|SKU)\b|$)/.exec(line);
+        if (match) labels.push(match[1]);
+      }
+    }
+    const found = unique(labels.map(clean).filter(value => value.length <= 500));
+    if (found.length === 1) return found[0];
+    if (found.length > 1) return '';
+    // Real Temu rows render the product title directly above the category / 站点 / SPU lines
+    // without stable title classes. Only inspect row cells or leaf containers (never whole drawers).
+    const isRow = root.matches?.('tr,[role="row"]');
+    if (!isRow && root.querySelector?.('table,[role="table"],[role="grid"]')) return '';
+    const info = productInfoRoot(root);
+    if (!info) return '';
+    const lines = productInfoLines(info, true, true);
+    const marker = lines.findIndex(line => PRODUCT_META.test(line.value));
+    if (marker <= 0) return '';
+    const candidates = lines.slice(0, marker).filter(line => {
+      const value = clean(line.value);
+      return value.length > 2 && value.length <= 500 && !CATEGORY_LABEL.test(value) &&
+        !validId(value) && !/^[-—–]+$/.test(value);
+    });
+    if (!candidates.length) return '';
+    const first = candidates[0];
+    if (candidates.length === 1 && /\p{Script=Han}/u.test(first.value) && CATEGORY_PATH.test(first.value)) return '';
+    const title = clean(completeTooltip(first, info));
+    return title.length <= 500 ? title : '';
   }
 
   function productCategory(root) {
@@ -493,25 +531,16 @@
     const info = productInfoRoot(root);
     if (!info) return '';
     const lines = productInfoLines(info, true);
-    const complete = ({value, nodes}) => {
-      const category = value.replace(CATEGORY_LABEL, '').split(/\s+(?=(?:站点|SPU|SKC|SKU|货号)\s*[:：])/i)[0];
-      const visibleParts = category.split(/(?:…+|\.{2,})/).map(clean).filter(Boolean);
-      for (const node of nodes) {
-        for (let candidate = node; candidate && info.contains(candidate); candidate = candidate.parentElement) {
-          const tooltip = clean(candidate.getAttribute('title')).replace(CATEGORY_LABEL, '');
-          if (tooltip && visibleParts.length && visibleParts.every(part => tooltip.includes(part))) return tooltip;
-        }
-      }
-      return category;
-    };
+    const complete = line => completeTooltip(line, info, true);
     const explicit = lines.find(line => CATEGORY_LABEL.test(line.value));
     if (explicit) return complete(explicit);
     const marker = lines.findIndex(line => PRODUCT_META.test(line.value));
     const title = productTitle(root);
     const candidates = lines.slice(0, marker < 0 ? lines.length : marker);
-    const confirmedTitle = candidates.findIndex(line => title && line.value.includes(title));
+    const confirmedTitle = candidates.findIndex(line => title &&
+      (line.value.includes(title) || completeTooltip(line, info) === title));
     const path = candidates.findLast((line, index) => index > confirmedTitle && /\p{Script=Han}/u.test(line.value) &&
-      /…|\.{2,}|[>＞›→/]/.test(line.value));
+      CATEGORY_PATH.test(line.value));
     if (path) return complete(path);
     const leaf = marker >= 2 ? candidates.at(-1) : null;
     if (leaf && /[\p{Script=Han}]/u.test(leaf.value) && !/[：:]/.test(leaf.value) &&
@@ -643,7 +672,15 @@
     const identity = row => row.sku_id ? JSON.stringify([row.site, row.sku_id]) : row.key;
     for (const row of rows) counts.set(identity(row), (counts.get(identity(row)) || 0) + 1);
     for (const row of rows) row.ambiguous = !!row.identityWarning || counts.get(identity(row)) !== 1;
-    return {root, skc, spu:ownSpu || related.spu || '', title:productTitle(root) || related.title || '',
+    const skcInfoIndex = labels.findIndex(label => /^SKC(?:信息|属性)/.test(headerKey(label)));
+    const drawerSkcTitle = skcInfoIndex >= 0 ? productTitle(grid[0]?.cells[skcInfoIndex]) : '';
+    const ownTitle = productTitle(root) || drawerSkcTitle;
+    const isTruncated = value => /(?:…|\.{2,})$/.test(clean(value));
+    const title = (!ownTitle || (related.title && ((isTruncated(ownTitle) && !isTruncated(related.title)) ||
+      (isTruncated(ownTitle) && related.title.length > ownTitle.length))))
+      ? (related.title || ownTitle)
+      : ownTitle;
+    return {root, skc, spu:ownSpu || related.spu || '', title,
       category:productCategory(root) || related.category || '', skuCodes:unique([...productSkuCodes(root), ...(related.skuCodes || [])]), rows};
   }
 
@@ -744,7 +781,7 @@
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {normalizeSpec, parseCents, parseAdjustCount, calcActivityLineCents, matchSizeRule, evaluateReviewRow,
-      matchReviewRule, productCategory, productSkuCodes, matchPresetCategory, buildReviewPlan, chooseBestPreset,
+      matchReviewRule, productTitle, productCategory, productSkuCodes, matchPresetCategory, buildReviewPlan, chooseBestPreset,
       chooseBatchPreset, summarizeSpuClassification, inspectDrawerFromRoot, drawerDiagnostic};
     return;
   }
@@ -1034,6 +1071,7 @@
   }
 
   async function applyPrice(session, row, value) {
+    if (row.selectedAction === 'requote' && row.enteredPriceCents === value) return;
     const input = await waitFor(() => {
       const live = currentRow(session, row.key);
       if (live?.selectedAction !== 'requote') return null;
@@ -1306,6 +1344,25 @@
     return result;
   }
 
+  function assertMergedCellConsistency(rows) {
+    const actionByCell = new Map();
+    const priceByCell = new Map();
+    for (const row of rows) {
+      if (row.actionCell) {
+        const previous = actionByCell.get(row.actionCell);
+        if (previous && previous.action !== row.action)
+          throw Error(`同一合并操作格内 SKU 建议操作不一致（${previous.spec || '行'} 与 ${row.spec || '行'}），请人工核对`);
+        actionByCell.set(row.actionCell, row);
+      }
+      if (row.action === 'requote' && row.priceCell) {
+        const previous = priceByCell.get(row.priceCell);
+        if (previous && previous.newPriceCents !== row.newPriceCents)
+          throw Error(`同一合并价格格内 SKU 还价金额不一致（${previous.spec || '行'} 与 ${row.spec || '行'}），请人工核对`);
+        priceByCell.set(row.priceCell, row);
+      }
+    }
+  }
+
   function batchPreflight(drawer, preset) {
     const plan = buildReviewPlan(drawer.rows, preset);
     const extra = plan.find(row => row.extraRequiredMissing > 0);
@@ -1324,6 +1381,7 @@
         enabled(option) && clean(option.label) === ACTIONS[row.action]).length !== 1)
         throw Error(`${row.spec} 操作选项缺失或重复`);
     }
+    assertMergedCellConsistency(plan);
     return plan;
   }
 
@@ -2178,7 +2236,9 @@
         context, result.product_rules)?.name !== preset.name) throw Error('商品类目匹配已变化，请重新读取后再填表');
       const plan = buildReviewPlan(drawer.rows, preset, !!session.selectedPreset ||
         matchPresetCategory(preset, context, result.product_rules) >= 2);
-      for (const planned of plan.filter(row => !row.manualRequired && !row.ambiguous)) {
+      const actionable = plan.filter(row => !row.manualRequired && !row.ambiguous);
+      assertMergedCellConsistency(actionable);
+      for (const planned of actionable) {
         try {
           const row = await waitFor(() => currentRow(session, planned.key), 'SKU 行已变化');
           await applyAction(session, row, planned.action);

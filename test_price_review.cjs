@@ -743,6 +743,129 @@ test('browser batches shirts, blankets and doormats by category and leaves an un
     },bridged);
   });
 
+test('browser extracts plain Temu row title for 男士新奇睡衣上衣 T-shirts, handles 6-SKU merged cells once, and skips conflicting merged cells',
+  batchBrowser, async () => {
+    const {chromium} = require(playwrightPath);
+    const browser = await chromium.launch({executablePath:executable,headless:true});
+    try {
+      const page = await browser.newPage({viewport:{width:1440,height:900}});
+      const messages = [];
+      const pageErrors = [];
+      page.on('pageerror', error => pageErrors.push(error.message));
+      await page.route('**/*', route => route.request().url() === batchUrl ? route.fulfill({
+        contentType:'text/html', body:`<meta charset="utf-8"><style>
+          [hidden]{display:none!important}
+          #drawer{position:fixed;top:90px;left:430px;background:white;border:1px solid #999;padding:16px;z-index:10}
+          #popups{position:fixed;top:42px;left:660px;z-index:20;background:white}
+          #notice{position:fixed;left:520px;top:5px;background:white}
+        </style><table id="list"><thead><tr><th>商品信息</th><th>SKC属性</th><th>操作</th></tr></thead><tbody>
+          <tr>
+            <td>
+              <div><a title="Unisex T-Shirt, Clearance Sale, Holiday Season, Cotton Tee">Unisex T-Shirt, Clearance Sale, Holiday Season, C...</a></div>
+              <div>服装、鞋靴和珠宝饰品&gt;男士新奇睡衣上衣</div>
+              <div>站点：美国站</div>
+              <div>SPU: 54272105483</div>
+            </td>
+            <td>578344633325</td>
+            <td><button data-open="578344633325">查看并确认申报价格</button></td>
+          </tr>
+          <tr>
+            <td>
+              <div><span>Unisex T-Shirt, Conflicting Merged Price Test</span></div>
+              <div>服装、鞋靴和珠宝饰品&gt;男士新奇睡衣上衣</div>
+              <div>站点：美国站</div>
+              <div>SPU: 54272105484</div>
+            </td>
+            <td>578344633326</td>
+            <td><button data-open="578344633326">查看并确认申报价格</button></td>
+          </tr>
+        </tbody></table>
+        <section id="drawer" hidden><header><h2>查看并确认申报价格</h2><button aria-label="关闭">×</button></header>
+          <div id="drawer-content"></div><footer><button id="submit">全部提交(1项)</button> <button id="cancel">取消</button></footer>
+        </section><div id="popups"></div><div id="notice" role="alert" hidden></div>`,
+      }) : route.abort());
+      await page.exposeFunction('mergedBridge', async message => {
+        messages.push(message);
+        if (message.type === 'WORKBENCH_PRICE_REVIEW_PRESETS')
+          return {ok:true, mall_id:'111', price_presets:[tshirtPreset], active_preset:''};
+        return {ok:true};
+      });
+      await page.goto(batchUrl);
+      await page.evaluate(native => {
+        window.chrome.runtime = {sendMessage:window.mergedBridge};
+        const drawer = document.querySelector('#drawer');
+        const content = document.querySelector('#drawer-content');
+        const submit = document.querySelector('#submit');
+        const popups = document.querySelector('#popups');
+        const notice = document.querySelector('#notice');
+        const events = window.mergedEvents = [];
+        let currentSkc = '';
+        const sizes = ['黑色-XXL','黑色-S','黑色-L','黑色-M','黑色-XL','黑色-XXXL'];
+        document.querySelector('#list').onclick = event => {
+          const trigger = event.target.closest('[data-open]');
+          if (!trigger) return;
+          currentSkc = trigger.dataset.open;
+          const rows = currentSkc === '578344633325'
+            ? sizes.map(spec => ({spec, platform:'¥13.60'}))
+            : [{spec:'黑色-S', platform:'¥30.00'}, {spec:'黑色-M', platform:'¥13.60'}];
+          content.innerHTML = `<table><thead><tr>
+            <th>SKC信息(1)</th><th>SKU属性集</th><th>站点</th><th>改价次数</th><th>原申报价格(CNY)</th>
+            <th>调整后申报价格(CNY)</th><th>操作</th><th>新申报价格(CNY)</th><th>同类商品信息参考</th>
+          </tr></thead><tbody>${rows.map((row, index) => `<tr>
+            ${index === 0 ? `<td rowspan="${rows.length}"><div>Unisex T-Shir...</div><div>SKC: ${currentSkc.slice(0, 10)}...</div></td>` : ''}
+            <td><div>${row.spec}</div><div>SKU货号: 2026120134</div></td>
+            ${index === 0 ? `<td rowspan="${rows.length}">美国站</td><td rowspan="${rows.length}">1</td><td rowspan="${rows.length}">¥40.00</td>` : ''}
+            <td>${row.platform}</td>
+            ${index === 0 ? `<td rowspan="${rows.length}">${native}</td><td rowspan="${rows.length}"><input data-price value="13.6" disabled></td><td rowspan="${rows.length}">-</td>` : ''}
+          </tr>`).join('')}</tbody></table>`;
+          drawer.hidden = false;
+        };
+        content.addEventListener('change', event => {
+          if (event.target.matches('select')) {
+            events.push({skc:currentSkc, type:'action', value:event.target.value});
+            content.querySelector('[data-price]').disabled = event.target.value !== '1';
+          } else if (event.target.matches('[data-price]')) {
+            events.push({skc:currentSkc, type:'price', value:event.target.value});
+          }
+        });
+        document.querySelector('#cancel').onclick = () => { drawer.hidden = true; popups.replaceChildren(); };
+        submit.onclick = () => {
+          events.push({skc:currentSkc, type:'submit', price:content.querySelector('[data-price]').value});
+          const box = document.createElement('div');
+          box.className = 'beast-popover';
+          box.innerHTML = '<p>确认提交1项 · 共1个站点</p><button>确认</button><button>取消</button>';
+          box.querySelector('button').onclick = () => {
+            box.remove();
+            notice.textContent = '已提交';
+            notice.hidden = false;
+            drawer.hidden = true;
+          };
+          popups.append(box);
+        };
+      }, native);
+      await page.addScriptTag({content:source});
+      await page.locator('#wbPriceReviewFab .pr-fab').click();
+      await page.locator(batchButton('start')).click();
+      await finishBatch(page);
+      const events = await page.evaluate(() => window.mergedEvents);
+      assert.deepEqual(events.filter(item => item.skc === '578344633325'), [
+        {skc:'578344633325', type:'action', value:'1'},
+        {skc:'578344633325', type:'price', value:'35.00'},
+        {skc:'578344633325', type:'submit', price:'35.00'},
+      ]);
+      assert.deepEqual(events.filter(item => item.skc === '578344633326'), []);
+      const synced = messages.filter(message => message.type === 'WORKBENCH_PRICE_REVIEW_RECORD');
+      assert.equal(synced.length, 1);
+      assert.equal(synced[0].body.skc_id, '578344633325');
+      assert.equal(synced[0].body.preset_name, 'T恤');
+      assert.equal(synced[0].body.title, 'Unisex T-Shirt, Clearance Sale, Holiday Season, Cotton Tee');
+      assert.equal(synced[0].body.rows.length, 6);
+      assert.match(await page.locator(batchButton('summary')).textContent(), /已提交 1 · 待人工跳过 1 · 失败 0/);
+      assert.match(await page.locator(batchButton('manual')).textContent(), /同一合并操作格内 SKU 建议操作不一致/);
+      assert.deepEqual(pageErrors, []);
+    } finally { await browser.close(); }
+  });
+
 test('browser auto submits through a bare Popover, ignores old confirms, supports direct close and waits for a refreshed list',
   batchBrowser, async () => {
     const first = batchProduct(1, {loadDelay:220,holdPlatformConfirmation:true,dynamicExtra:'<textarea placeholder="请输入"></textarea>',
