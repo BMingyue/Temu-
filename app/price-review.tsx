@@ -29,20 +29,29 @@ type Product = {
   key:string; title:string; mall_id:string; spu_id:string; classification:Classification; partial_passed:boolean;
   passed_sku_count:number; sku_count:number; captured_at:string; follow_up:FollowUp; records:Review[];
 };
-type Preset = {
-  name:string; scope:'shop'|'global'; updated:string;
-  config:{category?:string; discount_rate?:string; size_prices:Record<string,{floor:string; target_daily?:string}>};
+type SaveScope = 'shop'|'shared';
+type PriceRule = {floor:string; activity_price?:string; target_daily?:string};
+type PresetConfig = {
+  category?:string; discount_rate?:string; size_prices:Record<string,PriceRule>;
+  category_match?:{keywords:string[]; platform_category_ids:string[]};
 };
+type Preset = {name:string; scope:SaveScope|'global'; updated:string; config:PresetConfig; has_shared_base?:boolean};
+type SavedPreset = {preset_name:string; scope:SaveScope; preset_updated:string; config:PresetConfig};
 type ReviewState = {
   mall_id:string; groups:Product[]; counts:Record<Classification,number>; active_preset:string;
-  shops:{mall_id:string; name:string}[]; price_presets:Preset[];
+  shops:{mall_id:string; name:string}[]; price_presets:Preset[]; shared_presets?:Preset[]; observed_categories?:string[];
 };
+type DraftRule = {spec:string; floor:string; activity:string};
 type Draft = {
-  source:string; name:string; category:string; rate:string;
-  rules:{spec:string; floor:string}[];
+  source:Preset|null; name:string; category:string; rate:string; scope:SaveScope;
+  keywords:string; categoryIds:string[]; mode:'specific'|'uniform'; rules:DraftRule[]; uniformRule:DraftRule;
 };
 
-const emptyDraft = ():Draft => ({source:'', name:'', category:'', rate:'0.75', rules:[{spec:'',floor:''}]});
+const UNIFORM_SPEC = '全部规格';
+const blankRule = (spec = ''):DraftRule => ({spec, floor:'', activity:''});
+const keywordsOf = (value:string) => [...new Set([...value.matchAll(/(?:^|[,，、\r\n])\s*(?:"((?:[^"]|"")*)"(?=\s*(?:[,，、\r\n]|$))|([^,，、\r\n]+))/g)]
+  .map(([,quoted,plain]) => (quoted === undefined ? plain : quoted.replace(/""/g,'"')).trim()).filter(Boolean))];
+const keywordsText = (words:string[]) => words.map(word => /["，、,\r\n]/.test(word) ? '"' + word.replace(/"/g,'""') + '"' : word).join(', ');
 const money = (cents:number|null) => cents == null ? '—' : '¥' + centsText(cents);
 const timestamp = (at:string) => new Date(at).toLocaleString('zh-CN', {timeZone:'Asia/Shanghai',hour12:false});
 const collected = (source:Review['capture_kind']) => source === 'submit_click' ? '已点击提交，待平台确认' : '弹窗已同步，待核对提交';
@@ -190,7 +199,7 @@ function PriceReviewScope({preferredMall}:{preferredMall:string}) {
             onClick={() => chooseClassification(key)}>{label}（{scoped?.counts[key] || 0}）</Button>)}
       </div>
       <div className="formgrid">
-        {!preferredMall && <label className="field"><span>店铺</span><select value={mall} disabled={busy} onChange={event => switchMall(event.target.value)}>
+        {!preferredMall && <label className="field"><span>店铺</span><select aria-label="店铺" value={mall} disabled={busy} onChange={event => switchMall(event.target.value)}>
           <option value="">全部店铺</option>{data?.shops.map(shop => <option key={shop.mall_id} value={shop.mall_id}>{shop.name}</option>)}
         </select></label>}
         <label className="field"><span>类目预设</span><select value={category} onChange={event => setCategory(event.target.value)}>
@@ -251,46 +260,134 @@ function PriceReviewScope({preferredMall}:{preferredMall:string}) {
         </tr>)}</tbody></table></div>}
     </section>
 
-    {scoped && mall ? <PresetEditor key={mall} mall={mall} data={scoped} onSave={refresh}/> :
-      <section className="panel"><h2>核价价格预设管理</h2><p className="panelnote">{mall ? '正在读取店铺预设…' : '选择单个店铺后可编辑价格预设。'}</p></section>}
+    {scoped ? <PresetEditor key={mall} mall={mall} data={scoped} onSave={refresh}/> :
+      <section className="panel"><h2>核价价格预设管理</h2><p className="panelnote">正在读取价格预设…</p></section>}
     <section className="panel">
       <h2>核价策略速查</h2>
       <ul>
-        <li>平台价达到严格活动线时接受该报价，归入可报名活动档。</li>
-        <li>平台价达到希望出单价但低于活动线时直接接受，归入仅裸跑档。</li>
-        <li>平台价低于希望出单价时，第 1 轮参考原申报价减 ¥5.00，第 2 轮参考活动线加 ¥1.00，第 3 轮参考裸跑价加 ¥1.00。第 4 次起放弃调整报价。</li>
-        <li>自动还价须达到希望出单价、高于平台价且低于原申报价。托底仍无法满足时，转人工核对。</li>
+        <li>自动按类目选择预设。本店同名覆盖优先。全规格统一价需要类目、标题或货号命中。</li>
+        <li>平台价达到活动价格时接受，归入可报名活动档。达到裸跑价格但低于活动价格时接受，归入仅裸跑档。</li>
+        <li>平台价低于裸跑价格时，第 1 轮参考原申报价减 ¥5.00，第 2 轮参考活动价格加 ¥1.00，第 3 轮参考裸跑价格加 ¥1.00。改价达到 4 次时放弃调整报价。</li>
+        <li>自动还价须达到裸跑价格、高于平台价且低于原申报价。未填写活动价格的旧规则继续按活动折扣计算。</li>
       </ul>
     </section>
   </>;
 }
 
-function fromPreset(preset?:Preset):Draft {
-  if (!preset) return emptyDraft();
+type BuiltInPreset = {name:string; label:string; keywords:string[]; sizePrices:Record<string,{floor:string; activity_price:string}>};
+const builtInPresets:BuiltInPreset[] = [
+  {
+    name:'T恤', label:'预填 T恤（全规格 30 / 18）', keywords:['男装T恤','女装T恤','T恤','短袖T恤','t-shirt','tshirt','tee'],
+    sizePrices:{[UNIFORM_SPEC]:{activity_price:'30.00',floor:'18.00'}},
+  },
+  {
+    name:'毛毯', label:'预填 毛毯（107/80 · 98/74 · 75/56）', keywords:['小盖毯、午休毯','毛毯','盖毯','午休毯','法兰绒毯','blanket'],
+    sizePrices:{
+      '60×80in':{activity_price:'107.00',floor:'80.00'},
+      '50×60in':{activity_price:'98.00',floor:'74.00'},
+      '40×50in':{activity_price:'75.00',floor:'56.00'},
+    },
+  },
+  {
+    name:'地垫', label:'预填 地垫（4 尺寸参考）', keywords:['门口地垫','地垫','门垫','户外地毯','doormat'],
+    sizePrices:{
+      '60×40cm':{activity_price:'38.00',floor:'28.00'},
+      '80×50cm':{activity_price:'67.00',floor:'50.00'},
+      '90×60cm':{activity_price:'94.00',floor:'70.00'},
+      '120×45cm':{activity_price:'96.00',floor:'72.00'},
+    },
+  },
+];
+
+function fromPreset(mall:string, preset?:Preset):Draft {
+  const config = preset?.config;
+  const rules = Object.entries(config?.size_prices || {}).map(([spec,rule]) => ({
+    spec, floor:rule.floor, activity:rule.activity_price || '',
+  }));
+  const specific = rules.filter(rule => rule.spec !== UNIFORM_SPEC && rule.spec !== '*');
+  const uniform = rules.find(rule => rule.spec === UNIFORM_SPEC || rule.spec === '*');
   return {
-    source:preset.name, name:preset.name, category:preset.config.category || '', rate:preset.config.discount_rate || '0.75',
-    rules:Object.entries(preset.config.size_prices).map(([spec,rule]) => ({spec,floor:rule.floor})),
+    source:preset || null, name:preset?.name || '', category:config?.category || '', rate:config?.discount_rate || '0.75',
+    scope:mall && preset?.scope !== 'shared' ? 'shop' : 'shared', keywords:keywordsText(config?.category_match?.keywords || []),
+    categoryIds:config?.category_match?.platform_category_ids || [], mode:uniform && !specific.length ? 'uniform' : 'specific',
+    rules:specific.length ? specific : [blankRule()], uniformRule:uniform ? {...uniform,spec:UNIFORM_SPEC} : blankRule(UNIFORM_SPEC),
   };
 }
 
+function builtInConfig(template:BuiltInPreset):PresetConfig {
+  const rules = Object.entries(template.sizePrices).map(([spec,rule]) => [spec,{...rule,target_daily:rule.activity_price}]);
+  return {category:template.name,discount_rate:'0.75',
+    category_match:{keywords:template.keywords,platform_category_ids:[]},size_prices:Object.fromEntries(rules)};
+}
+
+const optionKey = (preset:Preset) => JSON.stringify([preset.scope,preset.name]);
+const presetSuffix = (preset:Preset) => preset.scope === 'shared' ? '（全店通用）' :
+  preset.scope === 'global' ? '（旧全局预设）' : preset.has_shared_base ? '（本店覆盖）' : '（本店）';
+
+function effectiveLine(rule:DraftRule, rate:string) {
+  const bare = priceCents(rule.floor);
+  if (!bare) return null;
+  if (!rule.activity.trim()) return activityLineCents(bare,rate);
+  const explicit = priceCents(rule.activity);
+  return explicit !== null && explicit >= bare ? explicit : null;
+}
+
+function roundPreview(bare:number|null, line:number|null, original:number|null) {
+  if (!bare || !line) return ['—','—','—'];
+  const candidate = (values:number[]) => {
+    const price = values.find(value => Number.isSafeInteger(value) && (original === null || value < original));
+    return price == null ? '需人工核对' : money(price);
+  };
+  const bounds = [bare + 100,bare];
+  const first = original === null ? '原价 − ¥5.00' :
+    candidate([...(original - 500 >= bare + 100 ? [original - 500] : []), ...bounds]);
+  return [first,candidate([line + 100,line,...bounds]),candidate(bounds)];
+}
+
 function PresetEditor({mall,data,onSave}:{mall:string; data:ReviewState; onSave:()=>void}) {
-  const [draft,setDraft] = useState(() => fromPreset(data.price_presets.find(preset => preset.name === data.active_preset)));
+  const [draft,setDraft] = useState(() => fromPreset(mall,data.price_presets.find(preset => preset.name === data.active_preset)));
   const [reference,setReference] = useState('');
   const [result,setResult] = useState({text:'', success:false});
   const [busy,setBusy] = useState(false);
-  const [baseline,setBaseline] = useState<string|null>(() =>
-    data.price_presets.find(preset => preset.name === data.active_preset)?.updated || null);
   const original = priceCents(reference);
-  const source = data.price_presets.find(preset => preset.name === draft.source);
-  function load(name:string) {
-    const preset = data.price_presets.find(preset => preset.name === name);
-    setDraft(fromPreset(preset));
-    setBaseline(preset?.updated || null);
+  const presets = [...new Map([...data.price_presets,...(data.shared_presets || [])]
+    .map(preset => [optionKey(preset),preset])).values()];
+  const source = draft.source;
+  const liveSource = presets.find(preset => source && optionKey(preset) === optionKey(source)) || source;
+  const removable = liveSource && (liveSource.scope === 'shared' || mall && liveSource.scope === 'shop');
+  const removeLabel = liveSource?.has_shared_base ? '移除本店覆盖（恢复使用通用模板）' : '删除该预设';
+  const quickSave = builtInPresets.slice(0,2).filter(template =>
+    !presets.some(preset => preset.scope === 'shared' && preset.name === template.name));
+
+  function load(preset?:Preset) {
+    setDraft(fromPreset(mall,preset));
     setResult({text:'',success:false});
   }
-  function editRule(index:number, field:'spec'|'floor', value:string) {
+
+  function prefill(template:BuiltInPreset) {
+    const existing = presets.find(preset => preset.scope === draft.scope && preset.name === template.name);
+    const prefilled = fromPreset(mall,{name:template.name,scope:draft.scope,updated:'',config:builtInConfig(template)});
+    setDraft({...prefilled,source:existing || null,categoryIds:existing?.config.category_match?.platform_category_ids || []});
+    setResult({text:'',success:false});
+  }
+
+  function editRule(index:number, field:keyof DraftRule, value:string) {
     setDraft(old => ({...old,rules:old.rules.map((rule,position) => position === index ? {...rule,[field]:value} : rule)}));
   }
+
+  function toggleKeyword(keyword:string) {
+    setDraft(old => {
+      const words = keywordsOf(old.keywords);
+      return {...old,keywords:keywordsText(words.includes(keyword) ? words.filter(word => word !== keyword) : [...words,keyword])};
+    });
+  }
+
+  function saveRequest(scope:SaveScope, name:string, config:PresetConfig, updated:string|null) {
+    return api<SavedPreset>('preset',undefined,{
+      mall_id:scope === 'shop' ? mall : '', scope, preset_name:name, preset_updated:updated, config,
+    });
+  }
+
   async function save(event:React.FormEvent) {
     event.preventDefault();
     setResult({text:'',success:false});
@@ -298,25 +395,47 @@ function PresetEditor({mall,data,onSave}:{mall:string; data:ReviewState; onSave:
     try {
       if (!discountUnits(draft.rate)) throw Error('活动折扣须大于 0.10 且不超过 0.99，最多四位小数。');
       const name = draft.name.trim();
-      if (draft.source !== name && data.price_presets.some(preset => preset.name === name))
-        throw Error('该名称已存在，请先从预设列表载入再编辑。');
-      const prices:Record<string,{floor:string; target_daily?:string}> = Object.create(null);
-      for (const rule of draft.rules) {
+      const target = presets.find(preset => preset.scope === draft.scope && preset.name === name);
+      if (target && (!source || optionKey(source) !== optionKey(target)))
+        throw Error('该名称在所选保存范围已存在，请先载入对应预设。');
+      const sourcePrices = source?.config.size_prices || {};
+      const prices:Record<string,PriceRule> = Object.create(null);
+      const editingUniform = draft.mode === 'uniform';
+      const rows = editingUniform ? [draft.uniformRule] : draft.rules;
+      for (const rule of rows) {
         const spec = rule.spec.trim();
         const bare = priceCents(rule.floor);
-        const line = activityLineCents(bare,draft.rate);
-        if (!spec || !bare || !line) throw Error('请填写有效规格和正数希望出单价，金额最多两位小数。');
+        const explicit = !!rule.activity.trim();
+        const line = effectiveLine(rule,draft.rate);
+        if (!spec || !bare) throw Error('请填写有效规格和正数裸跑价格，金额最多两位小数。');
+        if ((explicit && line === null) || (editingUniform && !explicit && !sourcePrices[UNIFORM_SPEC] && !sourcePrices['*']))
+          throw Error('活动价格须为正数、精确到分，且不能低于裸跑价格。');
+        if (line === null) throw Error('按折扣计算的活动价格超出有效范围。');
         if (prices[spec]) throw Error('规格重复：' + spec);
-        const savedTarget = source?.config.size_prices[spec]?.target_daily;
-        prices[spec] = {floor:centsText(bare), ...(savedTarget ? {target_daily:savedTarget} : {})};
+        const saved = sourcePrices[spec] || (editingUniform ? sourcePrices['*'] : undefined);
+        const activity = centsText(line);
+        const savedTarget = saved?.target_daily;
+        const targetPrice = explicit ? (!editingUniform && priceCents(saved?.activity_price) === line && savedTarget ?
+          savedTarget : activity) : savedTarget;
+        prices[spec] = {floor:centsText(bare), ...(explicit ? {activity_price:activity} : {}),
+          ...(targetPrice ? {target_daily:targetPrice} : {})};
       }
-      const saved = await api<{active_preset:string; preset_updated:string}>('preset',undefined,{
-        mall_id:mall, preset_name:name, preset_updated:draft.source === name ? baseline : null,
-        config:{category:draft.category.trim() || name, discount_rate:draft.rate, size_prices:prices},
-      });
-      setDraft(old => ({...old,source:saved.active_preset,name:saved.active_preset}));
-      setBaseline(saved.preset_updated);
-      setResult({text:'价格预设已保存，并成为当前店铺的使用预设。',success:true});
+      // A loaded mixed legacy preset may contain a fallback rule alongside specific prices.
+      const sourceHasSpecific = Object.keys(sourcePrices).some(spec => spec !== UNIFORM_SPEC && spec !== '*');
+      if (!editingUniform && sourceHasSpecific && !prices[UNIFORM_SPEC] && !prices['*']) {
+        const fallback = sourcePrices[UNIFORM_SPEC] || sourcePrices['*'];
+        if (fallback) prices[UNIFORM_SPEC] = fallback;
+      }
+      const inherited = draft.scope === 'shop' && !target ? data.price_presets.find(preset => preset.name === name) : undefined;
+      const updated = source?.name === name && (source.scope === draft.scope || inherited?.scope === source.scope) ?
+        source.updated : inherited?.scope === 'global' ? inherited.updated : null;
+      const saved = await saveRequest(draft.scope,name,{
+        category:draft.category.trim() || name, discount_rate:draft.rate, size_prices:prices,
+        category_match:{keywords:keywordsOf(draft.keywords),platform_category_ids:draft.categoryIds},
+      },updated);
+      const next = {name:saved.preset_name, scope:saved.scope, updated:saved.preset_updated, config:saved.config};
+      setDraft(old => ({...old,source:next,name:next.name}));
+      setResult({text:saved.scope === 'shared' ? '全店通用模板已保存。' : '本店价格预设已保存并生效。',success:true});
       onSave();
     } catch (error) {
       setResult({text:(error as Error).message,success:false});
@@ -325,48 +444,131 @@ function PresetEditor({mall,data,onSave}:{mall:string; data:ReviewState; onSave:
     }
   }
 
+  async function saveBuiltIns() {
+    setBusy(true);
+    setResult({text:'',success:false});
+    const saved:string[] = [];
+    try {
+      for (const template of quickSave) {
+        await saveRequest('shared',template.name,builtInConfig(template),null);
+        saved.push(template.name);
+      }
+      setResult({text:'已保存全店通用模板 ' + saved.join('、') + '。',success:true});
+    } catch (error) {
+      const prefix = saved.length ? '已保存 ' + saved.join('、') + '。' : '';
+      setResult({text:prefix + (error as Error).message,success:false});
+    } finally {
+      onSave();
+      setBusy(false);
+    }
+  }
+
+  async function remove() {
+    if (!liveSource || !removable || !window.confirm('确认' + removeLabel + '「' + liveSource.name + '」？')) return;
+    setBusy(true);
+    setResult({text:'',success:false});
+    try {
+      await api('preset/delete',undefined,{
+        scope:liveSource.scope, mall_id:liveSource.scope === 'shop' ? mall : '', preset_name:liveSource.name,
+      });
+      const fallback = liveSource.has_shared_base ? presets.find(preset =>
+        preset.name === liveSource.name && preset.scope === 'shared') : undefined;
+      setDraft(fromPreset(mall,fallback));
+      setResult({text:fallback ? '已移除本店覆盖，恢复使用全店通用模板。' : '已删除预设。',success:true});
+      onSave();
+    } catch (error) {
+      setResult({text:(error as Error).message,success:false});
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const uniformLine = effectiveLine(draft.uniformRule,draft.rate);
+  const uniformRounds = roundPreview(priceCents(draft.uniformRule.floor),uniformLine,original);
+
   return <section className="panel">
-    <div className="sectionhead"><div><h2>核价价格预设管理</h2><p>与活动作业、发起调价共用店铺预设。保存时会保留达标的活动标价，并将低于活动线的活动标价提高到活动线。</p></div>
-      <span className="tag">当前预设 {data.active_preset || '未设置'}</span></div>
+    <div className="sectionhead">
+      <div><h2>核价价格预设管理</h2><p>全店通用模板可在任意店铺使用，同名时优先使用本店覆盖。</p></div>
+      {mall && <span className="tag">当前预设 {data.active_preset || '未设置'}</span>}
+    </div>
     <form onSubmit={save}>
       <fieldset disabled={busy} style={{border:0,padding:0,margin:0,minWidth:0}}>
+        <div className="buttons">
+          {builtInPresets.map(template => <Button key={template.name} type="button" variant="outline"
+            onClick={() => prefill(template)}>{template.label}</Button>)}
+          {!!quickSave.length && <Button type="button" variant="secondary" onClick={saveBuiltIns}>
+            一键保存 T恤＋毛毯 为全店通用模板
+          </Button>}
+        </div>
         <div className="formgrid">
-          <label className="field"><span>载入已有预设</span><select value={draft.source} onChange={event => load(event.target.value)}>
-            <option value="">新建预设</option>{data.price_presets.map(preset => <option key={preset.name} value={preset.name}>
-              {preset.name}{preset.scope === 'global' ? '（旧全局预设）' : ''}
+          <label className="field"><span>载入已有预设</span><select aria-label="载入已有预设" value={source ? optionKey(source) : ''}
+            onChange={event => load(presets.find(preset => optionKey(preset) === event.target.value))}>
+            <option value="">新建预设</option>{presets.map(preset => <option key={optionKey(preset)} value={optionKey(preset)}>
+              {preset.name}{presetSuffix(preset)}
             </option>)}
           </select></label>
-          <label className="field"><span>预设名称</span><input required maxLength={60} value={draft.name} onChange={event => setDraft({...draft,name:event.target.value})}/></label>
-          <label className="field"><span>商品类目</span><input maxLength={60} value={draft.category} placeholder="留空时使用预设名称" onChange={event => setDraft({...draft,category:event.target.value})}/></label>
-          <label className="field"><span>活动折扣</span><input required inputMode="decimal" value={draft.rate} onChange={event => setDraft({...draft,rate:event.target.value})} placeholder="0.75"/></label>
-          <label className="field"><span>参考原申报价（可选）</span><input inputMode="decimal" value={reference} onChange={event => setReference(event.target.value)} placeholder="输入后预览托底策略"/></label>
+          <label className="field"><span>保存范围</span><select aria-label="保存范围" value={draft.scope}
+            onChange={event => setDraft({...draft,scope:event.target.value as SaveScope})}>
+            <option value="shared">保存为全店通用模板（所有店铺共享）</option>
+            {mall && <option value="shop">仅保存为当前店铺覆盖</option>}
+          </select></label>
+          <label className="field"><span>预设名称</span><input required maxLength={60} value={draft.name}
+            onChange={event => setDraft({...draft,name:event.target.value})}/></label>
+          <label className="field"><span>商品类目</span><input maxLength={60} value={draft.category} placeholder="留空时使用预设名称"
+            onChange={event => setDraft({...draft,category:event.target.value})}/></label>
+          <label className="field"><span>活动折扣</span><input required inputMode="decimal" value={draft.rate}
+            onChange={event => setDraft({...draft,rate:event.target.value})} placeholder="0.75"/></label>
+          <label className="field"><span>参考原申报价（可选）</span><input inputMode="decimal" value={reference}
+            onChange={event => setReference(event.target.value)} placeholder="输入后预览托底策略"/></label>
+          <label className="field"><span>自动匹配类目关键词</span><textarea rows={2} value={draft.keywords}
+            onChange={event => setDraft({...draft,keywords:event.target.value})} placeholder="男装T恤, T恤, t-shirt"/></label>
+          <label className="field"><span>定价方式</span><select aria-label="定价方式" value={draft.mode}
+            onChange={event => setDraft({...draft,mode:event.target.value as Draft['mode']})}>
+            <option value="specific">按规格分价（如毛毯/地垫）</option>
+            <option value="uniform">全规格统一价（如T恤，不区分尺码颜色）</option>
+          </select></label>
         </div>
-        <div className="tablewrap"><table className="activity-rule-table"><thead><tr>
-          <th>规格</th><th>希望出单价</th><th>严格活动线</th><th>第 1 轮</th><th>第 2 轮</th><th>第 3 轮</th><th>操作</th>
+        {!!data.observed_categories?.length && <div>
+          <p className="panelnote">{mall ? '本店已采集类目快选' : '已采集类目快选'}</p>
+          <div className="buttons" aria-label="已采集类目快选">
+            {data.observed_categories.map(keyword => <Button key={keyword} type="button" variant="outline"
+              aria-pressed={keywordsOf(draft.keywords).includes(keyword)} style={{borderRadius:'999px'}}
+              onClick={() => toggleKeyword(keyword)}>{keyword}</Button>)}
+          </div>
+        </div>}
+        {draft.mode === 'uniform' ? <>
+          <div className="formgrid">
+            <label className="field"><span>活动价格（元）</span><input inputMode="decimal" value={draft.uniformRule.activity}
+              onChange={event => setDraft({...draft,uniformRule:{...draft.uniformRule,activity:event.target.value}})}/></label>
+            <label className="field"><span>裸跑价格（元）</span><input required inputMode="decimal" value={draft.uniformRule.floor}
+              onChange={event => setDraft({...draft,uniformRule:{...draft.uniformRule,floor:event.target.value}})}/></label>
+          </div>
+          <p className="panelnote" aria-label="全规格还价预演">生效活动线 {money(uniformLine)}
+            {' · '}{uniformRounds.map((value,index) => '第 ' + (index + 1) + ' 轮 ' + value).join(' · ')}</p>
+        </> : <div className="tablewrap"><table className="activity-rule-table"><thead><tr>
+          <th>规格</th><th>活动价格</th><th>裸跑价格</th><th>生效活动线</th><th>第 1 轮</th><th>第 2 轮</th><th>第 3 轮</th><th>操作</th>
         </tr></thead><tbody>{draft.rules.map((rule,index) => {
-          const bare = priceCents(rule.floor);
-          const line = activityLineCents(bare,draft.rate);
-          const round = (values:number[]) => {
-            const price = values.find(value => Number.isSafeInteger(value) && (original === null || value < original));
-            return price == null ? '需人工核对' : money(price);
-          };
-          const bounds = bare && line ? [bare + 100,bare] : [];
-          const first = bare && line && original !== null ?
-            round([...(original - 500 >= bare + 100 ? [original - 500] : []), ...bounds]) : '原价 − ¥5.00';
+          const line = effectiveLine(rule,draft.rate);
+          const rounds = roundPreview(priceCents(rule.floor),line,original);
           return <tr key={index}>
-            <td><input required aria-label={`核价规格 ${index+1}`} value={rule.spec} onChange={event => editRule(index,'spec',event.target.value)} placeholder="如 60.21×39.86cm"/></td>
-            <td><input required aria-label={`希望出单价 ${index+1}`} inputMode="decimal" value={rule.floor} onChange={event => editRule(index,'floor',event.target.value)}/></td>
-            <td>{money(line)}</td><td>{first}</td><td>{line === null ? '—' : round([line + 100,line,...bounds])}</td><td>{line === null ? '—' : round(bounds)}</td>
+            <td><input required aria-label={'核价规格 ' + (index + 1)} value={rule.spec}
+              onChange={event => editRule(index,'spec',event.target.value)} placeholder="如 60×80in"/></td>
+            <td><input aria-label={'活动价格 ' + (index + 1)} inputMode="decimal" value={rule.activity}
+              onChange={event => editRule(index,'activity',event.target.value)}/></td>
+            <td><input required aria-label={'裸跑价格 ' + (index + 1)} inputMode="decimal" value={rule.floor}
+              onChange={event => editRule(index,'floor',event.target.value)}/></td>
+            <td>{money(line)}</td>{rounds.map((value,round) => <td key={round}>{value}</td>)}
             <td><Button type="button" variant="ghost" disabled={draft.rules.length === 1}
               onClick={() => setDraft({...draft,rules:draft.rules.filter((_,position) => index !== position)})}>移除</Button></td>
           </tr>;
-        })}</tbody></table></div>
-        <p className="panelnote">还价预演按平台价低于希望出单价计算。活动线精确向上取整到分。</p>
+        })}</tbody></table></div>}
+        <p className="panelnote">还价预演按平台价低于裸跑价格计算。旧预设的活动价格留空时，按活动折扣向上取整到分。</p>
         <div className="buttons">
-          <Button type="button" variant="outline" onClick={() => load('')}>新建空白预设</Button>
-          <Button type="button" variant="outline" disabled={draft.rules.length >= 100}
-            onClick={() => setDraft({...draft,rules:[...draft.rules,{spec:'',floor:''}]})}>添加规格</Button>
-          <Button type="submit">{busy ? '正在保存…' : '保存并生效'}</Button>
+          <Button type="button" variant="outline" onClick={() => load()}>新建空白预设</Button>
+          {draft.mode === 'specific' && <Button type="button" variant="outline" disabled={draft.rules.length >= 100}
+            onClick={() => setDraft({...draft,rules:[...draft.rules,blankRule()]})}>添加规格</Button>}
+          <Button type="submit">{busy ? '正在处理…' : '保存并生效'}</Button>
+          {removable && <Button type="button" variant="outline" onClick={remove}>{removeLabel}</Button>}
         </div>
         {result.text && <p className={'banner ' + (result.success ? 'success' : 'danger')} role={result.success ? 'status' : 'alert'}>{result.text}</p>}
       </fieldset>

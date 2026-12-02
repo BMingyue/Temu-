@@ -10,6 +10,71 @@ const sku = (platformCents = 5000, originalCents = 7500, adjustCount = 1, other 
   site:'美国站', spec:'60.21*39.86cm', platformCents, originalCents, adjustCount, ...other,
 });
 const preset = {name:'地垫', updated:'revision', scope:'shop', config:{discount_rate:'0.75', size_prices:rules}};
+const tshirtPreset = {name:'T恤', updated:'shirt-revision', scope:'shared', config:{category:'T恤',
+  category_match:{keywords:['男装T恤','t-shirt','tee'],platform_category_ids:['410']},
+  size_prices:{'全部规格':{floor:'18.00',activity_price:'30.00'}}}};
+const blanketPreset = {name:'毛毯', updated:'blanket-revision', scope:'shared', config:{category:'毛毯',
+  category_match:{keywords:['盖毯','午休毯']},size_prices:{
+    '60×80in':{floor:'80.00',activity_price:'107.00'}, '50×60in':{floor:'74.00',activity_price:'98.00'},
+    '40×50in':{floor:'56.00',activity_price:'75.00'},
+  }}};
+
+test('explicit activity prices and uniform fallback keep the exact cent boundaries', () => {
+  const shirt = tshirtPreset.config.size_prices;
+  for (const spec of ['S','M','XL','2XL','混合色','']) {
+    assert.equal(review.evaluateReviewRow(sku(3000,3500,4,{spec}),shirt).tier,'activity');
+    assert.equal(review.evaluateReviewRow(sku(1800,3500,4,{spec}),shirt).tier,'bare');
+  }
+  const blanket = blanketPreset.config.size_prices;
+  for (const [spec,line,bare] of [['60*80in',10700,8000],['50*60in',9800,7400],['40*50in',7500,5600]]) {
+    assert.equal(review.evaluateReviewRow(sku(line,12000,2,{spec}),blanket).tier,'activity');
+    assert.equal(review.evaluateReviewRow(sku(line - 1,12000,2,{spec}),blanket).tier,'bare');
+    assert.equal(review.evaluateReviewRow(sku(bare - 1,12000,2,{spec}),blanket).newPriceCents,line + 100);
+  }
+  for (const [original,count,expected] of [[8000,1,7500],[7480,1,7400],[12000,2,9900],[9900,2,9800],
+    [9800,2,7500],[7500,2,7400],[12000,3,7500],[7500,3,7400],[7400,3,null]]) {
+    assert.equal(review.evaluateReviewRow(sku(7399,original,count,{spec:'50*60in'}),blanket).newPriceCents,expected);
+  }
+  assert.equal(review.evaluateReviewRow(sku(7399,12000,4,{spec:'50×60in'}),blanket).action,'abandon');
+  assert.equal(review.evaluateReviewRow(sku(1800,3500,2,{spec:'M'}),{'*':{floor:'18',activity_price:'17'}}).reason,
+    '活动价格无效或低于裸跑价格');
+  const mixed = {...shirt, ...rules, '62.21×41.86cm':{floor:'50'}};
+  assert.equal(review.matchReviewRule('M',mixed).uniform,true);
+  assert.equal(review.matchReviewRule('60.21×39.86cm',mixed).uniform,false);
+  assert.match(review.matchReviewRule('61×40cm',mixed).warning,/命中多个/);
+  assert.equal(review.matchReviewRule('61×40cm',mixed).rule,null);
+});
+
+test('category tiers restrict uniform rules and prefer a store override on equal evidence', () => {
+  const rows = [sku(3000,3500,2,{spec:'S'}),sku(1800,3500,2,{spec:'M'})];
+  const context = {category:'男装 > 男装T恤'};
+  const override = {...tshirtPreset,scope:'shop',updated:'override'};
+  const global = {...tshirtPreset,scope:'global'};
+  const fallback = {...preset,config:{size_prices:{S:{floor:'25'},M:{floor:'25'}}}};
+  assert.equal(review.chooseBatchPreset(rows,[tshirtPreset,fallback],'auto',context).preset,tshirtPreset);
+  assert.equal(review.chooseBatchPreset(rows,[tshirtPreset,override],'auto',context).preset,override);
+  assert.equal(review.chooseBestPreset(rows,[tshirtPreset,override],'',context),override);
+  assert.equal(review.chooseBatchPreset(rows,[global],'auto',context).preset,null);
+  assert.equal(review.chooseBestPreset(rows,[global],'',context),global);
+  const unknown = {category:'户外雕像',title:'Halloween steel statue',skuCodes:['steel-101']};
+  const sculpture = [sku(3000,3500,2,{spec:'均码'})];
+  assert.equal(review.chooseBatchPreset(sculpture,[tshirtPreset,fallback],'auto',unknown).preset,null);
+  assert.equal(review.chooseBestPreset(sculpture,[tshirtPreset,fallback],'',unknown),null);
+  assert.equal(review.chooseBatchPreset(sculpture,[tshirtPreset],'lock:T恤',unknown).preset,tshirtPreset);
+  assert.equal(review.matchPresetCategory(tshirtPreset,{title:'Casual TEE - blue'}),2);
+  assert.equal(review.matchPresetCategory(tshirtPreset,{categoryId:'410'}),3);
+  assert.equal(review.matchPresetCategory(tshirtPreset,{skuCodes:['shirt-01']},[{name:'T恤',codeKeywords:['shirt']}]),2);
+  assert.equal(review.matchPresetCategory(tshirtPreset,{skuCodes:['sweatshirt-01']},[{name:'T恤',codeKeywords:['shirt']}]),0);
+  assert.equal(review.matchPresetCategory(tshirtPreset,{category:'男士睡衣、家居服上衣',title:"Men's Pajama Shirt"},
+    [{name:'T恤',codeKeywords:['shirt']}]),0);
+  assert.equal(review.matchPresetCategory(tshirtPreset,{categoryPath:['服饰','男士上衣']},
+    [{name:'T恤',platformCategoryNames:['服饰 > 男士上衣']}]),3);
+  const blankets = [sku(9800,12000,2,{spec:'50×60in'}),sku(10000,12000,2,{spec:'30×40in'})];
+  assert.match(review.chooseBatchPreset(blankets,[blanketPreset,tshirtPreset],'auto',{category:'小盖毯、午休毯'}).reason,
+    /已匹配「毛毯」类目，但未覆盖全部规格/);
+  assert.equal(review.chooseBestPreset(blankets,[blanketPreset,tshirtPreset],'T恤',{category:'小盖毯、午休毯'}),blanketPreset);
+  assert.equal(review.buildReviewPlan(blankets,blanketPreset)[1].manualRequired,true);
+});
 
 test('parses integer cents and ceilings exact rates', () => {
   for (const [bare,line] of [[3200,4267],[5200,6934],[7400,9867],[7800,10400]]) {
@@ -124,6 +189,7 @@ test('Bridge constrains top-level source page, cookie store and shop identity', 
   assert.equal(calls[0].url,url);
   assert.equal(calls[0].storeId,'firefox-container-1');
   assert.match(calls[1].url,/\/presets$/);
+  assert.deepEqual(calls[1].body,{mall_id:'111',source_url:url});
   assert.equal((await send(record)).ok,true);
   assert.deepEqual(calls[3].body,{mall_id:'111',skc_id:'123',source_url:url});
   assert.match(calls[3].url,/\/record$/);
@@ -134,6 +200,11 @@ test('Bridge constrains top-level source page, cookie store and shop identity', 
   mall = '';
   assert.match((await send({...presets,mall_id:'111'})).error,/无法确认当前店铺/);
   assert.equal(calls.filter(call => call.body).length,2);
+  mall = '111';
+  assert.equal((await send({...presets,skc_id:'1'.repeat(40),spu_id:'98765'})).ok,true);
+  assert.deepEqual(calls.at(-1).body,{mall_id:'111',source_url:url,skc_id:'1'.repeat(40),spu_id:'98765'});
+  assert.equal((await send({...presets,skc_id:'1'.repeat(41),spu_id:'abc'})).ok,true);
+  assert.deepEqual(calls.at(-1).body,{mall_id:'111',source_url:url});
 });
 
 const workbenchChrome = path.join(__dirname,'runtime/gpt-chrome/chrome-win64/chrome.exe');
@@ -494,8 +565,10 @@ async function withBatchPage(products, callback, bridge) {
       let current;
       const stamp = (event, extra) => timeline.push({event, skc:current?.skc, ...extra});
       function renderList() {
-        list.innerHTML = products.map(item => `<tr><td><span data-product-title="${item.title}">${item.title}</span> SPU: ${item.spu}</td>
-          <td>${item.skc}</td><td>${item.rows.map(row => `<div><span>${row.id}</span><span>${row.spec}</span><span>货号: -</span></div>`).join('')}</td>
+        list.innerHTML = products.map(item => `<tr><td><div data-product-title="${item.title}">${item.title}</div>
+          ${item.category ? `<div title="${item.categoryPath || ''}"><span>${item.category}</span></div>` : ''}
+          <div>SPU: ${item.spu}</div>${item.extraInfo || ''}</td>
+          <td>${item.skc}</td><td>${item.rows.map(row => `<div><span>${row.id}</span><span>${row.spec}</span><span>货号: ${row.skuCode || '-'}</span></div>`).join('')}</td>
           <td><button data-open="${item.skc}">查看并确认申报价格</button></td></tr>`).join('');
       }
       function renderDrawer() {
@@ -614,6 +687,61 @@ async function withBatchPage(products, callback, bridge) {
 
 const waitBatchText = (page, text, timeout = 12000) => page.locator(batchButton('status')).getByText(text).waitFor({timeout});
 const finishBatch = page => waitBatchText(page, '当页核价已完成。');
+
+test('browser batches shirts, blankets and doormats by category and leaves an unknown sculpture untouched',
+  batchBrowser, async () => {
+    const items = [
+      batchProduct(41,{title:'纯色圆领上衣',category:'男装...男装T恤',categoryPath:'男装 > 男装上衣 > 男装T恤',rows:[
+        {spec:'S',id:'730000000410',platform:'30.00'}, {spec:'M',id:'730000000411',platform:'18.00'},
+        {spec:'L',id:'730000000412',platform:'17.99'},
+      ]}),
+      batchProduct(42,{title:'柔软居家防寒用品',category:'家居...小盖毯、午休毯',categoryPath:'家居 > 寝具 > 小盖毯、午休毯',rows:[
+        {spec:'40*50in',id:'730000000420',original:'130.00',platform:'55.99'},
+        {spec:'50*60in',id:'730000000421',original:'130.00',platform:'73.99'},
+        {spec:'60*80in',id:'730000000422',original:'130.00',platform:'79.99'},
+      ]}),
+      batchProduct(43,{title:'防滑吸水配件',category:'家居、厨房和园艺...门口地垫',
+        categoryPath:'家居、厨房和园艺 > 地面用品 > 门口地垫'}),
+      batchProduct(44,{title:'Halloween steel statue',category:'户外雕像',
+        extraInfo:'<button>商品类目：男装T恤</button><section class="wawang-card" data-category-name="T恤">商品类目：T恤</section>',
+        rows:[{spec:'均码',id:'730000000440',skuCode:'steel-101'}]}),
+    ];
+    const mat = {...preset, config:{category:'地垫',size_prices:rules}};
+    const available = [tshirtPreset,blanketPreset,mat];
+    const bridged = message => {
+      if (message.type !== 'WORKBENCH_PRICE_REVIEW_PRESETS') return undefined;
+      const isMat = message.skc_id === items[2].skc;
+      return {ok:true,mall_id:'111',price_presets:available,product_rules:[{name:'地垫',platformCategoryIds:['813']}],
+        product_category:isMat ? {platformCategoryId:'813',platformCategoryPath:['家居','门口地垫'],categoryName:'地垫'} : null};
+    };
+    await withBatchPage(items,async ({page,messages,records,readTimeline}) => {
+      const strategy = page.locator(batchButton('strategy'));
+      assert.equal(await strategy.locator('option[value="auto"]').textContent(),'自动匹配类目预设');
+      await strategy.getByText('T恤（全店通用）',{exact:true}).waitFor({state:'attached'});
+      await page.locator(batchButton('start')).click();
+      await finishBatch(page);
+      assert.deepEqual(records().map(record => [record.body.skc_id,record.body.preset_name]),
+        [[items[0].skc,'T恤'],[items[1].skc,'毛毯'],[items[2].skc,'地垫']]);
+      const timeline = await readTimeline();
+      assert.deepEqual(timeline.filter(event => event.event === 'submit-click').map(event => event.prices),
+        [['','','31.00'],['76.00','99.00','108.00'],['70.34']]);
+      assert.deepEqual(timeline.filter(event => event.skc === items[3].skc).map(event => event.event),
+        ['opened','cancel-click','closed-cancel']);
+      for (const item of items) {
+        assert(messages.some(message => message.type === 'WORKBENCH_PRICE_REVIEW_PRESETS' &&
+          message.skc_id === item.skc && message.spu_id === item.spu));
+      }
+      assert.match(await page.locator(batchButton('summary')).textContent(),/已提交 3 · 待人工跳过 1 · 失败 0/);
+      assert.match(await page.locator(batchButton('manual')).textContent(),/Halloween steel statue.*未匹配预设规格/s);
+
+      await page.locator('[data-open="' + items[0].skc + '"]').click();
+      const panel = page.locator('#wbPriceReview');
+      await panel.getByText('识别类目：男装 > 男装上衣 > 男装T恤 · 已按类目匹配「T恤」',{exact:true}).waitFor();
+      assert((await panel.getByText(/活动价 ¥30.00 · 裸跑价 ¥18.00/).count()) === 3);
+      assert(await panel.getByRole('button',{name:'一键自动填入弹窗'}).isEnabled());
+      assert(await panel.getByRole('button',{name:'同步分类到工作台'}).isEnabled());
+    },bridged);
+  });
 
 test('browser auto submits through a bare Popover, ignores old confirms, supports direct close and waits for a refreshed list',
   batchBrowser, async () => {

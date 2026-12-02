@@ -4,6 +4,7 @@
   const PATH = '/newon/product-select';
   const TITLE = '查看并确认申报价格';
   const SUBMIT = '全部提交';
+  const UNIFORM_SPEC = '全部规格';
   const isSubmitButton = label => /^全部提交(?:\s*[（(]\s*\d+\s*项\s*[)）])?$/.test(clean(label));
   const ACTIONS = {
     accept:'申请调整更新申报价格',
@@ -41,9 +42,11 @@
   const folded = value => [...value].map(character => character === 'ı' ? character :
     character.toLowerCase().toUpperCase().toLowerCase()).join('');
 
-  function parseCents(value) {
+  function parseCents(value, allowYuan = true) {
     if (typeof value !== 'string' && typeof value !== 'number') return null;
-    const match = /^[¥￥]?\s*([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.([0-9]{1,2}))?(?:\s*元)?$/.exec(clean(value));
+    const amount = clean(value);
+    const match = /^[¥￥]?\s*([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.([0-9]{1,2}))?$/.exec(
+      allowYuan ? amount.replace(/\s*元$/, '') : amount);
     if (!match) return null;
     const whole = match[1].replace(/,/g, '').replace(/^0+(?=[0-9])/, '');
     if (whole.length > 14) return null;
@@ -111,6 +114,15 @@
       warning:target && matches.length > 1 ? '尺寸浮动范围命中多个预设，请核对尺寸规则' : ''};
   }
 
+  function matchReviewRule(value, rules = {}) {
+    const specific = Object.fromEntries(Object.entries(rules).filter(([key]) => key !== UNIFORM_SPEC && key !== '*'));
+    const match = matchSizeRule(value, specific);
+    if (match.rule || match.warning) return {...match, uniform:false};
+    const uniform = rules[UNIFORM_SPEC] || rules['*'];
+    return uniform ? {matchedSpec:UNIFORM_SPEC, rule:uniform, exact:false, uniform:true, warning:''} :
+      {...match, uniform:false};
+  }
+
   function evaluateReviewRow(row, sizePrices, discountRate = '0.75') {
     const result = {action:null, tier:'manual', manualRequired:true, newPriceCents:null,
       bareCents:null, activityLineCents:null, matchedSpec:'', warning:'', reason:''};
@@ -119,12 +131,18 @@
       ({...result, action, tier, manualRequired:false, newPriceCents, warning});
 
     if (clean(row.site) !== '美国站') return manual('仅自动处理美国站');
-    const match = matchSizeRule(row.spec, sizePrices);
+    const match = matchReviewRule(row.spec, sizePrices);
     if (!match.rule) return manual(match.warning || '未匹配预设规格');
-    const bare = parseCents(match.rule.floor);
+    const bare = parseCents(match.rule.floor, false);
     let line;
-    try { line = calcActivityLineCents(bare, discountRate); }
-    catch (error) { return manual(error.message); }
+    const explicit = match.rule.activity_price;
+    if (explicit != null && explicit !== '') {
+      line = parseCents(explicit, false);
+      if (!line || !bare || line < bare) return manual('活动价格无效或低于裸跑价格');
+    } else {
+      try { line = calcActivityLineCents(bare, discountRate); }
+      catch (error) { return manual(error.message); }
+    }
     Object.assign(result, {bareCents:bare, activityLineCents:line, matchedSpec:match.matchedSpec});
     const platform = integerCents(row.platformCents);
     if (platform === null) return manual('平台指导价无法识别');
@@ -155,42 +173,101 @@
       decide('requote', 'renegotiating', price, price === preferred ? '' : fallback);
   }
 
-  function buildReviewPlan(rows, preset) {
+  function buildReviewPlan(rows, preset, allowUniform = true) {
     const config = preset?.config || preset || {};
-    return rows.map(row => ({...row, ...evaluateReviewRow(row, config.size_prices || {}, config.discount_rate ?? '0.75')}));
+    const rules = config.size_prices || {};
+    const effective = allowUniform ? rules : Object.fromEntries(Object.entries(rules)
+      .filter(([key]) => key !== UNIFORM_SPEC && key !== '*'));
+    return rows.map(row => ({...row, ...evaluateReviewRow(row, effective, config.discount_rate ?? '0.75')}));
   }
 
-  function chooseBestPreset(rows, presets, activeName = '') {
-    const usRows = rows.filter(row => clean(row.site) === '美国站');
-    const shopPresets = presets.filter(preset => preset.scope !== 'global');
-    const choices = (shopPresets.length ? shopPresets : presets).map(preset => {
-      const matches = usRows.map(row => matchSizeRule(row.spec, preset.config?.size_prices));
-      return {preset, count:matches.filter(match => match.rule).length, exact:matches.filter(match => match.exact).length};
+  const writablePreset = preset => preset?.scope === 'shop' || preset?.scope === 'shared';
+  function effectivePresets(presets) {
+    const effective = new Map();
+    for (const preset of presets.filter(writablePreset)) {
+      if (!effective.has(preset.name) || effective.get(preset.name).scope !== 'shop') effective.set(preset.name, preset);
+    }
+    return [...effective.values()];
+  }
+
+  const escapeRegex = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  function keywordMatches(keyword, value) {
+    const word = clean(keyword).toLowerCase();
+    if (!word) return false;
+    const candidate = clean(value).toLowerCase();
+    return /^[\x20-\x7e]+$/.test(word) ?
+      new RegExp(`(?<![a-z0-9])${escapeRegex(word)}(?![a-z0-9])`).test(candidate) : candidate.includes(word);
+  }
+
+  function matchPresetCategory(preset, context, productRules = []) {
+    if (!context) return 0;
+    const config = preset.config || {};
+    const category = clean(config.category);
+    const linked = category && category !== '未分类' ? productRules.find(rule => rule.name === category) : null;
+    const ids = [...(config.category_match?.platform_category_ids || []), ...(linked?.platformCategoryIds || [])];
+    const keywords = [...(config.category_match?.keywords || []), ...(linked?.platformCategoryNames || [])];
+    const codeKeywords = linked?.codeKeywords || [];
+    if (category && category !== '未分类') keywords.push(category);
+    const paths = Array.isArray(context.categoryPath) ? context.categoryPath : [context.categoryPath];
+    const categoryTexts = [context.category, ...paths, paths.filter(Boolean).join(' > ')];
+    if ((validId(context.categoryId) && ids.includes(String(context.categoryId))) ||
+        (category && category !== '未分类' && context.catalogCategory === category) ||
+        keywords.some(word => categoryTexts.some(value => keywordMatches(word, value)))) return 3;
+    const supportingTexts = [context.title, ...(context.skuCodes || [])];
+    if (keywords.some(word => supportingTexts.some(value => keywordMatches(word, value))) ||
+        codeKeywords.some(word => (context.skuCodes || []).some(value => keywordMatches(word, value)))) return 2;
+    return 0;
+  }
+
+  function scorePresets(rows, presets, context, productRules, locked = false) {
+    const scores = presets.map(preset => {
+      const categoryTier = matchPresetCategory(preset, context, productRules);
+      const evaluated = rows.map(row => matchReviewRule(row.spec, preset.config?.size_prices));
+      const matches = evaluated.filter(match => match.rule && (!match.uniform || locked || categoryTier >= 2));
+      return {preset, matchedCount:matches.length,
+        categoryTier, exactCount:matches.filter(match => match.exact).length,
+        specificCount:matches.filter(match => !match.uniform).length, ambiguous:evaluated.some(match => match.warning)};
     });
-    choices.sort((a,b) => b.count - a.count || b.exact - a.exact ||
+    const tier = Math.max(0, ...scores.map(score => score.categoryTier));
+    return locked ? scores : scores.filter(score => score.categoryTier === tier);
+  }
+
+  const comparePresetScores = (a, b) => b.exactCount - a.exactCount || b.specificCount - a.specificCount ||
+    Number(b.preset.scope === 'shop') - Number(a.preset.scope === 'shop');
+  const categoryBasis = (preset, tier) => `已按${tier === 3 ? '类目' : '标题或货号'}匹配「${preset.name}」`;
+
+  function chooseBestPreset(rows, presets, activeName = '', context = null, productRules = []) {
+    const usRows = rows.filter(row => clean(row.site) === '美国站');
+    const available = effectivePresets(presets);
+    const preview = available.length ? available : presets.filter(preset => preset.scope === 'global');
+    const choices = scorePresets(usRows, preview, context, productRules)
+      .filter(score => score.categoryTier || score.matchedCount);
+    choices.sort((a,b) => comparePresetScores(a,b) ||
       Number(b.preset.name === activeName) - Number(a.preset.name === activeName));
     return choices[0]?.preset ?? null;
   }
 
-  function chooseBatchPreset(rows, presets, strategy = 'auto') {
-    const shopPresets = presets.filter(preset => preset.scope === 'shop');
+  function chooseBatchPreset(rows, presets, strategy = 'auto', context = null, productRules = []) {
+    const available = effectivePresets(presets);
     const locked = strategy.startsWith('lock:');
-    const candidates = locked ? shopPresets.filter(preset => preset.name === strategy.slice(5)) : shopPresets;
-    if (!candidates.length) return {preset:null, reason:locked ? '锁定的店铺预设已不存在' : '当前店铺没有价格预设'};
-    if (!rows.length) return {preset:null, reason:'核价弹窗没有可识别的行'};
-
-    const scores = candidates.map(preset => {
-      const matches = rows.map(row => matchSizeRule(row.spec, preset.config?.size_prices));
-      return {preset, matchedCount:matches.filter(match => match.rule).length,
-        exactCount:matches.filter(match => match.exact).length, ambiguous:matches.some(match => match.warning)};
-    });
-    const complete = scores.filter(score => score.matchedCount === rows.length)
-      .sort((a, b) => b.matchedCount - a.matchedCount || b.exactCount - a.exactCount);
-    if (!complete.length) return {preset:null, reason:scores.some(score => score.ambiguous) ?
-      '未匹配预设规格，存在尺寸浮动范围冲突' : '未匹配预设规格，没有店铺预设覆盖全部行'};
-    const tied = complete.filter(score => score.exactCount === complete[0].exactCount);
-    if (tied.length > 1) return {preset:null, reason:'店铺预设匹配冲突：' + tied.map(score => score.preset.name).join('、')};
-    return {preset:complete[0].preset, reason:''};
+    const candidates = locked ? available.filter(preset => preset.name === strategy.slice(5)) : available;
+    const failure = reason => ({preset:null, reason, matchBasis:''});
+    if (!candidates.length) return failure(locked ? '锁定的店铺预设已不存在' : '当前店铺没有价格预设');
+    if (!rows.length) return failure('核价弹窗没有可识别的行');
+    const scores = scorePresets(rows, candidates, context, productRules, locked);
+    const complete = scores.filter(score => score.matchedCount === rows.length).sort(comparePresetScores);
+    if (!complete.length) {
+      if (scores.some(score => score.ambiguous)) return failure('未匹配预设规格，存在尺寸浮动范围冲突');
+      if (!locked && scores.length === 1 && scores[0].categoryTier)
+        return failure(`已匹配「${scores[0].preset.name}」类目，但未覆盖全部规格`);
+      return failure('未匹配预设规格，没有店铺预设覆盖全部行');
+    }
+    const best = complete[0];
+    const tied = complete.filter(score => !comparePresetScores(best, score));
+    if (tied.length > 1) return failure('店铺预设匹配冲突：' + tied.map(score => score.preset.name).join('、'));
+    return {preset:best.preset, reason:'', matchBasis:locked ? `已锁定「${best.preset.name}」` :
+      best.categoryTier ? categoryBasis(best.preset, best.categoryTier) : `已按规格匹配「${best.preset.name}」`};
   }
 
   function summarizeSpuClassification(rows) {
@@ -361,6 +438,109 @@
     return found.length === 1 ? found[0] : '';
   }
 
+  const CATEGORY_ATTRIBUTES = ['data-category-name', 'data-category', 'data-cat-name', 'data-leaf-category'];
+  const METADATA_NOISE = '[hidden],[aria-hidden="true"],#wbPriceReview,#wbPriceReviewFab,#wbPriceReviewNotice,[id*="wawang" i],[class*="wawang" i],[id*="frog" i],[class*="蛙网"]';
+  const PRODUCT_NOISE = `button,a,script,style,[role="button"],[role="link"],${METADATA_NOISE}`;
+  const CATEGORY_LABEL = /^(?:商品)?类目\s*[:：]\s*/;
+  const PRODUCT_META = /^(?:站点|SPU|SKC|SKU(?:货号)?|货号)(?=\s|[:：]|$)/i;
+
+  function productInfoRoot(root) {
+    if (!root.matches('tr,[role="row"]')) return root;
+    const cells = [...root.children].filter(node => node.matches('td,[role="cell"],[role="gridcell"]'));
+    const headers = [...(root.closest('table')?.tHead?.rows?.[0]?.cells || [])];
+    const position = headers.findIndex(cell => /商品信息/.test(text(cell)));
+    return cells[position] || cells.find(cell => !cell.querySelector('input[type="checkbox"],[role="checkbox"]'));
+  }
+
+  function productInfoLines(root, skipTables = false) {
+    const lines = [];
+    let fragments = [];
+    function flush() {
+      const value = clean(fragments.map(part => part.value).join(' '));
+      if (value) lines.push({value, nodes:unique(fragments.map(part => part.node))});
+      fragments = [];
+    }
+    function visit(node) {
+      if (node.nodeType === 3) {
+        const parts = node.textContent.split(/[\r\n]+/);
+        parts.forEach((value, index) => {
+          if (index && clean(value)) flush();
+          if (clean(value)) fragments.push({value, node:node.parentElement});
+        });
+        return;
+      }
+      if (node.nodeType !== 1 || node.matches(PRODUCT_NOISE) ||
+          (skipTables && node.matches('table,[role="table"],[role="grid"]'))) return;
+      const block = node.matches('div,p,li,section,header,article,br,td,th,tr,dt,dd,h1,h2,h3,h4');
+      if (block) flush();
+      for (const child of node.childNodes) visit(child);
+      if (block) flush();
+    }
+    visit(root);
+    flush();
+    return lines;
+  }
+
+  function productCategory(root) {
+    if (!root) return '';
+    const selector = CATEGORY_ATTRIBUTES.map(attribute => `[${attribute}]`).join(',');
+    const labeled = [root, ...root.querySelectorAll(selector)].filter(node => !node.closest(METADATA_NOISE));
+    for (const attribute of CATEGORY_ATTRIBUTES) {
+      const values = unique(labeled.map(node => clean(node.getAttribute(attribute)).replace(CATEGORY_LABEL, ''))
+        .filter(value => value !== '-' && !validId(value)));
+      if (values.length) return values.length === 1 ? values[0] : '';
+    }
+    const info = productInfoRoot(root);
+    if (!info) return '';
+    const lines = productInfoLines(info, true);
+    const complete = ({value, nodes}) => {
+      const category = value.replace(CATEGORY_LABEL, '').split(/\s+(?=(?:站点|SPU|SKC|SKU|货号)\s*[:：])/i)[0];
+      const visibleParts = category.split(/(?:…+|\.{2,})/).map(clean).filter(Boolean);
+      for (const node of nodes) {
+        for (let candidate = node; candidate && info.contains(candidate); candidate = candidate.parentElement) {
+          const tooltip = clean(candidate.getAttribute('title')).replace(CATEGORY_LABEL, '');
+          if (tooltip && visibleParts.length && visibleParts.every(part => tooltip.includes(part))) return tooltip;
+        }
+      }
+      return category;
+    };
+    const explicit = lines.find(line => CATEGORY_LABEL.test(line.value));
+    if (explicit) return complete(explicit);
+    const marker = lines.findIndex(line => PRODUCT_META.test(line.value));
+    const title = productTitle(root);
+    const candidates = lines.slice(0, marker < 0 ? lines.length : marker);
+    const confirmedTitle = candidates.findIndex(line => title && line.value.includes(title));
+    const path = candidates.findLast((line, index) => index > confirmedTitle && /\p{Script=Han}/u.test(line.value) &&
+      /…|\.{2,}|[>＞›→/]/.test(line.value));
+    if (path) return complete(path);
+    const leaf = marker >= 2 ? candidates.at(-1) : null;
+    if (leaf && /[\p{Script=Han}]/u.test(leaf.value) && !/[：:]/.test(leaf.value) &&
+        (confirmedTitle < 0 || confirmedTitle < candidates.length - 1)) return complete(leaf);
+    return '';
+  }
+
+  function productSkuCodes(root) {
+    if (!root) return [];
+    return unique(productInfoLines(root).flatMap(({value}) =>
+      [...value.matchAll(/(?:SKU\s*)?货号\s*[:：]\s*(.*?)(?=\s*(?:(?:SKU\s*)?货号|SPU|SKC|站点)\s*[:：]|$)/gi)]
+        .map(match => clean(match[1])).filter(code => code && !/^[-—–]+$/.test(code))));
+  }
+
+  function categoryContext(drawer, catalog) {
+    const official = catalog && !catalog.platformCategoryConflict ? catalog : null;
+    // Inferred catalog labels can be based on dimensions or a code substring.
+    // Match actual codes here so the stricter word boundaries still apply.
+    const inferred = ['sku_code', 'spec_preset', 'conflict', 'missing', 'platform_conflict'];
+    return {title:drawer?.title, category:drawer?.category || official?.platformCategoryName,
+      categoryId:official?.platformCategoryId, categoryPath:official?.platformCategoryPath,
+      catalogCategory:catalog && !inferred.includes(catalog.categorySource) ? catalog.categoryName : '',
+      skuCodes:unique([...(drawer?.skuCodes || []), ...(catalog?.skuCodes || [])])};
+  }
+
+  function presetIdentityFields(drawer) {
+    return {...(validId(drawer?.skc) ? {skc_id:drawer.skc} : {}), ...(validId(drawer?.spu) ? {spu_id:drawer.spu} : {})};
+  }
+
   function rowKey(row) {
     return JSON.stringify([row.sku_id, row.spec, row.site, row.adjustCount, row.originalCents, row.platformCents]);
   }
@@ -463,7 +643,8 @@
     const identity = row => row.sku_id ? JSON.stringify([row.site, row.sku_id]) : row.key;
     for (const row of rows) counts.set(identity(row), (counts.get(identity(row)) || 0) + 1);
     for (const row of rows) row.ambiguous = !!row.identityWarning || counts.get(identity(row)) !== 1;
-    return {root, skc, spu:ownSpu || related.spu || '', title:productTitle(root) || related.title || '', rows};
+    return {root, skc, spu:ownSpu || related.spu || '', title:productTitle(root) || related.title || '',
+      category:productCategory(root) || related.category || '', skuCodes:unique([...productSkuCodes(root), ...(related.skuCodes || [])]), rows};
   }
 
   const ASSISTANT_UI = '#wbPriceReview,#wbPriceReviewFab,#wbPriceReviewNotice';
@@ -563,7 +744,8 @@
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {normalizeSpec, parseCents, parseAdjustCount, calcActivityLineCents, matchSizeRule, evaluateReviewRow,
-      buildReviewPlan, chooseBestPreset, chooseBatchPreset, summarizeSpuClassification, inspectDrawerFromRoot, drawerDiagnostic};
+      matchReviewRule, productCategory, productSkuCodes, matchPresetCategory, buildReviewPlan, chooseBestPreset,
+      chooseBatchPreset, summarizeSpuClassification, inspectDrawerFromRoot, drawerDiagnostic};
     return;
   }
 
@@ -662,7 +844,7 @@
         if (id) skus.push({id, spec:''});
       } catch { /* Multiple unlabeled SKUs cannot be assigned to rows. */ }
     }
-    return {skc, spu, title:productTitle(root), skus};
+    return {skc, spu, title:productTitle(root), category:productCategory(root), skuCodes:productSkuCodes(root), skus};
   }
 
   let recentProduct = null;
@@ -737,6 +919,7 @@
     if (skc && fallback?.skc === skc) return fallback;
     const prefix = skc ? '' : truncatedSkcPrefix(root);
     if (!skc && !prefix) return fallback || {};
+    const matchingFallback = fallback?.skc && (skc ? fallback.skc === skc : fallback.skc.startsWith(prefix));
     const matches = all(document, 'tr,[role="row"],[data-skc-id],[data-product-skc-id]').filter(node => {
       if (root.contains(node) || node.contains(root)) return false;
       const needle = skc || prefix;
@@ -753,13 +936,15 @@
         if (skc ? item.skc === skc : item.skc.startsWith(prefix)) related.push(item);
       } catch { /* A row containing several SKCs cannot corroborate identity. */ }
     }
-    if (!related.length) return fallback?.skc && (!prefix || fallback.skc.startsWith(prefix)) ? fallback : (skc ? {skc} : {});
+    if (!related.length) return matchingFallback ? fallback : (skc ? {skc} : {});
     const skcs = unique(related.map(item => item.skc));
-    if (skcs.length !== 1) return fallback || (skc ? {skc} : {});
+    if (skcs.length !== 1) return matchingFallback ? fallback : (skc ? {skc} : {});
     const resolvedSkc = skcs[0];
     const spus = unique(related.map(item => item.spu));
     const titles = unique(related.map(item => item.title));
+    const categories = unique(related.map(item => item.category));
     return {skc:resolvedSkc, spu:spus.length === 1 ? spus[0] : '', title:titles.length === 1 ? titles[0] : '',
+      category:categories.length === 1 ? categories[0] : '', skuCodes:unique(related.flatMap(item => item.skuCodes)),
       skus:related.flatMap(item => item.skus)};
   }
 
@@ -1098,7 +1283,7 @@
   }
 
   function setBatchPresetOptions(result) {
-    batchPresetOptions = (result.price_presets || []).filter(preset => preset.scope === 'shop');
+    batchPresetOptions = effectivePresets(result.price_presets || []);
     renderBatch();
   }
 
@@ -1112,8 +1297,9 @@
     }
   }
 
-  async function batchPresets(run) {
-    const result = await send('WORKBENCH_PRICE_REVIEW_PRESETS', run.mallId ? {mall_id:run.mallId} : {});
+  async function batchPresets(run, drawer) {
+    const result = await send('WORKBENCH_PRICE_REVIEW_PRESETS',
+      {...(run.mallId ? {mall_id:run.mallId} : {}), ...presetIdentityFields(drawer)});
     assertBatch(run);
     if (!validId(result.mall_id)) throw Error('无法确认当前店铺，请检查登录状态');
     if (run.mallId && run.mallId !== String(result.mall_id)) throw Error('店铺已切换，当页核价已中止');
@@ -1385,36 +1571,46 @@
     run.handledSkcs.add(drawer.skc);
     let phase = 'presets';
     try {
-      const latest = await batchPresets(run);
+      const latest = await batchPresets(run, drawer);
       await batchReady(run);
       if (findDrawer()?.root !== shell.root || loadingVisible(shell.root)) throw Error('核价抽屉已切换或重新加载');
       const live = inspectBatchDrawer(shell, drawer.context);
       if (live.skc !== drawer.skc || !live.rows.length) throw Error('核价商品或行数已变化');
-      const selection = chooseBatchPreset(live.rows, latest.price_presets || [], run.strategy);
+      const selection = chooseBatchPreset(live.rows, latest.price_presets || [], run.strategy,
+        categoryContext(live, latest.product_category), latest.product_rules);
       phase = 'preflight';
       if (!selection.preset) throw Error(selection.reason);
       const selected = selection.preset;
       const plan = batchPreflight(live, selected);
+      item.matchBasis = selection.matchBasis;
       phase = 'fill';
       scan();
       if (active?.root === shell.root) {
         mall = run.mallId;
         presets = latest.price_presets || [];
+        active.productRules = latest.product_rules;
+        active.catalogCategory = latest.product_category;
+        active.batchMatchBasis = selection.matchBasis;
+        active.selectedPreset = run.strategy.startsWith('lock:') ? selected.name : '';
         chosen = selected;
         renderOptions();
         redraw();
       }
-      batchStatus(run, `正在填表并核验 ${plan.length} 行 · SKC ${drawer.skc}`);
+      batchStatus(run, `正在填表并核验 ${plan.length} 行 · SKC ${drawer.skc} · ${selection.matchBasis}`);
       const session = {root:shell.root, context:live.context, skc:drawer.skc, check:() => assertBatch(run)};
       await fillBatch(run, session, plan);
       await batchReady(run);
       verifyBatch(session, plan);
       phase = 'verifyPreset';
-      const fresh = await batchPresets(run);
+      const fresh = await batchPresets(run, live);
       await batchReady(run);
       phase = 'fill';
-      const current = chooseBatchPreset(plan, fresh.price_presets || [], run.strategy);
+      const currentDrawer = inspectBatchDrawer(shell, live.context);
+      if (currentDrawer.skc !== live.skc) throw Error('核价商品已变化');
+      const current = chooseBatchPreset(plan, fresh.price_presets || [], run.strategy,
+        categoryContext(currentDrawer, fresh.product_category), fresh.product_rules);
       if (current.preset?.name !== selected.name || current.preset?.updated !== selected.updated ||
+          current.preset?.scope !== selected.scope ||
           JSON.stringify(current.preset?.config) !== JSON.stringify(selected.config))
         throw Error(current.reason || '店铺预设已变化，请重新核对商品');
       phase = 'submit';
@@ -1536,13 +1732,13 @@
     fab.querySelector('[data-pr-next]').disabled = inProgress;
     const strategy = fab.querySelector('[data-batch-strategy]');
     strategy.disabled = inProgress;
-    const names = [...new Set(batchPresetOptions.map(preset => preset.name))];
-    const optionSignature = JSON.stringify(names);
+    const options = [...new Map(batchPresetOptions.map(preset => [preset.name, preset])).values()];
+    const optionSignature = JSON.stringify(options.map(preset => [preset.name, preset.scope]));
     if (strategy.dataset.options !== optionSignature) {
       const selected = strategy.value;
-      strategy.replaceChildren(new Option('自动匹配店铺预设', 'auto'),
-        ...names.map(name => new Option(name, 'lock:' + name)));
-      strategy.value = names.includes(selected.slice(5)) ? selected : 'auto';
+      strategy.replaceChildren(new Option('自动匹配类目预设', 'auto'), ...options.map(preset =>
+        new Option(preset.name + (preset.scope === 'shared' ? '（全店通用）' : '（本店）'), 'lock:' + preset.name)));
+      strategy.value = options.some(preset => preset.name === selected.slice(5)) ? selected : 'auto';
       strategy.dataset.options = optionSignature;
     }
     const manual = fab.querySelector('[data-batch-manual]');
@@ -1639,7 +1835,8 @@
     </div>
     <div data-body>
       <p data-product></p>
-      <label>店铺价格预设 <select aria-label="核价价格预设"></select></label>
+      <small data-category-match hidden></small>
+      <label>价格预设 <select aria-label="核价价格预设"></select></label>
       <button type="button" data-reload>重新读取</button>
       <ol aria-label="逐行核价预览"></ol>
       <p data-extra hidden></p>
@@ -1669,7 +1866,8 @@
     }).catch(() => {});
     panel.querySelector('select').addEventListener('change', event => {
       active.selectedPreset = event.target.value;
-      chosen = presets.find(preset => preset.name === event.target.value);
+      active.autoChoiceSignature = null;
+      choosePreset(active);
       status('');
       redraw();
     });
@@ -1757,7 +1955,7 @@
         <div class="pr-head"><span>上新核价助手</span><button type="button" class="pr-close" title="收起">×</button></div>
         <p class="pr-meta" data-pr-meta></p>
         <label>模式<select data-batch-mode><option value="auto">全自动提交当页</option><option value="relay">半自动接力当页</option></select></label>
-        <label>预设<select data-batch-strategy><option value="auto">自动匹配店铺预设</option></select></label>
+        <label>预设<select data-batch-strategy><option value="auto">自动匹配类目预设</option></select></label>
         <div class="pr-actions">
           <button type="button" class="pr-primary" data-batch-start>开始核价当页</button>${batchControls}
         </div>
@@ -1841,24 +2039,29 @@
   function renderOptions() {
     const select = panel.querySelector('select');
     select.replaceChildren();
-    if (!presets.length) select.add(new Option('暂无可用预设', ''));
+    select.add(new Option(presets.length ? '自动匹配类目预设' : '暂无可用预设', ''));
+    const suffix = {global:'（旧全局预览）', shared:'（全店通用）', shop:'（本店覆盖）'};
     for (const preset of presets) select.add(new Option(
-      preset.scope === 'global' ? preset.name + '（旧全局预览）' : preset.name, preset.name));
+      preset.name + (suffix[preset.scope] || ''), preset.name));
     select.value = chosen?.name || '';
   }
 
   async function loadPresets(session) {
     if (!session || session.loading || batchInProgress()) return;
     session.loading = true;
+    const identity = presetIdentityFields(session.drawer);
+    session.presetIdentity = JSON.stringify(identity);
     status('正在读取当前店铺的价格预设…');
     redraw();
     try {
-      const result = await send('WORKBENCH_PRICE_REVIEW_PRESETS');
+      const result = await send('WORKBENCH_PRICE_REVIEW_PRESETS', identity);
       if (active !== session || batchInProgress()) return;
       if (mall !== result.mall_id) session.selectedPreset = '';
       mall = result.mall_id;
       presets = result.price_presets || [];
       session.activePreset = result.active_preset;
+      session.productRules = result.product_rules;
+      session.catalogCategory = result.product_category;
       session.autoChoiceSignature = null;
       choosePreset(session);
       status(presets.length ? '' : '请在明月工作台保存当前店铺的价格预设', presets.length ? '' : 'warning');
@@ -1871,18 +2074,22 @@
       status(error.message, 'warning');
     } finally {
       session.loading = false;
-      if (active === session) redraw();
+      if (active === session) {
+        redraw();
+        if (session.presetIdentity !== JSON.stringify(presetIdentityFields(session.drawer))) schedule();
+      }
     }
   }
 
   function choosePreset(session) {
     if (session.autoChoiceSignature !== null && session.selectedPreset) return;
     const rows = session.drawer?.rows || [];
-    const signature = JSON.stringify(rows.map(row => [row.spec, row.site]));
+    const context = categoryContext(session.drawer, session.catalogCategory);
+    const signature = JSON.stringify([context, rows.map(row => [row.spec, row.site])]);
     if (session.autoChoiceSignature === signature) return;
     session.autoChoiceSignature = signature;
     chosen = presets.find(preset => preset.name === session.selectedPreset) ||
-      chooseBestPreset(rows, presets, session.activePreset);
+      chooseBestPreset(rows, presets, session.activePreset, context, session.productRules);
     session.selectedPreset = chosen?.name === session.selectedPreset ? session.selectedPreset : '';
     renderOptions();
   }
@@ -1894,7 +2101,14 @@
     panel.querySelector('[data-product]').textContent = drawer?.skc ?
       [drawer.title, drawer.spu && 'SPU ' + drawer.spu, 'SKC ' + drawer.skc].filter(Boolean).join(' · ') :
       (error || '尚未确认完整 SKC ID，请从商品列表重新打开核价弹窗');
-    const plan = buildReviewPlan(drawer?.rows || [], chosen);
+    const context = categoryContext(drawer, active.catalogCategory);
+    const category = panel.querySelector('[data-category-match]');
+    const tier = chosen ? matchPresetCategory(chosen, context, active.productRules) : 0;
+    category.textContent = [context.category && `识别类目：${context.category}`, active.batchMatchBasis ||
+      (chosen && !active.selectedPreset && (tier ? categoryBasis(chosen, tier) : `已按规格匹配「${chosen.name}」`))]
+      .filter(Boolean).join(' · ');
+    category.hidden = !category.textContent;
+    const plan = buildReviewPlan(drawer?.rows || [], chosen, !!active.selectedPreset || tier >= 2);
     const signature = JSON.stringify(plan.map(row => [
       row.key, row.tier, row.manualRequired, row.ambiguous, row.bareCents, row.activityLineCents,
       row.newPriceCents, row.warning, row.reason, row.selectedAction, row.enteredPriceCents
@@ -1909,7 +2123,7 @@
         const manual = row.manualRequired || row.ambiguous;
         entry.dataset.tier = manual ? 'manual' : row.tier;
         heading.textContent = [row.spec || '规格待识别', row.site || '站点待识别', row.sku_id && 'SKU ' + row.sku_id].filter(Boolean).join(' · ');
-        prices.textContent = `希望出单价 ${money(row.bareCents)} · 活动线 ${money(row.activityLineCents)} · 平台价 ${money(row.platformCents)} · 改价 ${parseAdjustCount(row.adjustCount) ?? '待核对'} 次`;
+        prices.textContent = `活动价 ${money(row.activityLineCents)} · 裸跑价 ${money(row.bareCents)} · 平台价 ${money(row.platformCents)} · 改价 ${parseAdjustCount(row.adjustCount) ?? '待核对'} 次`;
         action.textContent = manual ? TIERS.manual :
           `${TIERS[row.tier]} · ${ACTIONS[row.action]}${row.newPriceCents === null ? '' : ' ' + money(row.newPriceCents)}`;
         note.textContent = row.identityWarning || (row.ambiguous ? '存在不能唯一定位的重复行' : row.reason || row.warning);
@@ -1930,7 +2144,7 @@
     extra.hidden = !missing;
     extra.dataset.tone = 'warning';
     extra.textContent = missing ? `右侧有 ${missing} 行附加列尚未填写，请在提交前检查。` : '';
-    const allowed = !!drawer?.skc && !!chosen && chosen.scope === 'shop' && !!mall && !loading;
+    const allowed = !!drawer?.skc && writablePreset(chosen) && !!mall && !loading;
     const locked = busy || batchInProgress();
     panel.querySelector('[data-fill]').disabled = locked || !allowed || !plan.some(row => !row.manualRequired && !row.ambiguous);
     panel.querySelector('[data-sync]').disabled = !allowed || locked;
@@ -1941,7 +2155,7 @@
   }
 
   async function fill() {
-    if (!active?.drawer?.skc || busy || batchInProgress() || chosen?.scope !== 'shop') return;
+    if (!active?.drawer?.skc || busy || batchInProgress() || !writablePreset(chosen)) return;
     active.fillInterrupted = '';
     const session = {...active, active, skc:active.drawer.skc};
     const preset = chosen;
@@ -1951,15 +2165,19 @@
     const failures = [];
     let applied = 0;
     try {
-      const result = await send('WORKBENCH_PRICE_REVIEW_PRESETS', {mall_id:mall});
+      const result = await send('WORKBENCH_PRICE_REVIEW_PRESETS', {mall_id:mall, ...presetIdentityFields(session.drawer)});
       if (session.active.fillInterrupted) throw Error(session.active.fillInterrupted);
       const latest = result.price_presets?.find(candidate => candidate.name === preset.name);
-      if (latest?.scope !== 'shop' || latest.updated !== preset.updated) throw Error('价格预设已变化，请重新读取后再填表');
+      if (latest?.scope !== preset.scope || latest.updated !== preset.updated) throw Error('价格预设已变化，请重新读取后再填表');
       const shell = findDrawer();
       if (!shell || shell.root !== session.root) throw Error('核价弹窗已切换或关闭');
       const drawer = inspect(shell, session.context);
       if (drawer.skc !== session.skc) throw Error('核价商品已变化');
-      const plan = buildReviewPlan(drawer.rows, preset);
+      const context = categoryContext(drawer, result.product_category);
+      if (!session.selectedPreset && chooseBestPreset(drawer.rows, result.price_presets || [], result.active_preset,
+        context, result.product_rules)?.name !== preset.name) throw Error('商品类目匹配已变化，请重新读取后再填表');
+      const plan = buildReviewPlan(drawer.rows, preset, !!session.selectedPreset ||
+        matchPresetCategory(preset, context, result.product_rules) >= 2);
       for (const planned of plan.filter(row => !row.manualRequired && !row.ambiguous)) {
         try {
           const row = await waitFor(() => currentRow(session, planned.key), 'SKU 行已变化');
@@ -1980,7 +2198,7 @@
   function capture(kind, snapshot) {
     if (!snapshot) {
       const shell = findDrawer();
-      if (!active || !shell || shell.root !== active.root || !mall || chosen?.scope !== 'shop')
+      if (!active || !shell || shell.root !== active.root || !mall || !writablePreset(chosen))
         throw Error('请先确认弹窗与当前店铺价格预设');
       const drawer = inspect(shell, active.context);
       if (!drawer.skc || active.drawer?.skc !== drawer.skc) throw Error('无法确认当前核价商品的完整 SKC ID');
@@ -2100,7 +2318,7 @@
       active.drawer = null;
       active.error = error.message;
     }
-    if (opening) loadPresets(active);
+    if (opening || active.presetIdentity !== JSON.stringify(presetIdentityFields(active.drawer))) loadPresets(active);
     redraw();
     updateFab();
   }

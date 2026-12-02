@@ -11,7 +11,7 @@ type PriceMode = 'spec' | 'uniform' | 'original';
 type Adjustment = 'amount' | 'percent';
 type Variant = {skuId?: unknown; skcId?: unknown; specification?: string; declaredPrice?: unknown; currency?: string};
 export type PriceAdjustmentProduct = {spuId: string; skus: Variant[]};
-type PriceRule = {floor?: string; target_daily?: string};
+type PriceRule = {floor?: string; target_daily?: string; activity_price?: string};
 type Preset = {name: string; scope: string; config: {size_prices: Record<string, PriceRule>}};
 type PresetResponse = {ok?: boolean; error?: string; mall_id?: string; active_preset?: string; price_presets?: Preset[]};
 type PriceRow = {
@@ -54,12 +54,12 @@ function compareEdge(left: string, right: string) {
 // The saved pricing rules use exact dimensions first, then a unique match
 // within two units per edge. Unit mismatches and ties require manual pricing.
 function matchRule(spec: string, rules: Record<string, PriceRule>) {
-  if (!spec) return undefined;
   const dimensions = /^([0-9]+(?:\.[0-9]+)?)×([0-9]+(?:\.[0-9]+)?)(cm|in)$/;
   const target = dimensions.exec(spec);
   const exact: PriceRule[] = [];
   const near: PriceRule[] = [];
   for (const [key, rule] of Object.entries(rules)) {
+    if (key === '全部规格' || key === '*') continue;
     const normalized = specification(key);
     if (!target) {
       if (normalized.toLowerCase() === spec.toLowerCase()) exact.push(rule);
@@ -73,7 +73,8 @@ function matchRule(spec: string, rules: Record<string, PriceRule>) {
     else if (first.near && second.near) near.push(rule);
   }
   const matches = exact.length ? exact : near;
-  return matches.length === 1 ? matches[0] : undefined;
+  if (matches.length > 1) return undefined;
+  return matches[0] || rules['全部规格'] || rules['*'];
 }
 
 function prepareRows(products: PriceAdjustmentProduct[], productType: ProductType) {
@@ -180,8 +181,8 @@ export default function PriceAdjustmentModal({mall, filtered, selected, onClose}
       const body = await response.json() as PresetResponse;
       if (!response.ok || body.ok === false || body.mall_id !== mall) throw Error(body.error || '读取本店价格预设失败。');
       const items = (Array.isArray(body.price_presets) ? body.price_presets : []).filter(preset =>
-        preset.scope === 'shop' && Object.values(preset.config?.size_prices || {}).some(rule =>
-          validCents(priceInput(rule?.floor || '')) || validCents(priceInput(rule?.target_daily || ''))));
+        (preset.scope === 'shop' || preset.scope === 'shared') && Object.values(preset.config?.size_prices || {}).some(rule =>
+          validCents(priceInput(rule?.floor || '')) || validCents(priceInput(rule?.activity_price || rule?.target_daily || ''))));
       if (!controller.signal.aborted) setPresetState({items, active: body.active_preset || '', error: ''});
     }).catch(error => {
       if (!controller.signal.aborted) setPresetState({items: [], active: '', error: error.message});
@@ -271,10 +272,13 @@ function PriceDetails({productType, products, presetState}: {
     setError('');
   }
 
-  function applyPreset(field: keyof PriceRule) {
+  function applyPreset(field: 'floor' | 'target_daily') {
     if (!selectedPreset) return;
     apply(rows, row => {
-      const matched = [...row.specifications].map(spec => priceInput(matchRule(spec, selectedPreset.config.size_prices)?.[field] || ''));
+      const matched = [...row.specifications].map(spec => {
+        const rule = matchRule(spec, selectedPreset.config.size_prices);
+        return priceInput((field === 'target_daily' && rule?.activity_price) || rule?.[field] || '');
+      });
       const unique = new Set(matched);
       if (unique.size === 1 && validCents(matched[0])) return {value: centsText(matched[0])};
       return {value: '', issue: '预设规格或价格未能唯一匹配，请手动填写。'};

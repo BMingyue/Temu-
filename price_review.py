@@ -4,15 +4,19 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from urllib.parse import urlsplit
 
 import activity_jobs
+import product_rules
 
 
 MAX_CENTS = 9_007_199_254_740_991
+UNIFORM_SPEC = "全部规格"
+SHARED_PREFIX = "price_review_shared:"
 SOURCE_PATH = "/newon/product-select"
 SOURCE_HOSTS = ("agentseller.temu.com", "agentseller-us.temu.com")
 ACTIONS = ("accept", "requote", "abandon")
@@ -96,6 +100,17 @@ def calc_activity_line_cents(bare_cents, discount_rate="0.75"):
     return result
 
 
+def match_review_rule(spec, size_prices):
+    specific = {key: rule for key, rule in size_prices.items() if key not in (UNIFORM_SPEC, "*")}
+    matched, rule, error = activity_jobs.match_size_rule(spec, specific)
+    if rule is not None or error:
+        return matched, rule, error, False
+    for key in (UNIFORM_SPEC, "*"):
+        if key in size_prices:
+            return UNIFORM_SPEC, size_prices[key], "", True
+    return matched, None, "", False
+
+
 def evaluate_review_row(row, size_prices, discount_rate="0.75"):
     result = {
         "action": None, "tier": "manual", "manualRequired": True, "newPriceCents": None,
@@ -112,14 +127,20 @@ def evaluate_review_row(row, size_prices, discount_rate="0.75"):
 
     if _label(row.get("site"), 60) != "美国站":
         return manual("仅自动处理美国站")
-    matched, rule, error = activity_jobs.match_size_rule(row.get("spec"), size_prices)
+    matched, rule, error, _ = match_review_rule(row.get("spec"), size_prices)
     if rule is None:
         return manual(error or "未匹配预设规格")
     bare = parse_cents(rule.get("floor"))
-    try:
-        line = calc_activity_line_cents(bare, discount_rate)
-    except ValueError as error:
-        return manual(str(error))
+    explicit = rule.get("activity_price")
+    if explicit not in (None, ""):
+        line = parse_cents(explicit)
+        if not line or not bare or line < bare:
+            return manual("活动价格无效或低于裸跑价格")
+    else:
+        try:
+            line = calc_activity_line_cents(bare, discount_rate)
+        except ValueError as error:
+            return manual(str(error))
     result.update(bareCents=bare, activityLineCents=line, matchedSpec=matched)
     platform = _cents(row.get("platformCents"))
     if platform is None:
@@ -264,21 +285,27 @@ def _setting(db, key, default=None):
 
 def _presets(db, mall):
     prefix = f"preset:{mall}:"
-    saved = db.execute("""
-        SELECT id, updated, payload FROM activity_settings
-        WHERE substr(id,1,?)=? OR (substr(id,1,7)='preset:' AND instr(substr(id,8), ':')=0)
-        ORDER BY id
-    """, (len(prefix), prefix))
+    shared = db.execute("SELECT id, updated, payload FROM activity_settings WHERE id GLOB 'price_review_shared:*'")
     presets = {}
-    for row in saved:
-        scoped = row["id"].startswith(prefix)
-        name = row["id"][len(prefix) if scoped else 7:]
-        if scoped or name not in presets:
+    layers = []
+    if mall:
+        legacy = db.execute("""SELECT id, updated, payload FROM activity_settings
+            WHERE id GLOB 'preset:*' AND instr(substr(id,8), ':')=0""")
+        layers.append(("global", "preset:", legacy))
+    layers.append(("shared", SHARED_PREFIX, shared))
+    if mall:
+        shop = db.execute("SELECT id, updated, payload FROM activity_settings WHERE id GLOB ?", (prefix + "*",))
+        layers.append(("shop", prefix, shop))
+    for scope, key_prefix, rows in layers:
+        for row in rows:
+            name = row["id"][len(key_prefix):]
             config = json.loads(row["payload"])
             config.setdefault("discount_rate", "0.75")
-            presets[name] = {"name": name, "updated": row["updated"], "config": config,
-                             "scope": "shop" if scoped else "global"}
-    active = _setting(db, f"active_preset:{mall}", _setting(db, "active_preset", ""))
+            has_shared_base = scope == "shop" and presets.get(name, {}).get("scope") == "shared"
+            presets[name] = {"name": name, "updated": row["updated"], "config": config, "scope": scope}
+            if has_shared_base:
+                presets[name]["has_shared_base"] = True
+    active = _setting(db, f"active_preset:{mall}", _setting(db, "active_preset", "")) if mall else ""
     return {"mall_id": mall, "active_preset": active, "price_presets": sorted(presets.values(), key=lambda p: p["name"])}
 
 
@@ -287,16 +314,63 @@ def bridge_presets(body, connect):
     if "source_url" in body:
         _source(body["source_url"])
     with connect() as db:
-        return {"ok": True, **_presets(db, mall)}
+        db.execute("BEGIN")
+        rule_config = product_rules.load(db, mall)
+        result = {"ok": True, **_presets(db, mall), "product_rules": rule_config["rules"]}
+        skc, spu = (_text(body.get(key)) for key in ("skc_id", "spu_id"))
+        skc, spu = (value if re.fullmatch(r"[0-9]{1,40}", value) else "" for value in (skc, spu))
+        if skc or spu:
+            catalog = _catalog(db, mall, skc) if skc else []
+            if not catalog and spu:
+                catalog = _catalog(db, mall, spu, by_spu=True)
+            result["product_category"] = _product_category(catalog, rule_config)
+        return result
 
 
-def _catalog(db, mall, skc):
-    saved = db.execute("""
+def _has_table(db, name):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def _catalog(db, mall, identity, *, by_spu=False):
+    if not _has_table(db, "collector_records"):
+        return []
+    field = "spuId" if by_spu else "skcId"
+    saved = db.execute(f"""
         SELECT payload FROM collector_records
-        WHERE dataset='products' AND mall_id=? AND CAST(json_extract(payload,'$.skcId') AS TEXT)=?
+        WHERE dataset='products' AND mall_id=? AND CAST(json_extract(payload,'$.{field}') AS TEXT)=?
         ORDER BY captured DESC, item_key
-    """, (mall, skc))
+    """, (mall, identity))
     return [json.loads(row["payload"]) for row in saved]
+
+
+def _product_category(catalog, config):
+    if not catalog:
+        return None
+    spu = _unique_text(_text(item.get("spuId")) for item in catalog)
+    override = config.get("overrides", {}).get(spu, {})
+    skus = []
+    for row in catalog:
+        key = f"{row.get('skcId', '')}|{row.get('skuId', '')}"
+        spec = override.get("specifications", {}).get(key) or row.get("specification") or row.get("properties")
+        skus.append({**row, "specification": activity_jobs.normalize_variant(spec)})
+    classified = product_rules.classify(skus, config)
+    result = {key: classified[key] for key in ("platformCategoryId", "platformCategoryName", "platformCategoryPath",
+                                                "categoryName", "categorySource", "platformCategoryConflict")}
+    if override.get("category"):
+        result.update(categoryName=override["category"], categorySource="local_maintenance")
+    result["skuCodes"] = list(dict.fromkeys(_text(row.get("skuCode")) for row in skus if _text(row.get("skuCode"))))
+    return result
+
+
+def _observed_categories(db, mall):
+    if not _has_table(db, "collector_records"):
+        return []
+    rows = db.execute("""SELECT DISTINCT json_extract(payload,'$.categoryName') AS name,
+               CASE WHEN json_type(payload,'$.categoryPath')='array'
+                    THEN json_extract(payload,'$.categoryPath[#-1]') END AS leaf
+        FROM collector_records WHERE dataset='products'""" + (" AND mall_id=?" if mall else ""),
+        (mall,) if mall else ())
+    return sorted({name.strip() for row in rows for name in row if isinstance(name, str) and name.strip()})
 
 
 def _unique_text(values):
@@ -358,7 +432,7 @@ def bridge_record(body, connect):
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
         preset = next((p for p in _presets(db, mall)["price_presets"] if p["name"] == preset_name), None)
-        if not preset or preset["scope"] != "shop":
+        if not preset or preset["scope"] not in ("shop", "shared"):
             raise ValueError("请先为当前店铺保存价格预设")
         if "preset_updated" in body and body["preset_updated"] != preset["updated"]:
             raise ValueError("价格预设已更新，请重新读取后再同步")
@@ -434,7 +508,7 @@ def state(connect, mall_id=""):
     mall = _id(mall_id, "店铺ID", False)
     with connect() as db:
         db.execute("BEGIN")
-        shops = {row["mall_id"]: row["name"] for row in db.execute("SELECT mall_id,name FROM collector_shops")}
+        shops = {row["mall_id"]: row["name"] for row in db.execute("SELECT mall_id,name FROM collector_shops")} if _has_table(db, "collector_shops") else {}
         for row in db.execute("SELECT DISTINCT mall_id FROM price_review_records"):
             shops.setdefault(row["mall_id"], row["mall_id"])
         for row in db.execute("SELECT id FROM activity_settings WHERE id GLOB 'active_preset:[0-9]*'"):
@@ -449,7 +523,10 @@ def state(connect, mall_id=""):
             payload = json.loads(record.pop("payload"))
             payload.pop("observation_fingerprint", None)
             records.append({**record, **payload})
-        settings = _presets(db, mall) if mall else {"mall_id": "", "active_preset": "", "price_presets": []}
+        settings = _presets(db, mall)
+        if mall:
+            settings["shared_presets"] = _presets(db, "")["price_presets"]
+        observed_categories = _observed_categories(db, mall)
     groups = {}
     for record in records:
         spu, skc = record["spu_id"], record["skc_id"]
@@ -464,7 +541,7 @@ def state(connect, mall_id=""):
         group.update(summarize_spu_classification([row for record in items for row in record["rows"]]))
         group["follow_up"] = "done" if all(record["follow_up"] == "done" for record in items) else "pending"
         counts[group["classification"]] += 1
-    return {"ok": True, "groups": list(groups.values()), "counts": counts,
+    return {"ok": True, "groups": list(groups.values()), "counts": counts, "observed_categories": observed_categories,
             "shops": [{"mall_id": key, "name": name} for key, name in sorted(shops.items())], **settings}
 
 
@@ -494,10 +571,26 @@ def delete_record(body, connect):
     return {"ok": True, "deleted": bool(deleted)}
 
 
-def save_preset(body, connect):
-    mall, name = _id(body.get("mall_id"), "店铺ID"), _text(body.get("preset_name"))
-    if not name or len(name) > 60 or any(ord(char) < 32 for char in name):
+def _preset_identity(body):
+    scope = body.get("scope", "shop")
+    if scope not in ("shop", "shared"):
+        raise ValueError("预设保存范围无效")
+    mall = _id(body.get("mall_id"), "店铺ID") if scope == "shop" else ""
+    raw_name = body.get("preset_name")
+    name = _text(raw_name)
+    if (not isinstance(raw_name, str) or not name or len(name) > 60 or
+            any(unicodedata.category(char) == "Cc" for char in raw_name)):
         raise ValueError("预设名称须为 1～60 个字符")
+    prefix = SHARED_PREFIX if scope == "shared" else f"preset:{mall}:"
+    return scope, mall, name, prefix + name
+
+
+def _amount(cents):
+    return f"{cents // 100}.{cents % 100:02}"
+
+
+def save_preset(body, connect):
+    scope, mall, name, key = _preset_identity(body)
     supplied = body.get("config")
     if not isinstance(supplied, dict):
         raise ValueError("价格预设格式无效")
@@ -508,7 +601,9 @@ def save_preset(body, connect):
         db.execute("BEGIN IMMEDIATE")
         presets = _presets(db, mall)["price_presets"]
         existing = next((item for item in presets if item["name"] == name), None)
-        if "preset_updated" in body and body["preset_updated"] != (existing and existing["updated"]):
+        expected = existing and existing["updated"]
+        valid_versions = (expected, None) if existing and scope == "shop" and existing["scope"] == "shared" else (expected,)
+        if "preset_updated" in body and body["preset_updated"] not in valid_versions:
             raise ValueError("价格预设已更新，请重新载入后保存")
         previous = existing["config"] if existing else {}
         rate = activity_jobs.discount_from(supplied.get("discount_rate", previous.get("discount_rate", "0.75")))
@@ -517,16 +612,67 @@ def save_preset(body, connect):
             if not isinstance(rule, dict) or not isinstance(rule.get("floor"), (str, int, float)):
                 raise ValueError(f"{spec} 的希望出单价无效")
             bare = parse_cents(rule["floor"])
-            line = calc_activity_line_cents(bare, rate)
-            normalized = activity_jobs.normalize_variant(spec)
+            if not bare:
+                raise ValueError("希望出单价必须为正数且精确到分")
+            normalized = UNIFORM_SPEC if _text(spec) == "*" else activity_jobs.normalize_variant(spec)
             old_rules = previous.get("size_prices", {})
-            _, old_rule, _ = activity_jobs.match_size_rule(normalized, old_rules)
-            if normalized not in old_rules:
-                old_rule = next((old for key, old in old_rules.items() if key.casefold() == normalized.casefold()), None)
-            target = max(line, parse_cents(rule.get("target_daily") or (old_rule or {}).get("target_daily")) or 0)
-            rules[spec] = {**(old_rule or {}), "floor": f"{bare // 100}.{bare % 100:02}",
-                           "target_daily": f"{target // 100}.{target % 100:02}"}
-        config = activity_jobs.config_from({**previous, "two_price_mode": previous.get("two_price_mode", True),
+            old_rule = next((old for key, old in old_rules.items() if key.casefold() == normalized.casefold()), {})
+            if not old_rule and normalized == UNIFORM_SPEC:
+                old_rule = old_rules.get("*", {})
+            saved_rule = {**old_rule, "floor": _amount(bare)}
+            saved_rule.pop("activity_price", None)
+            explicit = rule.get("activity_price")
+            if explicit not in (None, ""):
+                activity = activity_jobs.activity_price_cents(explicit, bare, spec)
+                saved_rule["activity_price"] = _amount(activity)
+                target = parse_cents(rule.get("target_daily")) or activity
+            else:
+                line = calc_activity_line_cents(bare, rate)
+                target = max(line, parse_cents(rule.get("target_daily") or old_rule.get("target_daily")) or 0)
+            rules[spec] = {**saved_rule, "target_daily": _amount(target)}
+        category_match = {"category_match": supplied["category_match"]} if "category_match" in supplied else {}
+        config = activity_jobs.config_from({**previous, **category_match, "two_price_mode": previous.get("two_price_mode", True),
                                             "category": supplied.get("category", previous.get("category", name)),
                                             "discount_rate": rate, "size_prices": rules})
-        return activity_jobs.write_settings(db, config, mall, name)
+        if scope == "shop":
+            return {**activity_jobs.write_settings(db, config, mall, name), "scope": scope,
+                    "preset_name": name, "config": config}
+        updated = _now()
+        db.execute("INSERT OR REPLACE INTO activity_settings VALUES(?,?,?)", (key, updated, _json(config)))
+        return {"ok": True, "scope": scope, "preset_name": name, "active_preset": name,
+                "preset_updated": updated, "config": config}
+
+
+def delete_preset(body, connect):
+    if "scope" not in body:
+        raise ValueError("请选择要删除的预设范围")
+    scope, mall, name, key = _preset_identity(body)
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        deleted = db.execute("DELETE FROM activity_settings WHERE id=?", (key,)).rowcount
+        if deleted:
+            if scope == "shop":
+                shops = [mall]
+            else:
+                shops = [row["id"].partition(":")[2] for row in db.execute(
+                    "SELECT id FROM activity_settings WHERE id GLOB 'active_preset:[0-9]*' AND payload=?", (_json(name),))]
+            for shop in shops:
+                active_key = f"active_preset:{shop}"
+                if _setting(db, active_key) != name:
+                    continue
+                remaining = [item for item in _presets(db, shop)["price_presets"] if item["scope"] in ("shop", "shared")]
+                fallback = next((item for item in remaining if item["name"] == name), None)
+                if scope == "shared" and fallback:
+                    continue  # The shop wasn't using the deleted template.
+                fallback = fallback or next((item for item in remaining if item["scope"] == "shop"), None)
+                fallback = fallback or (remaining[0] if remaining else None)
+                updated = _now()
+                db.execute("INSERT OR REPLACE INTO activity_settings VALUES(?,?,?)",
+                           (active_key, updated, _json(fallback["name"] if fallback else "")))
+                default_key = f"default:{shop}"
+                if fallback:
+                    db.execute("INSERT OR REPLACE INTO activity_settings VALUES(?,?,?)",
+                               (default_key, updated, _json(fallback["config"])))
+                else:
+                    db.execute("DELETE FROM activity_settings WHERE id=?", (default_key,))
+    return {"ok": True, "deleted": bool(deleted), "scope": scope, "preset_name": name}

@@ -111,6 +111,57 @@ class PriceReviewEngineTests(unittest.TestCase):
             self.assertEqual(result["has_pending_skus"], len(rows) != result["passed_sku_count"])
 
 
+class ExplicitReviewRuleTests(unittest.TestCase):
+    def test_uniform_activity_bare_and_three_rounds(self):
+        prices = {"全部规格": {"floor": "18.00", "activity_price": "30.00"}}
+        for spec in ("S", "M", "L", "XL", "2XL", "混合色", ""):
+            for platform, tier in ((3000, "activity"), (2999, "bare"), (1800, "bare")):
+                with self.subTest(spec=spec, platform=platform):
+                    result = review.evaluate_review_row(sku(platform, spec=spec), prices)
+                    self.assertEqual((result["tier"], result["matchedSpec"]), (tier, "全部规格"))
+        for original, count, expected in ((3600, 1, 3100), (2000, 1, 1900), (1900, 1, 1800),
+                                           (3600, 2, 3100), (3100, 2, 3000), (3000, 2, 1900),
+                                           (1900, 2, 1800), (3600, 3, 1900), (1900, 3, 1800), (1800, 3, None)):
+            result = review.evaluate_review_row(sku(1799, original, count, spec="M"), prices)
+            self.assertEqual(result["newPriceCents"], expected)
+        self.assertEqual(review.evaluate_review_row(sku(1799, count=4, spec="M"), prices)["action"], "abandon")
+
+    def test_blanket_uses_explicit_price_below_the_legacy_line(self):
+        prices = {spec: {"floor": floor, "activity_price": activity} for spec, floor, activity in (
+            ("60×80in", "80.00", "107.00"), ("50×60in", "74.00", "98.00"), ("40×50in", "56.00", "75.00"))}
+        for spec, activity, bare in (("60*80in", 10700, 8000), ("50*60in", 9800, 7400), ("40*50in", 7500, 5600)):
+            with self.subTest(spec=spec):
+                self.assertEqual(review.evaluate_review_row(sku(activity, spec=spec), prices)["tier"], "activity")
+                self.assertEqual(review.evaluate_review_row(sku(activity - 1, spec=spec), prices)["tier"], "bare")
+                result = review.evaluate_review_row(sku(bare - 1, 12000, 2, spec=spec), prices)
+                self.assertEqual(result["newPriceCents"], activity + 100)
+        self.assertEqual(review.calc_activity_line_cents(7400), 9867)
+        self.assertTrue(review.evaluate_review_row(sku(spec="M"), {"*": {"floor": "18", "activity_price": "17"}})["manualRequired"])
+
+    def test_uniform_fallback_never_masks_specific_dimension_conflict(self):
+        prices = {**RULES, "62.21×41.86cm": {"floor": "50"}, "*": {"floor": "18", "activity_price": "30"}}
+        self.assertEqual(review.match_review_rule("60.21×39.86cm", prices), ("60.21×39.86cm", RULES["60.21×39.86cm"], "", False))
+        self.assertEqual(review.match_review_rule("M", prices), ("全部规格", prices["*"], "", True))
+        spec, rule, warning, uniform = review.match_review_rule("61×40cm", prices)
+        self.assertEqual((spec, rule, uniform), ("61×40cm", None, False))
+        self.assertIn("命中多个", warning)
+
+    def test_config_normalizes_shared_metadata_and_rejects_invalid_values(self):
+        config = activity_jobs.config_from({"size_prices": {"*": {"floor": "18", "activity_price": "30", "target_daily": "30"}},
+                                            "category_match": {"keywords": [" T恤 ", "男装T恤", "T恤"],
+                                                               "platform_category_ids": ["23", "8" * 40, "23"]}})
+        self.assertEqual(config["size_prices"]["全部规格"]["activity_price"], "30.00")
+        self.assertEqual(config["category_match"], {"keywords": ["T恤", "男装T恤"], "platform_category_ids": ["23", "8" * 40]})
+        for category_match in ([], {"keywords": ["x"] * 51}, {"keywords": [" "]}, {"keywords": ["x\x7fy"]},
+                               {"keywords": ["a" * 101]}, {"platform_category_ids": ["１２", "34"]},
+                               {"platform_category_ids": ["4" * 41]}, {"platform_category_ids": [23]}):
+            with self.subTest(category_match=category_match), self.assertRaises(ValueError):
+                activity_jobs.config_from({"category_match": category_match})
+        for activity in (0, "0", "18.001", "17.99", "2e1", "19.00元"):
+            with self.subTest(activity=activity), self.assertRaisesRegex(ValueError, "活动价格"):
+                activity_jobs.config_from({"size_prices": {"*": {"floor": "18", "activity_price": activity, "target_daily": "30"}}})
+
+
 class PriceReviewStorageTests(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
@@ -190,6 +241,66 @@ class PriceReviewStorageTests(unittest.TestCase):
         self.assertEqual(record["rows"][0]["sku_id"], "9007199254740991991")
         self.assertEqual(review.state(self.connect, "222")["counts"]["activity_eligible"], 1)
         self.assertEqual(len(review.state(self.connect)["groups"]), 3)
+
+    def test_shared_template_can_sync_across_shops_and_restore_after_override(self):
+        config = {"size_prices": {"*": {"floor": "74.00", "activity_price": "98.00"}}, "category": "毛毯",
+                  "category_match": {"keywords": ["午休毯"], "platform_category_ids": ["51"]}}
+        shared = self.save(mall="", name="毛毯", scope="shared", config=config, preset_updated=None)
+        self.assertEqual((shared["scope"], shared["config"]["size_prices"]["全部规格"]["target_daily"]), ("shared", "98.00"))
+        shared_config = {"size_prices": {"全部规格": {"floor": "74.00", "activity_price": "98.00", "target_daily": "101"}}}
+        with self.assertRaisesRegex(ValueError, "预设已更新"):
+            self.save(mall="", name="毛毯", scope="shared", config=shared_config, preset_updated=None)
+        revised = self.save(mall="", name="毛毯", scope="shared", config=shared_config, preset_updated=shared["preset_updated"])
+        self.assertEqual(revised["config"]["size_prices"]["全部规格"]["target_daily"], "101.00")
+        self.assertEqual(revised["config"]["category_match"], config["category_match"])
+        all_shops = review.state(self.connect)
+        self.assertEqual(all_shops["active_preset"], "")
+        self.assertEqual([item["scope"] for item in all_shops["price_presets"]], ["shared"])
+        for mall in ("111", "222"):
+            listing = review.bridge_presets({"mall_id": mall}, self.connect)
+            self.assertEqual(listing["price_presets"][0]["updated"], revised["preset_updated"])
+            self.assertEqual(self.record(mall_id=mall, preset_name="毛毯", preset_updated=revised["preset_updated"],
+                                         rows=[sku(9800, spec="M", selectedAction="accept")])["classification"], "activity_eligible")
+        override = self.save(name="毛毯", scope="shop", preset_updated=revised["preset_updated"], config={
+            "size_prices": {"全部规格": {"floor": "75.00", "activity_price": "101.00"}}})
+        listing = review.state(self.connect, "111")
+        self.assertTrue(listing["price_presets"][0]["has_shared_base"])
+        self.assertEqual(listing["shared_presets"][0]["updated"], revised["preset_updated"])
+        self.assertEqual(self.record(preset_name="毛毯", preset_updated=override["preset_updated"],
+                                     rows=[sku(9800, spec="M", selectedAction="accept")])["classification"], "bare_only")
+        body = {"mall_id": "111", "scope": "shop", "preset_name": "毛毯"}
+        self.assertTrue(review.delete_preset(body, self.connect)["deleted"])
+        self.assertFalse(review.delete_preset(body, self.connect)["deleted"])
+        restored = review.state(self.connect, "111")
+        self.assertEqual(restored["active_preset"], "毛毯")
+        self.assertEqual(restored["price_presets"][0]["scope"], "shared")
+        self.assertTrue(review.delete_preset({"scope": "shared", "preset_name": "毛毯"}, self.connect)["deleted"])
+        self.assertEqual(review.state(self.connect, "111")["active_preset"], "")
+
+    def test_bridge_catalog_category_skc_priority_spu_fallback_and_same_shop_rules(self):
+        sample = {"skcId": "23", "spuId": "71", "skuId": "901", "categoryId": "51",
+                  "categoryName": "小盖毯、午休毯", "categoryPath": ["家居", "小盖毯、午休毯"]}
+        other = {**sample, "skcId": "24", "spuId": "72", "categoryName": "地垫", "categoryPath": ["家居", "门口地垫"]}
+        config = {"rules": [{"name": "毛毯", "platformCategoryIds": ["51"]}], "overrides": {"71": {"category": "定制毛毯"}}}
+        with self.connect() as db:
+            db.execute("INSERT INTO activity_settings VALUES (?,?,?)", ("product_rules:111", "", json.dumps(config)))
+            db.executemany("INSERT INTO collector_records VALUES ('products',?,?,?,'2026-12-02')", [
+                ("111", "a", json.dumps(sample)), ("111", "b", json.dumps(other)),
+                ("222", "c", json.dumps({**sample, "categoryName": "雕像", "categoryPath": ["户外", "雕像"]})),
+            ])
+        result = review.bridge_presets({"mall_id": "111", "skc_id": "23", "spu_id": "72"}, self.connect)
+        self.assertEqual(result["product_rules"], config["rules"])
+        category = result["product_category"]
+        self.assertEqual((category["platformCategoryId"], category["platformCategoryName"], category["platformCategoryPath"],
+                          category["categoryName"]), ("51", "小盖毯、午休毯", ["家居", "小盖毯、午休毯"], "定制毛毯"))
+        self.assertEqual(review.bridge_presets({"mall_id": "111", "skc_id": "99", "spu_id": "71"}, self.connect)["product_category"], category)
+        self.assertIsNone(review.bridge_presets({"mall_id": "333", "skc_id": "23", "spu_id": "71"}, self.connect)["product_category"])
+        self.assertEqual(review.state(self.connect, "111")["observed_categories"], sorted(["小盖毯、午休毯", "地垫", "门口地垫"]))
+        self.assertIn("雕像", review.state(self.connect)["observed_categories"])
+        with self.connect() as db:
+            db.execute("DROP TABLE collector_records")
+        self.assertEqual(review.state(self.connect)["observed_categories"], [])
+        self.assertIsNone(review.bridge_presets({"mall_id": "111", "skc_id": "23"}, self.connect)["product_category"])
 
     def test_actual_actions_history_followup_and_stale_write(self):
         saved = self.save()
@@ -289,6 +400,12 @@ class PriceReviewHttpTests(unittest.TestCase):
                 scope = {"mall_id": "111", "skc_id": "23"}
                 self.assertEqual(request("price-review/follow-up", {**scope, "follow_up": "done"}, local)[0], 200)
                 self.assertEqual(request("price-review/delete", scope, local)[2], {"ok": True, "deleted": True})
+                delete_path = "price-review/preset/delete"
+                preset_key = {"scope": "shop", "mall_id": "111", "preset_name": "地垫"}
+                self.assertEqual(request(delete_path, preset_key)[0], 403)
+                self.assertEqual(request(delete_path, preset_key, bridge)[0], 403)
+                self.assertEqual(request(delete_path, preset_key, local)[2],
+                                 {"ok": True, "deleted": True, "scope": "shop", "preset_name": "地垫"})
             finally:
                 server.shutdown()
                 server.server_close()

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -179,6 +180,39 @@ def discount_from(value):
     return format(Decimal(text).normalize(), "f")
 
 
+def category_match_from(value):
+    if not isinstance(value, dict):
+        raise ValueError("自动匹配类目设置格式无效")
+    result = {}
+    for field, label in (("keywords", "类目关键词"), ("platform_category_ids", "平台类目 ID")):
+        entries = value.get(field, [])
+        if not isinstance(entries, list) or len(entries) > 50:
+            raise ValueError(f"{label}最多填写 50 条")
+        normalized = []
+        for entry in entries:
+            if not isinstance(entry, str):
+                raise ValueError(f"{label}格式无效")
+            if field == "keywords":
+                entry = entry.strip()
+                valid = 1 <= len(entry) <= 100 and not any(unicodedata.category(char) == "Cc" for char in entry)
+            else:
+                valid = re.fullmatch(r"[0-9]{1,40}", entry)
+            if not valid:
+                raise ValueError(f"{label}格式无效")
+            normalized.append(entry)
+        result[field] = list(dict.fromkeys(normalized))
+    return result
+
+
+def activity_price_cents(value, floor_cents, spec):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]{1,2})?", value.strip()):
+        raise ValueError(f"{spec} 的活动价格必须为正数且精确到分")
+    activity = cents(_money(value, f"{spec} 活动价格"))
+    if activity <= 0 or activity < floor_cents or activity > 9_007_199_254_740_991:
+        raise ValueError(f"{spec} 的活动价格无效或低于裸跑价格")
+    return activity
+
+
 def config_from(body=None):
     body = body or {}
     config = json.loads(json.dumps(DEFAULT_CONFIG))
@@ -196,6 +230,8 @@ def config_from(body=None):
     if not category or len(category) > 60 or any(ord(char) < 32 for char in category):
         raise ValueError("商品类目须为 1～60 个字符")
     config["category"] = category
+    if "category_match" in body:
+        config["category_match"] = category_match_from(body["category_match"])
     if config["inventory_rule"] not in ("platform_reference", "sales_stock", "fixed"):
         raise ValueError("库存规则不受支持")
     if config["inventory_rule"] == "fixed":
@@ -217,7 +253,7 @@ def config_from(body=None):
             raise ValueError("规格价格规则格式或数量无效")
         rules = {}
         for raw_spec, raw_rule in supplied.items():
-            spec = normalize_variant(raw_spec)
+            spec = "全部规格" if _text(raw_spec) == "*" else normalize_variant(raw_spec)
             if not spec or not isinstance(raw_rule, dict):
                 raise ValueError(f"规格价格规则无效：{_text(raw_spec)}")
             if spec.casefold() in {key.casefold() for key in rules}:
@@ -238,6 +274,10 @@ def config_from(body=None):
                 "match_min": amount_string(match_min) if match_min is not None else None,
                 "match_max": amount_string(match_max) if match_max is not None else None,
             }
+            explicit = raw_rule.get("activity_price")
+            if explicit not in (None, ""):
+                activity = activity_price_cents(explicit, cents(floor), spec)
+                rules[spec]["activity_price"] = amount_string(Decimal(activity).scaleb(-2))
         config["size_prices"] = rules
     return config
 

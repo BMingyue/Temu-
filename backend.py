@@ -615,6 +615,7 @@ class Handler(BaseHTTPRequestHandler):
    if self.path=='/api/activity-jobs/plan': return self.reply(activity_jobs.create_plan(body,connect))
    if self.path=='/api/activity-jobs/settings': return self.reply(activity_jobs.save_settings(body,connect))
    if self.path=='/api/price-review/preset': return self.reply(price_review.save_preset(body,connect))
+   if self.path=='/api/price-review/preset/delete': return self.reply(price_review.delete_preset(body,connect))
    if self.path=='/api/price-review/follow-up': return self.reply(price_review.update_follow_up(body,connect))
    if self.path=='/api/price-review/delete': return self.reply(price_review.delete_record(body,connect))
    if self.path=='/api/activity-jobs/selection': return self.reply(activity_jobs.update_selection(body,connect))

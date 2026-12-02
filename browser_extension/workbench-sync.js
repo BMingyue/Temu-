@@ -273,6 +273,9 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
    const recording=message.type==='WORKBENCH_PRICE_REVIEW_RECORD';
    if((recording||message.mall_id)&&message.mall_id!==mall)throw Error('店铺已切换，请关闭并重新打开核价助手');
    const body={...(recording?wbClean(message.body):{}),mall_id:mall,source_url:url.origin+url.pathname};
+   if(!recording)for(const key of ['skc_id','spu_id']){
+    if(typeof message[key]==='string'&&/^[0-9]{1,40}$/.test(message[key]))body[key]=message[key];
+   }
    const endpoint=recording?'record':'presets';
    const response=await wbBridgeFetch(WORKBENCH_CONFIG.api+'/api/bridge/price-review/'+endpoint,{
     method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(8000)
