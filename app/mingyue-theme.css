@@ -469,11 +469,12 @@
   filter: brightness(0.84) saturate(0.82) drop-shadow(0 0 12px rgba(166, 210, 239, 0.21));
 }
 
-/* ── 左侧云母侧栏 & 红色朱砂「月」印品牌区 ── */
+/* ── 左侧宣纸素栏（全站无毛玻璃）& 红色朱砂「月」印品牌区 ── */
 .sidebar {
   background: var(--moon-sidebar) !important;
   border-color: var(--moon-hairline) !important;
-  backdrop-filter: blur(10px) saturate(112%);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   box-shadow: 5px 0 24px -18px rgba(20, 34, 48, 0.19) !important;
   color: var(--ink-secondary) !important;
 }
@@ -983,32 +984,218 @@ h2 {
   color: var(--ink-muted) !important;
 }
 
+/* ── 全站去毛玻璃 · 宋画留白长卷与差异化东方实体载体 ── */
 .panel,
-.temu-traffic,
-.studio-toolbar {
+.temu-traffic {
   position: relative;
-  background: var(--moon-sheet-bg) !important;
-  backdrop-filter: blur(8px);
-  border: 1px solid var(--moon-hairline) !important;
-  box-shadow: 0 10px 26px -23px rgba(13, 29, 39, 0.32) !important;
+  background: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
   color: var(--ink-deep) !important;
 }
 
 .panel::before {
-  content: '';
-  position: absolute;
-  inset: 0 24px auto 24px;
-  height: 1px;
-  border-radius: 99px;
-  background: linear-gradient(90deg, transparent, rgba(193, 161, 100, 0.36), rgba(57, 105, 120, 0.2), transparent);
-  pointer-events: none;
+  content: none !important;
 }
 
-.stat,
+.panel:not(.patrol-overview):not(.patrol-list):not(.patrol-footer-panel) {
+  padding: 14px 0 22px !important;
+  margin-bottom: 10px !important;
+}
+
+.view-stage .panel + .panel,
+.view-stage details.panel {
+  border-top: 1px solid transparent !important;
+}
+
+.view-stage .panel + .panel::after,
+.view-stage details.panel::after {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, var(--moon-hairline) 0%, var(--moon-hairline) 62%, transparent 100%);
+}
+
+/* 非巡店模块统一卷首青瓷竖笔触与淡墨延展线 */
+.view-stage .panel > .sectionhead {
+  position: relative;
+  padding-bottom: 12px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--moon-hairline);
+}
+
+@media (min-width: 1200px) {
+  .view-stage > .panel:first-of-type > .sectionhead,
+  .view-stage > div > .panel:first-of-type > .sectionhead {
+    padding-inline-end: min(260px, 20vw);
+  }
+}
+
+.view-stage .panel > .sectionhead h2,
+.view-stage .panel > h2,
+.view-stage .panel > h3 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.view-stage .panel > .sectionhead h2::before,
+.view-stage .panel > h2::before,
+.view-stage .panel > h3::before {
+  content: '';
+  flex: 0 0 2.5px;
+  height: 0.84em;
+  border-radius: 100% 55% 80% 35%;
+  background: var(--celadon);
+}
+
+.view-stage .panel > h2 {
+  padding-bottom: 8px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--moon-hairline);
+  width: 100%;
+}
+
+/* 长卷直接落字在雪景之上时的极轻墨纸微晕，保证暗/亮 4 套主题都 100% 锐利可读 */
+.view-stage .panel :is(h2, h3, .sectionhead p, .panelnote, .field > span, legend, summary, li, a) {
+  text-shadow: 0 1px 6px color-mix(in srgb, var(--moon-paper) 82%, transparent);
+}
+
+.task-progress {
+  background: var(--border) !important;
+}
+
+.task-progress i {
+  background: linear-gradient(90deg, var(--celadon), var(--jade-green)) !important;
+}
+
+.view-stage details.panel > summary {
+  cursor: pointer;
+  font-weight: 650;
+  color: var(--ink-deep);
+  padding: 6px 0;
+}
+
+/* 独立上新工具条、悬浮操作底条与空画布卡：去毛玻璃，改哑光实体宣纸 */
+.studio-toolbar,
+.product-rule-actions,
+.panel.studio-offline-card {
+  position: relative;
+  background: color-mix(in srgb, var(--moon-porcelain) 90%, transparent) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border: 1px solid var(--moon-hairline) !important;
+  border-radius: 8px !important;
+  box-shadow: 0 6px 18px -14px color-mix(in srgb, var(--ink-deep) 35%, transparent) !important;
+  color: var(--ink-deep) !important;
+}
+
+.panel.studio-offline-card {
+  padding: 24px 26px !important;
+}
+
+.product-rule-actions {
+  background: var(--moon-porcelain) !important;
+  border-radius: 0 !important;
+  border-inline: 0 !important;
+  border-bottom: 0 !important;
+}
+
+.focus-telemetry-chip {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* 无框水墨题额指标列（打破笨重统计方砖，透出背后雪山长卷）*/
+.metricgrid,
+.stats {
+  gap: 0 !important;
+  border-block: 1px solid var(--moon-hairline);
+  padding-block: 10px;
+}
+
+.metricgrid > div,
+.stats > .stat {
+  position: relative;
+  background: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border: 0 !important;
+  border-radius: 4px !important;
+  box-shadow: none !important;
+  padding: 10px 16px !important;
+  color: var(--ink-deep) !important;
+  transition: background-color var(--dur-micro) var(--ease-out-quart);
+}
+
+.metricgrid > div:hover,
+.stats > .stat:hover {
+  transform: none !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  background: color-mix(in srgb, var(--moon-sheet-hover) 48%, transparent) !important;
+}
+
+.metricgrid > div::before,
+.stats > .stat::before {
+  content: none !important;
+}
+
+.metricgrid > div + div::before,
+.stats > .stat + .stat::before {
+  content: '' !important;
+  position: absolute;
+  inset: 10px auto 10px 0;
+  width: 1px;
+  height: auto;
+  opacity: 1 !important;
+  background: linear-gradient(transparent, var(--moon-hairline) 22%, var(--moon-hairline) 78%, transparent) !important;
+}
+
+.metricgrid > div::after,
+.stats > .stat::after {
+  content: '';
+  display: block;
+  width: 20px;
+  height: 2px;
+  margin-top: 8px;
+  border-radius: 100% 36% 74% 42%;
+  background: var(--celadon);
+  opacity: 0.55;
+  transition: width var(--dur-micro) var(--ease-out-quart), opacity var(--dur-micro) ease;
+}
+
+.metricgrid > div:hover::after,
+.stats > .stat:hover::after {
+  width: 36px;
+  opacity: 1;
+}
+
+.metricgrid strong,
+.stats > .stat strong {
+  font-family: var(--font-display);
+  font-size: clamp(22px, 2.1vw, 28px);
+  line-height: 1.15;
+  margin: 6px 0 4px;
+  text-shadow: 0 1px 8px color-mix(in srgb, var(--moon-paper) 82%, transparent);
+}
+
+.metricgrid span,
+.stats > .stat > span,
+.stats > .stat small {
+  color: var(--ink-secondary) !important;
+  text-shadow: 0 1px 6px color-mix(in srgb, var(--moon-paper) 78%, transparent);
+}
+
+/* 其余内容承载卡：统一哑光实体宣纸素笺（0 毛玻璃、清雅薄边） */
 .daily-audit-cards > div,
 .tt-card,
 .tt-chart,
-.metricgrid > div,
 .task-live,
 .daily-task,
 .daily-checks > div,
@@ -1016,10 +1203,21 @@ h2 {
 .preview,
 .importdrop,
 .simple-task-stats > div,
-.simple-task-stats > button {
-  background: var(--moon-porcelain-soft) !important;
-  border-color: var(--border) !important;
+.simple-task-stats > button,
+.focus-grid > button {
+  background: color-mix(in srgb, var(--moon-porcelain) 88%, transparent) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border: 1px solid var(--moon-hairline) !important;
+  border-radius: 6px !important;
+  box-shadow: 0 4px 12px -10px color-mix(in srgb, var(--ink-deep) 35%, transparent) !important;
   color: var(--ink-deep) !important;
+}
+
+.tt-card:hover,
+.focus-grid > button:hover {
+  background: var(--moon-porcelain) !important;
+  border-color: color-mix(in srgb, var(--celadon) 42%, var(--moon-hairline)) !important;
 }
 
 /* 卷首眉条与巡店长卷 */
@@ -1028,14 +1226,15 @@ h2 {
   border: 0;
   border-radius: 0;
   background: transparent;
-  backdrop-filter: none;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   box-shadow: none;
 }
 
 .is-patrol-page > header,
 .shell:has(.is-patrol-page) > .sidebar {
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 
 .workspace-context-card::after,
@@ -1402,10 +1601,6 @@ h2 {
   background: linear-gradient(90deg, var(--moon-hairline), transparent);
 }
 
-.stat::before {
-  background: linear-gradient(90deg, rgba(57, 105, 120, 0.55), rgba(193, 161, 100, 0.45), transparent) !important;
-}
-
 .stat strong,
 .metricgrid strong,
 .workspace-store-title strong,
@@ -1414,24 +1609,39 @@ td strong {
   color: var(--ink-deep) !important;
 }
 
+/* 宋式素宣线装账簿表格（0 毛玻璃，高对比护眼） */
 .tablewrap {
-  background: var(--moon-porcelain) !important;
-  border-color: var(--border) !important;
+  background: color-mix(in srgb, var(--moon-porcelain) 91%, transparent) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border: 0 !important;
+  border-block: 1px solid var(--border-strong) !important;
+  border-radius: 4px !important;
+  box-shadow: none !important;
 }
 
 th, caption {
-  background: var(--moon-table-head) !important;
+  background: color-mix(in srgb, var(--moon-table-head) 95%, transparent) !important;
   color: var(--ink-secondary) !important;
   border-bottom-color: var(--border) !important;
 }
 
 td {
   color: var(--ink-deep) !important;
-  border-bottom-color: var(--border) !important;
+  border-bottom-color: var(--moon-hairline) !important;
 }
 
 tbody tr:hover {
   background: var(--moon-table-hover) !important;
+  box-shadow: inset 2px 0 var(--celadon);
+}
+
+.field > span {
+  color: var(--ink-secondary) !important;
+}
+
+:root[data-mingyue-preset='ink-night'] .field > span {
+  color: #b9c8d4 !important;
 }
 
 [data-slot='input'],
@@ -1528,23 +1738,25 @@ textarea,
   color: #e4c686 !important;
 }
 
-/* ── 雅笺式报错与状态提示条（告别死板红框）── */
+/* ── 哑光宣纸雅笺提示条（去毛玻璃，轻盈克制）── */
 .banner {
   position: relative;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  padding: 13px 16px 13px 18px !important;
-  background: linear-gradient(105deg, var(--celadon-soft) 0%, var(--moon-porcelain) 82%) !important;
+  padding: 12px 15px 12px 17px !important;
+  background: linear-gradient(105deg, color-mix(in srgb, var(--celadon-soft) 90%, transparent) 0%, color-mix(in srgb, var(--moon-porcelain) 88%, transparent) 82%) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   color: var(--ink-deep) !important;
-  border: 1px solid rgba(57, 105, 120, 0.2) !important;
+  border: 1px solid var(--moon-hairline) !important;
   border-left: 0 !important;
-  border-radius: 14px !important;
+  border-radius: 6px !important;
   font-size: 13px !important;
   line-height: 1.7 !important;
   margin-bottom: 12px !important;
-  box-shadow: 0 6px 18px -12px rgba(24, 42, 56, 0.14);
+  box-shadow: 0 4px 12px -10px color-mix(in srgb, var(--ink-deep) 35%, transparent);
   overflow: hidden;
   transition: transform 0.2s var(--ease-atelier), box-shadow 0.2s ease;
 }
@@ -1553,19 +1765,19 @@ textarea,
   content: '';
   position: absolute;
   left: 0;
-  top: 8px;
-  bottom: 8px;
-  width: 3.5px;
-  border-radius: 0 99px 99px 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  border-radius: 0;
   background: linear-gradient(180deg, var(--celadon), var(--moon-gold));
 }
 
 .banner.danger,
 .danger {
-  background: linear-gradient(105deg, var(--cinnabar-soft) 0%, var(--moon-porcelain) 86%) !important;
+  background: linear-gradient(105deg, color-mix(in srgb, var(--cinnabar-soft) 90%, transparent) 0%, color-mix(in srgb, var(--moon-porcelain) 88%, transparent) 86%) !important;
   color: var(--ink-deep) !important;
-  border: 1px solid rgba(181, 58, 53, 0.22) !important;
-  box-shadow: 0 8px 22px -14px rgba(181, 58, 53, 0.2);
+  border: 1px solid rgba(181, 58, 53, 0.24) !important;
+  box-shadow: 0 6px 16px -12px rgba(181, 58, 53, 0.22);
 }
 
 .banner.danger::before {
@@ -1574,9 +1786,9 @@ textarea,
 
 .banner.success,
 .success {
-  background: linear-gradient(105deg, var(--jade-soft) 0%, var(--moon-porcelain) 86%) !important;
+  background: linear-gradient(105deg, color-mix(in srgb, var(--jade-soft) 90%, transparent) 0%, color-mix(in srgb, var(--moon-porcelain) 88%, transparent) 86%) !important;
   color: var(--ink-deep) !important;
-  border: 1px solid rgba(38, 116, 89, 0.22) !important;
+  border: 1px solid rgba(38, 116, 89, 0.24) !important;
 }
 
 .banner.success::before {
@@ -1584,7 +1796,7 @@ textarea,
 }
 
 .banner.warning {
-  background: linear-gradient(105deg, var(--moon-gold-soft) 0%, var(--moon-porcelain) 86%) !important;
+  background: linear-gradient(105deg, color-mix(in srgb, var(--moon-gold-soft) 90%, transparent) 0%, color-mix(in srgb, var(--moon-porcelain) 88%, transparent) 86%) !important;
   color: var(--ink-deep) !important;
   border: 1px solid rgba(193, 161, 100, 0.34) !important;
 }
@@ -1593,10 +1805,10 @@ textarea,
   background: linear-gradient(180deg, #cfa14f, #b07c2a);
 }
 
-/* ── 结构化同步状态雅笺卡（商品状态页等）── */
+/* ── 结构化同步状态哑光宣纸条笺（商品状态页等，0 毛玻璃）── */
 .status-notice-deck {
   display: grid;
-  gap: 10px;
+  gap: 8px;
   margin: 12px 0;
 }
 
@@ -1605,27 +1817,33 @@ textarea,
   display: flex;
   align-items: flex-start;
   gap: 12px;
-  padding: 13px 16px;
-  border-radius: 14px;
-  background: linear-gradient(105deg, var(--moon-porcelain-soft) 0%, var(--moon-porcelain) 85%);
-  border: 1px solid var(--border);
-  box-shadow: 0 6px 18px -14px rgba(24, 38, 50, 0.14);
-  transition: transform 0.22s var(--ease-atelier), border-color 0.22s ease, box-shadow 0.22s ease;
+  padding: 11px 15px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--moon-porcelain) 86%, transparent);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border: 1px solid var(--moon-hairline);
+  border-inline-start: 2.5px solid var(--celadon);
+  box-shadow: 0 4px 12px -10px color-mix(in srgb, var(--ink-deep) 35%, transparent);
+  transition: transform 0.22s var(--ease-atelier), border-color 0.22s ease, box-shadow 0.22s ease, background-color 0.2s ease;
 }
 
 .status-notice-card:hover {
   transform: translateY(-1px);
-  box-shadow: 0 12px 24px -16px rgba(24, 38, 50, 0.18);
+  background: color-mix(in srgb, var(--moon-porcelain) 94%, transparent);
+  box-shadow: 0 10px 20px -14px color-mix(in srgb, var(--ink-deep) 35%, transparent);
 }
 
 .status-notice-card.is-warn {
-  background: linear-gradient(105deg, var(--cinnabar-soft) 0%, var(--moon-porcelain) 88%);
-  border-color: rgba(181, 58, 53, 0.24);
+  background: color-mix(in srgb, var(--moon-porcelain) 84%, var(--cinnabar-soft));
+  border-color: rgba(181, 58, 53, 0.26);
+  border-inline-start-color: var(--cinnabar);
 }
 
 .status-notice-card.is-ok {
-  background: linear-gradient(105deg, var(--jade-soft) 0%, var(--moon-porcelain) 88%);
-  border-color: rgba(38, 116, 89, 0.24);
+  background: color-mix(in srgb, var(--moon-porcelain) 84%, var(--jade-soft));
+  border-color: rgba(38, 116, 89, 0.26);
+  border-inline-start-color: var(--jade-green);
 }
 
 .status-notice-icon {
@@ -1686,29 +1904,38 @@ textarea,
 }
 
 .daily-hero {
-  background: linear-gradient(135deg, var(--moon-porcelain) 0%, var(--celadon-soft) 64%, var(--moon-gold-soft) 100%) !important;
-  border-color: var(--border) !important;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--moon-porcelain) 90%, transparent) 0%, color-mix(in srgb, var(--celadon-soft) 88%, transparent) 64%, color-mix(in srgb, var(--moon-gold-soft) 88%, transparent) 100%) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border-color: var(--moon-hairline) !important;
+  border-radius: 8px !important;
 }
 
 .patrol-toast-dialog {
-  background: var(--moon-sheet-bg) !important;
-  backdrop-filter: blur(10px) saturate(112%);
-  -webkit-backdrop-filter: blur(10px) saturate(112%);
-  border: 1px solid rgba(181, 58, 53, 0.28) !important;
+  background: var(--moon-porcelain) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border: 1px solid rgba(181, 58, 53, 0.34) !important;
+  border-inline-start: 3px solid var(--cinnabar) !important;
+  border-radius: 8px !important;
   color: var(--ink-deep) !important;
-  box-shadow: 0 24px 56px -14px rgba(21, 35, 50, 0.26) !important;
+  box-shadow: 0 24px 56px -14px rgba(21, 35, 50, 0.28) !important;
 }
 
 .patrol-stale-notice {
-  background: linear-gradient(155deg, var(--moon-sheet-hover), var(--moon-sheet-bg));
-  backdrop-filter: blur(10px);
+  background: linear-gradient(155deg, var(--moon-porcelain), var(--moon-porcelain-soft));
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   border-color: var(--border-strong);
+  border-radius: 10px;
   color: var(--ink-deep);
   box-shadow: 0 28px 70px -20px rgba(15, 23, 42, 0.42);
 }
 
 .patrol-stale-notice::backdrop {
-  background: color-mix(in srgb, var(--night-sky-start) 38%, transparent);
+  background: color-mix(in srgb, var(--night-sky-start) 40%, transparent);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 
 .patrol-footer-panel .silent-collector-bar {
@@ -1791,9 +2018,10 @@ textarea,
 :is(.rabbit-guide-dialog, .patrol-settings-dialog) {
   color: var(--ink-deep);
   border: 1px solid var(--border-strong);
-  border-radius: 14px;
-  background: linear-gradient(149deg, var(--moon-sheet-hover), var(--moon-sheet-bg));
-  backdrop-filter: blur(13px) saturate(106%);
+  border-radius: 10px;
+  background: linear-gradient(152deg, var(--moon-porcelain), var(--moon-porcelain-soft));
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   box-shadow: 0 24px 66px -14px rgba(14, 24, 31, .48);
 }
 
@@ -2006,10 +2234,13 @@ textarea,
   display: grid;
   gap: 8px;
   min-width: 0;
-  padding: 12px 14px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--moon-porcelain-soft);
+  padding: 12px 15px;
+  border: 1px solid var(--moon-hairline);
+  border-inline-start: 2.5px solid var(--collector-status-ink, var(--celadon));
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--moon-porcelain) 88%, transparent);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   color: var(--ink-deep);
   overflow-wrap: anywhere;
 }
@@ -2344,7 +2575,10 @@ textarea,
 .site-join-filter, .price-adjustment-step {
   min-inline-size: 0;
   border: 1px solid var(--moon-hairline);
-  border-radius: 10px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--moon-porcelain) 80%, transparent);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   padding: 0.7rem 0.85rem;
   margin-block: 0.65rem;
 }
