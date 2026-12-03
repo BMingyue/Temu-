@@ -82,8 +82,22 @@ function worker(options = {}) {
         assert.equal(message.command, 'ADS_REPORTS');
         reportsCalls.push(plain(message.payload));
         if (options.switchSeller) source.mall = '456';
-        return {success:true, earliestAdDate:'2026-10-01', earliestTimeMs:1790784000000,
-          reports:message.payload.dates.map(date => ({date,response_ok:true,values:{total_roas:{val:1500}}}))};
+        if (options.closeSource) {
+          source.mall = '';
+          tabs.delete(source.id);
+          tabs.set(3,{...source,id:3,mall:options.replacementMall || '123'});
+          tabs.set(4,{...source,id:4,mall:'456',cookieStoreId:'other'});
+        }
+        options.beforeBatch?.(uploads);
+        const earliestAdDate = options.earliestAdDate || '2026-10-01';
+        if (options.limitBatch === reportsCalls.length) {
+          const [first, failed] = message.payload.dates;
+          return {success:true,limited:true,attemptedDays:2,failedDates:[{date:failed,reason:'广告平台暂时不可用'}],
+            reports:[{date:first,response_ok:true,values:{total_roas:{val:1500}}}]};
+        }
+        return {success:true, earliestAdDate, earliestTimeMs:Date.parse(earliestAdDate+'T00:00:00+08:00'),
+          reports:message.payload.dates.filter(date => date >= earliestAdDate)
+            .map(date => ({date,response_ok:true,values:{total_roas:{val:1500}}}))};
       },
     },
   };
@@ -100,7 +114,7 @@ function worker(options = {}) {
     wbSellerUrl:url => /^https:\/\/agentseller\.temu\.com\//.test(url || ''),
     wbAuthUrl:url => typeof url === 'string' && /\/login\.html/.test(url),
     wbIsAuthExpiredError:error => /未登录/.test(error?.message || error?.error || ''),
-    wbSellerMallCookie:async tab => tab.mall || '123',
+    wbSellerMallCookie:async tab => tab.mall ?? '123',
     wbBridgeFetch:async (path, args) => {
       assert.equal(path, '/api/bridge/coverage');
       coverage.push(JSON.parse(args.body));
@@ -121,12 +135,13 @@ test('first, routine and manual collection plan dates with coverage and save in 
   const h = worker({coverage:{missing_dates:['2026-11-15','2026-11-03','2026-12-04'],refresh_dates:['2026-11-16','2026-12-02']}});
   assert.match((await h.tick()).message, /已同步 4 天/);
   assert.deepEqual(h.coverage, [{mall_id:'123',start_date:'2026-11-04',end_date:today}]);
-  assert.deepEqual(h.reportsCalls[0], {mallId:'123', dates:['2026-11-15','2026-11-16','2026-12-02',today]});
+  assert.deepEqual(h.reportsCalls[0], {mallId:'123', dates:[today,'2026-12-02','2026-11-16','2026-11-15'],
+    batchOffset:0,totalDays:4});
   assert.equal(h.uploads[0].path, '/api/client/ads/save');
   assert.equal(h.uploads[0].body.mall_id, '123');
   assert.equal(h.uploads[0].body.store_name, '当前店');
   assert.equal(h.uploads[0].body.earliest_ad_date, '2026-10-01');
-  assert.equal(h.uploads[0].body.earliest_time_ms, 1790784000000);
+  assert.equal(h.uploads[0].body.earliest_time_ms, Date.parse('2026-10-01T00:00:00+08:00'));
   assert.equal(h.created[0].active, false);
   assert.equal(h.created[0].windowId, 7);
   assert.equal(h.created[0].cookieStoreId, 'container');
@@ -138,7 +153,7 @@ test('first, routine and manual collection plan dates with coverage and save in 
   h.step();
   assert.deepEqual(plain(await h.sandbox.wbDueStages('ads', h.source, '123', h.state[autoKey])), ['ads']);
   await h.tick(true, {scheduled:true});
-  assert.deepEqual(h.reportsCalls[1].dates, ['2026-11-15','2026-12-02',today]);
+  assert.deepEqual(h.reportsCalls[1].dates, [today,'2026-12-02','2026-11-15']);
   await h.tick(true);
   assert.deepEqual(h.reportsCalls[2].dates, h.reportsCalls[0].dates);
   assert.deepEqual(h.closed, [2,2,2]);
@@ -157,7 +172,7 @@ test('coverage unavailable falls back to seven days initially or manually, two d
 
 for (const [name, options, error, retries] of [
   ['non-US region', {auth:{usRegionSelected:false, regionText:'当前区域：全球'}}, /不是美国区/, 0],
-  ['different shop', {auth:{mallId:'456',mallName:'另一店'}}, /另一店.*不一致/, 0],
+  ['different shop', {auth:{mallId:'456',mallName:'另一店'}}, /店铺.*不一致/, 0],
   ['seller changes during report', {switchSeller:true}, /商家后台当前店铺已变化/, 0],
   ['unsigned ad page', {loggedOut:true}, /请先在商家后台左侧点击一次「商品推广」/, 1],
   ['owned helper redirects to seller login', {redirect:true}, /请先在商家后台左侧点击一次「商品推广」/, 1],
@@ -185,6 +200,70 @@ test('a recovered SSO entry returns to the report list and saves', async () => {
   assert.equal(h.uploads.length, 1);
 });
 
+const customDays = Array.from({length:60}, (_, index) =>
+  new Date(Date.parse(today) - (59 - index) * 86400000).toISOString().slice(0,10));
+const customCommand = {start_date:customDays[0],end_date:today};
+
+test('historical collection writes batches immediately, skips finalized days and stops at the backfill limit', async () => {
+  const finalized = [customDays[58],customDays[50]];
+  let dispatched = 0;
+  const h = worker({closeSource:true,earliestAdDate:customDays[36], beforeBatch:previous => {
+    assert.equal(previous.length,dispatched++);
+  },coverage:{mall_id:'123',missing_dates:customDays, refresh_dates:[today],finalized_dates:finalized}});
+  const result = await h.tick(true,{command:customCommand});
+  assert.deepEqual(h.coverage, [{mall_id:'123',...customCommand}]);
+  assert.deepEqual(h.reportsCalls.map(call => call.dates.length),[15,7]);
+  assert.deepEqual(h.reportsCalls.map(call => [call.batchOffset,call.totalDays]),[[0,58],[15,58]]);
+  assert(h.reportsCalls.flatMap(call => call.dates).every(day => day >= customDays[36]));
+  assert(!h.reportsCalls.some(call => call.dates.some(day => finalized.includes(day))));
+  assert.equal(h.uploads.flatMap(upload => upload.body.reports).length,22);
+  assert.match(result.message,/已同步 22 天.*平台最早可查日期/);
+  assert.deepEqual(plain(h.progress.at(-1).counts),{current:58,total:58,unit:'天',items_collected:22});
+  assert.equal(h.state[autoKey].authPaused,false);
+});
+
+test('historical coverage that is complete returns success without opening an ad tab', async () => {
+  const h = worker({coverage:{missing_dates:[],refresh_dates:[],finalized_dates:customDays}});
+  assert.match((await h.tick(true,{command:customCommand})).message,/所选日期区间已完整，无需重复补采/);
+  assert.equal(h.created.length,0);
+  assert.equal(h.uploads.length,0);
+});
+
+test('an explicit store change still blocks persistence when the original seller tab has closed', async () => {
+  const h = worker({closeSource:true,replacementMall:'456'});
+  assert.match((await h.tick()).adsError,/商家后台当前店铺已变化/);
+  assert.equal(h.uploads.length,0);
+  assert.equal(h.state[autoKey].authPaused,false);
+});
+
+test('an entirely unavailable batch stores the discovered coverage boundary and reports success', async () => {
+  const h = worker({earliestAdDate:'2026-12-02',coverage:{missing_dates:customDays.slice(0,25),refresh_dates:[]}});
+  const result = await h.tick(true,{command:customCommand});
+  assert.match(result.message,/已达平台最早可查日期 2026-12-02/);
+  assert.equal(h.reportsCalls.length,1);
+  assert.deepEqual(h.uploads[0].body.reports,[]);
+  assert.equal(h.uploads[0].body.earliest_ad_date,'2026-12-02');
+});
+
+test('cancelling after a historical batch leaves the saved days intact', async () => {
+  const h = worker({coverage:{missing_dates:customDays,refresh_dates:[]}});
+  const checkCancelled = () => { if (h.uploads.length) throw Error('用户已取消采集'); };
+  const result = await h.tick(true,{command:customCommand,checkCancelled,cancelled:() => h.uploads.length > 0});
+  assert.match(result.error,/用户已取消采集/);
+  assert.equal(h.reportsCalls.length,1);
+  assert.equal(h.uploads[0].body.reports.length,15);
+  assert.deepEqual(h.closed,[2]);
+});
+
+test('platform limits preserve both completed batches and usable days in the interrupted batch', async () => {
+  const h = worker({limitBatch:2,coverage:{missing_dates:customDays,refresh_dates:[]}});
+  const result = await h.tick(true,{command:customCommand});
+  assert.match(result.adsError,/已保存 16\/60 天.*平台暂时不可用/);
+  assert.deepEqual(h.uploads.map(upload => upload.body.reports.length),[15,1]);
+  assert.equal(h.reportsCalls.length,2);
+  assert.equal(h.progress.at(-1).counts.current,17);
+});
+
 test('analytics retains a successful flow stage and forwards ads progress before reporting partial', async () => {
   const writes = [], progress = [];
   const context = vm.createContext({
@@ -209,46 +288,74 @@ test('analytics retains a successful flow stage and forwards ads progress before
   assert.ok(progress.some(state => state.stage_key === 'ads' && state.current === 1 && state.total === 2 && state.unit === '天'));
 });
 
-test('page bridge safely inherits query fields, preserves metrics and rejects a shop or region change', async () => {
-  const bridge = read('page-bridge.js');
-  const posts = [], progress = [];
+function pageBridge(respond) {
+  const posts = [], progress = [], listeners = new Set();
+  class Xhr extends EventTarget { open() {} send() {} }
+  const location = new URL(adsOrigin + '/ad-list.html');
   let mall = '123', region = '当前区域：美国';
-  const context = vm.createContext({
-    URL, location:new URL(adsOrigin + '/ad-list.html'), crypto:{randomUUID},
-    document:{cookie:'ad_area=1; ad_site=100', querySelectorAll:() => [{offsetParent:{},innerText:region}]},
-    progress: data => progress.push(plain(data)),
-    post:async (path, body, headers) => {
-      if (path.includes('query_mall_detail')) return {success:true,result:{mall_id:mall}};
-      posts.push({body:plain(body), headers:plain(headers)});
-      return {success:true,result:{allowed_start_ts:1790784000000,reports_summary:{
-        ad_spend_all:{val:1500},net_ad_spend:{val:1200},net_total_order_pay_amt:{val:4000},
-        total_roas:{val:3333},net_roas:{val:6666},net_acos:{val:3000},net_transaction_cost:{val:600},
-        net_order_pay_cnt:{val:2},extra:{trans_val:'3'},ignored:{other:1},
-      }}};
+  const window = {
+    fetch:async (input, init) => {
+      const path = new URL(input?.url || input, adsOrigin).href.slice(adsOrigin.length);
+      const body = JSON.parse(init?.body || (input instanceof Request ? await input.text() : '{}'));
+      if (path.includes('query_mall_detail')) return Response.json({success:true,result:{mall_id:mall}});
+      const request = {path,body,headers:plain(init?.headers || {})};
+      posts.push(request);
+      return respond(request);
     },
+    addEventListener:(_event, callback) => listeners.add(callback),
+    removeEventListener:(_event, callback) => listeners.delete(callback),
+    postMessage:data => queueMicrotask(() => {
+      if (data.progress?.stage === 'ads') progress.push(plain(data.progress));
+      for (const callback of listeners) callback({source:window,data});
+    }),
+  };
+  const context = vm.createContext({
+    URL, URLSearchParams, Request, XMLHttpRequest:Xhr, AbortSignal, location, crypto:{randomUUID},
+    window, fetch:(...args) => window.fetch(...args), performance, TextEncoder, setTimeout, clearTimeout,
+    document:{cookie:'ad_area=1; ad_site=100', querySelectorAll:() => [{offsetParent:{},innerText:region}]},
   });
-  vm.runInContext(between(bridge,'  const adsCookieValue','  async function adsAuthStatus') +
-    between(bridge,'  async function adsReports','  const activityReactEvidence'), context);
+  vm.runInContext(read('page-bridge.js'), context);
+  const call = (command,payload) => new Promise(resolve => {
+    const id = randomUUID();
+    const onMessage = ({data}) => {
+      if (data.id !== id || data.source !== 'temu-dashboard-page' || !data.result) return;
+      listeners.delete(onMessage);
+      resolve(plain(data.result));
+    };
+    listeners.add(onMessage);
+    window.postMessage({source:'temu-dashboard-extension',id,command,payload});
+  });
+  return {window,Xhr,call,posts,progress,changeShop:value => {mall = value;},changeRegion:value => {region = value;}};
+}
+
+test('page bridge safely inherits query fields, preserves metrics and rejects a shop or region change', async () => {
+  const h = pageBridge(() => Response.json({success:true,result:{allowed_start_ts:1790784000000,reports_summary:{
+    ad_spend_all:{val:1500},net_ad_spend:{val:1200},net_total_order_pay_amt:{val:4000},
+    total_roas:{val:3333},net_roas:{val:6666},net_acos:{val:3000},net_transaction_cost:{val:600},
+    net_order_pay_cnt:{val:2},extra:{trans_val:'3'},ignored:{other:1},
+  }}}));
   const dates = ['2026-12-02',today];
-  const result = await context.adsReports({dates,mallId:'123',requestHeaders:{'X-Ad-Request-Id':'old'},
-    capturedPayload:{start_ts:1,end_ts:2,columns_type:33,source:7,query_type:'99',sort_type:8}});
-  assert.deepEqual(posts[0].body, {start_ts:Date.parse(dates[0]+'T00:00:00+08:00'),
-    end_ts:Date.parse(dates[0]+'T23:59:59.999+08:00'),source:7,columns_type:33,query_type:0,
-    sort_type:0,need_query_last_cycle:false,asc_order:true});
-  assert.ok(posts[0].headers['x-ad-request-id']);
-  assert.equal(posts[0].headers['X-Ad-Request-Id'], undefined);
+  const result = await h.call('ADS_REPORTS',{dates,mallId:'123',requestHeaders:{'X-Ad-Request-Id':'old'},
+    capturedPayload:{start_ts:1,end_ts:2,columns_type:33,source:7,query_type:'99',sort_type:8,
+      extraFilter:{region:'US',token:'not-for-replay'}}});
+  assert.deepEqual(h.posts[0].body, {start_ts:Date.parse(today+'T00:00:00+08:00'),
+    end_ts:Date.parse(today+'T23:59:59.999+08:00'),source:7,columns_type:33,query_type:'99',
+    sort_type:8,need_query_last_cycle:false,asc_order:true,extraFilter:{region:'US'}});
+  assert.ok(h.posts[0].headers['x-ad-request-id']);
+  assert.equal(h.posts[0].headers['X-Ad-Request-Id'], undefined);
+  assert.deepEqual(result.reports.map(report => report.date),dates);
   const {values} = result.reports[0];
   assert.deepEqual(['ad_spend_all','net_ad_spend','total_order_pay_amt','total_roas','total_acos','total_transaction_cost','total_order_pay_cnt']
     .map(key => values[key].val), [1500,1200,4000,3333,3000,600,2]);
   assert.equal(values.net_roas.val, 6666);
   assert.equal(values.extra.trans_val, '3');
   assert.equal(values.ignored, undefined);
-  assert.deepEqual(progress.map(item => [item.stage,item.current,item.total,item.unit]), [['ads',1,2,'天'],['ads',2,2,'天']]);
-  mall = '456';
-  await assert.rejects(context.adsReports({dates,mallId:'123'}), /店铺已变化/);
-  region = '当前区域：全球（除美国）';
-  await assert.rejects(context.adsReports({dates,mallId:'456'}), /切换为「美国」/);
-  assert.equal(posts.length, 2);
+  assert.deepEqual(h.progress.map(item => [item.stage,item.current,item.total,item.unit]), [['ads',1,2,'天'],['ads',2,2,'天']]);
+  h.changeShop('456');
+  assert.match((await h.call('ADS_REPORTS',{dates,mallId:'123'})).error,/店铺已变化/);
+  h.changeRegion('当前区域：全球（除美国）');
+  assert.match((await h.call('ADS_REPORTS',{dates,mallId:'456'})).error,/切换为「美国」/);
+  assert.equal(h.posts.length, 2);
 });
 
 test('the worker pairs the native advertising request body with its headers by request ID', () => {
@@ -258,7 +365,7 @@ test('the worker pairs the native advertising request body with its headers by r
   const context = vm.createContext({URL, TextDecoder, chrome:{tabs:{onUpdated:capture('updated'),onRemoved:capture('removed')},
     webRequest:{onBeforeRequest:capture('body'),onBeforeSendHeaders:capture('headers')}}});
   vm.runInContext(between(workerSource,'const capturedRequests','chrome.runtime.onMessage.addListener') +
-    '; globalThis.latest = () => capturedRequests.get("7:ads");', context);
+    '; globalThis.latest = (path = "") => capturedRequests.get("7:ads"+(path ? ":"+path : ""));', context);
   assert.ok(filters.body.urls.includes(adsOrigin+'/*'));
   const request = {tabId:7,requestId:'first',method:'POST',url:adsOrigin+'/api/v1/coconut/reports/queryReports?is_back=1'};
   const bytes = new TextEncoder().encode('{"columns_type":18,"source":2,"query_type":0}');
@@ -267,4 +374,119 @@ test('the worker pairs the native advertising request body with its headers by r
   listeners.headers({...request,requestHeaders:[{name:'X-Ad-Request-Id',value:'native'}]});
   assert.deepEqual(plain(context.latest().payload), {columns_type:18,source:2,query_type:0});
   assert.equal(context.latest().requestId, 'first');
+  const another = {...request,requestId:'overview',url:adsOrigin+'/api/v1/coconut/ad/querySummary?is_back=1'};
+  listeners.body({...another,requestBody:{raw:[{bytes:new TextEncoder().encode('{"source":4}')}] }});
+  listeners.headers({...another,requestHeaders:[{name:'X-Ad-Request-Id',value:'summary'}]});
+  listeners.headers({...another,requestId:'shop',url:adsOrigin+'/api/v1/coconut/mall/query_mall_detail'});
+  listeners.headers({...another,requestId:'switch',url:adsOrigin+'/api/v1/coconut/account/mall_switch'});
+  assert.equal(context.latest().requestPath,another.url);
+  assert.equal(context.latest('/api/v1/coconut/reports/queryReports').requestId,'first');
+  assert.equal(context.latest('/api/v1/coconut/ad/querySummary').payload.source,4);
+});
+
+test('native fetch supplies the live summary endpoint and seconds-based query ahead of a legacy capture', async () => {
+  const latest = Date.parse(today+'T00:00:00+08:00')/1000;
+  const yesterday = latest - 86400;
+  const endpoint = '/api/v1/coconut/ad/querySummary';
+  const h = pageBridge(({body}) => Response.json({success:true,result:{allowed_start_ts:yesterday+3600,
+    summary:body.start_time === yesterday ? null : {
+      net_order_pay_amt:'¥1,234.56',spend:12.5,net_spend:11,roas:'3.22',acos:'25.10%',
+      net_transaction_cost:1.25,order_pay_cnt:4,
+    }}}));
+  const original = {
+    start_time:latest,end_time:latest+86399,time_range:[latest,latest+86399],
+    filters:{date_range:[today,today],channel:'US',access_token:'hidden-token',phone:'18000000000'},
+  };
+  await h.window.fetch(new Request(adsOrigin+endpoint+'?is_back=1&view=daily&access_token=hidden-token',
+    {method:'POST',body:JSON.stringify(original)}));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(await h.call('ADS_OBSERVED_ENDPOINT'),{success:true,observed:true,pathname:endpoint});
+  const days = ['2026-12-01','2026-12-02',today];
+  const result = await h.call('ADS_REPORTS',{dates:days,mallId:'123',
+    capturedUrl:'/api/v1/coconut/reports/queryReports?legacy=1', capturedPayload:{start_ts:latest*1000,end_ts:latest*1000}});
+  assert.equal(result.endpointUsed,endpoint);
+  assert.equal(result.earliestTimeMs,(yesterday+3600)*1000);
+  assert.equal(result.earliestAdDate,days[1]);
+  assert.deepEqual(result.failedDates,[]);
+  assert.deepEqual(h.posts.slice(1).map(call => call.body.start_time),[latest,yesterday]);
+  assert(h.posts.slice(1).every(call => call.path === endpoint+'?is_back=1&view=daily'));
+  assert.deepEqual(h.posts.at(-1).body,{start_time:yesterday,end_time:latest-1,time_range:[yesterday,latest-1],
+    filters:{date_range:[days[1],days[1]],channel:'US'}});
+  assert.deepEqual(result.reports.map(report => report.date),days.slice(1));
+  assert.equal(result.reports[0].values.total_order_pay_amt.val,0);
+  assert.equal(result.reports[1].values.total_order_pay_amt.trans_val,'¥1,234.56');
+  assert.equal(result.reports[1].values.ad_spend_all.trans_val,'12.5');
+});
+
+test('native XHR date-pair template finds deeply nested summary and the legacy capture retains its safe filters', async () => {
+  const reports = {node:{deeper:{ad_spend_all:{val:500},total_order_pay_cnt:2}}};
+  const h = pageBridge(() => Response.json({success:true,result:reports}));
+  const xhr = new h.Xhr();
+  const path = '/api/v1/coconut/summary/queryDaily';
+  xhr.open('POST', path+'?is_back=1');
+  xhr.send(JSON.stringify({query:{start_date:'2026-11-04',end_date:'2026-12-01'}}));
+  xhr.responseType = 'json';
+  xhr.response = {success:true,result:reports};
+  xhr.dispatchEvent(new Event('loadend'));
+  assert.equal((await h.call('ADS_OBSERVED_ENDPOINT')).pathname,path);
+  const result = await h.call('ADS_REPORTS',{dates:[today]});
+  assert.equal(result.reports[0].values.ad_spend_all.val,500);
+  assert.deepEqual(h.posts[0].body,{query:{start_date:today,end_date:today}});
+
+  const capturedOnly = pageBridge(() => Response.json({success:true,result:reports}));
+  const captured = await capturedOnly.call('ADS_REPORTS',{dates:[today],capturedUrl:path+'?is_back=1',
+    capturedPayload:{beginTime:1790000000000,endTime:1790000000000,query:{columns:['spend']}}});
+  assert.equal(captured.endpointUsed,path);
+  assert.deepEqual(capturedOnly.posts[0].body,{beginTime:Date.parse(today+'T00:00:00+08:00'),
+    endTime:Date.parse(today+'T23:59:59.999+08:00'),query:{columns:['spend']}});
+});
+
+test('unknown summary responses keep failing days and include only safe diagnostic structure', async () => {
+  const h = pageBridge(() => Response.json({success:true,error_msg:'fake-credential-ABC 18000000000',
+    private_token:'fake-credential-ABC',result:{contractDrift:{data:[1]},phone:'18000000000'}}));
+  await h.window.fetch('/api/v1/coconut/ad/querySummary?session_token=secret',{method:'POST',body:'{}'});
+  await new Promise(resolve => setImmediate(resolve));
+  const result = await h.call('ADS_REPORTS',{dates:['2026-11-04','2026-11-05',today],mallId:'123',totalDays:3,
+    requestHeaders:{'anti-content':'another-secret'}, capturedPayload:{keyword:'private-value',csrf:'hidden-value'}});
+  assert.equal(result.reports.length,0);
+  assert.deepEqual(result.failedDates.map(day => day.date),[today,'2026-11-05','2026-11-04']);
+  assert.match(result.failedDates[0].reason,/广告日报缺少汇总.*\/api\/v1\/coconut\/reports\/queryReports.*请求键.*keyword.*result键.*contractDrift.*已观测.*\/ad\/querySummary/);
+  assert.doesNotMatch(JSON.stringify(result),/fake-credential|18000000000|private-value|hidden-value|another-secret|anti-content|token|phone/);
+});
+
+test('content waits for native advertising evidence and fetches headers by its pathname', async () => {
+  const source = read('content.js');
+  const pathname = '/api/v1/coconut/ad/querySummary';
+  let waits = 0, probes = 0, isObserved = true;
+  const messages = [], listeners = new Set();
+  const window = {
+    addEventListener:(_, listener) => listeners.add(listener),
+    removeEventListener:(_, listener) => listeners.delete(listener),
+    postMessage:({id,command}) => {
+      assert.equal(command,'ADS_OBSERVED_ENDPOINT');
+      probes++;
+      for (const listener of listeners) listener({source:window,data:{source:'temu-dashboard-page',id,
+        result:{pathname:isObserved && probes >= 3 ? pathname : ''}}});
+    },
+  };
+  const context = vm.createContext({
+    window,crypto:{randomUUID},wait:async () => { waits++; await new Promise(resolve => setImmediate(resolve)); },
+    chrome:{runtime:{sendMessage:async message => {
+      messages.push(plain(message));
+      return {headers:{mallid:'123'},payload:{source:1},requestPath:adsOrigin+(message.pathname || '/api/v1/coconut/reports/queryReports')};
+    }}},
+  });
+  vm.runInContext(between(source,'function capturedHeader','function triggerReturnRefundSearch') +
+    between(source,'async function prepareCapturedRequest','let wbAcceleratorPageSession'),context);
+  const capture = await context.prepareCapturedRequest({tabId:7,payload:{mallId:'123'}},'ads');
+  assert.equal(capture.requestPath,adsOrigin+pathname);
+  assert.deepEqual(messages,[{type:'GET_CAPTURED_HEADERS',tabId:7,kind:'ads',pathname}]);
+  assert.equal(waits,3);
+  assert.equal(listeners.size,0);
+  isObserved = false;
+  const fallback = await context.prepareCapturedRequest({tabId:7,payload:{mallId:'123'}},'ads');
+  assert.match(fallback.requestPath,/queryReports$/);
+  assert.deepEqual(messages.at(-1),{type:'GET_CAPTURED_HEADERS',tabId:7,kind:'ads'});
+  assert.equal(waits,27);
+  assert.equal(listeners.size,0);
 });

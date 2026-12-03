@@ -3,7 +3,7 @@ import {mallClient, wakeCollector} from './collector-progress';
 import { useCallback, useEffect, useState } from 'react';
 import {useWorkbenchMode} from './workbench-mode';
 import {resolveAutoCollection} from './product-status';
-import AdsDashboard from './ads-dashboard';
+import AdsDashboard, {type AdsDateRange} from './ads-dashboard';
 import {
   Area,
   AreaChart,
@@ -117,7 +117,7 @@ export default function TrafficDashboard({
   const [adsRevision, setAdsRevision] = useState(0);
   const [compareTable, setCompareTable] = useState(false);
   const [control, setControl] = useState<Row>({}),
-    [syncResult, setSyncResult] = useState<{mall: string; message: string; failed?: boolean} | null>(null),
+    [syncResult, setSyncResult] = useState<{mall: string; message: string; kind: string; commandId?: string; failed?: boolean} | null>(null),
     [syncBusy, setSyncBusy] = useState(false);
   const [snapshot, setSnapshot] = useState<Row>({}),
     [mall, setMall] = useState(''),
@@ -287,22 +287,24 @@ export default function TrafficDashboard({
   const captured = historical ? baseline?.captured : mainCaptured;
   const stale =
     !historical && timestamp(captured) && Date.now() - timestamp(captured) > 24 * 60 * 60 * 1000;
-  async function collectNow(onlyAds = false) {
+  async function collectNow(onlyAds = false, range?: AdsDateRange) {
+    const kind = onlyAds ? 'ads' : olderExtension ? 'flow' : 'analytics';
     setSyncBusy(true);
+    setSyncResult({mall: selected, kind, message: onlyAds ? '正在提交商品推广采集请求…' : '正在提交采集请求…'});
     try {
       const r = await fetch('/api/collector/collect-now', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
-        body: JSON.stringify({mall_id: selected, task_type: onlyAds ? 'ads' : olderExtension ? 'flow' : 'analytics',
+        body: JSON.stringify({mall_id: selected, task_type: kind, ...range,
           ...(connection?.client_id ? {client_id: connection.client_id} : {})}),
       });
       const result = (await r.json()) as Row;
       if (!r.ok) throw Error(result.error);
       wakeCollector();
-      setSyncResult({mall: selected, message: result.message});
+      setSyncResult({mall: selected, kind, message: result.message, commandId: result.command_id});
       await load();
     } catch (e: any) {
-      setSyncResult({mall: selected, message: e.message, failed: true});
+      setSyncResult({mall: selected, kind, message: e.message, failed: true});
     } finally {
       setSyncBusy(false);
     }
@@ -321,7 +323,7 @@ export default function TrafficDashboard({
   const connected = Boolean(timestamp(connection?.at) && connection?.online !== false &&
     Date.now() - timestamp(connection.at) <= 120000);
   const extensionVersion = /^(\d+)\.(\d+)\.(\d+)/.exec(String(connection?.version || ''))?.slice(1).map(Number);
-  const minimumVersion = [0, 28, 4];
+  const minimumVersion = [0, 28, 5];
   const firstDifference = extensionVersion?.findIndex((part, index) => part !== minimumVersion[index]) ?? -1;
   const olderExtension = Boolean(connected && extensionVersion && firstDifference >= 0 &&
     extensionVersion[firstDifference] < minimumVersion[firstDifference]);
@@ -340,6 +342,20 @@ export default function TrafficDashboard({
         (command.claimed_by || command.target_client) === preferredClient))
     .sort((a: Row, b: Row) => timestamp(b.created) - timestamp(a.created))
     .slice(0, 5);
+  const adsCommands = recentCommands.filter(command => command.kind === 'ads' ||
+    command.kind === 'analytics' && (!command.stages || command.stages.includes('ads')));
+  const adsCommand = adsCommands.find(command => ['queued', 'running'].includes(command.status));
+  const submittedAds = syncMessage?.kind === 'ads' || syncMessage?.kind === 'analytics' ? syncMessage : null;
+  const submittedCommand = submittedAds?.commandId ? adsCommands.find(command => command.id === submittedAds.commandId) : null;
+  const shownAdsCommand = adsCommand || submittedCommand;
+  const adsStage = shownAdsCommand?.progress_state?.stages?.find((stage: Row) => stage.key === 'ads');
+  const adsSyncMessage = shownAdsCommand?.status === 'running'
+    ? {message: adsStage?.status === 'running' && adsStage.summary ? adsStage.summary : '正在采集，商品推广等待当前步骤完成。'}
+    : shownAdsCommand?.status === 'queued'
+      ? {message: '商品推广采集已排队，等待同店浏览器扩展领取。'}
+      : shownAdsCommand
+        ? {message: adsStage?.summary || shownAdsCommand.message, failed: adsStage?.status === 'failed' || shownAdsCommand.status === 'failed'}
+        : submittedAds;
   return (
     <section className="temu-traffic">
       <div className="tt-top">
@@ -385,7 +401,7 @@ export default function TrafficDashboard({
           {autoState?.auth_paused && <span className="tt-status-flag">商家后台待登录</span>}
           {autoState?.flow_error && <span className="tt-status-flag">自动流量采集异常</span>}
           {autoState?.ads_error && <span className="tt-status-flag">自动推广采集异常</span>}
-          {olderExtension && <span className="tt-status-flag">推广采集需重载扩展至 0.28.4</span>}
+          {olderExtension && <span className="tt-status-flag">推广采集需重载扩展至 0.28.5</span>}
           {syncMessage && <span className="tt-status-flag" role="status">{syncMessage.failed ? '手动同步失败' : '有手动同步消息'}</span>}
           <span className="tt-status-details-label">采集状态详情</span>
         </summary>
@@ -395,7 +411,7 @@ export default function TrafficDashboard({
           {effectiveAutoEnabled === false && <p>可在扩展或玉兔「采集与通知设置」中重新开启。</p>}
           {autoState?.flow_error && <p>自动流量提示：{autoState.flow_error}</p>}
           {autoState?.ads_error && <p>自动推广提示：{autoState.ads_error}</p>}
-          {olderExtension && <p>当前版本支持流量采集。请将浏览器扩展重载至 0.28.4 后采集商品推广。</p>}
+          {olderExtension && <p>当前版本支持流量采集。请将浏览器扩展重载至 0.28.5 后采集商品推广。</p>}
           {syncMessage && <p>手动同步：{syncMessage.message}</p>}
         </div>
       </details>
@@ -614,7 +630,8 @@ export default function TrafficDashboard({
         </p>
       )}
       <AdsDashboard mall={selected} dimension={dimension} comparisonDay={choice?.day} revision={adsRevision}
-        busy={syncBusy} collectOnly={() => void collectNow(true)} />
+        busy={syncBusy || Boolean(adsCommand)} collectOnly={range => void collectNow(true, range)}
+        adsError={adsCommand ? undefined : autoState?.ads_error} syncMessage={adsSyncMessage} olderExtension={olderExtension} />
       <details className="tt-audit tt-day-audit">
         <summary>
           {historical

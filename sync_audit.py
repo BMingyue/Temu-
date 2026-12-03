@@ -12,16 +12,26 @@ LABELS = {
 }
 
 
+def ads_date_range(start_date, end_date):
+    if any(not isinstance(day, str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', day)
+           for day in (start_date, end_date)):
+        raise ValueError('请选择有效的推广开始和结束日期（YYYY-MM-DD）')
+    try:
+        start, end = date.fromisoformat(start_date), date.fromisoformat(end_date)
+    except ValueError:
+        raise ValueError('请选择有效的推广开始和结束日期（YYYY-MM-DD）') from None
+    if end < start or (end - start).days > 180:
+        raise ValueError('广告补采日期跨度不能超过 180 天，开始日期须早于或等于结束日期')
+    if end > datetime.now(CHINA).date():
+        raise ValueError('不能补采未来广告日期')
+    return start, end
+
+
 def ads_coverage(connect, body):
     mall = str(body.get('mall_id', ''))
     if not re.fullmatch(r'[0-9]{1,40}', mall):
         raise ValueError('店铺 ID 无效')
-    start = date.fromisoformat(body.get('start_date', ''))
-    end = date.fromisoformat(body.get('end_date', ''))
-    if end < start or (end - start).days > 61:
-        raise ValueError('广告补采范围须为 1 至 62 天')
-    if end > datetime.now(CHINA).date():
-        raise ValueError('不能补采未来广告日期')
+    start, end = ads_date_range(body.get('start_date'), body.get('end_date'))
     with connect() as db:
         return read_ads_coverage(db, mall, start, end)
 

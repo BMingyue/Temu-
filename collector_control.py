@@ -2,6 +2,7 @@
 import json,re,uuid,threading,os,tempfile,math,sqlite3,time
 from datetime import datetime,timezone
 from pathlib import Path
+from sync_audit import ads_date_range
 LOCK=threading.RLock()
 def now():return datetime.now(timezone.utc).isoformat()
 def version_at_least(value,minimum):
@@ -84,7 +85,7 @@ TASK_STAGES = {
     'flow': ['flow'], 'ads': ['ads'], 'analytics': ['flow', 'ads'], 'daily_audit': ['daily_audit'],
 }
 MIN_VERSION = {'product_status': (0,19,2), 'accelerator_status': (0,20,10),
-               'full_sync': (0,21,0), 'daily_audit': (0,18,3), 'ads': (0,28,4), 'analytics': (0,28,4)}
+               'full_sync': (0,21,0), 'daily_audit': (0,18,3), 'ads': (0,28,5), 'analytics': (0,28,5)}
 LIVE = {'queued', 'running'}
 TERMINAL = {'finished', 'partial', 'cancelled', 'failed'}
 
@@ -181,6 +182,7 @@ def command_run(command, state):
         'created_at': command['created'], 'startedAt': command.get('started'), 'endedAt': command.get('finished'),
         'updated_at': command.get('finished') or command.get('updated_at') or command.get('started') or command['created'],
         'status': command['status'], 'message': command.get('message',''), 'progress': progress['percent'],
+        **{key: command[key] for key in ('start_date', 'end_date') if key in command},
         'progress_state': progress, 'cancel_requested': progress['cancel_requested'], 'failed_stages': progress['failed_stages'],
     }
 
@@ -326,6 +328,9 @@ def request(data, body):
         }
         if body.get('stages') is not None:
             command['stages'] = keys
+        if kind == 'ads' and ('start_date' in body or 'end_date' in body):
+            start, end = ads_date_range(body.get('start_date'), body.get('end_date'))
+            command.update(start_date=start.isoformat(), end_date=end.isoformat())
         if client_id and not compatible(command, target.get('version')):
             minimum = command_minimum(command)
             raise ValueError('请将当前浏览器的采集助手重新加载到 ' + '.'.join(map(str, minimum)))
@@ -373,7 +378,8 @@ def retry(data, body):
         if command['status'] not in TERMINAL:
             raise ValueError('请先等待当前采集任务结束')
         return request(data, {'mall_id': command['mall_id'], 'task_type': command['kind'],
-                              'client_id': command['client_id'], 'stages': command.get('failed_stages') or None})
+                              'client_id': command['client_id'], 'stages': command.get('failed_stages') or None,
+                              **{key: command[key] for key in ('start_date', 'end_date') if key in command}})
 
 
 TASK_FIELDS = ('status','taskMode','phase','message','progress','eta','startedAt','endedAt','stats')

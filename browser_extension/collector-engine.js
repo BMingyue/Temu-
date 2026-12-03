@@ -28,7 +28,7 @@ async function wbExecuteCommand(tab, command, context, identity) {
   let currentStage, stageStarted = started, workerId, lastSent = -Infinity, lastPercent = -1;
   let queue = Promise.resolve(), finished = false;
   const run = {
-    identity, scheduled:command.scheduled===true, onWorkerTab(id) { workerId = id; },
+    identity, command, scheduled:command.scheduled===true, onWorkerTab(id) { workerId = id; },
     cancelled: () => state.cancel_requested,
     checkCancelled() { if (state.cancel_requested) throw Error('用户已取消采集'); },
   };
@@ -136,7 +136,7 @@ async function wbExecuteCommand(tab, command, context, identity) {
   state.eta_sec = null;
   if (state.cancel_requested) status = 'cancelled';
   const error = stages.filter(stage => stage.error).map(stage => stage.label+'：'+stage.error).join('；');
-  const message = {cancelled:'任务已取消',finished:'已完成'+stages.map(stage => stage.label).join('、'),
+  const message = {cancelled:'任务已取消',finished:command.kind === 'ads' ? stages[0].summary : '已完成'+stages.map(stage => stage.label).join('、'),
     failed:error,partial:'部分完成；'+error}[status];
   await wbAutoWrite({controlError:error});
   return {status, message, error, progress_state:state, failed_stages:state.failed_stages};

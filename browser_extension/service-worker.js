@@ -51,6 +51,20 @@ const captureRequestPath = url => {
   try { const parsed = new URL(url); return parsed.origin + parsed.pathname; }
   catch { return ""; }
 };
+function capturedRequestKind(details) {
+  if (details.url.startsWith("https://ads.temu.com/")) {
+    const {pathname} = new URL(details.url);
+    return String(details.method).toUpperCase() === "POST" &&
+      /^\/api\/v1\/coconut\/(?:reports|ad|overview|summary|mall)\//i.test(pathname) &&
+      !/^\/api\/v1\/coconut\/mall\/query_mall_detail(?:\/|$)/i.test(pathname) ? "ads" : "";
+  }
+  const paths = [
+    ["recentOrderList","orders"],["queryReturnAndRefundPaList","returns"],
+    ["/visage-agent-seller/product/skc/pageQuery","products"],["/api/kiana/gamblers/marketing/enroll/list","activities"],
+    ["/api/flow/analysis/list","flow_list"],["/api/flow/analysis/overview","flow"],["/api/flow/analysis/trend","flow_trend"],
+  ];
+  return paths.find(([path]) => details.url.includes(path))?.[1] || "";
+}
 const pruneCaptures = () => {
   const cutoff = Date.now() - CAPTURE_TTL;
   for (const cache of [capturedRequests,pendingCapturedRequests]) {
@@ -93,9 +107,13 @@ const captureRequestPart = (details,kind,part) => {
       bodyError:null,rawPartCount:0,rawByteTotal:0,parseError:false}}),
     ...part,requestId:details.requestId,capturedAt:Date.now()};
   pendingCapturedRequests.set(key,capture);
-  const publishedKey = `${details.tabId}:${kind}`;
-  const previous = capturedRequests.get(publishedKey);
-  if (capture.headers && (!previous || capture.sequence >= previous.sequence)) capturedRequests.set(publishedKey,capture);
+  if (!capture.headers) return;
+  const publishedKeys = [`${details.tabId}:${kind}`];
+  if (kind === "ads") publishedKeys.push(`${details.tabId}:ads:${new URL(details.url).pathname}`);
+  for (const publishedKey of publishedKeys) {
+    const previous = capturedRequests.get(publishedKey);
+    if (!previous || capture.sequence >= previous.sequence) capturedRequests.set(publishedKey,capture);
+  }
 };
 chrome.tabs.onUpdated.addListener((tabId, change) => {
   if (change.status === "loading" || change.url) {
@@ -118,7 +136,7 @@ chrome.tabs.onRemoved.addListener(tabId=>{
   globalThis.wbfScheduleTabLost?.(tabId).catch(()=>{});
 });
 chrome.webRequest.onBeforeRequest.addListener((details) => {
-  const kind = details.url.includes("recentOrderList") ? "orders" : details.url.includes("queryReturnAndRefundPaList") ? "returns" : details.url.includes("/visage-agent-seller/product/skc/pageQuery") ? "products" : details.url.includes("/api/kiana/gamblers/marketing/enroll/list") ? "activities" : details.url.includes("/api/flow/analysis/list") ? "flow_list" : details.url.includes("/api/flow/analysis/overview") ? "flow" : details.url.includes("/api/flow/analysis/trend") ? "flow_trend" : details.url.includes("queryReports") ? "ads" : "";
+  const kind = capturedRequestKind(details);
   if (!kind) return;
   let payload = null;
   let parseError = false;
@@ -136,7 +154,7 @@ chrome.webRequest.onBeforeRequest.addListener((details) => {
 }, {urls:["https://agentseller-us.temu.com/*","https://agentseller.temu.com/*","https://ads.temu.com/*"]}, ["requestBody"]);
 
 chrome.webRequest.onBeforeSendHeaders.addListener((details) => {
-  const kind = details.url.includes("recentOrderList") ? "orders" : details.url.includes("queryReturnAndRefundPaList") ? "returns" : details.url.includes("/visage-agent-seller/product/skc/pageQuery") ? "products" : details.url.includes("/api/kiana/gamblers/marketing/enroll/list") ? "activities" : details.url.includes("/api/flow/analysis/list") ? "flow_list" : details.url.includes("/api/flow/analysis/overview") ? "flow" : details.url.includes("/api/flow/analysis/trend") ? "flow_trend" : details.url.includes("queryReports") ? "ads" : "";
+  const kind = capturedRequestKind(details);
   if (!kind) return;
   const forbidden = new Set(["cookie","content-length","host","origin","referer","user-agent","accept-encoding","connection"]);
   const headers = {};
@@ -147,7 +165,7 @@ chrome.webRequest.onBeforeSendHeaders.addListener((details) => {
   // These fields describe this actual wire-header event, independently of
   // caller payloads and of whether Chrome exposed its native request body.
   captureRequestPart(details,kind,{headers,requestMethod:String(details.method || "").toUpperCase(),
-    requestPath:captureRequestPath(details.url),headersCapturedAt:Date.now()});
+    requestPath:kind === "ads" ? details.url : captureRequestPath(details.url),headersCapturedAt:Date.now()});
 }, {urls:["https://agentseller-us.temu.com/*","https://agentseller.temu.com/*","https://ads.temu.com/*"]}, ["requestHeaders","extraHeaders"]);
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -226,7 +244,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   if (message?.type === "GET_CAPTURED_HEADERS") {
     pruneCaptures();
-    const captured = capturedRequests.get(`${_sender.tab?.id ?? message.tabId}:${message.kind}`);
+    const path = message.kind === "ads" && message.pathname ? ":" + message.pathname : "";
+    const captured = capturedRequests.get(`${_sender.tab?.id ?? message.tabId}:${message.kind}${path}`);
     if (captured) {
       const {sequence,...response} = captured;
       sendResponse(response);
@@ -236,6 +255,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "CLEAR_CAPTURED_REQUEST") {
     const key = `${_sender.tab?.id ?? message.tabId}:${message.kind}`;
     capturedRequests.delete(key);
+    if (message.kind === "ads") {
+      for (const capturedKey of capturedRequests.keys()) if (capturedKey.startsWith(key + ":")) capturedRequests.delete(capturedKey);
+    }
     for (const pendingKey of pendingCapturedRequests.keys()) if (pendingKey.startsWith(key + ":")) pendingCapturedRequests.delete(pendingKey);
     sendResponse({success:true});
     return false;

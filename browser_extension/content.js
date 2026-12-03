@@ -21,6 +21,22 @@ function capturedHeader(captured, name) {
   return String(entry?.[1] || "").trim();
 }
 
+async function observedAdsEndpoint(deadline) {
+  const id = crypto.randomUUID();
+  let receive;
+  const result = new Promise(resolve => {
+    receive = event => {
+      if (event.source === window && event.data?.source === "temu-dashboard-page" && event.data?.id === id) {
+        resolve(event.data.result?.pathname || "");
+      }
+    };
+    window.addEventListener("message", receive);
+    window.postMessage({source:"temu-dashboard-extension",id,command:"ADS_OBSERVED_ENDPOINT"}, "*");
+  });
+  try { return await Promise.race([result,deadline.then(() => "")]); }
+  finally { window.removeEventListener("message", receive); }
+}
+
 function triggerReturnRefundSearch() {
   const button = [...document.querySelectorAll("button")].find((item) =>
     item.offsetParent !== null && String(item.innerText || "").trim() === "查询"
@@ -373,6 +389,29 @@ async function prepareCapturedRequest(message, kind, refresh=false) {
     const label = kind === "activities" ? "报名记录" : "商品列表";
     throw new Error(label + "尚未产生与当前店铺匹配的原生请求；请在对应页面完成登录或验证后点击查询。已保留上次数据");
   }
+  if (kind === "ads") {
+    const lookup = pathname => chrome.runtime.sendMessage({type:"GET_CAPTURED_HEADERS",tabId:message.tabId,kind,
+      ...(pathname ? {pathname} : {})}).catch(() => null);
+    const timeout = Date.now() + 6000;
+    let observedPath = "";
+    for (let attempt = 0; attempt < 24 && Date.now() < timeout; attempt++) {
+      const next = wait(Math.min(250,timeout - Date.now()));
+      observedPath = await observedAdsEndpoint(next) || observedPath;
+      if (observedPath) {
+        const captured = await Promise.race([lookup(observedPath),next.then(() => null)]);
+        rejectOtherShop(captured);
+        if (captured?.requestPath) return captured;
+      }
+      await next;
+    }
+    const captured = await lookup();
+    if (observedPath) {
+      const mall = capturedHeader(captured,"mallid");
+      return !expected || !mall || mall === expected ? {headers:captured?.headers ?? {}} : {};
+    }
+    rejectOtherShop(captured);
+    return captured || {};
+  }
   if (kind !== "returns") {
     return await chrome.runtime.sendMessage({type:"GET_CAPTURED_HEADERS", tabId:message.tabId, kind});
   }
@@ -454,6 +493,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     window.postMessage({source:"temu-dashboard-extension",id,command:message.command,
       payload:{...(message.payload || {}),requestHeaders:{...(message.payload?.requestHeaders || {}),...(captured?.headers || {})},
         capturedMallId:capturedHeader(captured,"mallid"),capturedPayload:captured?.payload || null,
+        ...(kind === "ads" ? {capturedUrl:captured?.requestPath || ""} : {}),
         capturedTrendPayload:captured?.trendPayload || null}},"*");
   };
   const fail=error=>{

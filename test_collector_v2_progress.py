@@ -30,19 +30,19 @@ class ProgressTests(unittest.TestCase):
     def read(self):
         return control.read(self.data)
 
-    def test_ads_tasks_and_failed_stage_retries_require_0284(self):
+    def test_ads_tasks_and_failed_stage_retries_require_0285(self):
         self.assertEqual(control.TASK_STAGES['full_sync'], ['products','activities','accelerators','flow'])
         for kind, stages in [('ads', ['ads']), ('analytics', ['flow','ads'])]:
             with self.subTest(kind=kind):
-                self.assertEqual(control.MIN_VERSION[kind], (0,28,4))
+                self.assertEqual(control.MIN_VERSION[kind], (0,28,5))
                 self.assertEqual(control.TASK_STAGES[kind], stages)
-                self.bridge(version='0.28.3', claim=False)
-                with self.assertRaisesRegex(ValueError, '0.28.4'):
+                self.bridge(version='0.28.4', claim=False)
+                with self.assertRaisesRegex(ValueError, r'0\.28\.5'):
                     self.enqueue(task_type=kind, stages=['ads'], client_id='browser_001')
                 self.assertFalse(control.compatible({'kind':kind, 'stages':['ads']}, '0.24.0'))
         command_id = self.enqueue(task_type='analytics')
-        self.assertIsNone(self.bridge(version='0.28.3', claim=True)['command'])
-        response = self.bridge(version='0.28.4', claim=True)
+        self.assertIsNone(self.bridge(version='0.28.4', claim=True)['command'])
+        response = self.bridge(version='0.28.5', claim=True)
         self.assertEqual(response['command']['id'], command_id)
         self.assertEqual([stage['key'] for stage in response['command']['progress_state']['stages']], ['flow','ads'])
 
@@ -50,12 +50,41 @@ class ProgressTests(unittest.TestCase):
         auto = {'enabled':True, 'policy_revision':1, 'ads_error':'推广待登录',
                 'ads_finished_at':0, 'ads_retry_at':123, 'flow_error':''}
         arguments = {'claim':True, 'scheduled_stages':['ads'], 'auto_state':auto}
-        self.assertIsNone(self.bridge(version='0.28.3', **arguments)['command'])
-        result = self.bridge(version='0.28.4', **arguments)
+        self.assertIsNone(self.bridge(version='0.28.4', **arguments)['command'])
+        result = self.bridge(version='0.28.5', **arguments)
         self.assertEqual(result['command']['kind'], 'ads')
         self.assertEqual(result['command']['stages'], ['ads'])
         self.assertTrue(result['command']['scheduled'])
         self.assertEqual(self.read()['clients']['browser_001']['auto_state'], auto)
+
+    def test_custom_ads_range_claim_and_retry_keep_the_original_dates(self):
+        today = datetime.now(timezone(timedelta(hours=8))).date()
+        dates = {'start_date': (today - timedelta(days=180)).isoformat(), 'end_date': today.isoformat()}
+        command_id = self.enqueue(task_type='ads', **dates)
+        self.assertIsNone(self.bridge(version='0.28.4', claim=True)['command'])
+        claimed = self.bridge(version='0.28.5', claim=True)['command']
+        self.assertEqual(claimed['id'], command_id)
+        self.assertEqual({key: claimed[key] for key in dates}, dates)
+        self.bridge(version='0.28.5', finished_id=command_id, status='failed', failed_stages=['ads'])
+        retried = control.retry(self.data, {'command_id': command_id})
+        claimed = self.bridge(version='0.28.5', claim=True)['command']
+        self.assertEqual(claimed['id'], retried['command_id'])
+        self.assertEqual({key: claimed[key] for key in dates}, dates)
+
+    def test_custom_ads_ranges_reject_bad_dates_without_queueing(self):
+        today = datetime.now(timezone(timedelta(hours=8))).date()
+        end = today.isoformat()
+        for fields in [
+            {'start_date': end}, {'end_date': end}, {'start_date': '', 'end_date': end},
+            {'start_date': 20261201, 'end_date': end}, {'start_date': '2026-02-30', 'end_date': end},
+            {'start_date': today.strftime('%Y%m%d'), 'end_date': end},
+            {'start_date': end, 'end_date': (today - timedelta(days=1)).isoformat()},
+            {'start_date': (today - timedelta(days=181)).isoformat(), 'end_date': end},
+            {'start_date': end, 'end_date': (today + timedelta(days=1)).isoformat()},
+        ]:
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.enqueue(task_type='ads', **fields)
+        self.assertEqual(self.read()['commands'], [])
 
     def test_progress_and_partial_finish_are_mirrored_once(self):
         command_id = self.enqueue()

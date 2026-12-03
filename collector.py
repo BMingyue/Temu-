@@ -425,7 +425,7 @@ def ads_records(connect,mall):
  if not re.fullmatch(r'[0-9]{1,40}',mall):raise ValueError('请选择店铺')
  with connect() as db:
   rows=db.execute("""SELECT item_key,payload,captured FROM collector_records
-      WHERE dataset='ads' AND mall_id=? ORDER BY item_key DESC LIMIT 200""",(mall,))
+      WHERE dataset='ads' AND mall_id=? ORDER BY item_key DESC LIMIT 400""",(mall,))
   return {'records':{'ads':[{**json.loads(r['payload']),'_mall_id':mall,
       '_key':r['item_key'],'_captured':r['captured']} for r in rows]}}
 

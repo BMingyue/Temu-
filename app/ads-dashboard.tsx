@@ -17,12 +17,15 @@ type Key = Metric[0];
 type Report = {date: string; response_ok: boolean; values?: Record<string, {val?: unknown; trans_val?: unknown}>; _captured?: string; _mall_id?: string};
 type Values = Partial<Record<Key, number>>;
 type AdsSnapshot = {captured: string; reports?: Report[]};
+export type AdsDateRange = {start_date: string; end_date: string};
 const aliases: Partial<Record<Key, string[]>> = {
-  total_order_pay_amt: ['net_total_order_pay_amt', 'net_order_pay_amt'],
-  total_roas: ['net_total_roas', 'net_roas'],
-  total_acos: ['net_total_acos', 'net_acos'],
+  ad_spend_all: ['spend', 'total_spend'],
+  net_ad_spend: ['net_spend'],
+  total_order_pay_amt: ['net_total_order_pay_amt', 'net_order_pay_amt', 'order_pay_amt', 'gmv', 'total_gmv'],
+  total_roas: ['net_total_roas', 'net_roas', 'roas'],
+  total_acos: ['net_total_acos', 'net_acos', 'acos'],
   total_transaction_cost: ['net_total_transaction_cost', 'net_transaction_cost'],
-  total_order_pay_cnt: ['net_total_order_pay_cnt', 'net_order_pay_cnt'],
+  total_order_pay_cnt: ['net_total_order_pay_cnt', 'net_order_pay_cnt', 'order_pay_cnt'],
 };
 const dateTime = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -59,7 +62,7 @@ function reportValues(report?: Report): Values {
     if (typeof integer === 'number' && Number.isSafeInteger(integer)) {
       values[key] = integer / divisor;
     } else if (typeof raw?.trans_val === 'string' || typeof raw?.trans_val === 'number') {
-      const parsed = String(raw.trans_val).trim().replace(/[¥￥,，%％\s]/g, '');
+      const parsed = String(raw.trans_val).trim().replace(/[¥￥$€,，%％\s]/g, '');
       if (/^-?\d+(?:\.\d+)?$/.test(parsed) && Number.isFinite(Number(parsed))) values[key] = Number(parsed);
     }
   }
@@ -102,14 +105,25 @@ function change(metric: Metric, current?: number, previous?: number) {
     tone: delta > 0 ? 'up' : delta < 0 ? 'down' : ''};
 }
 
-export default function AdsDashboard({mall, dimension, comparisonDay, revision, busy, collectOnly}: {
-  mall: string; dimension: number; comparisonDay?: string; revision: number; busy: boolean; collectOnly: () => void;
+export default function AdsDashboard({mall, dimension, comparisonDay, revision, busy, collectOnly,
+  adsError, syncMessage, olderExtension}: {
+  mall: string; dimension: number; comparisonDay?: string; revision: number; busy: boolean;
+  collectOnly: (range?: AdsDateRange) => void; adsError?: string;
+  syncMessage?: {message: string; failed?: boolean} | null; olderExtension: boolean;
 }) {
   const [records, setRecords] = useState<{mall: string; rows?: Report[]; error?: string}>();
   const [history, setHistory] = useState<{mall: string; day: string; captured: number; entries?: AdsSnapshot[]; error?: string}>();
   const today = dayFormat.format(Date.now());
-  const [start, end, label] = scopedRange(today, dimension);
-  const single = dimension === 0 || dimension === 1;
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [draft, setDraft] = useState<AdsDateRange>(() => ({start_date: shiftDay(today, -29), end_date: today}));
+  const [customRange, setCustomRange] = useState<AdsDateRange>();
+  const [dateError, setDateError] = useState('');
+  const [start, end, label] = customRange
+    ? [customRange.start_date, customRange.end_date, '自定义区间']
+    : scopedRange(today, dimension);
+  const single = start === end;
+  const compare = !customRange && (dimension === 0 || dimension === 1);
+  const rangeSize = (dateAt(end) - dateAt(start)) / dayMs + 1;
   const rows = records?.mall === mall ? records.rows || [] : [];
   const byDate = new Map(rows.filter(report => report.response_ok === true).map(report => [report.date, report]));
   const selected = rows.filter(report => report.response_ok === true && report.date >= start && report.date <= end);
@@ -133,6 +147,30 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
   const compareStatus = dimension === 0
     ? currentHistory?.error || (currentCapture && !currentHistory ? '正在读取推广历史快照…' : '暂无推广同刻快照')
     : '暂无前一日推广数据';
+  const october = today.slice(5) >= '10-01' ? today.slice(0,4) : String(Number(today.slice(0,4)) - 1);
+  const presets = [
+    ['近30天', shiftDay(today, -29)], ['近60天', shiftDay(today, -59)],
+    ['近90天', shiftDay(today, -89)], ['10月至今', october + '-10-01'],
+  ];
+  function changeDraft(next: AdsDateRange) {
+    setDraft(next);
+    setDateError('');
+  }
+  function useDraft(collect: boolean) {
+    const {start_date, end_date} = draft;
+    const validDay = (day: string) => /^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(dateAt(day)) && dayFormat.format(dateAt(day)) === day;
+    if (!validDay(start_date) || !validDay(end_date) || start_date > end_date || end_date > today) {
+      setDateError('请选择有效的起止日期，结束日期不得晚于北京时间今天。');
+      return;
+    }
+    if (collect && dateAt(end_date) - dateAt(start_date) > 180 * dayMs) {
+      setDateError('一次补采最多跨 180 天（含起止日期共 181 天）。');
+      return;
+    }
+    setDateError('');
+    if (collect) collectOnly(draft);
+    else setCustomRange(draft);
+  }
 
   useEffect(() => {
     if (!mall) return;
@@ -155,7 +193,7 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
   }, [mall, revision]);
 
   useEffect(() => {
-    if (!mall || dimension !== 0 || !currentCapture) return;
+    if (!mall || !compare || dimension !== 0 || !currentCapture) return;
     const controller = new AbortController();
     const query = new URLSearchParams({mall_id: mall, day: baselineDay});
     fetch('/api/collector/ads-history?' + query, {signal: controller.signal})
@@ -168,13 +206,17 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
         if (!controller.signal.aborted) setHistory({mall, day: baselineDay, captured: currentCapture, error: error.message});
       });
     return () => controller.abort();
-  }, [mall, baselineDay, dimension, currentCapture]);
+  }, [mall, baselineDay, compare, dimension, currentCapture]);
 
-  const chartStart = single ? shiftDay(end, -6) : start;
-  const points = Array.from({length: (dateAt(end) - dateAt(chartStart)) / dayMs + 1}, (_, index) => {
-    const day = shiftDay(chartStart, index);
-    return {day, ...reportValues(byDate.get(day))};
-  });
+  const chartStart = compare ? shiftDay(end, -6) : start;
+  const chartDays = (dateAt(end) - dateAt(chartStart)) / dayMs + 1;
+  const chartDates = chartDays <= 400
+    ? Array.from({length: chartDays}, (_, index) => shiftDay(chartStart, index))
+    : [...new Set([start, end, ...selected.flatMap(({date}) => {
+      const after = shiftDay(date, 1);
+      return after <= end && !byDate.has(after) ? [date, after] : [date];
+    })])].sort();
+  const points = chartDates.map(day => ({day, at:dateAt(day), ...reportValues(byDate.get(day))}));
   const chart = (title: string, first: Metric, second: Metric, splitAxes = false) => (
     <div className="tt-chart">
       <h4>{title}</h4>
@@ -182,10 +224,14 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
         <ResponsiveContainer width="100%" height={270}>
           <LineChart data={points} margin={{top: 8, right: 12, bottom: 8, left: 0}}>
             <CartesianGrid vertical={false} />
-            <XAxis dataKey="day" tickFormatter={day => day.slice(5)} minTickGap={26} tick={{fontSize: 11}} />
+            {chartDays > 400
+              ? <XAxis type="number" dataKey="at" domain={[dateAt(chartStart), dateAt(end)]}
+                  scale="time" tickFormatter={at => dayFormat.format(at)} minTickGap={26} tick={{fontSize:11}} />
+              : <XAxis dataKey="day" tickFormatter={day => chartDays > 365 ? day : day.slice(5)} minTickGap={26} tick={{fontSize:11}} />}
             <YAxis yAxisId="left" width={48} tick={{fontSize: 11}} />
             {splitAxes && <YAxis yAxisId="right" orientation="right" width={46} tickFormatter={value => value + '%'} tick={{fontSize: 11}} />}
-            <Tooltip formatter={(value, name) => typeof value === 'number' ? format(name === first[1] ? first : second, value) : '—'} />
+            <Tooltip labelFormatter={label => typeof label === 'number' ? dayFormat.format(label) : label}
+              formatter={(value, name) => typeof value === 'number' ? format(name === first[1] ? first : second, value) : '—'} />
             <Legend verticalAlign="top" />
             <Line yAxisId="left" dataKey={first[0]} name={first[1]} stroke="var(--celadon)" strokeWidth={2} dot={{r: 2}} isAnimationActive={false} />
             <Line yAxisId={splitAxes ? 'right' : 'left'} dataKey={second[0]} name={second[1]} stroke="var(--cinnabar)" strokeWidth={2} dot={{r: 2}} isAnimationActive={false} />
@@ -199,23 +245,43 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
       <div className="tt-summary">
         <div>
           <h3 id="tt-ads-title">商品推广 · GMV 与广告效果</h3>
-          <small>采集时间：{latest ? '北京时间 ' + dateTime.format(latest) : '未记录'} · {label} {start}{!single && ` 至 ${end} · 已覆盖 ${covered.length}/${(dateAt(end) - dateAt(start)) / dayMs + 1} 天`}</small>
+          <small>采集时间：{latest ? '北京时间 ' + dateTime.format(latest) : '未记录'} · {label} {start}{!single && ` 至 ${end} · 已覆盖 ${covered.length}/${rangeSize} 天`}</small>
         </div>
         <div className="tt-actions">
-          <button type="button" disabled={!mall || busy} onClick={collectOnly}>仅更新推广</button>
-          <a href="https://ads.temu.com/ad-list.html" target="_blank" rel="noreferrer">打开推广平台 ↗</a>
+          <button type="button" disabled={!mall || busy || olderExtension} onClick={() => collectOnly()}>仅更新推广</button>
+          <button type="button" aria-expanded={historyOpen} aria-controls="tt-ads-history" onClick={() => setHistoryOpen(!historyOpen)}>补采历史</button>
+          {customRange && <button type="button" onClick={() => setCustomRange(undefined)}>返回联动顶部范围</button>}
         </div>
+      </div>
+      {olderExtension && <p role="status" className="tt-notice">商品推广采集需要将浏览器扩展重载至 0.28.5。</p>}
+      {syncMessage && <p role={syncMessage.failed ? 'alert' : 'status'} className="tt-notice">{syncMessage.message}</p>}
+      {adsError && adsError !== syncMessage?.message && <p role="alert" className="tt-notice">{adsError}</p>}
+      <div id="tt-ads-history" className="tt-ads-history tt-notice" hidden={!historyOpen}>
+        <div className="tt-periods" aria-label="推广快捷范围">
+          {presets.map(([text, from]) => <button type="button" key={text}
+            aria-pressed={draft.start_date === from && draft.end_date === today}
+            onClick={() => changeDraft({start_date: from, end_date: today})}>{text}</button>)}
+        </div>
+        <div className="tt-ads-dates">
+          <label>开始日期 <input type="date" value={draft.start_date} max={today}
+            onChange={event => changeDraft({...draft, start_date: event.target.value})} /></label>
+          <label>结束日期 <input type="date" value={draft.end_date} max={today}
+            onChange={event => changeDraft({...draft, end_date: event.target.value})} /></label>
+          <button type="button" onClick={() => useDraft(false)}>按此区间查看</button>
+          <button type="button" disabled={!mall || busy || olderExtension} onClick={() => useDraft(true)}>补采此区间推广</button>
+        </div>
+        {dateError && <p role="alert">{dateError}</p>}
       </div>
       {records?.mall === mall && records.error && <p role="status" className="tt-notice">{records.error}</p>}
       {mall && records?.mall !== mall && <p className="tt-notice">正在读取推广日报…</p>}
-      {(!mall || records?.mall === mall && !records.error && !covered.length) && <p className="tt-notice">此范围暂无推广数据。可点击「仅更新推广」或「立即采集并同步」。</p>}
+      {(!mall || records?.mall === mall && !records.error && !covered.length) && <p className="tt-notice">此范围暂无推广数据。{customRange ? '可使用「补采历史」补采。' : '可点击「仅更新推广」或「立即采集并同步」。'}</p>}
       <div className="tt-cards" aria-label="商品推广指标">
         {metrics.map(metric => {
           const [key, title] = metric;
           const delta = change(metric, totals[key], baseline?.[key]);
           return <div className={'tt-card' + (key === 'total_order_pay_amt' ? ' selected' : '')} key={key}>
             <span>{title}</span><strong>{format(metric, totals[key])}</strong>
-            {single && <small className="tt-card-compare">
+            {compare && <small className="tt-card-compare">
               {baseline ? <><span>{compareLabel}：{format(metric, baseline[key])}</span><b className={delta.tone}>{delta.text}</b></> : compareStatus}
             </small>}
           </div>;

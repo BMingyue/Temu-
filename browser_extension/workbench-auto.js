@@ -510,19 +510,27 @@ const wbAdsLoginMessage='商品推广后台尚未登录，请先在商家后台�
 const wbAdsLoginError=error=>error?.authExpired===true||globalThis.wbIsAuthExpiredError?.(error)||
  /广告平台尚未登录|商品推广后台尚未登录/.test(String(error?.message||error));
 
-async function wbAdsDates(mall,today,full,fallbackFull=full){
- const start=Date.parse(today+'T00:00:00Z');
- const dateWindow=Array.from({length:30},(_,index)=>new Date(start-(29-index)*86400000).toISOString().slice(0,10));
+async function wbAdsDates(mall,today,full,fallbackFull=full,range){
+ const startDate=range?.start_date,endDate=range?.end_date;
+ const first=range?Date.parse(startDate+'T00:00:00Z'):Date.parse(today+'T00:00:00Z')-29*86400000;
+ const last=Date.parse((range?endDate:today)+'T00:00:00Z');
+ const span=(last-first)/86400000;
+ if(!Number.isInteger(span)||span<0||span>180||range&&endDate>today)throw Error('商品推广补采日期无效');
+ const dateWindow=Array.from({length:span+1},(_,index)=>new Date(first+index*86400000).toISOString().slice(0,10));
  const latest=dateWindow.slice(-2);
  try{
   const response=await wbBridgeFetch('/api/bridge/coverage',{method:'POST',headers:{'Content-Type':'application/json'},
-   body:JSON.stringify({mall_id:mall,start_date:dateWindow[0],end_date:today}),signal:AbortSignal.timeout(5000)});
+   body:JSON.stringify({mall_id:mall,start_date:dateWindow[0],end_date:dateWindow.at(-1)}),signal:AbortSignal.timeout(5000)});
   if(!response.ok)throw Error('推广覆盖查询失败');
-  const {missing_dates,refresh_dates}=await response.json();
+  const {mall_id,missing_dates,refresh_dates,finalized_dates=[],earliest_available}=await response.json();
+  if(mall_id!=null&&String(mall_id)!==mall)throw Error('推广覆盖范围的店铺与当前采集店铺不一致');
   if(!Array.isArray(missing_dates)||!Array.isArray(refresh_dates))throw Error('推广覆盖响应无效');
-  const wanted=new Set([...latest,...missing_dates,...(full?refresh_dates:[])]);
-  return {dates:dateWindow.filter(day=>wanted.has(day)),coverageChecked:true};
+  const wanted=new Set([...(range?[]:latest),...missing_dates,...(range||full?refresh_dates:[])]);
+  const finalized=new Set(range?finalized_dates:[]);
+  return {dates:dateWindow.filter(day=>wanted.has(day)&&!finalized.has(day)&&(!range||!earliest_available||day>=earliest_available)),
+   coverageChecked:true,earliestAvailable:earliest_available};
  }catch{
+  if(range)throw Error('无法查询所选区间的推广覆盖情况，请稍后重试');
   return {dates:fallbackFull?dateWindow.slice(-7):latest,coverageChecked:false};
  }
 }
@@ -572,10 +580,20 @@ async function wbAdsTick(tab,force=false,expectedMall="",onProgress=async()=>{},
    const mall=String(identity?.current_mall_id||'');
    if(!tab?.id||!wbSellerUrl(tab.url)||!/^\d{1,40}$/.test(mall))throw Error(WB_SELLER_NOT_READY);
    if(expectedMall&&mall!==expectedMall)throw Error('当前浏览器店铺与工作台选择不同，请打开所选店铺后再同步');
-   const sourceOrigin=new URL(tab.url).origin;
+   const sourceTab={...tab};
+   const sourceOrigin=new URL(sourceTab.url).origin;
+   const sameSession=current=>current&&current.windowId===tab.windowId&&current.cookieStoreId===tab.cookieStoreId&&
+    Boolean(current.incognito)===Boolean(tab.incognito);
    const checkSeller=async()=>{
     const current=await chrome.tabs.get(tab.id).catch(()=>null);
-    if(!wbSellerUrl(current?.url)||await wbSellerMallCookie(current)!==mall)throw Error('商家后台当前店铺已变化，本批不保存');
+    const sourceMall=await wbSellerMallCookie(sameSession(current)&&wbSellerUrl(current.url)?current:sourceTab);
+    if(sourceMall&&sourceMall!==mall)throw Error('商家后台当前店铺已变化，本批不保存');
+    if(sourceMall===mall&&sameSession(current)&&wbSellerUrl(current.url))return;
+    const sellers=(await chrome.tabs.query({windowId:tab.windowId,
+     url:['https://agentseller.temu.com/*','https://agentseller-us.temu.com/*']}).catch(()=>[]))
+     .filter(candidate=>sameSession(candidate)&&wbSellerUrl(candidate.url));
+    const shops=await Promise.all(sellers.map(wbSellerMallCookie));
+    if(!shops.includes(mall)&&shops.some(Boolean))throw Error('商家后台当前店铺已变化，本批不保存');
    };
    await checkRunning();
    await checkSeller();
@@ -583,7 +601,17 @@ async function wbAdsTick(tab,force=false,expectedMall="",onProgress=async()=>{},
    const last=initial.scopes?.[key]||{};
    if(!force&&(Date.now()<Number(last.adsRetryAt||0)||Date.now()-Number(last.adsFinishedAt||0)<wbAutoIntervalMs(initial)))return initial;
    const today=wbAutoDay(),manual=!automatic;
-   const {dates,coverageChecked}=await wbAdsDates(mall,today,manual||last.day!==today,manual||last.fallbackDay!==today);
+   const range=context.command?.start_date||context.command?.end_date?context.command:null;
+   const {dates,coverageChecked,earliestAvailable}=await wbAdsDates(mall,today,manual||last.day!==today,manual||last.fallbackDay!==today,range);
+   const finish=async message=>{
+    const finished=Date.now();
+    await wbAutoWrite(state=>({message,scopes:{...state.scopes,[key]:{...state.scopes?.[key],adsFinishedAt:finished,
+     ...(!range?{day:coverageChecked?today:last.day,fallbackDay:today}:{}),adsRetryAt:0,adsFailures:0,adsError:''}}}));
+    return {message,adsFinishedAt:finished};
+   };
+   const earliestNotice=day=>`已达平台最早可查日期 ${day}`;
+   if(!dates.length)return finish(earliestAvailable&&range?.start_date<earliestAvailable ?
+    earliestNotice(earliestAvailable)+'，可查日期无需补采' : '所选日期区间已完整，无需重复补采');
    const name=identity.shops?.find(shop=>String(shop.mall_id)===mall)?.name||identity.store_name||'';
    await wbAutoWrite({lastAutoStage:'ads',message:'正在后台静默采集商品推广'});
    await onProgress('正在验证商品推广店铺',{current:0,total:dates.length,unit:'天'});
@@ -599,8 +627,8 @@ async function wbAdsTick(tab,force=false,expectedMall="",onProgress=async()=>{},
    context.onWorkerTab?.(created.id);
    const verify=async()=>{
     const auth=await wbAutoCall(worker.id,'ADS_AUTH_STATUS',{currentOnly:true});
-    if(auth.usRegionSelected!==true)throw Error(`商品推广当前不是美国区（${auth.regionText||auth.siteId||'未知'}），请在推广平台左上角切换为「美国」后再采集`);
-    if(String(auth.mallId||'')!==mall)throw Error(`商品推广当前店铺（${auth.mallName||auth.mallId||'未知'}）与工作台所选店铺不一致，请在推广平台切回当前店铺后再采集`);
+    if(auth.usRegionSelected!==true)throw Error('商品推广当前不是美国区，请在推广平台左上角切换为「美国」后再采集');
+    if(String(auth.mallId||'')!==mall)throw Error('商品推广当前店铺与工作台所选店铺不一致，请在推广平台切回当前店铺后再采集');
    };
    try{
     await wbAdsReady(worker,context);
@@ -625,27 +653,47 @@ async function wbAdsTick(tab,force=false,expectedMall="",onProgress=async()=>{},
      throw Error('商品推广采集页面已变化，本批不保存');
     }
    };
-   await checkRunning();
-   await checkList();
-   const result=await wbAutoCall(worker.id,'ADS_REPORTS',{dates,mallId:mall});
-   await checkRunning();
-   await checkList();
-   await verify();
-   await checkList();
-   await checkSeller();
-   if(!result.reports?.length)throw Error('商品推广没有返回可保存的日报');
-   await context.checkCancelled?.();
-   await wbEnqueue({method:'POST',path:'/api/client/ads/save',body:{mall_id:mall,store_name:name,
-    reports:result.reports,earliest_ad_date:result.earliestAdDate,earliest_time_ms:result.earliestTimeMs}});
-   const sync=await wbFlush();
-   if(sync.pending)throw Error('推广数据已保存在扩展，待补传 '+sync.pending+' 批：'+(sync.last_error||'本地尚未接收'));
-   const eligible=dates.filter(day=>!result.earliestAdDate||day>=result.earliestAdDate).length;
-   if(result.reports.length!==eligible)throw Error(`商品推广已保存 ${result.reports.length}/${eligible} 天，未完成的日期将重试`);
-   const finished=Date.now();
-   const message=`商品推广已同步 ${result.reports.length} 天`;
-   await wbAutoWrite(state=>({message,scopes:{...state.scopes,[key]:{...last,adsFinishedAt:finished,
-    day:coverageChecked?today:last.day,fallbackDay:today,adsRetryAt:0,adsFailures:0,adsError:''}}}));
-   return {message,adsFinishedAt:finished};
+   const ordered=[...dates].reverse();
+   let saved=0,earliest=earliestAvailable,earliestTimeMs=null,reason='',limited=false;
+   for(let offset=0;offset<ordered.length;offset+=15){
+    const batch=ordered.slice(offset,offset+15).filter(day=>!earliest||day>=earliest);
+    if(!batch.length)break;
+    await checkRunning();
+    await checkSeller();
+    await checkList();
+    await verify();
+    const result=await wbAutoCall(worker.id,'ADS_REPORTS',{dates:batch,mallId:mall,batchOffset:offset,totalDays:ordered.length});
+    await checkRunning();
+    await checkList();
+    await verify();
+    await checkList();
+    await checkSeller();
+    const learnedLimit=result.earliestAdDate&&(result.earliestAdDate!==earliest||earliestTimeMs==null);
+    if(result.earliestAdDate){
+     earliest=result.earliestAdDate;
+     earliestTimeMs=result.earliestTimeMs;
+    }
+    const reports=result.reports||[];
+    if(reports.length||learnedLimit){
+     await context.checkCancelled?.();
+     await wbEnqueue({method:'POST',path:'/api/client/ads/save',body:{mall_id:mall,store_name:name,
+      reports,earliest_ad_date:earliest,earliest_time_ms:earliestTimeMs}});
+     const sync=await wbFlush();
+     if(sync.pending)throw Error(`推广数据已保存在扩展，待补传 ${sync.pending} 批，请确认本地数据服务在线`);
+     saved+=reports.length;
+    }
+    const failed=result.failedDates?.filter(item=>!earliest||item.date>=earliest)||[];
+    reason=result.limited ? failed.at(-1)?.reason||reason : reason||failed[0]?.reason||'';
+    const current=Math.min(offset+(result.limited ? result.attemptedDays??batch.length : 15),ordered.length);
+    await onProgress(`已保存 ${saved} 天推广日报，已处理 ${current}/${ordered.length} 天`,
+     {current,total:ordered.length,unit:'天',items_collected:saved});
+    if(result.limited){limited=true;break;}
+   }
+   const eligible=ordered.filter(day=>!earliest||day>=earliest).length;
+   if(limited||saved!==eligible)throw Error(`商品推广已保存 ${saved}/${eligible} 天；${reason||'未完成的日期可重试'}`);
+   const truncated=earliest&&(range?.start_date||ordered.at(-1))<earliest;
+   if(truncated)await onProgress(earliestNotice(earliest),{current:ordered.length,total:ordered.length,unit:'天',items_collected:saved});
+   return finish(`商品推广已同步 ${saved} 天`+(truncated?'，'+earliestNotice(earliest):''));
   }catch(error){
    const message=wbAdsLoginError(error)?wbAdsLoginMessage:String(error?.message||error);
    if(key&&!((await wbAutoRead()).authPaused)&&!context.cancelled?.()){

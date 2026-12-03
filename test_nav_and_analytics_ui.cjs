@@ -12,7 +12,7 @@ const mall = '111';
 const shops = [{mall_id: mall, name: '明月测试店'}, {mall_id: '222', name: '青瓷测试店'}];
 const client = {
   client_id: 'ui', mall_id: mall, store_name: shops[0].name, browser: 'Chrome', online: true, at: now,
-  version: '0.28.2', message: '等待下一次采集',
+  version: '0.28.4', message: '等待下一次采集',
   auto_state: {enabled: false, policy_revision: 12, product_finished_at: now, accelerator_finished_at: now,
     flow_error: '流量同步超时，记录已保留', ads_error: '商品推广仍待登录'},
 };
@@ -141,7 +141,13 @@ async function run() {
     const shopId = url.searchParams.get('mall_id') || mall;
     if (request.method() !== 'GET') {
       if (url.pathname === '/api/collector/collect-now') {
-        collectRequests.push(request.postDataJSON());
+        const body = request.postDataJSON();
+        collectRequests.push(body);
+        if (body.start_date) {
+          control.commands.unshift({id:'custom-ads',mall_id:mall,kind:'ads',status:'running',created:now,
+            progress_state:{stages:[{key:'ads',status:'running',summary:'正在采集商品推广 15/60 天'}]}});
+          return route.fulfill({json:{message:'已请求历史推广补采',command_id:'custom-ads'}});
+        }
         return route.fulfill({json: {message: '流量采集请求已受理'}});
       }
       result.unmockedWrites.push({method: request.method(), path: url.pathname});
@@ -319,7 +325,9 @@ async function run() {
     assert(await getText(/本浏览器已暂停/, status).isVisible());
     assert(await getText('自动流量采集异常', status).isVisible());
     assert(await getText('自动推广采集异常', status).isVisible());
-    assert(await getText('推广采集需重载扩展至 0.28.4', status).isVisible());
+    assert(await getText('推广采集需重载扩展至 0.28.5', status).isVisible());
+    assert(await getText('商品推广仍待登录', ads).isVisible());
+    assert(await getText(/商品推广采集需要将浏览器扩展重载至 0.28.5/, ads).isVisible());
     assert.equal(await getText(/流量同步超时/, status).isVisible(), false);
     for (const notice of await page.locator('.tt-notice').all()) await darkMatte(notice);
     assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('*')].filter(element =>
@@ -334,7 +342,7 @@ async function run() {
     assert.deepEqual(await adsCards.locator('strong').allTextContents(), ['¥51.00','¥50.00','¥200.00','3.33','26.50%','¥10.20','4']);
     assert.equal(await adsCards.nth(2).locator('b').innerText(), '+100.00% ↑');
     assert.equal(await adsCards.nth(2).getAttribute('class'), 'tt-card selected');
-    assert.equal(await ads.getByRole('link', {name:'打开推广平台 ↗'}).getAttribute('href'), 'https://ads.temu.com/ad-list.html');
+    assert.equal(await ads.locator('a[href^="http"]').count(), 0);
     for (const chart of await adsCharts.all()) {
       await chart.locator('.recharts-line-curve').first().waitFor({state:'attached'});
       assert.equal(await chart.locator('.recharts-line-curve').count(), 2);
@@ -419,9 +427,9 @@ async function run() {
     assert(await getText(/流量采集请求已受理/, status).isVisible());
     assert(await getText(/商品推广仍待登录/, status).isVisible());
     assert.equal(collectRequests.at(-1).task_type, 'flow');
-    client.version = '0.28.4';
+    client.version = '0.28.5';
     await button('刷新记录').click();
-    await getText(/插件版本：0\.28\.4/, status).waitFor();
+    await getText(/插件版本：0\.28\.5/, status).waitFor();
     await button('立即采集并同步').click();
     await button('仅更新推广').click();
     client.version = '';
@@ -433,6 +441,60 @@ async function run() {
     assert.deepEqual(collectRequests.map(request => request.task_type), ['flow','analytics','ads','analytics']);
     assert(collectRequests.every(request => request.mall_id === mall && request.client_id === 'ui'));
     result.checks.push('新扩展和未知版本提交联合采集，旧版保留流量采集，单独推广提交 ads');
+    const historyPanel = ads.locator('#tt-ads-history');
+    assert.equal(await historyPanel.isVisible(), false);
+    await button('补采历史').click();
+    await historyPanel.waitFor();
+    assert.deepEqual(await historyPanel.locator('.tt-periods button').allTextContents(), ['近30天','近60天','近90天','10月至今']);
+    const startDate = historyPanel.getByLabel('开始日期');
+    const endDate = historyPanel.getByLabel('结束日期');
+    await button('近60天').click();
+    assert.equal(await startDate.inputValue(), adsDay(-59));
+    assert.equal(await endDate.inputValue(), adsToday);
+    await button('10月至今').click();
+    const october = adsToday.slice(5) >= '10-01' ? adsToday.slice(0,4) : String(Number(adsToday.slice(0,4))-1);
+    assert.equal(await startDate.inputValue(), october+'-10-01');
+    await startDate.fill(adsDay(-2));
+    await endDate.fill(adsDay(-1));
+    const topRange = page.locator('.temu-traffic .tt-periods[aria-label="统计范围"] button.selected');
+    const topRangeBefore = await topRange.innerText();
+    await button('按此区间查看').click();
+    await getText(/自定义区间.*已覆盖 2\/2 天/, ads).waitFor();
+    assert.match(await adsCards.nth(2).innerText(), /200\.00/);
+    assert.equal(await adsCharts.count(),2);
+    assert.equal(await topRange.innerText(),topRangeBefore);
+    await button('补采此区间推广').click();
+    await getText('正在采集商品推广 15/60 天', ads).waitFor();
+    assert.deepEqual(collectRequests.at(-1),{mall_id:mall,task_type:'ads',client_id:'ui',
+      start_date:adsDay(-2),end_date:adsDay(-1)});
+    control.commands[0].status = 'failed';
+    control.commands[0].progress_state.stages[0] = {key:'ads',status:'failed',summary:'所选日期补采失败'};
+    await button('刷新记录').click();
+    await ads.getByRole('alert').filter({hasText:'所选日期补采失败'}).waitFor();
+    await button('返回联动顶部范围').click();
+    assert.equal(await button('返回联动顶部范围').count(),0);
+    result.checks.push('推广状态内联展示排队后的进度与失败，历史日期可独立查看并提交带起止日期的补采');
+    await page.setViewportSize({width:375,height:850});
+    for (const [name,preset] of [[/^松烟夜月/,'ink-night'],[/^青岚护眼/,'celadon-soft'],
+      [/^古卷护眼/,'parchment-warm'],[/^素月清辉/,'moon-ivory']]) {
+      await setTheme(name,preset);
+      await assertNoOverflow('ads history controls on '+preset);
+      const styles = await ads.locator('.tt-notice:visible, .tt-ads-dates input, .tt-ads-dates button').evaluateAll(elements =>
+        elements.map(element => {
+          const {backgroundColor,backdropFilter} = getComputedStyle(element);
+          const canvas = document.createElement('canvas').getContext('2d');
+          canvas.fillStyle = backgroundColor;
+          canvas.fillRect(0,0,1,1);
+          return {rgba:[...canvas.getImageData(0,0,1,1).data],backdropFilter};
+        }));
+      assert(styles.every(({rgba,backdropFilter}) => rgba[3] > 180 && !rgba.slice(0,3).every(value => value === 255) &&
+        backdropFilter === 'none'),JSON.stringify(styles));
+    }
+    result.checks.push('四套护眼主题下历史工具条和内联状态的宣纸底色、无毛玻璃及 375px 无横向溢出');
+    await setTheme(/^松烟夜月/,'ink-night');
+    await historyPanel.screenshot({path:path.join(evidence,'analytics-ads-history-mobile.png'),animations:'disabled'});
+    result.screenshots.push('analytics-ads-history-mobile.png');
+    await button('补采历史').click();
     await darkMatte(status.locator('.tt-notice'));
     await page.setViewportSize({width: 1540, height: 1160});
     await screenshot('analytics-compare-table-ink.png');

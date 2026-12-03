@@ -82,6 +82,29 @@ class StorageTests(unittest.TestCase):
         plan = self.db.execute('EXPLAIN QUERY PLAN ' + statement).fetchall()
         self.assertTrue(any('collector_payloads_shop_obs' in row[3] for row in plan))
 
+    def test_ads_coverage_accepts_a_180_day_span(self):
+        today = self.now.astimezone(timezone(timedelta(hours=8))).date()
+        body = {'mall_id': '12', 'start_date': (today - timedelta(days=180)).isoformat(), 'end_date': today.isoformat()}
+        report = sync_audit.ads_coverage(self.connect, body)
+        self.assertEqual(len(report['missing_dates']), 181)
+        self.assertEqual(report['missing_dates'][0], body['start_date'])
+        self.assertEqual(report['missing_dates'][-1], body['end_date'])
+        with self.assertRaisesRegex(ValueError, '180'):
+            sync_audit.ads_coverage(self.connect, {**body, 'start_date': (today - timedelta(days=181)).isoformat()})
+        with self.assertRaisesRegex(ValueError, '未来'):
+            sync_audit.ads_coverage(self.connect, {**body, 'start_date': today.isoformat(),
+                'end_date': (today + timedelta(days=1)).isoformat()})
+
+    def test_ads_records_returns_newest_400_days_only_for_the_selected_shop(self):
+        rows = [{'date': (self.now.date() - timedelta(days=offset)).isoformat(), 'response_ok': True,
+                 'values': {'net_ad_spend': {'val': offset}}} for offset in range(405)]
+        self.ingest(ADS, rows)
+        self.ingest(ADS, [rows[0]], mall='34')
+        records = collector.ads_records(self.connect, '12')['records']['ads']
+        self.assertEqual(len(records), 400)
+        self.assertTrue(all(row['_mall_id'] == '12' for row in records))
+        self.assertEqual([row['date'] for row in records], [row['date'] for row in rows[:400]])
+
     def test_bulk_preload_stale_counts_and_store_conflict_rollback(self):
         rows = [{'spuId': str(i), 'skcId': str(i), 'title': 'new'} for i in range(1, 1003)]
         self.ingest(PRODUCTS, rows)

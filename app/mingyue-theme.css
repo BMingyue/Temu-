@@ -1368,6 +1368,28 @@ h2 {
 .tt-ads .tt-summary small { margin-inline-start: 0; }
 .tt-ads .tt-chart h4 { margin: 0 0 8px; font-size: 13px; color: var(--ink-deep); }
 .tt-ads .tt-card { min-width: 0; }
+.tt-ads .tt-actions { flex-wrap: wrap; min-width: 0; }
+.tt-ads .tt-notice { overflow-wrap: anywhere; }
+.tt-ads-history { display: grid; gap: 8px; justify-items: start; padding: 9px 12px; }
+.tt-ads-history[hidden] { display: none; }
+.tt-ads-dates { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; max-width: 100%; }
+.tt-ads-dates label { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; font-size: 12px; }
+.tt-ads-dates :is(input, button) {
+  background: var(--moon-porcelain) !important;
+  color: var(--ink-deep) !important;
+  border: 1px solid var(--moon-hairline);
+  border-radius: 5px;
+  min-height: 30px;
+  max-width: 100%;
+  padding: 3px 8px;
+  font-size: 12px;
+}
+[data-mingyue-preset='ink-night'] .tt-ads-dates input { color-scheme: dark; }
+.tt-ads-history .tt-periods button[aria-pressed='true'] {
+  color: var(--ink-deep) !important;
+  background: var(--celadon-soft) !important;
+}
+.tt-ads-history p { margin: 0; }
 .tt-chart h3::before, .tt-audit summary { color: var(--celadon); }
 .tt-chart .recharts-cartesian-grid line { stroke: var(--moon-hairline); }
 .tt-chart .recharts-text { fill: var(--ink-secondary); }
