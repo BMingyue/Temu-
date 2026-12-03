@@ -118,7 +118,7 @@ chrome.tabs.onRemoved.addListener(tabId=>{
   globalThis.wbfScheduleTabLost?.(tabId).catch(()=>{});
 });
 chrome.webRequest.onBeforeRequest.addListener((details) => {
-  const kind = details.url.includes("recentOrderList") ? "orders" : details.url.includes("queryReturnAndRefundPaList") ? "returns" : details.url.includes("/visage-agent-seller/product/skc/pageQuery") ? "products" : details.url.includes("/api/kiana/gamblers/marketing/enroll/list") ? "activities" : details.url.includes("/api/flow/analysis/list") ? "flow_list" : details.url.includes("/api/flow/analysis/overview") ? "flow" : details.url.includes("/api/flow/analysis/trend") ? "flow_trend" : "";
+  const kind = details.url.includes("recentOrderList") ? "orders" : details.url.includes("queryReturnAndRefundPaList") ? "returns" : details.url.includes("/visage-agent-seller/product/skc/pageQuery") ? "products" : details.url.includes("/api/kiana/gamblers/marketing/enroll/list") ? "activities" : details.url.includes("/api/flow/analysis/list") ? "flow_list" : details.url.includes("/api/flow/analysis/overview") ? "flow" : details.url.includes("/api/flow/analysis/trend") ? "flow_trend" : details.url.includes("queryReports") ? "ads" : "";
   if (!kind) return;
   let payload = null;
   let parseError = false;
@@ -133,7 +133,7 @@ chrome.webRequest.onBeforeRequest.addListener((details) => {
     bodyError:captureBodyErrorCategory(details.requestBody?.error),rawPartCount:chunks.length,
     rawByteTotal:chunks.reduce((total,chunk) => total + Number(chunk?.bytes?.byteLength || 0),0),parseError};
   captureRequestPart(details,kind,{payload,requestStartedAt:Date.now(),requestBodyDiagnostics});
-}, {urls:["https://agentseller-us.temu.com/*","https://agentseller.temu.com/*"]}, ["requestBody"]);
+}, {urls:["https://agentseller-us.temu.com/*","https://agentseller.temu.com/*","https://ads.temu.com/*"]}, ["requestBody"]);
 
 chrome.webRequest.onBeforeSendHeaders.addListener((details) => {
   const kind = details.url.includes("recentOrderList") ? "orders" : details.url.includes("queryReturnAndRefundPaList") ? "returns" : details.url.includes("/visage-agent-seller/product/skc/pageQuery") ? "products" : details.url.includes("/api/kiana/gamblers/marketing/enroll/list") ? "activities" : details.url.includes("/api/flow/analysis/list") ? "flow_list" : details.url.includes("/api/flow/analysis/overview") ? "flow" : details.url.includes("/api/flow/analysis/trend") ? "flow_trend" : details.url.includes("queryReports") ? "ads" : "";

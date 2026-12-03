@@ -14,7 +14,7 @@ const client = {
   client_id: 'ui', mall_id: mall, store_name: shops[0].name, browser: 'Chrome', online: true, at: now,
   version: '0.28.2', message: '等待下一次采集',
   auto_state: {enabled: false, policy_revision: 12, product_finished_at: now, accelerator_finished_at: now,
-    flow_error: '流量同步超时，记录已保留'},
+    flow_error: '流量同步超时，记录已保留', ads_error: '商品推广仍待登录'},
 };
 const control = {
   clients: {ui: client},
@@ -27,6 +27,23 @@ const control = {
 const currentAt = '2026-12-03T02:21:00Z';
 const yesterday = '2026-12-02';
 const olderDay = '2026-11-28';
+const beijingDay = new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai', dateStyle:'short'});
+const adsToday = beijingDay.format(Date.now());
+const adsDay = offset => beijingDay.format(Date.parse(adsToday + 'T12:00:00+08:00') + offset * 86400000);
+const adsCaptured = (day, clock) => new Date(day + 'T' + clock + ':00+08:00').toISOString();
+function adsReport(date, sale, spend, orders) {
+  return {date, response_ok:true, _mall_id:mall, _captured:adsCaptured(adsToday, '10:20'), values:{
+    ad_spend_all:{val:spend * 100 + 100}, net_ad_spend:{val:spend * 100},
+    total_order_pay_amt:{val:sale * 100,trans_val:'¥1,234.56'}, total_roas:{val:3333},
+    total_acos:{trans_val:'26.50%'}, total_transaction_cost:{trans_val:'¥10.20'}, total_order_pay_cnt:{val:orders},
+  }};
+}
+const adsRows = [adsReport(adsToday,200,50,4), adsReport(adsDay(-1),110,30,3), adsReport(adsDay(-2),90,20,3)];
+const adsSnapshots = [
+  {captured:adsCaptured(adsDay(-1),'21:20'),reports:[adsReport(adsDay(-1),170,30,3)]},
+  {captured:adsCaptured(adsDay(-1),'10:20'),reports:[adsReport(adsDay(-2),900,30,3)]},
+  {captured:adsCaptured(adsDay(-1),'10:16'),reports:[adsReport(adsDay(-1),100,25,2)]},
+];
 const metricKeys = ['impressionCount', 'clickCount', 'orderPayOrderNum', 'orderPayGoodsNum',
   'clickImpressionRate', 'clickOrderRatio', 'orderPayImpressionRate'];
 
@@ -93,6 +110,7 @@ function productState(shopId) {
 
 const result = {checks: [], pageErrors: [], externalRequests: [], unmockedWrites: [], screenshots: [], passed: false};
 const historyRequests = [];
+const adsHistoryRequests = [], collectRequests = [];
 
 async function run() {
   assert.equal(base.hostname, '127.0.0.1');
@@ -122,7 +140,10 @@ async function run() {
     if (!url.pathname.startsWith('/api/')) return route.continue();
     const shopId = url.searchParams.get('mall_id') || mall;
     if (request.method() !== 'GET') {
-      if (url.pathname === '/api/collector/collect-now') return route.fulfill({json: {message: '流量采集请求已受理'}});
+      if (url.pathname === '/api/collector/collect-now') {
+        collectRequests.push(request.postDataJSON());
+        return route.fulfill({json: {message: '流量采集请求已受理'}});
+      }
       result.unmockedWrites.push({method: request.method(), path: url.pathname});
       return route.abort('blockedbyclient');
     }
@@ -132,6 +153,14 @@ async function run() {
       const dates = Object.keys(savedDays);
       const day = url.searchParams.get('day') || [...dates].sort().at(-1) || '';
       return route.fulfill({json: {day, dates, snapshots: savedDays[day] || [], timezone: 'Asia/Shanghai'}});
+    }
+    if (url.pathname === '/api/collector/ads-history') {
+      const day = url.searchParams.get('day');
+      adsHistoryRequests.push({mall:shopId,day});
+      return route.fulfill({json:{day, snapshots:shopId === mall && day === adsDay(-1) ? adsSnapshots : []}});
+    }
+    if (url.pathname === '/api/collector/state' && url.searchParams.get('dataset') === 'ads') {
+      return route.fulfill({json:{records:{ads:adsRows}}});
     }
     const replies = {
       '/api/health': {ok: true, version},
@@ -178,8 +207,11 @@ async function run() {
   const getText = (text, root = page) => root.getByText(text, {exact: typeof text === 'string'});
   const selectDate = page.getByLabel('对比快照日期', {exact: true});
   const selectTime = page.getByLabel('对比快照时刻', {exact: true});
-  const cards = page.locator('.tt-card');
-  const charts = page.locator('.tt-chart');
+  const cards = page.locator('.temu-traffic > .tt-cards .tt-card');
+  const charts = page.locator('.temu-traffic > .tt-charts .tt-chart');
+  const ads = page.getByRole('region', {name:'商品推广 · GMV 与广告效果'});
+  const adsCards = ads.locator('.tt-card');
+  const adsCharts = ads.locator('.tt-chart');
   const compareBar = page.locator('.tt-compare-bar');
   const status = page.locator('.tt-status-fold');
   const dayAudit = page.locator('.tt-day-audit');
@@ -269,7 +301,8 @@ async function run() {
     result.checks.push('双向跳转保留商品与采集职责，采集页展示进度、五项统计并按浏览器上报显示暂停');
 
     await blocks.getByRole('button', {name: '巡店', exact: true}).click();
-    assert.deepEqual(await nav.getByRole('button').allTextContents(), ['巡店预警', '日常巡检', '数据分析']);
+    assert.deepEqual(await nav.getByRole('button').allTextContents(), ['巡店预警', '数据分析']);
+    assert.equal(await nav.locator('[aria-current="page"]').innerText(), '巡店预警');
     await nav.getByRole('button', {name: '数据分析', exact: true}).click();
     await getText(/对比快照：2026-12-02 10:15（昨日最近）/, compareBar).waitFor();
     assert.deepEqual(historyRequests.filter(request => request.mall === mall).slice(0, 2), [{mall, day: null}, {mall, day: yesterday}]);
@@ -285,6 +318,8 @@ async function run() {
     assert(await getText('Chrome 已连接', status).isVisible());
     assert(await getText(/本浏览器已暂停/, status).isVisible());
     assert(await getText('自动流量采集异常', status).isVisible());
+    assert(await getText('自动推广采集异常', status).isVisible());
+    assert(await getText('推广采集需重载扩展至 0.28.4', status).isVisible());
     assert.equal(await getText(/流量同步超时/, status).isVisible(), false);
     for (const notice of await page.locator('.tt-notice').all()) await darkMatte(notice);
     assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('*')].filter(element =>
@@ -292,13 +327,44 @@ async function run() {
     await screenshot('analytics-first-screen-ink.png');
     result.checks.push('深色首屏完整显示汇总和双图，折叠状态诚实提示异常，自动按北京时间与统计范围命中昨日最近时刻');
 
+    await getText('昨日近同刻 10:16：¥100.00', ads).waitFor();
+    assert.deepEqual(adsHistoryRequests[0], {mall,day:adsDay(-1)});
+    assert.deepEqual(await adsCards.locator(':scope > span').allTextContents(),
+      ['总花费','净总花费','净申报价销售额（全域）','净投资回报率 (ROAS)（全域）','净费比（全域）','净每笔成交花费（全域）','净子订单量（全域）']);
+    assert.deepEqual(await adsCards.locator('strong').allTextContents(), ['¥51.00','¥50.00','¥200.00','3.33','26.50%','¥10.20','4']);
+    assert.equal(await adsCards.nth(2).locator('b').innerText(), '+100.00% ↑');
+    assert.equal(await adsCards.nth(2).getAttribute('class'), 'tt-card selected');
+    assert.equal(await ads.getByRole('link', {name:'打开推广平台 ↗'}).getAttribute('href'), 'https://ads.temu.com/ad-list.html');
+    for (const chart of await adsCharts.all()) {
+      await chart.locator('.recharts-line-curve').first().waitFor({state:'attached'});
+      assert.equal(await chart.locator('.recharts-line-curve').count(), 2);
+      await darkMatte(chart);
+    }
+    await button('近1日（昨日）').click();
+    assert.match(await adsCards.nth(2).innerText(), /¥110\.00[\s\S]*较前一日：¥90\.00[\s\S]*\+22\.22%/);
+    await button('近7日').click();
+    await getText(/近7日.*已覆盖 3\/7 天/, ads).waitFor();
+    assert.deepEqual(await adsCards.locator('strong').allTextContents(), ['¥103.00','¥100.00','¥400.00','4.00','25.00%','¥10.00','10']);
+    await button('近30日').click();
+    await getText(/近30日.*已覆盖 3\/30 天/, ads).waitFor();
+    await button('实时（今日）').click();
+    await ads.screenshot({path:path.join(evidence, 'analytics-ads-ink.png'), animations:'disabled'});
+    result.screenshots.push('analytics-ads-ink.png');
+    result.checks.push('七项推广卡验证原值和单位，昨日最近时刻与前日对比，多日按总额计算且披露缺天，两张日线图实绘');
+
     await setTheme(/^青岚护眼/, 'celadon-soft');
+    await ads.screenshot({path:path.join(evidence, 'analytics-ads-celadon.png'), animations:'disabled'});
+    result.screenshots.push('analytics-ads-celadon.png');
     await screenshot('analytics-first-screen-celadon.png');
     for (const [name, preset] of [[/^古卷护眼/, 'parchment-warm'], [/^素月清辉/, 'moon-ivory']]) {
       await setTheme(name, preset);
       assert(await compareBar.isVisible());
       assert.equal(await compareBar.evaluate(element => getComputedStyle(element).backgroundColor),
         await status.locator('summary').evaluate(element => getComputedStyle(element).backgroundColor));
+      assert.deepEqual(await ads.locator('.tt-card, .tt-chart').evaluateAll(elements => elements.filter(element => {
+        const style = getComputedStyle(element);
+        return style.backgroundColor === 'rgb(255, 255, 255)' || style.backdropFilter !== 'none';
+      }).map(element => element.className)), []);
     }
     await setTheme(/^松烟夜月/, 'ink-night');
     await charts.first().locator('.recharts-cartesian-grid line').first().waitFor({state: 'attached'});
@@ -317,7 +383,7 @@ async function run() {
     assert.match(await cards.first().innerText(), /08:00：700/);
     await button('近7日').click();
     assert.equal(await selectTime.inputValue(), '近七日快照');
-    await button('实时').click();
+    await button('实时（今日）').click();
     assert.equal(await selectTime.inputValue(), '昨日快照');
     const quickDates = page.getByRole('group', {name: '快捷对比日期'});
     assert.equal(await quickDates.getByRole('button').count(), 4);
@@ -328,7 +394,7 @@ async function run() {
     await button('近7日').click();
     assert((await cards.first().innerText()).includes('该日无此范围快照'));
     assert(await button('仅看该快照').isDisabled());
-    await button('实时').click();
+    await button('实时（今日）').click();
     await button('仅看该快照').click();
     assert(await getText('当前正查看历史快照原值', compareBar).isVisible());
     assert.equal(await cards.first().locator('strong').innerText(), '720');
@@ -351,6 +417,22 @@ async function run() {
     await status.locator('summary').click();
     assert(await getText(/流量同步超时/, status).isVisible());
     assert(await getText(/流量采集请求已受理/, status).isVisible());
+    assert(await getText(/商品推广仍待登录/, status).isVisible());
+    assert.equal(collectRequests.at(-1).task_type, 'flow');
+    client.version = '0.28.4';
+    await button('刷新记录').click();
+    await getText(/插件版本：0\.28\.4/, status).waitFor();
+    await button('立即采集并同步').click();
+    await button('仅更新推广').click();
+    client.version = '';
+    await button('刷新记录').click();
+    await getText(/插件版本：未知/, status).waitFor();
+    const finalCollect = page.waitForResponse(response => new URL(response.url()).pathname === '/api/collector/collect-now');
+    await button('立即采集并同步').click();
+    await finalCollect;
+    assert.deepEqual(collectRequests.map(request => request.task_type), ['flow','analytics','ads','analytics']);
+    assert(collectRequests.every(request => request.mall_id === mall && request.client_id === 'ui'));
+    result.checks.push('新扩展和未知版本提交联合采集，旧版保留流量采集，单独推广提交 ads');
     await darkMatte(status.locator('.tt-notice'));
     await page.setViewportSize({width: 1540, height: 1160});
     await screenshot('analytics-compare-table-ink.png');
@@ -365,6 +447,8 @@ async function run() {
     assert.equal(await selectTime.inputValue(), '乙店快照');
     assert.deepEqual(historyRequests.filter(request => request.mall === '222'), [{mall: '222', day: null}]);
     assert((await cards.first().innerText()).includes('3,000'));
+    await getText(/此范围暂无推广数据/, ads).waitFor();
+    assert.equal(await adsCards.nth(2).locator('strong').innerText(), '—');
     await page.setViewportSize({width: 375, height: 850});
     await assertNoOverflow('analytics with an expanded table');
     await blocks.getByRole('button', {name: '维护', exact: true}).click();

@@ -43,9 +43,9 @@ test('background alarm selects one ready seller tab and never selects helper pag
   wbProductStatusTick:async tab=>events.push('products:'+tab.id),
    wbAcceleratorStatusTick:async tab=>events.push('accelerators:'+tab.id)};
  vm.createContext(context);
- vm.runInContext(source+";wbAutoRead=async()=>({});wbControlPoll=async tab=>events.push('control:'+tab.id);wbAutoTick=async tab=>events.push('flow:'+tab.id);globalThis.background=wbBackgroundCollect;",Object.assign(context,{events}));
+ vm.runInContext(source+";wbAutoRead=async()=>({});wbControlPoll=async tab=>events.push('control:'+tab.id);wbAutoTick=async tab=>events.push('flow:'+tab.id);wbAdsTick=async tab=>events.push('ads:'+tab.id);globalThis.background=wbBackgroundCollect;",Object.assign(context,{events}));
  await context.background();
- assert.deepEqual(events,['control:3','products:3','control:3','accelerators:3','control:3','flow:3']);assert.equal(alarms[0][1].periodInMinutes,1);
+ assert.deepEqual(events,['control:3','products:3','control:3','accelerators:3','control:3','flow:3','control:3','ads:3']);assert.equal(alarms[0][1].periodInMinutes,1);
 });
 test('flow calls preserve independently observed native request filters for each endpoint',async()=>{
  const bridge=fs.readFileSync('./browser_extension/page-bridge.js','utf8'),requests=[];

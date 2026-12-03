@@ -76,15 +76,15 @@ def _load(path):
 
 STAGE_LABELS = {
     'products': '在售商品', 'activities': '当前活动报名', 'accelerators': '加速器状态',
-    'flow': '店铺流量', 'daily_audit': '每日必做巡检',
+    'flow': '店铺流量', 'ads': '商品推广', 'daily_audit': '每日必做巡检',
 }
 TASK_STAGES = {
     'product_status': ['products', 'activities'], 'accelerator_status': ['accelerators'],
     'full_sync': ['products', 'activities', 'accelerators', 'flow'],
-    'flow': ['flow'], 'daily_audit': ['daily_audit'],
+    'flow': ['flow'], 'ads': ['ads'], 'analytics': ['flow', 'ads'], 'daily_audit': ['daily_audit'],
 }
 MIN_VERSION = {'product_status': (0,19,2), 'accelerator_status': (0,20,10),
-               'full_sync': (0,21,0), 'daily_audit': (0,18,3)}
+               'full_sync': (0,21,0), 'daily_audit': (0,18,3), 'ads': (0,28,4), 'analytics': (0,28,4)}
 LIVE = {'queued', 'running'}
 TERMINAL = {'finished', 'partial', 'cancelled', 'failed'}
 
@@ -293,8 +293,13 @@ def requested_stages(kind, requested):
     return [key for key in TASK_STAGES[kind] if key in requested]
 
 
+def command_minimum(command):
+    minimum = MIN_VERSION.get(command['kind'])
+    return max((0,24,0), minimum or ()) if command.get('stages') else minimum
+
+
 def compatible(command, version):
-    minimum = (0,24,0) if command.get('stages') else MIN_VERSION.get(command['kind'])
+    minimum = command_minimum(command)
     return not minimum or version_at_least(version, minimum)
 
 
@@ -322,7 +327,7 @@ def request(data, body):
         if body.get('stages') is not None:
             command['stages'] = keys
         if client_id and not compatible(command, target.get('version')):
-            minimum = (0,24,0) if command.get('stages') else MIN_VERSION[kind]
+            minimum = command_minimum(command)
             raise ValueError('请将当前浏览器的采集助手重新加载到 ' + '.'.join(map(str, minimum)))
         # A manual request arriving during a scheduled stage gets its own queue
         # entry. The owning browser will check this queue before the next stage.
@@ -374,7 +379,8 @@ def retry(data, body):
 TASK_FIELDS = ('status','taskMode','phase','message','progress','eta','startedAt','endedAt','stats')
 AUTO_FIELDS = ('enabled','interval_minutes','silent_mode','policy_revision','product_error','flow_error',
                'flow_finished_at','flow_retry_at','product_finished_at','product_retry_at','accelerator_error',
-               'accelerator_finished_at','accelerator_retry_at','sidebar_checked_at','sidebar_error',
+               'accelerator_finished_at','accelerator_retry_at','ads_error','ads_finished_at','ads_retry_at',
+               'sidebar_checked_at','sidebar_error',
                'sidebar_probe','last_auto_stage','auth_paused','auth_paused_at','auth_reason')
 
 
@@ -438,9 +444,9 @@ def scheduled_command(state, identity, client, stages):
         return None
     if not isinstance(stages, list) or not stages or not all(isinstance(key,str) for key in stages):
         return None
-    kind = next((kind for kind in ('product_status','accelerator_status','flow')
+    kind = next((kind for kind in ('product_status','accelerator_status','flow','ads')
                  if all(key in TASK_STAGES[kind] for key in stages)), None)
-    if not kind:
+    if not kind or not compatible({'kind':kind, 'stages':stages}, identity['version']):
         return None
     due = requested_stages(kind, stages)
     # Separate Chrome/Edge profiles have independent local schedules. A recent

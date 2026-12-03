@@ -498,10 +498,20 @@ class Handler(BaseHTTPRequestHandler):
    q=parse_qs(url.query)
    try:return self.reply(collector.flow_history(connect,q.get('mall_id',[''])[0],q.get('day',[''])[0]))
    except ValueError as e:return self.reply({'error':str(e)},400)
+  if url.path=='/api/collector/ads-history':
+   q=parse_qs(url.query)
+   try:return self.reply(collector.ads_history(connect,q.get('mall_id',[''])[0],q.get('day',[''])[0]))
+   except ValueError as e:return self.reply({'error':str(e)},400)
   if url.path=='/api/collector/daily-audit':
    try:return self.reply(collector.daily_audits(connect,parse_qs(url.query).get('mall_id',[''])[0]))
    except ValueError as e:return self.reply({'error':str(e)},400)
-  if url.path=='/api/collector/state': return self.reply(collector.snapshot(connect,parse_qs(url.query).get('mall_id',[''])[0]))
+  if url.path=='/api/collector/state':
+   q=parse_qs(url.query)
+   mall=q.get('mall_id',[''])[0]
+   if q.get('dataset')==['ads']:
+    try:return self.reply(collector.ads_records(connect,mall))
+    except ValueError as e:return self.reply({'error':str(e)},400)
+   return self.reply(collector.snapshot(connect,mall))
   if url.path in ['/api/patrol/health','/api/patrol/state']:
    try:return self.reply(patrol_health.snapshot(connect,parse_qs(url.query).get('mall_id',[''])[0]))
    except ValueError as e:return self.reply({'error':str(e)},400)

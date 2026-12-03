@@ -30,6 +30,33 @@ class ProgressTests(unittest.TestCase):
     def read(self):
         return control.read(self.data)
 
+    def test_ads_tasks_and_failed_stage_retries_require_0284(self):
+        self.assertEqual(control.TASK_STAGES['full_sync'], ['products','activities','accelerators','flow'])
+        for kind, stages in [('ads', ['ads']), ('analytics', ['flow','ads'])]:
+            with self.subTest(kind=kind):
+                self.assertEqual(control.MIN_VERSION[kind], (0,28,4))
+                self.assertEqual(control.TASK_STAGES[kind], stages)
+                self.bridge(version='0.28.3', claim=False)
+                with self.assertRaisesRegex(ValueError, '0.28.4'):
+                    self.enqueue(task_type=kind, stages=['ads'], client_id='browser_001')
+                self.assertFalse(control.compatible({'kind':kind, 'stages':['ads']}, '0.24.0'))
+        command_id = self.enqueue(task_type='analytics')
+        self.assertIsNone(self.bridge(version='0.28.3', claim=True)['command'])
+        response = self.bridge(version='0.28.4', claim=True)
+        self.assertEqual(response['command']['id'], command_id)
+        self.assertEqual([stage['key'] for stage in response['command']['progress_state']['stages']], ['flow','ads'])
+
+    def test_automatic_ads_version_gate_and_scoped_status(self):
+        auto = {'enabled':True, 'policy_revision':1, 'ads_error':'推广待登录',
+                'ads_finished_at':0, 'ads_retry_at':123, 'flow_error':''}
+        arguments = {'claim':True, 'scheduled_stages':['ads'], 'auto_state':auto}
+        self.assertIsNone(self.bridge(version='0.28.3', **arguments)['command'])
+        result = self.bridge(version='0.28.4', **arguments)
+        self.assertEqual(result['command']['kind'], 'ads')
+        self.assertEqual(result['command']['stages'], ['ads'])
+        self.assertTrue(result['command']['scheduled'])
+        self.assertEqual(self.read()['clients']['browser_001']['auto_state'], auto)
+
     def test_progress_and_partial_finish_are_mirrored_once(self):
         command_id = self.enqueue()
         self.assertEqual(self.bridge(claim=True)['command']['id'], command_id)

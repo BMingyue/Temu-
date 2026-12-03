@@ -33,6 +33,30 @@ class SnapshotSkcTests(unittest.TestCase):
         review = {**row, 'title': '复查', 'followup': self.day}
         db.execute('INSERT INTO entries VALUES (?,?,?,?)', (f'{shop}/{site}', 'review', self.day, json.dumps(review)))
 
+    def test_ads_history_route_reads_beijing_date_and_validates_shop(self):
+        report = {'date':'2026-12-03', 'response_ok':True, 'values':{'total_roas':{'val':2000}}}
+        with backend.connect() as db:
+            db.executemany('INSERT INTO collector_payloads VALUES(?,?,?,?)', [
+                ('first','2026-12-02T16:00:00+00:00','/api/client/ads/save',json.dumps({'mall_id':'11','reports':[report]})),
+                ('other','2026-12-02T17:00:00+00:00','/api/client/ads/save',json.dumps({'mall_id':'22','reports':[]})),
+            ])
+        server = backend.BoundedThreadingHTTPServer(('127.0.0.1', 0), backend.Handler, max_workers=2)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f'http://127.0.0.1:{server.server_port}/api/collector/ads-history'
+        with urllib.request.urlopen(url+'?mall_id=11&day=2026-12-03', timeout=3) as response:
+            history = json.load(response)
+        self.assertEqual(history['dates'], ['2026-12-03'])
+        self.assertEqual(history['snapshots'], [{'id':'first@2026-12-02T16:00:00+00:00',
+                        'captured':'2026-12-02T16:00:00+00:00', 'reports':[report]}])
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            urllib.request.urlopen(url+'?mall_id=abc', timeout=3)
+        self.assertEqual(raised.exception.code, 400)
+        raised.exception.close()
+
     def test_state_and_daily_match_skc_by_shop_and_spu(self):
         with backend.connect() as db:
             self.seed_product(db, '甲店', '10003')

@@ -198,7 +198,7 @@
         progress({stage:"network", metric:{url:String(url).split("?")[0], bytes:new TextEncoder().encode(text).length, durationMs:performance.now() - startedAt}});
         let data = null;
         try { data = JSON.parse(text); } catch {}
-        if(guarded && (Number(data?.error_code ?? data?.errorCode)===40001 || response.status===401 ||
+        if((guarded || requestContext.adsAuth) && (Number(data?.error_code ?? data?.errorCode)===40001 || response.status===401 ||
             /\/(?:auth|login|signin|authorize)(?:[/.?#_-]|$)/i.test(response.url||""))){
           throw Object.assign(Error("Temu 账号未登录或登录已失效，请重新登录"),{authExpired:true,authUrl:response.url});
         }
@@ -258,20 +258,25 @@
   const adsCurrentRegionText = () => [...document.querySelectorAll("button,[role='button'],header,nav,div,span")]
     .filter(element=>element.offsetParent!==null)
     .map(element=>String(element.innerText||element.textContent||"").replace(/\s+/g," ").trim())
-    .find(text=>/^当前区域\s*[:：]/.test(text)&&text.length<80)||"";
+    .filter(text=>/^当前区域\s*[:：]\s*\S/.test(text)&&text.length<80)
+    .sort((left,right)=>left.length-right.length)[0]||"";
   const adsUsRegionSelected = () => {
     const regionText=adsCurrentRegionText();
-    if(regionText)return /^当前区域\s*[:：].*美国/.test(regionText)&&!/全球|欧区|除美国/.test(regionText);
+    if(regionText)return /^当前区域\s*[:：]\s*美国(?:站|区)?$/.test(regionText);
     return Number(adsCookieValue("ad_area"))===1&&Number(adsCookieValue("ad_site"))===100;
   };
-  async function adsAuthStatus({expectedMallIds = []} = {}) {
-    const data = await post("/api/v1/coconut/mall/query_mall_detail?is_back=1", {});
+  async function adsMallDetail() {
+    const data = await post("/api/v1/coconut/mall/query_mall_detail?is_back=1", {}, {}, {adsAuth:true});
     if (data.success !== true || !data?.result?.mall_id) throw new Error(data.error_msg || "广告平台尚未登录");
-    const mallId = String(data.result.mall_id);
-    const mallName = String(data.result.mall_name || "");
-    const mallType = Number(data.result.mall_type || 2);
+    return data.result;
+  }
+  async function adsAuthStatus({expectedMallIds = [], currentOnly = false} = {}) {
+    const detail = await adsMallDetail();
+    const mallId = String(detail.mall_id);
+    const mallName = String(detail.mall_name || "");
+    const mallType = Number(detail.mall_type || 2);
     let shops = [{mall_id:mallId, name:mallName}];
-    try {
+    if (!currentOnly) try {
       const listData = await post(`/api/v1/coconut/account/mall_list?mallType=${mallType}&is_back=1`, {mall_type:mallType});
       const list = listData?.result?.query_mall_detail_resp_dtolist || [];
       const discovered = list.map((item)=>({mall_id:String(item.mall_id || ""),name:String(item.mall_name || "")})).filter((item)=>item.mall_id);
@@ -1481,32 +1486,66 @@
     if (switched.success !== true) throw new Error(switched.error_msg || "广告店铺切换失败");
     return {success: true};
   }
-  async function adsReports({dates, requestHeaders = {}}) {
+  async function adsReports({dates, requestHeaders = {}, capturedPayload = null, mallId = ""}) {
+    const expected = String(mallId || "");
+    const verifyScope = async () => {
+      if (!expected) return;
+      if (location.origin !== "https://ads.temu.com" || !adsUsRegionSelected()) throw Error("商品推广区域已变化，请切换为「美国」后再采集");
+      const headerMall = Object.entries(requestHeaders).find(([key]) => key.toLowerCase() === "mallid")?.[1];
+      const detail = await adsMallDetail();
+      if (String(detail.mall_id) !== expected || (headerMall && String(headerMall) !== expected)) {
+        throw Error("商品推广当前店铺已变化，本批不保存");
+      }
+    };
+    const payload = {source:0, sort_type:0, query_type:0, need_query_last_cycle:false, asc_order:true, columns_type:18};
+    if (capturedPayload && typeof capturedPayload === "object" && !Array.isArray(capturedPayload)) {
+      for (const key of ["columns_type","source","query_type"]) {
+        if (Number.isFinite(capturedPayload[key])) payload[key] = capturedPayload[key];
+      }
+    }
+    const aliases = {
+      ad_spend_all: [], net_ad_spend: [],
+      total_order_pay_amt: ["net_total_order_pay_amt","net_order_pay_amt"],
+      total_roas: ["net_total_roas","net_roas"],
+      total_acos: ["net_total_acos","net_acos"],
+      total_transaction_cost: ["net_total_transaction_cost","net_transaction_cost"],
+      total_order_pay_cnt: ["net_total_order_pay_cnt","net_order_pay_cnt"],
+    };
     const reports = [];
     const failedDates = [];
     let earliestTimeMs = null;
     let lastError = null;
     let consecutiveFailures = 0;
-    for (const day of dates) {
+    for (const [index, day] of dates.entries()) {
       const start = new Date(`${day}T00:00:00+08:00`).getTime(), end = start + 86400000 - 1;
+      await verifyScope();
       try {
-        const data = await post("/api/v1/coconut/reports/queryReports?is_back=1", {start_ts: start, end_ts: end, source: 0, sort_type: 0, query_type: 0, need_query_last_cycle: false, asc_order: true, columns_type: 18}, {...requestHeaders, "x-ad-request-id": crypto.randomUUID()}, {label:`${day} 广告日报`});
+        const headers = Object.fromEntries(Object.entries(requestHeaders).filter(([key]) => key.toLowerCase() !== "x-ad-request-id"));
+        const data = await post("/api/v1/coconut/reports/queryReports?is_back=1", {...payload, start_ts:start, end_ts:end}, {...headers, "x-ad-request-id": crypto.randomUUID()}, {label:`${day} 广告日报`,adsAuth:true});
         if (data.success !== true) throw new Error(data.error_msg || `${day} 广告数据获取失败`);
         const allowed = Number(data?.result?.allowed_start_ts);
-        if (Number.isFinite(allowed)) earliestTimeMs = allowed;
-        const summary = data?.result?.reports_summary || {}, values = {};
-        for (const key of ["ad_spend_all","net_ad_spend","total_order_pay_amt","total_roas","total_acos","total_transaction_cost","total_order_pay_cnt"]) values[key] = summary[key] || {val: null, trans_val: "--"};
-        reports.push({date: day, response_ok: true, values});
+        if (Number.isFinite(allowed) && allowed > 0) earliestTimeMs = allowed;
+        const summary = data?.result?.reports_summary;
+        if (earliestTimeMs === null || end >= earliestTimeMs) {
+          if (!summary || typeof summary !== "object" || Array.isArray(summary)) throw Error(`${day} 广告日报缺少汇总`);
+          const hasMetric = metric => metric && typeof metric === "object" && ("val" in metric || "trans_val" in metric);
+          const values = Object.fromEntries(Object.entries(summary).filter(([,metric]) => hasMetric(metric)));
+          for (const [key, alternatives] of Object.entries(aliases)) {
+            values[key] ??= alternatives.map(alias => values[alias]).find(Boolean) || {val:null, trans_val:"--"};
+          }
+          reports.push({date:day,response_ok:true,values});
+        }
         consecutiveFailures = 0;
       } catch (error) {
+        if (error?.authExpired) throw error;
         lastError = error;
         failedDates.push({date:day, reason:String(error?.message || error)});
         consecutiveFailures += 1;
-        progress({stage:"ads", message:`${day} 广告日报未取得，已保留其他成功日期`, current:reports.length, total:dates.length});
-        if (consecutiveFailures >= 2) break;
       }
-      progress({stage:"ads", message:`广告日报：成功 ${reports.length} 天，失败 ${failedDates.length} 天`, current:reports.length, total:dates.length});
+      progress({stage:"ads", message:`广告日报：成功 ${reports.length} 天，失败 ${failedDates.length} 天`, current:index+1, total:dates.length, unit:"天"});
+      if (consecutiveFailures >= 2) break;
     }
+    await verifyScope();
     if (!reports.length && lastError) throw lastError;
     return {success: true, reports, failedDates, earliestTimeMs, earliestAdDate:earliestTimeMs ? new Date(earliestTimeMs).toLocaleDateString("sv-SE", {timeZone:"Asia/Shanghai"}) : null};
   }

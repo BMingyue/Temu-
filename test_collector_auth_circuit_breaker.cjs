@@ -248,6 +248,7 @@ test('cross-origin product page logged into a different shop reports actionable 
 test('settled cross-origin authentication backs off products without blocking flow or triggering a stale-catalog reopen',async()=>{
   const source={...updated(1),url:SELLER+'/main/flux-analysis'};
   const h=await harness({initialTabs:[source]});
+  h.storage[AUTO].scopes={'https://ads.temu.com:123':{adsFinishedAt:h.now()}};
   h.emitNavigation();
   h.setRedirect(url=>new URL(url).origin===OTHER_SELLER ? {url:CROSS_AUTH,status:'complete'} : {});
   h.setTargetError('完整在售商品快照已超过12小时');
@@ -547,7 +548,7 @@ test('only a complete, verified seller page clears the pause and returns collect
   h.setRedirect(false);
   // Exercise the real flow collector after recovery with the other stages still in cadence.
   storage[AUTO].scopes={'agentseller-us.temu.com:123':{productUpdatedAt:Date.now()},
-    'accelerators-us-catalog:123':{updatedAt:Date.now()}};
+    'accelerators-us-catalog:123':{updatedAt:Date.now()},'https://ads.temu.com:123':{adsFinishedAt:h.now()}};
   await context.wbBackgroundCollect();
   assert.equal(storage[AUTO].authPaused,false);
   assert.equal(storage[AUTO].authReason,'');

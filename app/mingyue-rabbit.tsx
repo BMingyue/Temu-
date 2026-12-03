@@ -11,7 +11,6 @@ import {playMingyueSound} from './mingyue-sound';
 
 const toolDetails: Record<(typeof tools)[number]['id'], string> = {
   patrol: '处理健康、流量、客服与订单预警',
-  daily: '执行每日运营检查',
   analysis: '查看店铺流量和经营趋势',
   'product-status': '查看商品在售、活动和加速器状态',
   'product-sync': '查看商品、活动与加速器采集状态并手动触发同步',

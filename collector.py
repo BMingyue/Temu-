@@ -129,7 +129,7 @@ def key_for(kind,row):
 ARCHIVE_MALL_SQL = "CASE WHEN json_valid(body) THEN trim(CAST(json_extract(body,'$.mall_id') AS TEXT)) END"
 RECEIPT_MALL_SQL = "CAST(json_extract(payload,'$.mall_id') AS TEXT)"
 RECEIPT_DATASET_SQL = "json_extract(payload,'$.dataset')"
-TIME_RETAINED_PATHS = ('/api/client/flow-overviews', '/api/client/daily-audits')
+TIME_RETAINED_PATHS = ('/api/client/flow-overviews', '/api/client/daily-audits', '/api/client/ads/save')
 
 
 def archive_candidates(path, cutoff, mall=None):
@@ -168,7 +168,7 @@ def archive_candidates(path, cutoff, mall=None):
 
 def prune_archive(db, path, mall):
     cutoff = (datetime.now(timezone.utc) - timedelta(days=35)).isoformat()
-    # Expire both traffic sources, including stores that have stopped uploading.
+    # Expire timed snapshots even for stores that have stopped uploading.
     paths = TIME_RETAINED_PATHS if path in TIME_RETAINED_PATHS else (path, *TIME_RETAINED_PATHS)
     for source in paths:
         query, params = archive_candidates(source, cutoff, mall)
@@ -419,6 +419,29 @@ def flow_history(connect,mall='',day=''):
   for r in db.execute("SELECT id,observed_at,body FROM collector_payloads WHERE "+where+" AND date(observed_at,'+8 hours')=? ORDER BY observed_at DESC,id",(mall,chosen)):
    body=json.loads(r['body'])
    entries.append({'id':r['id']+'@'+r['observed_at'],'captured':r['observed_at'],'records':[{**item,'_mall_id':mall,'_captured':r['observed_at']} for item in body.get('items',[])]})
+ return {'day':chosen,'dates':dates,'snapshots':entries,'timezone':'Asia/Shanghai'}
+
+def ads_records(connect,mall):
+ if not re.fullmatch(r'[0-9]{1,40}',mall):raise ValueError('请选择店铺')
+ with connect() as db:
+  rows=db.execute("""SELECT item_key,payload,captured FROM collector_records
+      WHERE dataset='ads' AND mall_id=? ORDER BY item_key DESC LIMIT 200""",(mall,))
+  return {'records':{'ads':[{**json.loads(r['payload']),'_mall_id':mall,
+      '_key':r['item_key'],'_captured':r['captured']} for r in rows]}}
+
+def ads_history(connect,mall='',day=''):
+ if not re.fullmatch(r'[0-9]{1,40}',mall):raise ValueError('请选择店铺')
+ if day:
+  try:
+   if datetime.strptime(day,'%Y-%m-%d').date().isoformat()!=day:raise ValueError()
+  except ValueError:raise ValueError('日期格式无效') from None
+ with connect() as db:
+  where=f"source_path='/api/client/ads/save' AND {ARCHIVE_MALL_SQL}=?"
+  dates=[r[0] for r in db.execute("SELECT DISTINCT date(observed_at,'+8 hours') FROM collector_payloads WHERE "+where+" ORDER BY 1 DESC",(mall,)) if r[0]]
+  chosen=day or (dates[0] if dates else '')
+  entries=[]
+  for r in db.execute("SELECT id,observed_at,body FROM collector_payloads WHERE "+where+" AND date(observed_at,'+8 hours')=? ORDER BY observed_at DESC,id",(mall,chosen)):
+   entries.append({'id':r['id']+'@'+r['observed_at'],'captured':r['observed_at'],'reports':json.loads(r['body']).get('reports',[])})
  return {'day':chosen,'dates':dates,'snapshots':entries,'timezone':'Asia/Shanghai'}
 
 def display_daily(row):

@@ -4,7 +4,7 @@ function scheduler(polls=[],product=async()=>{}){
  const events=[];
  const context={Date,URL,chrome:{runtime:{onMessage:{addListener(){}}}},wbProductStatusTick:async()=>{events.push('products');await product()},wbAcceleratorStatusTick:async()=>events.push('accelerators')};
  vm.createContext(context);
- vm.runInContext(source+";wbAutoRead=async()=>({});wbAutoTick=async()=>events.push('flow');wbControlPoll=async()=>{events.push('poll');return polls.shift()||{}};globalThis.collect=wbScheduledCollect;",Object.assign(context,{events,polls}));
+ vm.runInContext(source+";wbAutoRead=async()=>({});wbAutoTick=async()=>events.push('flow');wbAdsTick=async()=>events.push('ads');wbControlPoll=async()=>{events.push('poll');return polls.shift()||{}};globalThis.collect=wbScheduledCollect;",Object.assign(context,{events,polls}));
  return {events,context};
 }
 test('queued or just handled manual request prevents new automatic stages',async()=>{
@@ -21,7 +21,7 @@ test('page timers and alarm do not start overlapping automatic cycles',async()=>
  const h=scheduler([],()=>waiting);
  const first=h.context.collect({id:1});await new Promise(resolve=>setImmediate(resolve));
  await h.context.collect({id:2});assert.deepEqual(h.events,['poll','products']);
- release();await first;assert.deepEqual(h.events,['poll','products','poll','accelerators','poll','flow']);
+ release();await first;assert.deepEqual(h.events,['poll','products','poll','accelerators','poll','flow','poll','ads']);
 });
 test('background message timeout is bounded even if a content response never settles',async()=>{
  let elapsed=0,cleared=false;
@@ -56,7 +56,7 @@ function scheduledControlHarness({loseClaim=false}={}){
  const state={enabled:true,policyRevision:1,intervalMinutes:60,lastSellerMallId:'123',lastSellerStoreName:'测试店',
   acceleratorMallId:'123',acceleratorRetryAt:now+180000,
   scopes:{'agentseller.temu.com:123':{productsUpdatedAt:now,activitiesUpdatedAt:0},
-   'https://agentseller-us.temu.com:123':{updatedAt:now}}};
+   'https://agentseller-us.temu.com:123':{updatedAt:now},'https://ads.temu.com:123':{adsFinishedAt:now}}};
  const chrome={runtime:{onMessage:{addListener(){}}},storage:{local:{get:async()=>({}),remove:async()=>{}}}};
  const context={chrome,Date,URL,setInterval,clearInterval,calls,collections,state,
   wbSellerUrl:()=>true,wbProductHelper:()=>false,wbBrowserIdentity:async()=>({client_id:'browser_001',browser:'Chrome'}),

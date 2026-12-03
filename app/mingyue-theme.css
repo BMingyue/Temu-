@@ -1363,6 +1363,11 @@ h2 {
 .tt-card b.down, .tt-compare-table .down { color: var(--jade-green); }
 .tt-charts { margin-top: 12px; }
 .tt-chart h3 { color: var(--ink-deep); }
+.tt-ads { margin: 20px 0 14px; padding-top: 4px; border-top: 1px solid var(--moon-hairline); }
+.tt-ads .tt-summary h3 { margin: 0 0 4px; color: var(--ink-deep); font-size: 16px; }
+.tt-ads .tt-summary small { margin-inline-start: 0; }
+.tt-ads .tt-chart h4 { margin: 0 0 8px; font-size: 13px; color: var(--ink-deep); }
+.tt-ads .tt-card { min-width: 0; }
 .tt-chart h3::before, .tt-audit summary { color: var(--celadon); }
 .tt-chart .recharts-cartesian-grid line { stroke: var(--moon-hairline); }
 .tt-chart .recharts-text { fill: var(--ink-secondary); }

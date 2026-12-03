@@ -11,7 +11,7 @@ const wbProductHelper = tab => {
   if (globalThis.wbOwnsSilentTab?.(tab?.id) || globalThis.wbWriteWorkerTab(tab)) return true;
   try {
     const url=new URL(tab?.url || "");
-    return ["wb_product_status","wb_auto_flow","wb_accelerator_status","wb_daily_audit","wb_schedule"].some(key=>url.searchParams.has(key));
+    return ["wb_product_status","wb_auto_flow","wb_auto_ads","wb_accelerator_status","wb_daily_audit","wb_schedule"].some(key=>url.searchParams.has(key));
   } catch { return false; }
 };
 async function wbProductGuard(tabId, mall, name, {sourceOrigin} = {}) {

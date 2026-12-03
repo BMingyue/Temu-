@@ -1,6 +1,7 @@
 // Automatic current-shop flow collection. Uses only the durable LOCAL outbox.
 const WB_AUTO_KEY='workbench.auto.v1';
 const WB_US_SELLER_ORIGIN='https://agentseller-us.temu.com';
+const WB_ADS_ORIGIN='https://ads.temu.com';
 // The live background owns collection. A persisted lease cannot survive a worker restart.
 let wbAutoRunning=false;
 let wbScheduledRunning=false;
@@ -27,7 +28,7 @@ async function wbWithKeepAlive(fn){
  finally{if(timer!=null&&typeof clearInterval==='function')clearInterval(timer);}
 }
 const WB_SILENT_TABS_KEY='workbench.silentTabs.v1';
-const WB_SILENT_PARAMS=['wb_product_status','wb_auto_flow','wb_accelerator_status','wb_daily_audit','wb_schedule'];
+const WB_SILENT_PARAMS=['wb_product_status','wb_auto_flow','wb_auto_ads','wb_accelerator_status','wb_daily_audit','wb_schedule'];
 const wbLiveSilentTabs=new Map();
 let wbSilentTabQueue=Promise.resolve();
 let wbSilentCleanupNeeded=false;
@@ -41,13 +42,13 @@ async function wbSilentRegistry(){
  return Array.isArray(entries)?entries:[];
 }
 const wbSilentTabId=entry=>typeof entry==='number'?entry:entry?.tabId;
-async function wbRemoveOwnedTab(tabId,expectedParam,expectedMarker,{sourceOrigin,sourceTabId,mall,suppressAuthTrip}={}){
+async function wbRemoveOwnedTab(tabId,expectedParam,expectedMarker,{sourceOrigin,sourceTabId,mall,suppressAuthTrip,isolateAuth}={}){
  let tab;
  try{tab=await chrome.tabs.get(tabId)}
  catch(error){if(/no tab with id|invalid tab id/i.test(String(error?.message||error)))return;throw error}
  if(!tab)return;
  const authUrl=wbTabAuthUrl(tab,sourceOrigin);
- if(authUrl){
+ if(authUrl&&!isolateAuth){
   const redirect=wbCrossOriginAuthError(authUrl,sourceOrigin);
   if(!redirect)await wbTripAuthPause(WB_AUTH_REQUIRED,authUrl).catch(()=>{});
   else if(!suppressAuthTrip&&!(await wbAutoRead()).authPaused)await wbResolveCrossOriginAuth(redirect,{id:sourceTabId},mall);
@@ -59,7 +60,7 @@ async function wbRemoveOwnedTab(tabId,expectedParam,expectedMarker,{sourceOrigin
    (expectedParam&&url.searchParams.get(expectedParam)===expectedMarker);
   keep=tab.active===true&&['https:','http:'].includes(url.protocol)&&!marked&&!authUrl;
  }catch{}
- if(keep)return;
+ if(keep&&!isolateAuth)return;
  try{await chrome.tabs.remove(tabId)}
  catch(error){if(!/no tab with id|invalid tab id/i.test(String(error?.message||error)))throw error}
 }
@@ -88,7 +89,7 @@ async function wbCleanSilentOrphanTabs(){
   catch(error){wbSilentCleanupNeeded=true;throw error}
  });
 }
-async function wbCreateSilentTab(url,{prepare,sourceOrigin,sourceTabId,mall,windowId,cookieStoreId}={}){
+async function wbCreateSilentTab(url,{prepare,sourceOrigin,sourceTabId,mall,windowId,cookieStoreId,isolateAuth=false}={}){
  return wbSilentSerial(async()=>{
   await wbRequireAuthAvailable();
   // Stage at a unique blank page until its ID is durable. The reservation
@@ -105,7 +106,7 @@ async function wbCreateSilentTab(url,{prepare,sourceOrigin,sourceTabId,mall,wind
    if(Number.isInteger(windowId))createOptions.windowId=windowId;
    if(cookieStoreId)createOptions.cookieStoreId=cookieStoreId;
    created=await chrome.tabs.create(createOptions);
-   const source={sourceOrigin,sourceTabId,mall};
+   const source={sourceOrigin,sourceTabId,mall,...(isolateAuth?{isolateAuth}: {})};
    wbLiveSilentTabs.set(created.id,source);
    const entry=sourceOrigin?{tabId:created.id,...source}:created.id;
    await chrome.storage.local.set({[WB_SILENT_TABS_KEY]:[entry]});
@@ -136,7 +137,7 @@ async function wbCloseSilentTab(tabId,expectedParam,expectedMarker,{suppressAuth
   catch{wbSilentCleanupNeeded=true}
   const entry=entries.find(value=>wbSilentTabId(value)===tabId);
   if(!live&&entry==null)return;
-  const options={...(typeof entry==='object'?entry:live),suppressAuthTrip:suppressAuthTrip||entry?.suppressAuthTrip};
+  const options={...(typeof entry==='object'?entry:live),suppressAuthTrip:suppressAuthTrip||entry?.suppressAuthTrip||live?.suppressAuthTrip};
   try{
    await wbRemoveOwnedTab(tabId,expectedParam,expectedMarker,options);
    if(entry!=null)await chrome.storage.local.set({[WB_SILENT_TABS_KEY]:entries.filter(value=>value!==entry)});
@@ -231,7 +232,9 @@ async function wbResolveCrossOriginAuth(error,sourceTab,mall){
  return '';
 }
 async function wbCheckTabAuth(tab){
- const sourceOrigin=wbLiveSilentTabs.get(tab?.id)?.sourceOrigin;
+ const owner=wbLiveSilentTabs.get(tab?.id);
+ if(owner?.isolateAuth)return;
+ const sourceOrigin=owner?.sourceOrigin;
  const url=wbTabAuthUrl(tab,sourceOrigin);
  if(!url)return;
  const redirect=wbCrossOriginAuthError(url,sourceOrigin);
@@ -289,12 +292,22 @@ async function wbPrepareManualSourceTab(tab,force,state){
  return tab;
 }
 async function wbAutoCall(tabId,command,payload={}, {readyTimeout=10000}={}){
- const timeout=command==='ACTIVITIES'?1020000:command==='PRODUCTS'?600000:command==='VERIFY_SELLER_SHOP'?15000:180000;
+ const timeout=command==='ACTIVITIES'?1020000:['PRODUCTS','ADS_REPORTS'].includes(command)?600000:
+  ['VERIFY_SELLER_SHOP','ADS_AUTH_STATUS'].includes(command)?15000:180000;
+ const suppressAuthTrip=wbLiveSilentTabs.get(tabId)?.isolateAuth;
  let lastError;
  for(let attempt=0;attempt<3;attempt+=1){
   let timer;
   try{
    const tab=await wbWaitForTabReady(tabId,readyTimeout);
+   if(suppressAuthTrip){
+    const url=new URL(tab?.url||'about:blank');
+    if(globalThis.wbAuthUrl?.(tab?.pendingUrl)||globalThis.wbAuthUrl?.(url.href)||url.origin!==WB_ADS_ORIGIN)throw Error(wbAdsLoginMessage);
+    if(tab.status!=='complete'||tab.pendingUrl&&tab.pendingUrl!==tab.url||
+       url.pathname!=='/ad-list.html'&&(command!=='ADS_AUTH_STATUS'||url.pathname!=='/index.html')){
+     throw Error('商品推广采集页面已变化，本批不保存');
+    }
+   }
    const response=chrome.tabs.sendMessage(tabId,{type:'TEMU_COLLECT',tabId,command,payload,timeout});
    const r=await Promise.race([response,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('页面读取超时（'+command+'），请刷新对应商家页面后重试')),timeout+5000)})]);
    if(r?.success!==true){
@@ -303,7 +316,7 @@ async function wbAutoCall(tabId,command,payload={}, {readyTimeout=10000}={}){
     if(r?.errorCode==='FLOW_EMPTY_SUMMARY')error.errorCode='FLOW_EMPTY_SUMMARY';
     if(expired){
      const authUrl=globalThis.wbAuthUrl?.(r.authUrl) ? r.authUrl : tab?.url;
-     const redirect=wbCrossOriginAuthError(authUrl,wbLiveSilentTabs.get(tabId)?.sourceOrigin);
+     const redirect=!suppressAuthTrip&&wbCrossOriginAuthError(authUrl,wbLiveSilentTabs.get(tabId)?.sourceOrigin);
      if(redirect)throw redirect;
      error.authExpired=true;
     }
@@ -312,7 +325,7 @@ async function wbAutoCall(tabId,command,payload={}, {readyTimeout=10000}={}){
    return r;
   }catch(error){
    lastError=error;
-   if(await wbPauseOnAuthError(error))throw wbAuthError(error.authUrl);
+   if(!suppressAuthTrip&&await wbPauseOnAuthError(error))throw wbAuthError(error.authUrl);
    if(!wbTransientTabMessageError(error)||attempt===2)throw error;
    await wbTabMessageSleep(250*(attempt+1));
   }finally{clearTimeout(timer)}
@@ -491,6 +504,163 @@ async function wbAutoTick(tab,force=false,expectedMall="",onProgress=async()=>{}
  return wbAutoRead();
  });
 }
+
+const wbAdsScope=mall=>WB_ADS_ORIGIN+':'+mall;
+const wbAdsLoginMessage='商品推广后台尚未登录，请先在商家后台左侧点击一次「商品推广」后再采集';
+const wbAdsLoginError=error=>error?.authExpired===true||globalThis.wbIsAuthExpiredError?.(error)||
+ /广告平台尚未登录|商品推广后台尚未登录/.test(String(error?.message||error));
+
+async function wbAdsDates(mall,today,full,fallbackFull=full){
+ const start=Date.parse(today+'T00:00:00Z');
+ const dateWindow=Array.from({length:30},(_,index)=>new Date(start-(29-index)*86400000).toISOString().slice(0,10));
+ const latest=dateWindow.slice(-2);
+ try{
+  const response=await wbBridgeFetch('/api/bridge/coverage',{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({mall_id:mall,start_date:dateWindow[0],end_date:today}),signal:AbortSignal.timeout(5000)});
+  if(!response.ok)throw Error('推广覆盖查询失败');
+  const {missing_dates,refresh_dates}=await response.json();
+  if(!Array.isArray(missing_dates)||!Array.isArray(refresh_dates))throw Error('推广覆盖响应无效');
+  const wanted=new Set([...latest,...missing_dates,...(full?refresh_dates:[])]);
+  return {dates:dateWindow.filter(day=>wanted.has(day)),coverageChecked:true};
+ }catch{
+  return {dates:fallbackFull?dateWindow.slice(-7):latest,coverageChecked:false};
+ }
+}
+
+async function wbAdsReady(worker,context,entry=false){
+ const deadline=Date.now()+10000;
+ do{
+  await context.checkCancelled?.();
+  const page=await chrome.tabs.get(worker.id);
+  if(worker.cookieStoreId&&page.cookieStoreId!==worker.cookieStoreId ||
+     Number.isInteger(worker.windowId)&&page.windowId!==worker.windowId)throw Error('商品推广浏览器会话已变化，本批不保存');
+  if(page.status==='complete'&&(!page.pendingUrl||page.pendingUrl===page.url)){
+   const url=new URL(page.url);
+   if(globalThis.wbAuthUrl?.(page.url)||url.origin!==WB_ADS_ORIGIN){
+    if(!entry)throw Error(wbAdsLoginMessage);
+   }else{
+    if(url.pathname==='/index.html'&&!entry)throw Error(wbAdsLoginMessage);
+    if(url.pathname==='/ad-list.html'||entry&&url.pathname==='/index.html')return url.pathname;
+   }
+  }
+  await wbTabMessageSleep(250);
+ }while(Date.now()<deadline);
+ throw Error(entry?wbAdsLoginMessage:'商品推广页面未就绪，请稍后重试');
+}
+
+async function wbAdsTick(tab,force=false,expectedMall="",onProgress=async()=>{},stageContext){
+ const context=stageContext||{};
+ const automatic=!force||context.scheduled;
+ await globalThis.wbTrafficReady?.catch?.(()=>{});
+ if(wbAutoRunning||globalThis.wbTrafficActive)return {error:'已有采集任务正在执行'};
+ wbAutoRunning=true;
+ return wbWithKeepAlive(async()=>{
+  let key='',worker;
+  const checkRunning=async()=>{
+   await context.checkCancelled?.();
+   const state=await wbAutoRead();
+   if(state.authPaused)throw wbAuthError();
+   if(automatic&&!state.enabled)throw Error('自动更新已暂停');
+   const manual=(await chrome.storage.local.get('temuCollectorState.v2'))['temuCollectorState.v2'];
+   if(wbManualTaskBusy(manual))throw Error('手动采集正在运行，请稍后重试');
+  };
+  try{
+   const initial=await wbAutoRead();
+   if(automatic&&(initial.authPaused||!initial.enabled))return initial;
+   if(!context.identity)tab=await wbPrepareManualSourceTab(tab,force,initial);
+   const identity=context.identity||await wbCollectionIdentity(tab,force);
+   const mall=String(identity?.current_mall_id||'');
+   if(!tab?.id||!wbSellerUrl(tab.url)||!/^\d{1,40}$/.test(mall))throw Error(WB_SELLER_NOT_READY);
+   if(expectedMall&&mall!==expectedMall)throw Error('当前浏览器店铺与工作台选择不同，请打开所选店铺后再同步');
+   const sourceOrigin=new URL(tab.url).origin;
+   const checkSeller=async()=>{
+    const current=await chrome.tabs.get(tab.id).catch(()=>null);
+    if(!wbSellerUrl(current?.url)||await wbSellerMallCookie(current)!==mall)throw Error('商家后台当前店铺已变化，本批不保存');
+   };
+   await checkRunning();
+   await checkSeller();
+   key=wbAdsScope(mall);
+   const last=initial.scopes?.[key]||{};
+   if(!force&&(Date.now()<Number(last.adsRetryAt||0)||Date.now()-Number(last.adsFinishedAt||0)<wbAutoIntervalMs(initial)))return initial;
+   const today=wbAutoDay(),manual=!automatic;
+   const {dates,coverageChecked}=await wbAdsDates(mall,today,manual||last.day!==today,manual||last.fallbackDay!==today);
+   const name=identity.shops?.find(shop=>String(shop.mall_id)===mall)?.name||identity.store_name||'';
+   await wbAutoWrite({lastAutoStage:'ads',message:'正在后台静默采集商品推广'});
+   await onProgress('正在验证商品推广店铺',{current:0,total:dates.length,unit:'天'});
+   await checkRunning();
+   await wbReleaseStageWorker(context);
+   const param='wb_auto_ads',marker=crypto.randomUUID();
+   const list=WB_ADS_ORIGIN+'/ad-list.html?'+param+'='+marker;
+   const entry=WB_ADS_ORIGIN+'/index.html?source=2&seller_source=11&'+param+'='+marker;
+   const created=await wbCreateSilentTab(list,{sourceOrigin,sourceTabId:tab.id,mall,
+    windowId:tab.windowId,cookieStoreId:tab.cookieStoreId,isolateAuth:true});
+   worker={id:created.id,param,marker,windowId:tab.windowId,cookieStoreId:tab.cookieStoreId,suppressAuthTrip:true};
+   context.worker=worker;
+   context.onWorkerTab?.(created.id);
+   const verify=async()=>{
+    const auth=await wbAutoCall(worker.id,'ADS_AUTH_STATUS',{currentOnly:true});
+    if(auth.usRegionSelected!==true)throw Error(`商品推广当前不是美国区（${auth.regionText||auth.siteId||'未知'}），请在推广平台左上角切换为「美国」后再采集`);
+    if(String(auth.mallId||'')!==mall)throw Error(`商品推广当前店铺（${auth.mallName||auth.mallId||'未知'}）与工作台所选店铺不一致，请在推广平台切回当前店铺后再采集`);
+   };
+   try{
+    await wbAdsReady(worker,context);
+    await verify();
+   }catch(error){
+    if(!wbAdsLoginError(error))throw error;
+    await checkRunning();
+    await chrome.tabs.update(worker.id,{url:entry});
+    const path=await wbAdsReady(worker,context,true);
+    if(path==='/index.html'){
+     await wbAutoCall(worker.id,'ADS_AUTH_STATUS',{currentOnly:true});
+     await chrome.tabs.update(worker.id,{url:list});
+     await wbAdsReady(worker,context);
+    }
+    await verify();
+   }
+   const checkList=async()=>{
+    const page=await chrome.tabs.get(worker.id);
+    if(globalThis.wbAuthUrl?.(page.pendingUrl)||globalThis.wbAuthUrl?.(page.url))throw Error(wbAdsLoginMessage);
+    if(page.status!=='complete'||page.pendingUrl&&page.pendingUrl!==page.url||
+       new URL(page.url).origin!==WB_ADS_ORIGIN||new URL(page.url).pathname!=='/ad-list.html'){
+     throw Error('商品推广采集页面已变化，本批不保存');
+    }
+   };
+   await checkRunning();
+   await checkList();
+   const result=await wbAutoCall(worker.id,'ADS_REPORTS',{dates,mallId:mall});
+   await checkRunning();
+   await checkList();
+   await verify();
+   await checkList();
+   await checkSeller();
+   if(!result.reports?.length)throw Error('商品推广没有返回可保存的日报');
+   await context.checkCancelled?.();
+   await wbEnqueue({method:'POST',path:'/api/client/ads/save',body:{mall_id:mall,store_name:name,
+    reports:result.reports,earliest_ad_date:result.earliestAdDate,earliest_time_ms:result.earliestTimeMs}});
+   const sync=await wbFlush();
+   if(sync.pending)throw Error('推广数据已保存在扩展，待补传 '+sync.pending+' 批：'+(sync.last_error||'本地尚未接收'));
+   const eligible=dates.filter(day=>!result.earliestAdDate||day>=result.earliestAdDate).length;
+   if(result.reports.length!==eligible)throw Error(`商品推广已保存 ${result.reports.length}/${eligible} 天，未完成的日期将重试`);
+   const finished=Date.now();
+   const message=`商品推广已同步 ${result.reports.length} 天`;
+   await wbAutoWrite(state=>({message,scopes:{...state.scopes,[key]:{...last,adsFinishedAt:finished,
+    day:coverageChecked?today:last.day,fallbackDay:today,adsRetryAt:0,adsFailures:0,adsError:''}}}));
+   return {message,adsFinishedAt:finished};
+  }catch(error){
+   const message=wbAdsLoginError(error)?wbAdsLoginMessage:String(error?.message||error);
+   if(key&&!((await wbAutoRead()).authPaused)&&!context.cancelled?.()){
+    await wbAutoWrite(state=>{
+     const last=state.scopes?.[key]||{},adsFailures=Number(last.adsFailures||0)+1;
+     return {message,scopes:{...state.scopes,[key]:{...last,adsFailures,adsError:message,adsRetryAt:Date.now()+wbRetryBackoffMs(adsFailures)}}};
+    });
+   }
+   return {error:message,adsError:message,authPaused:(await wbAutoRead()).authPaused};
+  }finally{
+   try{if(worker&&context.worker===worker)await wbReleaseStageWorker(context);}
+   finally{wbAutoRunning=false;}
+  }
+ });
+}
 chrome.runtime.onMessage.addListener((message,sender,reply)=>{
  if(sender.id!==chrome.runtime.id)return false;
  if(message?.type==='WORKBENCH_AUTO_TICK'){(wbProductHelper(sender.tab)?wbAutoRead():wbScheduledCollect(sender.tab)).then(reply).catch(e=>reply({error:String(e)}));return true}
@@ -542,7 +712,7 @@ async function wbScheduledCollect(tab) {
  try {
   // Recheck manual requests before each automatic stage, including requests
   // received while the previous stage was running.
-  for(const [group,collect] of [['product_status',wbProductStatusTick],['accelerator_status',wbAcceleratorStatusTick],['flow',wbAutoTick]]){
+  for(const [group,collect] of [['product_status',wbProductStatusTick],['accelerator_status',wbAcceleratorStatusTick],['flow',wbAutoTick],['ads',wbAdsTick]]){
    const control=await wbControlPoll(tab,null,group);
    if(control?.scheduled){
     if(control.stopped)return wbAutoRead();
@@ -630,6 +800,7 @@ const wbAuthStateFields=state=>({
 });
 async function wbControlAutoState(status,mall){
  const sidebar=(await chrome.storage.local.get('workbench.sidebar.status.v1'))['workbench.sidebar.status.v1']||{};
+ const ads=status.scopes?.[wbAdsScope(mall)]||{};
  return {
   enabled:status.enabled!==false,interval_minutes:Number(status.intervalMinutes)||60,
   silent_mode:status.silentMode!==false,policy_revision:Number(status.policyRevision||0),
@@ -637,6 +808,7 @@ async function wbControlAutoState(status,mall){
   product_error:(!status.productMallId||status.productMallId===mall)?status.productError||'':'',
   flow_error:status.error||'',
   flow_finished_at:Number(status.flowFinishedAt||status.finishedAt||0),flow_retry_at:Number(status.retryAt||0),
+  ads_error:ads.adsError||'',ads_finished_at:Number(ads.adsFinishedAt||0),ads_retry_at:Number(ads.adsRetryAt||0),
   product_finished_at:status.productMallId===mall?Number(status.productFinishedAt||0):0,
   product_retry_at:status.productMallId===mall?Number(status.productRetryAt||0):0,
   accelerator_error:status.acceleratorMallId===mall?status.acceleratorError||'':'',
@@ -700,6 +872,10 @@ async function wbDueStages(group,tab,mall,state){
   const {last,retryAt}=wbUsFlowScope(state,mall);
   if(retryAt>now)return [];
   return due(last.updatedAt)?['flow']:[];
+ }
+ if(group==='ads'){
+  const ads=scopes[wbAdsScope(mall)]||{};
+  return ads.adsRetryAt>now||!due(ads.adsFinishedAt)?[]:['ads'];
  }
  return [];
 }
@@ -787,7 +963,7 @@ async function wbControlPoll(tab, backgroundIdentity=null, scheduleGroup=null){
     stopped=result.status==='cancelled' || finalStatus.authPaused ||
      (result.failed_stages?.length && (result.progress_state?.stages || []).some(stage=>wbScopeMismatch(stage.error)));
     const receipt={...context,...result,claim:false,finished_id:command.id,
-     auto_state:{...context.auto_state,...wbAuthStateFields(finalStatus)}};
+     auto_state:await wbControlAutoState(finalStatus,mall)};
     // Retry this exact terminal receipt if the local service briefly disconnects.
     try{await wbControlPost(receipt)}
     catch{await chrome.storage.local.set({[WB_FINISH_RECEIPT]:receipt})}

@@ -9,12 +9,13 @@ function wbDailyAuthPage(value){
  }catch{return false}
 }
 async function wbDailyMount(){
+ if(typeof location!=='undefined'&&location.hostname==='ads.temu.com')return;
  const isAuthPage=()=>typeof location!=='undefined'&&wbDailyAuthPage(location.href);
  if(isAuthPage())return;
  if(typeof location!=='undefined'){
   try{
    const url=new URL(location.href);
-   if(['wb_product_status','wb_auto_flow','wb_accelerator_status','wb_daily_audit','wb_schedule','wb_traffic_worker','wb_delist_worker'].some(key=>url.searchParams.has(key)))return;
+   if(['wb_product_status','wb_auto_flow','wb_auto_ads','wb_accelerator_status','wb_daily_audit','wb_schedule','wb_traffic_worker','wb_delist_worker'].some(key=>url.searchParams.has(key)))return;
   }catch{}
  }
  if(document.getElementById('wbDailyBar'))return;

@@ -19,7 +19,7 @@ from maintenance import slim_collector_db
 ROOT = Path(__file__).resolve().parent
 PRODUCTS = '/api/client/products/upload'
 ALERTS = '/api/client/shop-alerts'
-FLOW, DAILY = collector.TIME_RETAINED_PATHS
+FLOW, DAILY, ADS = collector.TIME_RETAINED_PATHS
 
 
 class StorageTests(unittest.TestCase):
@@ -122,7 +122,7 @@ class StorageTests(unittest.TestCase):
                 'sale_scope': 'on_sale', 'total': 1, 'collected_skc_count': 1}
         active = self.ingest(PRODUCTS, [{'spuId': '1001', 'skcId': '2001', 'onSale': True}], crawl_result=meta)
         for path in collector.PATHS:
-            if path in (ALERTS, FLOW, DAILY):
+            if path == ALERTS or path in collector.TIME_RETAINED_PATHS:
                 continue
             with self.subTest(path=path):
                 latest = []
@@ -157,6 +157,33 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(collector.flow_history(self.connect, '12', date)['dates'], [date])
         result = patrol_traffic.compare(self.connect, '12', [date], local.strftime('%H:%M'))
         self.assertEqual(result['series'][0]['aligned']['metrics']['impressionCount'], 313)
+
+    def test_ads_retains_intraday_captures_for_35_days_and_isolates_shop(self):
+        def report(moment, amount):
+            return {'date':moment.astimezone(patrol_traffic.SHANGHAI).date().isoformat(),
+                    'response_ok':True, 'values':{'total_order_pay_amt':{'val':amount}}}
+        old = self.now - timedelta(days=36)
+        day = (self.now - timedelta(days=29)).replace(hour=16, minute=0, second=0, microsecond=0)
+        self.ingest(ADS, [report(old, 100)], observed=old)
+        self.ingest(ADS, [report(day-timedelta(seconds=1), 200)], observed=day-timedelta(seconds=1))
+        for i in range(12):
+            moment = day+timedelta(minutes=i)
+            newest = self.ingest(ADS, [report(moment, i)], observed=moment)
+        self.ingest(ADS, [report(day, 999)], mall='34', observed=day)
+
+        history = collector.ads_history(self.connect, '12')
+        self.assertEqual(history['timezone'], 'Asia/Shanghai')
+        self.assertEqual(history['day'], report(day, 0)['date'])
+        self.assertEqual(len(history['dates']), 2)
+        self.assertEqual(len(history['snapshots']), 12)
+        self.assertEqual(history['snapshots'][0], {'id':newest['id']+'@'+newest['observed_at'],
+                         'captured':newest['observed_at'], 'reports':[report(moment, 11)]})
+        self.assertEqual(len(self.archive_ids(ADS, '12')), 13)
+        self.assertEqual(len(collector.ads_records(self.connect, '12')['records']['ads']), 3)
+        self.assertEqual(len(collector.ads_history(self.connect, '34')['snapshots']), 1)
+        for mall, date in [('a12',''), ('12','2026-02-30'), ('12','2026-2-3')]:
+            with self.assertRaises(ValueError):
+                collector.ads_history(self.connect, mall, date)
 
     def test_maintenance_cli_on_legacy_schema_preserves_every_other_table(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:

@@ -17,7 +17,6 @@ import { Textarea } from '@/components/ui/textarea';
 import Catalog from './catalog';
 import Traffic from './traffic';
 import Collector from './collector';
-import Daily from './daily';
 import Patrol, {type PatrolGuideActions, type PatrolGuideEntry, type PatrolSummary} from './patrol';
 import ImageStudio from './image-studio';
 import FileTools from './file-tools';
@@ -1051,15 +1050,6 @@ function WorkbenchContent() {
             </Button>
           </div>
         )}
-        {tab === 'daily' && (
-          <Daily
-            navigate={setTab}
-            onChanged={() => load().catch((e) => setError(e.message))}
-            preferredMall={scopeMall}
-            preferredStore={storeName}
-            preferredClient={scopeClientId}
-          />
-        )}
         {tab === 'collector' && <>
           {!professional && !settingsOpen && collectorBar}
           <div className="shop-scoped-collector"><Collector
@@ -1683,8 +1673,8 @@ function WorkbenchContent() {
                     {e.payload.followup &&
                       e.payload.followup <= today() &&
                       e.payload.status !== 'done' && (
-                        <Button variant="ghost" onClick={() => setTab('daily')}>
-                          去完成复查
+                        <Button variant="ghost" onClick={() => setTab('patrol')}>
+                          查看巡店预警
                         </Button>
                       )}
                   </article>

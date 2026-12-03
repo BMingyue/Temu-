@@ -3,6 +3,7 @@ import {mallClient, wakeCollector} from './collector-progress';
 import { useCallback, useEffect, useState } from 'react';
 import {useWorkbenchMode} from './workbench-mode';
 import {resolveAutoCollection} from './product-status';
+import AdsDashboard from './ads-dashboard';
 import {
   Area,
   AreaChart,
@@ -17,8 +18,8 @@ import {
 } from 'recharts';
 type Row = Record<string, any>;
 const dimensions = [
-  [0, '实时'],
-  [1, '近1日'],
+  [0, '实时（今日）'],
+  [1, '近1日（昨日）'],
   [4, '近7日'],
   [5, '近30日'],
   [2, '本周'],
@@ -88,8 +89,9 @@ function metricChange(current: unknown, baseline: unknown, rate: boolean) {
 const colors = ['var(--celadon)', 'var(--jade-green)', 'var(--cinnabar)'];
 const taskStatuses: Record<string, string> = {
   queued: '等待插件', running: '采集中', paused: '已暂停',
-  done: '任务结束', finished: '任务结束', failed: '未完成',
+  done: '任务结束', finished: '任务结束', failed: '未完成', partial: '部分完成', cancelled: '已取消',
 };
+const commandLabels: Record<string, string> = {flow: '流量', ads: '推广', analytics: '流量与推广'};
 const taskPhases: Record<string, string> = {
   discover: '识别店铺', flow: '采集流量', orders: '采集订单',
   money: '补全订单金额', shipping: '采集物流费用', returns: '采集退货退款',
@@ -112,6 +114,7 @@ export default function TrafficDashboard({
   const [historyIndex, setHistoryIndex] = useState<HistoryResponse | null>(null);
   const [historyResult, setHistoryResult] = useState<HistoryResponse | null>(null);
   const [historyRefresh, setHistoryRefresh] = useState(0);
+  const [adsRevision, setAdsRevision] = useState(0);
   const [compareTable, setCompareTable] = useState(false);
   const [control, setControl] = useState<Row>({}),
     [syncResult, setSyncResult] = useState<{mall: string; message: string; failed?: boolean} | null>(null),
@@ -130,6 +133,7 @@ export default function TrafficDashboard({
       const r = await fetch('/api/collector/state');
       if (!r.ok) throw Error('本地数据服务暂时不可用');
       setSnapshot(await r.json());
+      setAdsRevision(revision => revision + 1);
       const c = await fetch('/api/collector/control');
       if (c.ok) setControl(await c.json());
       setError('');
@@ -283,13 +287,14 @@ export default function TrafficDashboard({
   const captured = historical ? baseline?.captured : mainCaptured;
   const stale =
     !historical && timestamp(captured) && Date.now() - timestamp(captured) > 24 * 60 * 60 * 1000;
-  async function collectNow() {
+  async function collectNow(onlyAds = false) {
     setSyncBusy(true);
     try {
       const r = await fetch('/api/collector/collect-now', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
-        body: JSON.stringify({ mall_id: selected, ...(connection?.client_id ? { client_id: connection.client_id } : {}) }),
+        body: JSON.stringify({mall_id: selected, task_type: onlyAds ? 'ads' : olderExtension ? 'flow' : 'analytics',
+          ...(connection?.client_id ? {client_id: connection.client_id} : {})}),
       });
       const result = (await r.json()) as Row;
       if (!r.ok) throw Error(result.error);
@@ -315,7 +320,12 @@ export default function TrafficDashboard({
   const {enabled: effectiveAutoEnabled, pausedInBrowser} = resolveAutoCollection(control.auto_policies, connection, selected);
   const connected = Boolean(timestamp(connection?.at) && connection?.online !== false &&
     Date.now() - timestamp(connection.at) <= 120000);
-  const attention = Boolean(autoState?.flow_error || autoState?.auth_paused || effectiveAutoEnabled === false);
+  const extensionVersion = /^(\d+)\.(\d+)\.(\d+)/.exec(String(connection?.version || ''))?.slice(1).map(Number);
+  const minimumVersion = [0, 28, 4];
+  const firstDifference = extensionVersion?.findIndex((part, index) => part !== minimumVersion[index]) ?? -1;
+  const olderExtension = Boolean(connected && extensionVersion && firstDifference >= 0 &&
+    extensionVersion[firstDifference] < minimumVersion[firstDifference]);
+  const attention = Boolean(autoState?.flow_error || autoState?.ads_error || autoState?.auth_paused || effectiveAutoEnabled === false || olderExtension);
   const syncMessage = syncResult?.mall === selected ? syncResult : null;
   const recentTasks: Row[] = (control.task_runs || [])
     .filter((task: Row) => selected && task.mall_id === selected && task.taskMode === 'seller' &&
@@ -325,7 +335,7 @@ export default function TrafficDashboard({
       (timestamp(a.endedAt) || timestamp(a.startedAt) || timestamp(a.created_at)))
     .slice(0, 5);
   const recentCommands: Row[] = (control.commands || [])
-    .filter((command: Row) => selected && command.mall_id === selected && (!command.kind || command.kind === 'flow') &&
+    .filter((command: Row) => selected && command.mall_id === selected && (!command.kind || commandLabels[command.kind]) &&
       (!preferredClient || !(command.claimed_by || command.target_client) ||
         (command.claimed_by || command.target_client) === preferredClient))
     .sort((a: Row, b: Row) => timestamp(b.created) - timestamp(a.created))
@@ -352,7 +362,7 @@ export default function TrafficDashboard({
               </option>
             ))}
           </select>
-          <button disabled={syncBusy || !selected} onClick={collectNow}>
+          <button disabled={syncBusy || !selected} onClick={() => void collectNow()}>
             立即采集并同步
           </button>
           <button onClick={refreshRecords}>刷新记录</button>
@@ -374,6 +384,8 @@ export default function TrafficDashboard({
           <span>最近心跳 {timestamp(connection?.at) ? beijingClock(timestamp(connection.at)).clock : '未记录'}</span>
           {autoState?.auth_paused && <span className="tt-status-flag">商家后台待登录</span>}
           {autoState?.flow_error && <span className="tt-status-flag">自动流量采集异常</span>}
+          {autoState?.ads_error && <span className="tt-status-flag">自动推广采集异常</span>}
+          {olderExtension && <span className="tt-status-flag">推广采集需重载扩展至 0.28.4</span>}
           {syncMessage && <span className="tt-status-flag" role="status">{syncMessage.failed ? '手动同步失败' : '有手动同步消息'}</span>}
           <span className="tt-status-details-label">采集状态详情</span>
         </summary>
@@ -382,6 +394,8 @@ export default function TrafficDashboard({
           <p>插件最近消息：{connection?.message || (differentClientShop ? '当前浏览器绑定了其他店铺。' : '等待浏览器插件上报。')}</p>
           {effectiveAutoEnabled === false && <p>可在扩展或玉兔「采集与通知设置」中重新开启。</p>}
           {autoState?.flow_error && <p>自动流量提示：{autoState.flow_error}</p>}
+          {autoState?.ads_error && <p>自动推广提示：{autoState.ads_error}</p>}
+          {olderExtension && <p>当前版本支持流量采集。请将浏览器扩展重载至 0.28.4 后采集商品推广。</p>}
           {syncMessage && <p>手动同步：{syncMessage.message}</p>}
         </div>
       </details>
@@ -599,6 +613,8 @@ export default function TrafficDashboard({
           {time(row._quality.latest_attempt)}
         </p>
       )}
+      <AdsDashboard mall={selected} dimension={dimension} comparisonDay={choice?.day} revision={adsRevision}
+        busy={syncBusy} collectOnly={() => void collectNow(true)} />
       <details className="tt-audit tt-day-audit">
         <summary>
           {historical
@@ -651,7 +667,7 @@ export default function TrafficDashboard({
         ))}
         {recentCommands.map((c: Row) => (
             <p key={c.id}>
-              {time(c.created)} · 工作台流量采集请求 ·{' '}
+              {time(c.created)} · 工作台{commandLabels[c.kind] || '流量'}采集请求 ·{' '}
               {taskStatuses[c.status] || c.status}
               <br />
               {c.message}
