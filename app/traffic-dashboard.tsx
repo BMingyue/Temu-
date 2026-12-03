@@ -109,13 +109,11 @@ export default function TrafficDashboard({
   preferredClient?: string;
 }) {
   const {professional} = useWorkbenchMode();
-  const [historicalMall, setHistoricalMall] = useState('');
   const [historyChoice, setHistoryChoice] = useState<{mall: string; day: string; id?: string} | null>(null);
   const [historyIndex, setHistoryIndex] = useState<HistoryResponse | null>(null);
   const [historyResult, setHistoryResult] = useState<HistoryResponse | null>(null);
   const [historyRefresh, setHistoryRefresh] = useState(0);
   const [adsRevision, setAdsRevision] = useState(0);
-  const [compareTable, setCompareTable] = useState(false);
   const [control, setControl] = useState<Row>({}),
     [syncResult, setSyncResult] = useState<{mall: string; message: string; kind: string; commandId?: string; failed?: boolean} | null>(null),
     [syncBusy, setSyncBusy] = useState(false);
@@ -125,7 +123,6 @@ export default function TrafficDashboard({
     [error, setError] = useState('');
   useEffect(() => {
     setMall(preferredMall);
-    setHistoricalMall('');
     setHistoryChoice(null);
   }, [preferredMall]);
   const load = useCallback(async () => {
@@ -177,7 +174,7 @@ export default function TrafficDashboard({
   const defaultDay = dates.find(day => day < target.day) ||
     (dates.includes(target.day) ? target.day : dates.at(-1) || '');
   const yesterday = beijingClock(Date.parse(target.day + 'T00:00:00+08:00') - 86400000).day;
-  const defaultMatch = defaultDay === yesterday ? '昨日最近' : defaultDay === target.day ? '同日最近' : '最近有记录日';
+  const defaultMatch = defaultDay === yesterday ? '昨日同期' : defaultDay === target.day ? '同日最近' : '最近有记录日';
   const choice = historyChoice?.mall === selected && dates.includes(historyChoice.day) ? historyChoice : null;
   const historyDay = choice?.day || defaultDay;
   const indexedDay = index?.data?.day === historyDay && Array.isArray(index.data.snapshots) ? index : null;
@@ -218,14 +215,13 @@ export default function TrafficDashboard({
     !best || Math.abs(entry.minutes - target.minutes) < Math.abs(best.minutes - target.minutes) ? entry : best, undefined);
   const baseline = comparable.find(entry => entry.id === choice?.id) || nearest;
   const baselineIndex = comparable.findIndex(entry => entry.id === baseline?.id);
-  const historical = Boolean(selected && selected === historicalMall);
-  const records = historical ? baseline?.records || [] : currentRecords;
-  const row = historical ? baseline?.row : currentRow;
+  const records = currentRecords;
+  const row = currentRow;
   const data = row?.data || {};
   const summary = data.result || {};
   const baselineSummary = baseline?.row.data?.result || {};
   const currentSummary = currentRow?.data?.result || {};
-  const noBaseline = historyLoading ? '正在读取历史快照…' : historyError || (historyDay ? '该日无此范围快照' : '暂无历史快照');
+  const noBaseline = historyLoading ? '读取对比数据中…' : historyError || (historyDay ? '该日暂无此范围记录' : '暂无历史记录');
   function chooseHistory(day: string, id?: string) {
     setHistoryChoice({mall: selected, day, id});
   }
@@ -284,9 +280,9 @@ export default function TrafficDashboard({
     previous = records.find(
       (r) => r._mall_id === selected && r.time_dimension === 1,
     );
-  const captured = historical ? baseline?.captured : mainCaptured;
+  const captured = mainCaptured;
   const stale =
-    !historical && timestamp(captured) && Date.now() - timestamp(captured) > 24 * 60 * 60 * 1000;
+    timestamp(captured) && Date.now() - timestamp(captured) > 24 * 60 * 60 * 1000;
   async function collectNow(onlyAds = false, range?: AdsDateRange) {
     const kind = onlyAds ? 'ads' : olderExtension ? 'flow' : 'analytics';
     setSyncBusy(true);
@@ -366,7 +362,6 @@ export default function TrafficDashboard({
             value={selected || ''}
             onChange={(e) => {
               setMall(e.target.value);
-              setHistoricalMall('');
               setHistoryChoice(null);
             }}
           >
@@ -425,7 +420,7 @@ export default function TrafficDashboard({
           <strong>汇总分析</strong>
           <small>
             采集时间：北京时间 {time(captured)}
-            {stale ? ' · 历史快照，待更新' : ''}
+            {stale ? ' · 历史数据，待更新' : ''}
             {row?._quality && <a className="tt-quality-link" href="#tt-quality-notice">数据已回退</a>}
           </small>
         </div>
@@ -442,12 +437,11 @@ export default function TrafficDashboard({
           ))}
         </div>
       </div>
-      <div className="tt-compare-bar" aria-label="历史快照对比">
+      <div className="tt-compare-bar" aria-label="流量日期对比">
         <div className="tt-compare-status" aria-live="polite">
           <strong>{baseline
-            ? `对比快照：${baseline.day} ${baseline.clock}${choice ? '' : `（${defaultMatch}）`}`
-            : `对比快照：${noBaseline}`}</strong>
-          {historical && <span>当前正查看历史快照原值</span>}
+            ? `对比日期：${baseline.day} ${baseline.clock}${choice ? '' : `（${defaultMatch}）`}`
+            : `对比日期：${noBaseline}`}</strong>
         </div>
         <div className="tt-compare-controls tt-actions">
           <div className="tt-compare-control" role="group" aria-label="快捷对比日期">
@@ -455,15 +449,15 @@ export default function TrafficDashboard({
               <button key={day} type="button" aria-pressed={historyDay === day} title={day}
                 onClick={() => chooseHistory(day)}>{day.slice(5)}</button>
             ))}
-            <select aria-label="对比快照日期" value={historyDay} disabled={!dates.length} onChange={event => chooseHistory(event.target.value)}>
+            <select aria-label="对比日期" value={historyDay} disabled={!dates.length} onChange={event => chooseHistory(event.target.value)}>
               {!dates.length && <option value="">暂无日期</option>}
               {dates.map(day => <option key={day} value={day}>{day}</option>)}
             </select>
           </div>
-          <div className="tt-compare-control" role="group" aria-label="对比时刻">
+          <div className="tt-compare-control" role="group" aria-label="选择对比时刻">
             <button type="button" aria-label="上一时段" disabled={baselineIndex <= 0}
               onClick={() => chooseHistory(historyDay, comparable[baselineIndex - 1]?.id)}>‹</button>
-            <select aria-label="对比快照时刻" value={baseline?.id || ''} disabled={!comparable.length}
+            <select aria-label="对比时刻" value={baseline?.id || ''} disabled={!comparable.length}
               onChange={event => chooseHistory(historyDay, event.target.value)}>
               {!comparable.length && <option value="">{historyLoading ? '读取中…' : '暂无时刻'}</option>}
               {comparable.map(entry => <option key={entry.id} value={entry.id}>
@@ -473,20 +467,11 @@ export default function TrafficDashboard({
             <button type="button" aria-label="下一时段" disabled={baselineIndex < 0 || baselineIndex >= comparable.length - 1}
               onClick={() => chooseHistory(historyDay, comparable[baselineIndex + 1]?.id)}>›</button>
           </div>
-          <div className="tt-compare-control" role="group" aria-label="快照查看模式">
-            <button type="button" aria-pressed={!historical} onClick={() => setHistoricalMall('')}>{historical ? '返回并排对比' : '并排对比'}</button>
-            <button type="button" aria-pressed={historical} disabled={!baseline} onClick={() => setHistoricalMall(selected)}>仅看该快照</button>
-          </div>
-          <button type="button" aria-expanded={compareTable} aria-controls="tt-compare-table" disabled={!baseline && !compareTable}
-            onClick={() => setCompareTable(!compareTable)}>{compareTable ? '收起双期明细表' : '展开双期明细表'}</button>
-          {choice && <button type="button" onClick={() => setHistoryChoice(null)}>恢复昨日最近</button>}
         </div>
       </div>
       {!row && (
         <p className="tt-notice">
-          {historical ? '所选快照中的' : '此店铺的'}
-          {dimensions.find((d) => d[0] === dimension)?.[1]}
-          数据尚未采集。
+          此店铺的{dimensions.find((d) => d[0] === dimension)?.[1]}数据尚未采集。
         </p>
       )}
       <div className="tt-cards">
@@ -517,30 +502,15 @@ export default function TrafficDashboard({
                     : '未采集'}
                 </b>
               </small>
-              {!historical && <small className="tt-card-compare">
+              <small className="tt-card-compare">
                 {baseline ? <>
                   <span>对比 {baseline.day.slice(5)} {baseline.clock}：{value(baselineSummary[key], rate)}</span>
                   <b className={tone}>{change}{arrow && ' ' + arrow}</b>
                 </> : noBaseline}
-              </small>}
+              </small>
             </div>
           );
         })}
-      </div>
-      <div id="tt-compare-table" className="tt-compare-table tablewrap" hidden={!compareTable}>
-        {compareTable && <table aria-label="双期明细">
-          <thead><tr><th>指标</th><th>当前值</th><th>对比快照</th><th>差值</th><th>变化幅度</th></tr></thead>
-          <tbody>{metrics.map(([key, label, rate]) => {
-            const {difference, change, tone, arrow} = metricChange(currentSummary[key], baselineSummary[key], rate);
-            return <tr key={key}>
-              <th scope="row">{label}</th>
-              <td>{value(currentSummary[key], rate)}</td>
-              <td>{value(baselineSummary[key], rate)}</td>
-              <td>{difference}</td>
-              <td className={tone}>{change}{arrow && ' ' + arrow}</td>
-            </tr>;
-          })}</tbody>
-        </table>}
       </div>
       <div className="tt-charts">
         <div className="tt-chart">
@@ -633,11 +603,7 @@ export default function TrafficDashboard({
         busy={syncBusy || Boolean(adsCommand)} collectOnly={range => void collectNow(true, range)}
         adsError={adsCommand ? undefined : autoState?.ads_error} syncMessage={adsSyncMessage} olderExtension={olderExtension} />
       <details className="tt-audit tt-day-audit">
-        <summary>
-          {historical
-            ? '历史快照内前日 / 当日对比'
-            : '昨日 / 今日经营对比（所选店铺）'}
-        </summary>
+        <summary>昨日 / 今日经营对比（所选店铺）</summary>
         <p>
           昨日全天与今日截至采集时分别展示，不按全天订单差额判断跌幅。今日采集时间：
           {time(current?._captured)}

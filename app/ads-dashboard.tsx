@@ -1,7 +1,20 @@
 'use client';
 
 import {useEffect, useState} from 'react';
-import {CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis} from 'recharts';
+import {
+  Area,
+  Bar,
+  CartesianGrid,
+  Cell,
+  ComposedChart,
+  Legend,
+  Line,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 
 const metrics = [
   ['ad_spend_all', '总花费', 100, 'money'],
@@ -37,6 +50,15 @@ const dayMs = 86400000;
 const dateAt = (day: string) => Date.parse(day + 'T00:00:00+08:00');
 const shiftDay = (day: string, offset: number) => dayFormat.format(dateAt(day) + offset * dayMs);
 const reportTime = (report?: Report) => Date.parse(report?._captured || '') || 0;
+
+const adsDimensions = [
+  [0, '今日'],
+  [1, '昨日'],
+  [4, '近7日'],
+  [5, '近30日'],
+  [2, '本周'],
+  [3, '本月'],
+] as const;
 
 function scopedRange(today: string, dimension: number) {
   const yesterday = shiftDay(today, -1);
@@ -92,6 +114,14 @@ function format(metric: Metric, value?: number) {
   return (kind === 'money' ? '¥' : '') + number + (kind === 'percent' ? '%' : '');
 }
 
+function compactMoney(value: number) {
+  if (!Number.isFinite(value)) return '';
+  const abs = Math.abs(value);
+  if (abs >= 10000) return '¥' + (value / 10000).toFixed(abs >= 100000 ? 0 : 1) + '万';
+  if (abs >= 1000) return '¥' + (value / 1000).toFixed(1) + 'k';
+  return '¥' + Math.round(value);
+}
+
 function change(metric: Metric, current?: number, previous?: number) {
   if (current === undefined || previous === undefined) return {text: '—', tone: ''};
   const delta = current - previous;
@@ -105,6 +135,32 @@ function change(metric: Metric, current?: number, previous?: number) {
     tone: delta > 0 ? 'up' : delta < 0 ? 'down' : ''};
 }
 
+type ChartPoint = Values & {day: string; at: number};
+
+function AdsTooltip({active, payload}: {active?: boolean; payload?: Array<{payload?: ChartPoint}>}) {
+  if (!active || !payload?.length) return null;
+  const point = payload[0]?.payload;
+  if (!point) return null;
+  const hasAny = metrics.some(([key]) => point[key] !== undefined);
+  return (
+    <div className="tt-ads-tooltip">
+      <strong>{point.day}</strong>
+      {hasAny ? (
+        <dl>
+          <div><dt>销售额（GMV）</dt><dd>{format(metrics[2], point.total_order_pay_amt)}</dd></div>
+          <div><dt>净总花费</dt><dd>{format(metrics[1], point.net_ad_spend)}</dd></div>
+          <div><dt>ROAS</dt><dd>{format(metrics[3], point.total_roas)}</dd></div>
+          <div><dt>净费比</dt><dd>{format(metrics[4], point.total_acos)}</dd></div>
+          <div><dt>子订单量</dt><dd>{format(metrics[6], point.total_order_pay_cnt)}</dd></div>
+          <div><dt>单笔花费</dt><dd>{format(metrics[5], point.total_transaction_cost)}</dd></div>
+        </dl>
+      ) : (
+        <p>当日暂无推广数据</p>
+      )}
+    </div>
+  );
+}
+
 export default function AdsDashboard({mall, dimension, comparisonDay, revision, busy, collectOnly,
   adsError, syncMessage, olderExtension}: {
   mall: string; dimension: number; comparisonDay?: string; revision: number; busy: boolean;
@@ -114,44 +170,119 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
   const [records, setRecords] = useState<{mall: string; rows?: Report[]; error?: string}>();
   const [history, setHistory] = useState<{mall: string; day: string; captured: number; entries?: AdsSnapshot[]; error?: string}>();
   const today = dayFormat.format(Date.now());
+  const yesterday = shiftDay(today, -1);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [draft, setDraft] = useState<AdsDateRange>(() => ({start_date: shiftDay(today, -29), end_date: today}));
   const [customRange, setCustomRange] = useState<AdsDateRange>();
+  const [adsDimOverride, setAdsDimOverride] = useState<number | null>(null);
+  const [viewDay, setViewDay] = useState<string | null>(null);
+  const [compareChoice, setCompareChoice] = useState<{mall: string; day: string; snapId?: string} | null>(null);
   const [dateError, setDateError] = useState('');
+
+  // Sync smoothly when top-level Traffic dimension or shop changes.
+  useEffect(() => {
+    setAdsDimOverride(null);
+    setViewDay(null);
+    setCompareChoice(null);
+  }, [dimension, mall]);
+
+  const activeDim = adsDimOverride ?? dimension;
   const [start, end, label] = customRange
     ? [customRange.start_date, customRange.end_date, '自定义区间']
-    : scopedRange(today, dimension);
+    : viewDay
+      ? [viewDay, viewDay, viewDay === today ? '今日' : viewDay === yesterday ? '昨日' : '单日']
+      : scopedRange(today, activeDim);
   const single = start === end;
-  const compare = !customRange && (dimension === 0 || dimension === 1);
   const rangeSize = (dateAt(end) - dateAt(start)) / dayMs + 1;
   const rows = records?.mall === mall ? records.rows || [] : [];
   const byDate = new Map(rows.filter(report => report.response_ok === true).map(report => [report.date, report]));
+  const availableDates = [...byDate.keys()].sort().reverse();
   const selected = rows.filter(report => report.response_ok === true && report.date >= start && report.date <= end);
   const covered = selected.map(reportValues).filter(values => Object.keys(values).length > 0);
   const totals = single ? reportValues(byDate.get(start)) : aggregate(covered);
   const latest = Math.max(0, ...selected.map(reportTime));
   const currentCapture = reportTime(byDate.get(today));
-  const yesterday = shiftDay(today, -1);
-  const baselineDay = comparisonDay && comparisonDay < today ? comparisonDay : yesterday;
+
+  // Single-day comparison date: manual choice > Traffic linked comparisonDay (for today) > previous day / latest earlier recorded day.
+  const activeCompareChoice = compareChoice?.mall === mall ? compareChoice : null;
+  const defaultPrevDay = shiftDay(start, -1);
+  const fallbackEarlierDay = availableDates.find(day => day < start) || defaultPrevDay;
+  const baselineDay = activeCompareChoice?.day && activeCompareChoice.day !== start
+    ? activeCompareChoice.day
+    : start === today && comparisonDay && comparisonDay < today
+      ? comparisonDay
+      : byDate.has(defaultPrevDay) || start === today
+        ? defaultPrevDay
+        : fallbackEarlierDay;
+  const compareDateOptions = [...new Set([
+    ...availableDates.filter(day => day !== start),
+    ...(baselineDay && baselineDay !== start ? [baselineDay] : []),
+  ])].sort().reverse();
+
+  // Intraday snapshots (used when viewing today and comparing against a historical day with snapshots).
+  const wantsIntraday = single && start === today && Boolean(currentCapture && baselineDay && baselineDay < today);
   const currentHistory = history?.mall === mall && history.day === baselineDay && history.captured === currentCapture ? history : undefined;
   const sameTime = currentCapture - dateAt(today) + dateAt(baselineDay);
-  const comparator = (currentHistory?.entries || []).reduce<{at: number; values: Values} | undefined>((best, snapshot) => {
+  const intradayEntries = (currentHistory?.entries || []).flatMap(snapshot => {
     const at = Date.parse(snapshot.captured);
     const values = reportValues(snapshot.reports?.find(report => report.date === baselineDay));
-    if (!at || !Object.keys(values).length) return best;
-    return !best || Math.abs(at - sameTime) < Math.abs(best.at - sameTime) ? {at, values} : best;
-  }, undefined);
-  const previous = reportValues(byDate.get(shiftDay(yesterday, -1)));
-  const baseline = dimension === 0 ? comparator?.values : Object.keys(previous).length ? previous : undefined;
-  const compareLabel = dimension === 0 && comparator ? `${baselineDay === yesterday ? '昨日' : baselineDay}近同刻 ${timeFormat.format(comparator.at)}` : '较前一日';
-  const compareStatus = dimension === 0
-    ? currentHistory?.error || (currentCapture && !currentHistory ? '正在读取推广历史快照…' : '暂无推广同刻快照')
-    : '暂无前一日推广数据';
-  const october = today.slice(5) >= '10-01' ? today.slice(0,4) : String(Number(today.slice(0,4)) - 1);
+    return at && Object.keys(values).length ? [{id: snapshot.captured, at, clock: timeFormat.format(at), values}] : [];
+  }).sort((a, b) => a.at - b.at);
+  const nearestSnapshot = intradayEntries.reduce<(typeof intradayEntries)[number] | undefined>((best, entry) =>
+    !best || Math.abs(entry.at - sameTime) < Math.abs(best.at - sameTime) ? entry : best, undefined);
+  const chosenSnapshot = activeCompareChoice?.snapId === 'full'
+    ? undefined
+    : intradayEntries.find(entry => entry.id === activeCompareChoice?.snapId) || (wantsIntraday ? nearestSnapshot : undefined);
+  const chosenSnapIndex = chosenSnapshot ? intradayEntries.findIndex(entry => entry.id === chosenSnapshot.id) : -1;
+
+  // Full-day fallback for single-day compare, or previous-period aggregate for multi-day compare.
+  const baselineDayFull = reportValues(byDate.get(baselineDay));
+  const hasBaselineDayFull = Object.keys(baselineDayFull).length > 0;
+  const prevPeriodStart = shiftDay(start, -rangeSize);
+  const prevPeriodEnd = shiftDay(start, -1);
+  const prevPeriodCovered = single ? [] : rows
+    .filter(report => report.response_ok === true && report.date >= prevPeriodStart && report.date <= prevPeriodEnd)
+    .map(reportValues)
+    .filter(values => Object.keys(values).length > 0);
+  const prevPeriodTotals = prevPeriodCovered.length ? aggregate(prevPeriodCovered) : undefined;
+
+  const baseline = single
+    ? (chosenSnapshot?.values ?? (hasBaselineDayFull ? baselineDayFull : undefined))
+    : prevPeriodTotals;
+  const compareLabel = single
+    ? chosenSnapshot
+      ? `${baselineDay === yesterday ? '昨日' : baselineDay.slice(5)}同期 ${chosenSnapshot.clock}`
+      : hasBaselineDayFull
+        ? `对比 ${baselineDay === yesterday ? '昨日' : baselineDay.slice(5)}全天`
+        : ''
+    : `对比上期 ${prevPeriodStart.slice(5)}~${prevPeriodEnd.slice(5)}`;
+  const compareStatus = single
+    ? (wantsIntraday && !currentHistory ? '读取对比数据中…' : `暂无 ${baselineDay.slice(5)} 推广数据`)
+    : '';
+  const showCardCompare = Boolean(single || baseline);
+
+  const october = today.slice(5) >= '10-01' ? today.slice(0, 4) : String(Number(today.slice(0, 4)) - 1);
   const presets = [
     ['近30天', shiftDay(today, -29)], ['近60天', shiftDay(today, -59)],
     ['近90天', shiftDay(today, -89)], ['10月至今', october + '-10-01'],
   ];
+
+  function selectPeriod(dim: number) {
+    setCustomRange(undefined);
+    setViewDay(null);
+    setAdsDimOverride(dim);
+    setCompareChoice(null);
+  }
+  function selectViewDay(day: string) {
+    if (!day) return;
+    setCustomRange(undefined);
+    setViewDay(day);
+    setCompareChoice(null);
+  }
+  function selectCompareDay(day: string, snapId?: string) {
+    if (!day) return;
+    setCompareChoice({mall, day, snapId});
+  }
   function changeDraft(next: AdsDateRange) {
     setDraft(next);
     setDateError('');
@@ -169,7 +300,10 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
     }
     setDateError('');
     if (collect) collectOnly(draft);
-    else setCustomRange(draft);
+    else {
+      setViewDay(null);
+      setCustomRange(draft);
+    }
   }
 
   useEffect(() => {
@@ -193,12 +327,12 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
   }, [mall, revision]);
 
   useEffect(() => {
-    if (!mall || !compare || dimension !== 0 || !currentCapture) return;
+    if (!mall || !wantsIntraday) return;
     const controller = new AbortController();
     const query = new URLSearchParams({mall_id: mall, day: baselineDay});
     fetch('/api/collector/ads-history?' + query, {signal: controller.signal})
       .then(async response => {
-        if (!response.ok) throw Error('推广历史快照读取失败');
+        if (!response.ok) throw Error('推广历史记录读取失败');
         const data = await response.json() as {snapshots?: AdsSnapshot[]};
         if (!controller.signal.aborted) setHistory({mall, day: baselineDay, captured: currentCapture, entries: data.snapshots || []});
       })
@@ -206,9 +340,9 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
         if (!controller.signal.aborted) setHistory({mall, day: baselineDay, captured: currentCapture, error: error.message});
       });
     return () => controller.abort();
-  }, [mall, baselineDay, compare, dimension, currentCapture]);
+  }, [mall, baselineDay, wantsIntraday, currentCapture]);
 
-  const chartStart = compare ? shiftDay(end, -6) : start;
+  const chartStart = single ? shiftDay(end, -6) : start;
   const chartDays = (dateAt(end) - dateAt(chartStart)) / dayMs + 1;
   const chartDates = chartDays <= 400
     ? Array.from({length: chartDays}, (_, index) => shiftDay(chartStart, index))
@@ -216,43 +350,108 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
       const after = shiftDay(date, 1);
       return after <= end && !byDate.has(after) ? [date, after] : [date];
     })])].sort();
-  const points = chartDates.map(day => ({day, at:dateAt(day), ...reportValues(byDate.get(day))}));
-  const chart = (title: string, first: Metric, second: Metric, splitAxes = false) => (
-    <div className="tt-chart">
-      <h4>{title}</h4>
-      {points.some(point => point[first[0]] !== undefined || point[second[0]] !== undefined) ? (
-        <ResponsiveContainer width="100%" height={270}>
-          <LineChart data={points} margin={{top: 8, right: 12, bottom: 8, left: 0}}>
-            <CartesianGrid vertical={false} />
-            {chartDays > 400
-              ? <XAxis type="number" dataKey="at" domain={[dateAt(chartStart), dateAt(end)]}
-                  scale="time" tickFormatter={at => dayFormat.format(at)} minTickGap={26} tick={{fontSize:11}} />
-              : <XAxis dataKey="day" tickFormatter={day => chartDays > 365 ? day : day.slice(5)} minTickGap={26} tick={{fontSize:11}} />}
-            <YAxis yAxisId="left" width={48} tick={{fontSize: 11}} />
-            {splitAxes && <YAxis yAxisId="right" orientation="right" width={46} tickFormatter={value => value + '%'} tick={{fontSize: 11}} />}
-            <Tooltip labelFormatter={label => typeof label === 'number' ? dayFormat.format(label) : label}
-              formatter={(value, name) => typeof value === 'number' ? format(name === first[1] ? first : second, value) : '—'} />
-            <Legend verticalAlign="top" />
-            <Line yAxisId="left" dataKey={first[0]} name={first[1]} stroke="var(--celadon)" strokeWidth={2} dot={{r: 2}} isAnimationActive={false} />
-            <Line yAxisId={splitAxes ? 'right' : 'left'} dataKey={second[0]} name={second[1]} stroke="var(--cinnabar)" strokeWidth={2} dot={{r: 2}} isAnimationActive={false} />
-          </LineChart>
-        </ResponsiveContainer>
-      ) : <div className="tt-empty">此范围暂无可绘制的推广日报</div>}
-    </div>
-  );
+  const points: ChartPoint[] = chartDates.map(day => ({day, at: dateAt(day), ...reportValues(byDate.get(day))}));
+  const chartActivePoints = points.filter(point =>
+    point.total_order_pay_amt !== undefined || point.net_ad_spend !== undefined || point.total_roas !== undefined);
+  const chartSummary = aggregate(chartActivePoints);
+  const hasSalesOrSpend = points.some(point => point.total_order_pay_amt !== undefined || point.net_ad_spend !== undefined);
+  const hasEfficiency = points.some(point => point.total_roas !== undefined || point.total_acos !== undefined);
+  const quickDates = availableDates.length ? availableDates.slice(0, 4) : [today, yesterday];
+  const barStatusText = single
+    ? `查看：${start} · ${chosenSnapshot
+      ? `对比 ${baselineDay} ${chosenSnapshot.clock}${activeCompareChoice ? '' : (baselineDay === yesterday ? '（昨日同期）' : '（同期）')}`
+      : hasBaselineDayFull
+        ? `对比 ${baselineDay}（全天）`
+        : compareStatus}`
+    : `统计：${start} 至 ${end}（已覆盖 ${covered.length}/${rangeSize} 天）${baseline ? ` · 对比上期 ${prevPeriodStart.slice(5)} 至 ${prevPeriodEnd.slice(5)}` : ''}`;
+
+  const xAxisProps = chartDays > 400
+    ? {type: 'number' as const, dataKey: 'at', domain: [dateAt(chartStart), dateAt(end)] as [number, number],
+      scale: 'time' as const, tickFormatter: (at: number) => dayFormat.format(at), minTickGap: 26, tick: {fontSize: 11}}
+    : {dataKey: 'day', tickFormatter: (day: string) => chartDays > 365 ? day : day.slice(5), minTickGap: 24, tick: {fontSize: 11}};
+
+  function handleChartPointClick(entry: unknown) {
+    const day = (entry as {day?: string; payload?: {day?: string}})?.day
+      || (entry as {payload?: {day?: string}})?.payload?.day;
+    if (day && byDate.has(day)) selectViewDay(day);
+  }
+
   return (
     <section className="tt-ads" aria-labelledby="tt-ads-title">
       <div className="tt-summary">
         <div>
           <h3 id="tt-ads-title">商品推广 · GMV 与广告效果</h3>
-          <small>采集时间：{latest ? '北京时间 ' + dateTime.format(latest) : '未记录'} · {label} {start}{!single && ` 至 ${end} · 已覆盖 ${covered.length}/${rangeSize} 天`}</small>
+          <small>
+            采集时间：{latest ? '北京时间 ' + dateTime.format(latest) : '未记录'} · {label} {start}
+            {!single && ` 至 ${end} · 已覆盖 ${covered.length}/${rangeSize} 天`}
+          </small>
         </div>
-        <div className="tt-actions">
-          <button type="button" disabled={!mall || busy || olderExtension} onClick={() => collectOnly()}>仅更新推广</button>
-          <button type="button" aria-expanded={historyOpen} aria-controls="tt-ads-history" onClick={() => setHistoryOpen(!historyOpen)}>补采历史</button>
-          {customRange && <button type="button" onClick={() => setCustomRange(undefined)}>返回联动顶部范围</button>}
+        <div className="tt-ads-header-tools">
+          <div className="tt-periods" aria-label="推广统计范围">
+            {adsDimensions.map(([id, text]) => {
+              const pressed = !customRange && !viewDay && activeDim === id;
+              return (
+                <button key={id} type="button" aria-pressed={pressed} className={pressed ? 'selected' : ''}
+                  onClick={() => selectPeriod(id)}>
+                  {text}
+                </button>
+              );
+            })}
+          </div>
+          <div className="tt-actions">
+            <button type="button" disabled={!mall || busy || olderExtension} onClick={() => collectOnly()}>仅更新推广</button>
+            <button type="button" aria-expanded={historyOpen} aria-controls="tt-ads-history" onClick={() => setHistoryOpen(!historyOpen)}>补采历史</button>
+          </div>
         </div>
       </div>
+
+      <div className="tt-compare-bar" aria-label="推广日期对比">
+        <div className="tt-compare-status" aria-live="polite">
+          <strong>{barStatusText}</strong>
+        </div>
+        <div className="tt-compare-controls tt-actions">
+          <div className="tt-compare-control" role="group" aria-label="推广快捷日期">
+            <span className="tt-compare-label">日期</span>
+            {quickDates.map(day => (
+              <button key={day} type="button" aria-pressed={single && start === day} title={day}
+                onClick={() => selectViewDay(day)}>{day.slice(5)}</button>
+            ))}
+            <select aria-label="推广查看日期" value={single ? start : ''} disabled={!availableDates.length}
+              onChange={event => selectViewDay(event.target.value)}>
+              {!single && <option value="">按范围查看</option>}
+              {!availableDates.length && <option value="">暂无日期</option>}
+              {single && availableDates.length > 0 && !availableDates.includes(start) && <option value={start}>{start}</option>}
+              {availableDates.map(day => <option key={day} value={day}>{day}</option>)}
+            </select>
+          </div>
+          {single && (
+            <div className="tt-compare-control" role="group" aria-label="选择推广对比日期">
+              <span className="tt-compare-label">对比</span>
+              <select aria-label="推广对比日期" value={baselineDay} disabled={!compareDateOptions.length}
+                onChange={event => selectCompareDay(event.target.value)}>
+                {!compareDateOptions.length && <option value="">暂无可比日</option>}
+                {compareDateOptions.map(day => <option key={day} value={day}>{day}</option>)}
+              </select>
+            </div>
+          )}
+          {wantsIntraday && intradayEntries.length > 0 && (
+            <div className="tt-compare-control" role="group" aria-label="选择推广对比时刻">
+              <button type="button" aria-label="推广上一时段" disabled={chosenSnapIndex <= 0}
+                onClick={() => selectCompareDay(baselineDay, intradayEntries[chosenSnapIndex - 1]?.id)}>‹</button>
+              <select aria-label="推广对比时刻" value={chosenSnapshot ? chosenSnapshot.id : 'full'}
+                onChange={event => selectCompareDay(baselineDay, event.target.value)}>
+                {intradayEntries.map(entry => <option key={entry.id} value={entry.id}>
+                  {entry.clock}{entry.id === nearestSnapshot?.id ? ' · 最近' : ''}
+                </option>)}
+                {hasBaselineDayFull && <option value="full">全天汇总</option>}
+              </select>
+              <button type="button" aria-label="推广下一时段" disabled={chosenSnapIndex < 0 || chosenSnapIndex >= intradayEntries.length - 1}
+                onClick={() => selectCompareDay(baselineDay, intradayEntries[chosenSnapIndex + 1]?.id)}>›</button>
+            </div>
+          )}
+        </div>
+      </div>
+
       {olderExtension && <p role="status" className="tt-notice">商品推广采集需要将浏览器扩展重载至 0.28.7。</p>}
       {(() => {
         const syncText = syncMessage?.message || '';
@@ -290,15 +489,89 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
           const delta = change(metric, totals[key], baseline?.[key]);
           return <div className={'tt-card' + (key === 'total_order_pay_amt' ? ' selected' : '')} key={key}>
             <span>{title}</span><strong>{format(metric, totals[key])}</strong>
-            {compare && <small className="tt-card-compare">
+            {showCardCompare && <small className="tt-card-compare">
               {baseline ? <><span>{compareLabel}：{format(metric, baseline[key])}</span><b className={delta.tone}>{delta.text}</b></> : compareStatus}
             </small>}
           </div>;
         })}
       </div>
       <div className="tt-charts">
-        {chart('推广销售额与花费趋势', metrics[2], metrics[1])}
-        {chart('ROAS 与净费比趋势', metrics[3], metrics[4], true)}
+        <div className="tt-chart">
+          <div className="tt-chart-head">
+            <h4>每日销售额与净花费</h4>
+            {hasSalesOrSpend && <small>区间 GMV {format(metrics[2], chartSummary.total_order_pay_amt)} · 净花费 {format(metrics[1], chartSummary.net_ad_spend)}</small>}
+          </div>
+          {hasSalesOrSpend ? (
+            <ResponsiveContainer width="100%" height={275}>
+              <ComposedChart data={points} margin={{top: 10, right: 8, bottom: 8, left: 0}}>
+                <defs>
+                  <linearGradient id="adsGmvBarGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="var(--celadon)" stopOpacity={0.86} />
+                    <stop offset="100%" stopColor="var(--celadon)" stopOpacity={0.28} />
+                  </linearGradient>
+                  <linearGradient id="adsGmvBarActiveGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="var(--celadon)" stopOpacity={1} />
+                    <stop offset="100%" stopColor="var(--celadon)" stopOpacity={0.58} />
+                  </linearGradient>
+                </defs>
+                <CartesianGrid vertical={false} strokeDasharray="3 4" />
+                <XAxis {...xAxisProps} />
+                <YAxis yAxisId="sales" width={54} tickFormatter={compactMoney} tick={{fontSize: 11}} />
+                <YAxis yAxisId="spend" orientation="right" width={48} tickFormatter={compactMoney} tick={{fontSize: 11}} />
+                <Tooltip content={<AdsTooltip />} cursor={{fill: 'var(--celadon-soft)', fillOpacity: 0.35}} />
+                <Legend verticalAlign="top" height={30} />
+                <Bar yAxisId="sales" dataKey="total_order_pay_amt" name="净申报价销售额（全域）" fill="var(--celadon)" radius={[5, 5, 0, 0]}
+                  maxBarSize={32} isAnimationActive={false} onClick={handleChartPointClick}>
+                  {points.map(point => (
+                    <Cell key={point.day} cursor={byDate.has(point.day) ? 'pointer' : 'default'}
+                      fill={single && point.day === start ? 'url(#adsGmvBarActiveGrad)' : 'url(#adsGmvBarGrad)'}
+                      stroke={single && point.day === start ? 'var(--celadon)' : 'none'}
+                      strokeWidth={single && point.day === start ? 1.2 : 0} />
+                  ))}
+                </Bar>
+                <Line yAxisId="spend" type="monotone" dataKey="net_ad_spend" name="净总花费"
+                  stroke="var(--moon-gold)" strokeWidth={2.2}
+                  dot={{r: 3, fill: 'var(--moon-porcelain)', stroke: 'var(--moon-gold)', strokeWidth: 1.6}}
+                  activeDot={{r: 5}} connectNulls={false} isAnimationActive={false} />
+              </ComposedChart>
+            </ResponsiveContainer>
+          ) : <div className="tt-empty">此范围暂无可绘制的推广日报</div>}
+        </div>
+        <div className="tt-chart">
+          <div className="tt-chart-head">
+            <h4>投产效率 · ROAS 与净费比</h4>
+            {hasEfficiency && <small>区间均值 ROAS {format(metrics[3], chartSummary.total_roas)} · 净费比 {format(metrics[4], chartSummary.total_acos)}</small>}
+          </div>
+          {hasEfficiency ? (
+            <ResponsiveContainer width="100%" height={275}>
+              <ComposedChart data={points} margin={{top: 10, right: 8, bottom: 8, left: 0}}>
+                <defs>
+                  <linearGradient id="adsRoasAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="var(--jade-green)" stopOpacity={0.38} />
+                    <stop offset="100%" stopColor="var(--jade-green)" stopOpacity={0.03} />
+                  </linearGradient>
+                </defs>
+                <CartesianGrid vertical={false} strokeDasharray="3 4" />
+                <XAxis {...xAxisProps} />
+                <YAxis yAxisId="roas" width={44} tick={{fontSize: 11}}
+                  domain={[0, (dataMax: number) => Math.max(1, Math.ceil(Math.max(dataMax || 0, chartSummary.total_roas || 0) * 1.15 * 10) / 10)]} />
+                <YAxis yAxisId="acos" orientation="right" width={46} tickFormatter={v => v + '%'} tick={{fontSize: 11}} />
+                <Tooltip content={<AdsTooltip />} cursor={{fill: 'var(--celadon-soft)', fillOpacity: 0.35}} />
+                <Legend verticalAlign="top" height={30} />
+                {chartSummary.total_roas !== undefined && (
+                  <ReferenceLine yAxisId="roas" y={chartSummary.total_roas} stroke="var(--celadon)" strokeDasharray="4 4" strokeOpacity={0.72} />
+                )}
+                <Bar yAxisId="acos" dataKey="total_acos" name="净费比（全域）" radius={[4, 4, 0, 0]} maxBarSize={18}
+                  fill="var(--cinnabar)" fillOpacity={0.34} stroke="var(--cinnabar)" strokeOpacity={0.55}
+                  isAnimationActive={false} onClick={handleChartPointClick} />
+                <Area yAxisId="roas" type="monotone" dataKey="total_roas" name="净投资回报率 (ROAS)（全域）"
+                  stroke="var(--jade-green)" strokeWidth={2.2} fill="url(#adsRoasAreaGrad)"
+                  dot={{r: 2.8, fill: 'var(--jade-green)', strokeWidth: 0}}
+                  activeDot={{r: 5}} connectNulls={false} isAnimationActive={false} />
+              </ComposedChart>
+            </ResponsiveContainer>
+          ) : <div className="tt-empty">此范围暂无可绘制的推广日报</div>}
+        </div>
       </div>
     </section>
   );
