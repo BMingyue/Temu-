@@ -139,7 +139,7 @@ async function wbAuditNavigate(run,path){
  const url=new URL(path,worker.origin);
  url.searchParams.set(worker.param,worker.marker);
  await chrome.tabs.update(worker.id,{url:url.href,active:false});
- await wbProductWait(worker.id,url.href,{sourceOrigin:worker.origin});
+ await wbProductWait(worker.id,url.href,{sourceOrigin:worker.origin,expectedMall:worker.mall,checkCancelled:run.checkCancelled});
  return wbAuditVerifyPage(worker,run);
 }
 
@@ -190,7 +190,7 @@ async function wbRunDailyAudit(tab,command,context,onProgress,run){
   if(!identity)throw Error(WB_AUTH_REQUIRED);
   const mall=String(identity.current_mall_id||'');
   if(!/^\d+$/.test(mall) || mall!==String(command.mall_id||'') || mall!==String(context.mall_id||''))throw new Error('当前浏览器店铺与每日巡检目标不一致');
-  const worker=await wbStageWorker(run,new URL(tab.url).origin,'/main/flux-analysis','wb_daily_audit',mall,tab);
+  const worker=await wbStageWorker(run,WB_US_SELLER_ORIGIN,'/main/flux-analysis','wb_daily_audit',mall,tab);
   tab=await wbAuditVerifyPage(worker,run);
   await report('traffic','正在读取实时与近1日流量',1,5);
   const flow=await wbAutoCall(tab.id,'FLOW',{dimensions:[0,1],mallId:mall,requestHeaders:{mallid:mall}});

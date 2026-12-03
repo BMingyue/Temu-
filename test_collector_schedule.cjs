@@ -32,12 +32,12 @@ test('background message timeout is bounded even if a content response never set
 });
 test('flow automatic interval is two hours and explicit refresh bypasses the interval',async()=>{
  for(const minutes of [5,60,119,121]){
-  let state={enabled:true,scopes:{'agentseller.temu.com:123':{updatedAt:Date.now()-minutes*60000}}};
+  let state={enabled:true,scopes:{'agentseller-us.temu.com:123':{updatedAt:Date.now()-minutes*60000}}};
   const context={Date,URL,chrome:{storage:{local:{get:async key=>({[key]:key==='temuCollectorState.v2'?{status:'done'}:state}),set:async patch=>state=patch['workbench.auto.v1']}},runtime:{onMessage:{addListener(){}}}},
    wbSellerUrl:()=>true,wbSellerIdentity:async()=>({current_mall_id:'123'}),wbProductGuard:async()=>({id:1,url:'https://agentseller.temu.com/main/flux-analysis'}),wbEnqueue:async()=>{},wbFlush:async()=>({pending:0})};
   vm.createContext(context);
   vm.runInContext(source+';globalThis.tick=wbAutoTick;',context);
-  require('./test_fixtures/collector-worker.cjs').installFlowTab(context,'https://agentseller.temu.com');
+  require('./test_fixtures/collector-worker.cjs').installFlowTab(context,'https://agentseller-us.temu.com');
   vm.runInContext("globalThis.calls=0;wbAutoCall=async()=>{calls++;return {sourceMallId:'123',items:[{data:{result:{impressionCount:0},trend_response:{success:true}}}]}}",context);
   const tab={id:1,url:'https://agentseller.temu.com/main/flux-analysis'};
   await context.tick(tab,false,'123');assert.equal(context.calls>0,minutes>=120);
@@ -56,7 +56,7 @@ function scheduledControlHarness({loseClaim=false}={}){
  const state={enabled:true,policyRevision:1,intervalMinutes:60,lastSellerMallId:'123',lastSellerStoreName:'测试店',
   acceleratorMallId:'123',acceleratorRetryAt:now+180000,
   scopes:{'agentseller.temu.com:123':{productsUpdatedAt:now,activitiesUpdatedAt:0},
-   'https://agentseller.temu.com:123':{updatedAt:now}}};
+   'https://agentseller-us.temu.com:123':{updatedAt:now}}};
  const chrome={runtime:{onMessage:{addListener(){}}},storage:{local:{get:async()=>({}),remove:async()=>{}}}};
  const context={chrome,Date,URL,setInterval,clearInterval,calls,collections,state,
   wbSellerUrl:()=>true,wbProductHelper:()=>false,wbBrowserIdentity:async()=>({client_id:'browser_001',browser:'Chrome'}),
@@ -82,7 +82,7 @@ function scheduledControlHarness({loseClaim=false}={}){
  vm.createContext(context);
  vm.runInContext(source+'\n'+fs.readFileSync('./browser_extension/collector-engine.js','utf8')+
   '; wbControlPost=post; wbCollectionIdentity=async()=>({current_mall_id:"123",store_name:"测试店"});'+
-  'wbAutoRead=async()=>state; wbAutoWrite=async()=>{}; wbFlowTarget=async tab=>tab; globalThis.collect=wbScheduledCollect;',context);
+  'wbAutoRead=async()=>state; wbAutoWrite=async()=>{}; globalThis.collect=wbScheduledCollect;',context);
  return {context,calls,collections,tab};
 }
 

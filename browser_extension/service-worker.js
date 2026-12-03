@@ -155,12 +155,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     (async () => {
       if(globalThis.wbTrafficActive)throw Error("流量加速器正在运行，请先停止再采集");
       const mode = message.mode === "ads" ? "ads" : message.mode === "products" ? "products" : "seller";
-      const seller = mode !== "ads";
-  const matches = seller ? ["https://agentseller-us.temu.com/*","https://agentseller.temu.com/*"] : ["https://ads.temu.com/*"];
-      const url = mode === "products" ? "https://agentseller.temu.com/goods/list" : seller ? "https://agentseller.temu.com/main/flux-analysis" : "https://ads.temu.com/ad-list.html";
+      const url = mode === "products" ? "https://agentseller.temu.com/goods/list" : mode === "seller" ? "https://agentseller-us.temu.com/main/flux-analysis" : "https://ads.temu.com/ad-list.html";
+      const matches = mode === "products" ? ["https://agentseller-us.temu.com/*","https://agentseller.temu.com/*"] : mode === "seller" ? [url+"*"] : ["https://ads.temu.com/*"];
       const launch={mode,at:Date.now()};
       await chrome.storage.local.set({"temuCollectorLaunch.v1":launch});
-      const tabs = (await chrome.tabs.query({url:matches})).filter(tab => !globalThis.wbWriteWorkerTab?.(tab));
+      const tabs = (await chrome.tabs.query({url:matches})).filter(tab => !globalThis.wbWriteWorkerTab?.(tab) && !globalThis.wbProductHelper?.(tab));
       let tab = tabs.find((item) => item.active) || tabs[0];
       if (!tab) {
         tab = await chrome.tabs.create({url,active:true});

@@ -28,7 +28,8 @@ test('late hydrated query or search is clicked once and preserves native mall ev
  }
 });
 test('flow preparation requires same-shop native overview and trend payloads',async()=>{
- const context={setTimeout:fn=>fn(),chrome:{runtime:{sendMessage:async m=>({headers:{mallid:'123'},payload:m.kind==='flow'?{timeDimension:0,siteId:100}:{timeDimension:0,channel:7}})}}};
+ const context={location:new URL('https://agentseller-us.temu.com/main/flux-analysis'),document:{querySelectorAll:()=>[]},
+  setTimeout:fn=>fn(),chrome:{runtime:{sendMessage:async m=>({headers:{mallid:'123'},payload:m.kind==='flow'?{timeDimension:0,siteId:100}:{timeDimension:0,channel:7}})}}};
  vm.createContext(context);vm.runInContext(source+';globalThis.prepare=prepareCapturedRequest;',context);
  const captured=await context.prepare({tabId:1,payload:{mallId:'123'}},'flow');
  assert.equal(captured.payload.siteId,100);assert.equal(captured.trendPayload.channel,7);

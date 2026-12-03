@@ -1,5 +1,6 @@
 // Automatic current-shop flow collection. Uses only the durable LOCAL outbox.
 const WB_AUTO_KEY='workbench.auto.v1';
+const WB_US_SELLER_ORIGIN='https://agentseller-us.temu.com';
 // The live background owns collection. A persisted lease cannot survive a worker restart.
 let wbAutoRunning=false;
 let wbScheduledRunning=false;
@@ -318,22 +319,11 @@ async function wbAutoCall(tabId,command,payload={}, {readyTimeout=10000}={}){
  }
  throw lastError||Error('页面未返回有效数据');
 }
-function wbUsFlowCandidate(tab){
- try{const url=new URL(tab?.url||'');return !!tab?.id&&tab.status==='complete'&&!wbProductHelper(tab)&&url.origin==='https://agentseller-us.temu.com'&&url.pathname==='/main/flux-analysis'}catch{return false}
-}
-async function wbFlowTarget(source,mall,name){
- let candidates=[];
- try{candidates=(await chrome.tabs.query({url:'https://agentseller-us.temu.com/main/flux-analysis*'})).filter(wbUsFlowCandidate)}catch{}
- candidates.sort((a,b)=>Number(b.id===source.id)-Number(a.id===source.id)||Number(b.active)-Number(a.active)||Number(b.lastAccessed||0)-Number(a.lastAccessed||0));
- for(const candidate of candidates){
-  try{
-   const identity=await wbCollectionIdentity(candidate);
-   if(String(identity?.current_mall_id||'')!==mall)continue;
-   const checked=await wbProductGuard(candidate.id,mall,name);
-   if(wbUsFlowCandidate(checked))return checked;
-  }catch(error){if(await wbPauseOnAuthError(error))throw error}
- }
- return source;
+function wbUsFlowScope(state,mall){
+ const key=WB_US_SELLER_ORIGIN+':'+mall,legacyKey=new URL(WB_US_SELLER_ORIGIN).hostname+':'+mall;
+ const sameRetryScope=[key,legacyKey].includes(state.retryScope);
+ return {key,last:state.scopes?.[key]||state.scopes?.[legacyKey]||{},
+  retryAt:sameRetryScope?Number(state.retryAt||0):0,failures:sameRetryScope?Number(state.flowFailures||0):0};
 }
 async function wbReleaseStageWorker(context) {
  const worker=context?.worker;
@@ -366,7 +356,7 @@ async function wbStageWorker(context,origin,path,param,mall,sourceTab){
   context.worker={id:created.id,origin,mall,param,marker,windowId:sourceTab.windowId,cookieStoreId:sourceTab.cookieStoreId};
   context.onWorkerTab?.(created.id);
   await context.checkCancelled?.();
-  await wbProductWait(created.id,url.href,{sourceOrigin,crossOriginGraceMs:8000});
+  await wbProductWait(created.id,url.href,{sourceOrigin,crossOriginGraceMs:8000,expectedMall:mall,checkCancelled:context.checkCancelled});
   await context.checkCancelled?.();
   context.worker.ready=true;
  }
@@ -424,23 +414,21 @@ async function wbAutoTick(tab,force=false,expectedMall="",onProgress=async()=>{}
   const shop=identity.shops?.find(s=>String(s.mall_id)===mall)||{mall_id:mall,name:identity.store_name||''};
   if(!/^\d+$/.test(mall))throw Error('无法确认当前店铺，请先完成商家后台登录');
   if(expectedMall&&mall!==expectedMall)throw Error('当前浏览器店铺与工作台选择不同，请打开所选店铺后再同步');
-  let target=context.worker?.origin==='https://agentseller-us.temu.com'
-    ?{url:context.worker.origin+'/main/flux-analysis'}:await wbFlowTarget(tab,mall,shop.name);
-  const targetOrigin=new URL(target.url).origin,key=targetOrigin+':'+mall;
+  state=await wbAutoRead();
+  const {key,last,retryAt}=wbUsFlowScope(state,mall);
   flowScope=key;
-  state=await wbAutoRead();const last=state.scopes?.[key]||state.scopes?.[new URL(target.url).hostname+':'+mall]||{};
-  if(!force&&state.retryScope===key&&Date.now()<Number(state.retryAt||0))return state;
+  if(!force&&Date.now()<retryAt)return state;
   if(!force&&Date.now()-Number(last.updatedAt||0)<wbAutoIntervalMs(state)){await wbAutoWrite({message:'静默自动采集已就绪，等待下一轮周期'});return wbAutoRead()}
   const full=(force&&!context.scheduled)||last.day!==wbAutoDay()||Array.isArray(last.emptyDimensions)&&last.emptyDimensions.length>0,dimensions=full?[0,1,4,5,2,3]:[0];
   const validDimensions=[],emptyDimensions=[];
   const job='FLOW-'+Date.now()+'-'+mall.slice(-4);
   await wbAutoWrite({job,lastAutoStage:'flow',message:`${shop.name}：正在后台静默采集流量`,startedAt:Date.now()});
-  const worker=await wbStageWorker(context,targetOrigin,'/main/flux-analysis','wb_auto_flow',mall,tab);
-  target=await wbProductGuard(worker.id,mall,shop.name,{sourceOrigin:new URL(tab.url).origin});
+  const worker=await wbStageWorker(context,WB_US_SELLER_ORIGIN,'/main/flux-analysis','wb_auto_flow',mall,tab);
+  await wbProductGuard(worker.id,mall,shop.name,{sourceOrigin:new URL(tab.url).origin});
   const guardTarget=async()=>{
    const checked=await wbCheckWorker(worker,context);
    const current=new URL(checked?.url||'about:blank');
-   if(current.origin!==targetOrigin||current.pathname!=='/main/flux-analysis')throw Error('流量采集页面已变化，本批不保存');
+   if(current.origin!==WB_US_SELLER_ORIGIN||current.pathname!=='/main/flux-analysis')throw Error('流量采集页面已变化，本批不保存');
   };
   await guardTarget();
   for(const dimension of dimensions){
@@ -449,7 +437,7 @@ async function wbAutoTick(tab,force=false,expectedMall="",onProgress=async()=>{}
    if(wbManualTaskBusy(currentManual))throw Error('手动采集已开始，自动更新让路');
    await guardTarget();
    let result,empty=false;
-   try{result=await wbAutoCall(target.id,'FLOW',{dimensions:[dimension],mallId:mall,requestHeaders:{mallid:mall}})}
+   try{result=await wbAutoCall(worker.id,'FLOW',{dimensions:[dimension],mallId:mall,requestHeaders:{mallid:mall}})}
    catch(error){if(error?.errorCode!=='FLOW_EMPTY_SUMMARY')throw error;empty=true}
    await guardTarget();
    if(!empty && String(result?.sourceMallId || '')!==mall)throw Error('流量请求店铺不匹配，本批未保存');
@@ -478,7 +466,7 @@ async function wbAutoTick(tab,force=false,expectedMall="",onProgress=async()=>{}
    if(!validDimensions.length||!validDimensions.some(dimension=>dimension===0||dimension===1))throw Error('本轮实时与近1日均无有效汇总，未更新自动采集完成状态；其他已采集范围保留');
    const warning=emptyDimensions.length?emptyDimensions.map(dimension=>wbFlowRangeNames[dimension]).join('、')+'汇总为空，已保留上次数据；下周期自动重试':'';
    const finishedStamp=Date.now();
-   await wbAutoWrite({scopes:{...state.scopes,[key]:{...state.scopes?.[key],updatedAt:finishedStamp,day:full&&!emptyDimensions.length?wbAutoDay():last.day,emptyDimensions}},retryAt:0,flowFailures:0,retryScope:key,error:warning,message:warning?`${shop.name}：已静默更新 ${validDimensions.length}/${dimensions.length} 个流量范围；${warning}`:`${shop.name}：流量已静默同步`,finishedAt:finishedStamp,flowFinishedAt:finishedStamp});
+   await wbAutoWrite({scopes:{...state.scopes,[key]:{...last,...state.scopes?.[key],updatedAt:finishedStamp,day:full&&!emptyDimensions.length?wbAutoDay():last.day,emptyDimensions}},retryAt:0,flowFailures:0,retryScope:key,error:warning,message:warning?`${shop.name}：已静默更新 ${validDimensions.length}/${dimensions.length} 个流量范围；${warning}`:`${shop.name}：流量已静默同步`,finishedAt:finishedStamp,flowFinishedAt:finishedStamp});
 
  }catch(e){
   let message=String(e.message||e);
@@ -488,7 +476,7 @@ async function wbAutoTick(tab,force=false,expectedMall="",onProgress=async()=>{}
   }
   if(!message||await wbPauseOnAuthError(e,tab?.url))return {...await wbAutoRead(),error:WB_AUTH_REQUIRED,message:WB_AUTH_REQUIRED};
   const prev=await wbAutoRead();
-  const failures=Number(prev.flowFailures||0)+1;
+  const failures=(flowScope?wbUsFlowScope(prev,mall).failures:0)+1;
   const delay=wbRetryBackoffMs(failures);
   await wbAutoWrite({flowFailures:failures,retryAt:Date.now()+delay,retryScope:flowScope,error:message,message:`流量自动采集暂缓，${Math.round(delay/60000)} 分钟后自动重试`});
   return {...await wbAutoRead(),scopeMismatch:wbScopeMismatch(message)};
@@ -694,7 +682,7 @@ async function wbReportAuthPause(status,{probe=true}={}){
  return wbAuthHeartbeatInFlight;
 }
 let wbControlAuthProbe=null;
-async function wbDueStages(group,tab,mall,name,state){
+async function wbDueStages(group,tab,mall,state){
  if(state.enabled===false || state.authPaused)return [];
  const now=Date.now(), interval=wbAutoIntervalMs(state);
  const due=stamp=>now-Number(stamp || 0)>=interval;
@@ -709,10 +697,9 @@ async function wbDueStages(group,tab,mall,name,state){
   return due(scopes['accelerators-us-catalog:'+mall]?.updatedAt)?['accelerators']:[];
  }
  if(group==='flow'){
-  const target=await wbFlowTarget(tab,mall,name);
-  const url=new URL(target.url), key=url.origin+':'+mall;
-  if(state.retryScope===key && state.retryAt>now)return [];
-  return due((scopes[key] || scopes[url.hostname+':'+mall])?.updatedAt)?['flow']:[];
+  const {last,retryAt}=wbUsFlowScope(state,mall);
+  if(retryAt>now)return [];
+  return due(last.updatedAt)?['flow']:[];
  }
  return [];
 }
@@ -785,7 +772,7 @@ async function wbControlPoll(tab, backgroundIdentity=null, scheduleGroup=null){
     context.auto_state.policy_revision=Number(status.policyRevision||0);
    }
    if(scheduleGroup && response.supports_schedule && canClaim && !response.pending && !response.command){
-    const stages=await wbDueStages(scheduleGroup,tab,mall,name,status);
+    const stages=await wbDueStages(scheduleGroup,tab,mall,status);
     if(stages.length){
      scheduleAttempted=true;
      // A manual request received since the previous poll wins this claim too.

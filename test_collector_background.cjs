@@ -50,10 +50,10 @@ test('background alarm selects one ready seller tab and never selects helper pag
 test('flow calls preserve independently observed native request filters for each endpoint',async()=>{
  const bridge=fs.readFileSync('./browser_extension/page-bridge.js','utf8'),requests=[];
  let mode='valid';
- const context={Date,document:{querySelectorAll:()=>[]},location:{origin:'https://agentseller.temu.com',pathname:'/main/flux-analysis'},
+ const context={Date,document:{querySelectorAll:()=>[]},location:{origin:'https://agentseller-us.temu.com',pathname:'/main/flux-analysis'},
   sleep:async()=>{},progress:()=>{},post:async(url,body)=>{requests.push({url,body});return {success:mode!=='bad-trend'||!url.endsWith('/trend'),result:mode==='empty'?{}:{impressionCount:0}}}};
  vm.createContext(context);
- vm.runInContext(bridge.slice(bridge.indexOf('  async function flow('),bridge.indexOf('  function seconds('))+';globalThis.flow=flow;',context);
+ vm.runInContext(bridge.slice(bridge.indexOf('  const usFlowSite'),bridge.indexOf('  function seconds('))+';globalThis.flow=flow;',context);
  await context.flow({dimensions:[4],capturedPayload:{timeDimension:0,siteId:100},capturedTrendPayload:{timeDimension:0,channel:7}});
  assert.equal(requests[0].body.siteId,100);assert.equal(requests[0].body.timeDimension,4);
  assert.equal(requests[1].body.channel,7);assert.equal(requests[1].body.timeDimension,4);

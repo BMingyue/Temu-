@@ -80,7 +80,7 @@ test('changing active styles without any native query cannot satisfy capture rea
 });
 test('ambiguous summary groups, missing selection, and other pages never click detail controls',async()=>{
  for(const options of [{duplicateGroups:true},{noSelection:true},{pathname:'/goods/list'},{hostname:'example.com'}]){
-  const h=harness(options);await assert.rejects(h.run(),/当前店铺的概览与趋势请求/);
+  const h=harness(options);await assert.rejects(h.run(),/当前店铺的概览与趋势请求|美国站/);
   assert.equal(h.stats().clicks.length,0);assert.equal(h.stats().detailClicks,0);
  }
 });
@@ -135,7 +135,7 @@ test('US contract fallback rejects one missing body, malformed bodies, and mixed
 });
 test('US contract fallback rejects CN, different origin or page, and invalid expected mall',async()=>{
  for(const options of [{hostname:'agentseller.temu.com'},{origin:'http://agentseller-us.temu.com'},{pathname:'/goods/list'},{expectedMall:''},{expectedMall:'invalid'}]){
-  const h=harness({contract:true,...options});await assert.rejects(h.run(),/当前店铺的概览与趋势请求/);
+  const h=harness({contract:true,...options});await assert.rejects(h.run(),/当前店铺的概览与趋势请求|美国站/);
  }
 });
 test('US contract fallback requires exact POST endpoints with independent wire headers',async()=>{
@@ -194,7 +194,11 @@ test('failed-read fallback still rejects raw or parse evidence, wrong mall, miss
   const h=harness({contract:true,hostname:options.hostname,capturePatch:item=>{
    item.requestBodyDiagnostics.bodyError='read_failed';if(options.change)options.change(item);
   }});
-  await assert.rejects(h.run(),/当前店铺的概览与趋势请求/);
+  await assert.rejects(h.run(), error=>{
+   assert.match(error.message,options.hostname?/非美国站/:/当前店铺的概览与趋势请求/);
+   assertSafeDiagnostics(JSON.parse(error.technicalInfo));
+   return true;
+  });
  }
 });
 test('failure diagnostics classify body evidence without copying unknown errors or wire values',async()=>{

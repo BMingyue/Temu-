@@ -348,7 +348,8 @@ for(const [tick,errorKey,retryKey] of [
     wrongOrigin.setRedirect(url=>({url:url.replace(SELLER,OTHER_SELLER)}));
     const rejected=await wrongOrigin.context[tick](wrongOrigin.tabs.get(1));
     assert.equal(rejected.authPaused,false);
-    assert.match(rejected[errorKey],/未进入预期页面/);
+    assert.match(rejected[errorKey],/切回全球站，自动切换美国站未成功/);
+    assert.equal(wrongOrigin.navigations.length,2);
     assert.deepEqual(wrongOrigin.uploads,[]);
     assert.deepEqual(wrongOrigin.closed,[wrongOrigin.created[0].id]);
   });

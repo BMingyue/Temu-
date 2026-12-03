@@ -1,9 +1,9 @@
 const assert=require('node:assert/strict'),{test}=require('node:test'),fs=require('node:fs'),vm=require('node:vm');
 const panel=fs.readFileSync('browser_extension/sidepanel.js','utf8'),bridge=fs.readFileSync('browser_extension/page-bridge.js','utf8');
-const runSource=panel.slice(panel.indexOf('function usableFlowItem('),panel.indexOf('async function runProducts('));
+const runSource=panel.match(/^const COLLECTOR_US_FLOW_URL = .*;$/m)[0]+'\n'+panel.slice(panel.indexOf('function usableFlowItem('),panel.indexOf('async function runProducts('));
 const finishSource=panel.slice(panel.indexOf('function finishSellerShop('),panel.indexOf('async function appendEtaSample('));
 const labels={0:'实时',1:'近1日',4:'近7日',5:'近30日',2:'本周',3:'本月'};
-const item=(dimension,value=10)=>({time_dimension:dimension,data:{result:{impressionCount:value},trend_response:{success:true}}});
+const item=(dimension,value=10)=>({time_dimension:dimension,data:{result:{impressionCount:value},trend_response:{success:true},source_page:'https://agentseller-us.temu.com/main/flux-analysis',site_label:'美国'}});
 function harness(options={}){
  const shop={mall_id:'123',name:'shop'},state={shopIndex:0,shops:[shop],taskMode:'seller',startedAt:Date.now(),phase:'flow',status:'running',stats:{},pendingFlow:options.pending};
  const requested=[],uploads=[],logs=[],snapshots=[];
@@ -14,7 +14,7 @@ function harness(options={}){
    const dimension=payload.dimensions[0];requested.push(dimension);
    if(options.fail===dimension){const error=Error('流量汇总全部为空');if(options.failCode)error.errorCode=options.failCode;throw error}
    if(options.empty?.includes(dimension)){const error=Error('该范围没有汇总数值');error.errorCode='FLOW_EMPTY_SUMMARY';throw error}
-   return {success:true,items:[item(dimension,options.zero?0:10)]};
+   return {success:true,sourceMallId:'123',items:[item(dimension,options.zero?0:10)]};
   }};
  vm.createContext(context);vm.runInContext(runSource+finishSource+';globalThis.run=runFlow;globalThis.finish=finishSellerShop;',context);
  return {state,shop,requested,uploads,logs,snapshots,run:()=>context.run(7,shop),finish:()=>context.finish(shop),context};
@@ -54,8 +54,17 @@ test('legacy pending payloads also require usable recent data before an upload',
  const h=harness({pending:{shopIndex:0,mallId:'123',items:[item(4,77)]},empty:[0,1,5,2,3]});
  await assert.rejects(h.run(),/实时和近1日/);assert.equal(h.uploads.length,0);assert.equal(h.state.pendingFlow.items[0].data.result.impressionCount,77);
 });
+test('a resumed batch re-reads ranges that came from a non-US page or a non-US site label',async()=>{
+ const global=item(0,77),europe=item(1,77);
+ global.data.source_page='https://agentseller.temu.com/main/flux-analysis';
+ europe.data.site_label='欧区';
+ const pending={shopIndex:0,mallId:'123',plannedDimensions:[0,1,4],completedDimensions:[0,1,4],items:[global,europe,item(4,77)]};
+ const h=harness({pending});await h.run();
+ assert.deepEqual(h.requested,[0,1]);
+ assert.deepEqual(h.uploads[0].items.map(row=>row.data.result.impressionCount),[77,10,10]);
+});
 test('page bridge classifies empty summary only after both native APIs succeeded',async()=>{
- const source=bridge.slice(bridge.indexOf('  async function flow('),bridge.indexOf('  function seconds('));
+ const source=bridge.slice(bridge.indexOf('  const usFlowSite'),bridge.indexOf('  function seconds('));
  for(const mode of ['empty','overview-failed','trend-failed','zero']){
   const context={Date,Number,document:{querySelectorAll:()=>[]},location:{origin:'https://agentseller-us.temu.com',pathname:'/main/flux-analysis'},sleep:async()=>{},progress(){},post:async url=>({success:!(mode==='overview-failed'&&url.endsWith('/overview'))&&!(mode==='trend-failed'&&url.endsWith('/trend')),result:mode==='zero'?{impressionCount:0}:{impressionCount:null}})};
   vm.createContext(context);vm.runInContext(source+';globalThis.flow=flow;',context);

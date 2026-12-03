@@ -43,7 +43,7 @@ function triggerProductSearch() {
 }
 
 function flowSummaryRange() {
-  if (typeof location === "undefined" || !/^agentseller(?:-us)?\.temu\.com$/.test(location.hostname) || location.pathname !== "/main/flux-analysis") return null;
+  if (typeof location === "undefined" || location.origin !== WB_FLOW_ORIGIN || location.pathname !== WB_FLOW_PATH) return null;
   const titles = [...document.querySelectorAll('[class*="total-overview_topTit"]')].filter(item =>
     item.closest('[class*="total-overview_main"]') && item.getClientRects().length && /汇总分析/.test(item.textContent || ""));
   if (titles.length !== 1) return null;
@@ -131,6 +131,138 @@ function flowBodyStatus(captured) {
   return info.hasBeforeRequest ? "no_raw" : "no_before_request";
 }
 
+const WB_FLOW_ORIGIN = "https://agentseller-us.temu.com";
+const WB_FLOW_PATH = "/main/flux-analysis";
+const WB_FLOW_OVERLAYS = "#temuCollectorRoot,#wbDailyBar,#workbench-flow-tools,#temuQuickNavHost";
+const WB_FLOW_CONTROLS = 'a,button,[role="tab"],[role="button"],[role="link"]';
+const wbFlowSiteTitle = /^商品流量\s*[·・—-]\s*(美国|全球|欧区|[^·\n]{1,12})$/;
+const wbFlowUsLabel = /^(?:美国(?:站)?|US|USA)$/i;
+function wbFlowVisible(element, topOnly=false) {
+  if (element.closest?.(WB_FLOW_OVERLAYS) || !element.getBoundingClientRect) return false;
+  const rect = element.getBoundingClientRect(), style = getComputedStyle(element);
+  return rect.width > 0 && rect.height > 0 && style.visibility === "visible" && style.display !== "none" &&
+    (!topOnly || (rect.top >= 0 && rect.top <= 260));
+}
+const wbFlowText = element => String(element.innerText || element.textContent || "").trim();
+function wbFlowSiteActive(element) {
+  return element.matches('[aria-selected="true"],[aria-current="page"],[aria-current="true"],[aria-pressed="true"],[data-state="active"],[data-state="selected"],[data-active="true"]') ||
+    /(?:^|[\s_-])(?:active|selected|current)(?=$|[\s_-])/.test(String(element.className || "").toLowerCase()) ||
+    /[a-z](?:Active|Selected|Current)(?=$|[\s_-])/.test(String(element.className || ""));
+}
+function wbFlowSiteSwitcher() {
+  const labels = /^(?:全球|美国(?:站)?|欧区(?:站)?|英国(?:站)?|日本(?:站)?|日区|加拿大(?:站)?|墨西哥(?:站)?|澳洲(?:站)?|澳新|半托管|全托管|商家中心|更多)$/;
+  const isUs = text => /^美国(?:站)?$/.test(text);
+  const candidates = [...(document.querySelectorAll?.(`${WB_FLOW_CONTROLS},div,span,li`) || [])].filter(element =>
+    labels.test(String(element.textContent || "").trim()) && labels.test(wbFlowText(element)) && wbFlowVisible(element,true));
+  const leafLabels = candidates.filter(element => !candidates.some(child => child !== element && element.contains(child)));
+  const groups = new Set();
+  for (const label of leafLabels.filter(element => isUs(wbFlowText(element)))) {
+    for (let group = label.parentElement; group && group !== document.body; group = group.parentElement) {
+      const text = wbFlowText(group).replace(/[\s|｜·•/／]+/g, "");
+      if (text.length > 48 || !wbFlowVisible(group,true)) break;
+      const members = leafLabels.filter(element => group.contains(element));
+      if (!members.some(element => wbFlowText(element) === "全球")) continue;
+      const completeSiteRail = /欧区/.test(text) && text.includes("商家中心");
+      if (text !== members.map(wbFlowText).join("") ||
+          group.closest('article,table,form') ||
+          (!completeSiteRail && group.closest('main,[role="main"]'))) break;
+      const topBar = group.closest('header,nav,[role="banner"],[role="navigation"],[class*="siteSwitch" i],[class*="site-switch" i]');
+      const rect = group.getBoundingClientRect();
+      const topRight = rect.left >= window.innerWidth * 0.45 && rect.right >= window.innerWidth * 0.65;
+      if (topRight && (topBar || completeSiteRail)) groups.add(group);
+      break;
+    }
+  }
+  if (groups.size !== 1) return null;
+  const [group] = groups;
+  const controls = leafLabels.filter(element => group.contains(element)).map(element => {
+    const explicit = element.closest(WB_FLOW_CONTROLS);
+    let control = explicit && explicit !== group && group.contains(explicit) && wbFlowText(explicit) === wbFlowText(element) ? explicit : element;
+    if (control === element && explicit !== element) {
+      while (control.parentElement !== group && wbFlowText(control.parentElement) === wbFlowText(element)) control = control.parentElement;
+    }
+    let active = false;
+    for (let node = element; node !== group && wbFlowText(node) === wbFlowText(element); node = node.parentElement) {
+      if (wbFlowSiteActive(node)) active = true;
+    }
+    return {control,label:wbFlowText(element),active};
+  });
+  const us = controls.filter(item => isUs(item.label));
+  const selected = controls.filter(item => item.active);
+  return {us:us.length === 1 ? us[0] : null, label:selected.length === 1 ? selected[0].label : ""};
+}
+function wbReadFlowSiteLabel() {
+  if (typeof document === "undefined") return "";
+  let usLabel = "";
+  for (const element of document.querySelectorAll?.('h1,h2,h3,header,div,span,[class*="title" i]') || []) {
+    const text = String(element.textContent || "").trim();
+    const match = text.length <= 24 && text.match(wbFlowSiteTitle);
+    if (match && wbFlowVisible(element)) {
+      const label = match[1].trim();
+      if (!wbFlowUsLabel.test(label)) return label;
+      usLabel = label;
+    }
+  }
+  return usLabel || wbFlowSiteSwitcher()?.label || "";
+}
+
+// Also called in the extension's isolated world when an owned worker is redirected.
+globalThis.wbTemuUsFlowControl = expectedMall => {
+  const mall = (document.cookie || "").match(/(?:^|;\s*)mallid=([^;]+)/)?.[1];
+  if (expectedMall && mall && mall !== expectedMall) return false;
+  const target = wbFlowSiteSwitcher()?.us;
+  const control = target?.control;
+  if (!control || target.active || !wbFlowVisible(control,true) || control.closest('[disabled],[aria-disabled="true"]')) return false;
+  const link = control.closest("a[href]");
+  if (link && (link !== control || (link.target && link.target !== "_self"))) return false;
+  if (link) {
+    const href = String(link.getAttribute("href") || "").trim();
+    if (href && href !== "#" && !/^javascript:/i.test(href)) {
+      try {
+        const targetOrigin = new URL(href,location.href).origin;
+        if (![WB_FLOW_ORIGIN,"https://agentseller.temu.com"].includes(targetOrigin)) return false;
+      } catch { return false; }
+    }
+  } else if (!control.matches(WB_FLOW_CONTROLS) && getComputedStyle(control).cursor !== "pointer") return false;
+  control.click();
+  return true;
+};
+
+let wbFlowSwitchAttempted = false;
+async function prepareUsFlowSite(message) {
+  if (typeof location === "undefined" || location.origin !== WB_FLOW_ORIGIN) {
+    throw Error("商品流量仅支持在美国站采集，当前处于非美国站页面，请切换到美国站后重试");
+  }
+  if (location.pathname !== WB_FLOW_PATH) throw Error("请先打开美国站商品流量页后继续采集");
+  let label = wbReadFlowSiteLabel();
+  const attemptKey = "workbench.usFlowSwitch";
+  if (!label || wbFlowUsLabel.test(label)) {
+    if (label) {
+      wbFlowSwitchAttempted = false;
+      try { sessionStorage.removeItem(attemptKey); } catch {}
+    }
+    return;
+  }
+  const mall = String(message.payload?.mallId || message.payload?.requestHeaders?.mallid || "").trim();
+  let lastAttempt = 0;
+  try { lastAttempt = Number(sessionStorage.getItem(attemptKey) || 0); } catch {}
+  if (!wbFlowSwitchAttempted && (!lastAttempt || Date.now() - lastAttempt >= 30000)) {
+    wbFlowSwitchAttempted = true;
+    try { sessionStorage.setItem(attemptKey,String(Date.now())); } catch {}
+    await Promise.all(["flow","flow_trend"].map(kind=>chrome.runtime.sendMessage({type:"CLEAR_CAPTURED_REQUEST",tabId:message.tabId,kind})));
+    if (location.origin === WB_FLOW_ORIGIN && location.pathname === WB_FLOW_PATH && globalThis.wbTemuUsFlowControl(mall)) {
+      for (let attempt=0; attempt<14; attempt++) {
+        await wait(250);
+        if (location.origin !== WB_FLOW_ORIGIN || location.pathname !== WB_FLOW_PATH) break;
+        const current = wbReadFlowSiteLabel();
+        if (current) label = current;
+        if (wbFlowUsLabel.test(label)) return;
+      }
+    }
+  }
+  throw Error(`当前流量页处于「${label}」站点而非美国站，已拒绝采集；请切换到「美国」后重试`);
+}
+
 async function prepareCapturedRequest(message, kind, refresh=false) {
   if (!kind) return {headers:{}, payload:null};
   const expected=String(message.payload?.mallId || message.payload?.requestHeaders?.mallid || "");
@@ -138,8 +270,9 @@ async function prepareCapturedRequest(message, kind, refresh=false) {
     if(refresh || !/^\d+$/.test(expected) || typeof location==="undefined" || typeof document==="undefined" ||
        !["interactive","complete"].includes(document.readyState))return null;
     const catalog=kind==="products" || kind==="activities";
-    const originOk=catalog ? location.origin==="https://agentseller.temu.com" :
-      ["https://agentseller-us.temu.com","https://agentseller.temu.com"].includes(location.origin) && location.pathname==="/main/flux-analysis";
+    const globalSeller=location.origin==="https://agentseller.temu.com";
+    const usSeller=location.origin==="https://agentseller-us.temu.com";
+    const originOk=catalog ? globalSeller : (usSeller || (kind!=="flow" && globalSeller)) && location.pathname==="/main/flux-analysis";
     if(!originOk)return null;
     const mall=(document.cookie || "").match(/(?:^|;\s*)mallid=([^;]+)/)?.[1];
     if(mall!==expected)throw Error("当前店铺 Cookie 与采集任务不匹配，本批未保存");
@@ -174,8 +307,10 @@ async function prepareCapturedRequest(message, kind, refresh=false) {
   }
   if (kind === "flow") {
     const expectedMallId = String(message.payload?.mallId || message.payload?.requestHeaders?.mallid || "").trim();
-    let refreshed = null, evidence = {}, lastOverview = {}, lastTrend = {}, scopeMismatch=false;
-    for (let attempt = 0; attempt <= 24; attempt++) {
+    let refreshed = null, lastOverview = {}, lastTrend = {}, scopeMismatch=false, siteError;
+    let evidence = {overview:false,trend:false,overviewPayload:false,trendPayload:false,mallMatch:false};
+    try { await prepareUsFlowSite(message); } catch (error) { siteError = error; }
+    for (let attempt = 0; !siteError && attempt <= 24; attempt++) {
       const overview = await chrome.runtime.sendMessage({type:"GET_CAPTURED_HEADERS",tabId:message.tabId,kind:"flow"});
       const trend = await chrome.runtime.sendMessage({type:"GET_CAPTURED_HEADERS",tabId:message.tabId,kind:"flow_trend"});
       lastOverview = overview; lastTrend = trend;
@@ -187,7 +322,9 @@ async function prepareCapturedRequest(message, kind, refresh=false) {
         scopeMismatch=true;
         break;
       }
-      if (evidence.mallMatch && evidence.overviewPayload && evidence.trendPayload &&
+      const onUsWire = [overview,trend].every((item,index)=>!item.requestPath ||
+        item.requestPath === `${WB_FLOW_ORIGIN}/api/flow/analysis/${index ? "trend" : "overview"}`);
+      if (onUsWire && evidence.mallMatch && evidence.overviewPayload && evidence.trendPayload &&
           (!refreshed || [overview,trend].every(item => item.payload.timeDimension != null && item.payload.timeDimension !== "" &&
             Number(item.payload.timeDimension) === refreshed.dimension && Number(item.requestStartedAt) >= refreshed.capturedAfter))) {
         return {...overview,trendPayload:trend.payload};
@@ -204,7 +341,7 @@ async function prepareCapturedRequest(message, kind, refresh=false) {
       }
       await wait(250);
     }
-    const error = Error(scopeMismatch ? "当前店铺的概览与趋势请求店铺不匹配，本批未保存" :
+    const error = siteError || Error(scopeMismatch ? "当前店铺的概览与趋势请求店铺不匹配，本批未保存" :
       "流量页尚未产生当前店铺的概览与趋势请求，请打开商品流量页并确认站点；已保留历史有效数据");
     const now = Date.now();
     error.technicalInfo = JSON.stringify({...evidence,
@@ -307,6 +444,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   const id = crypto.randomUUID();
   let direct=false,retried=false;
   const dispatch=async refresh=>{
+    if(message.command==="PREPARE_FLOW")await prepareUsFlowSite(message);
     if(refresh){
       const kinds=kind==="flow"?["flow","flow_trend"]:[kind==="accelerators"?"flow_list":kind];
       await Promise.all(kinds.map(entry=>chrome.runtime.sendMessage({type:"CLEAR_CAPTURED_REQUEST",tabId:message.tabId,kind:entry})));

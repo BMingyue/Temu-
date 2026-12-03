@@ -43,10 +43,25 @@ async function wbProductGuard(tabId, mall, name, {sourceOrigin} = {}) {
   if (wbManualTaskBusy(manual)) throw Error("手动采集仍在运行，商品更新等待中");
   return current;
 }
-async function wbProductWait(tabId, expectedUrl, {sourceOrigin, allowSellerOriginRedirect=false, crossOriginGraceMs=6000}={}) {
+async function wbClickUsSellerSite(tabId, fromOrigin, expectedMall) {
+  try {
+    const [topFrame] = await chrome.scripting?.executeScript({target:{tabId,frameIds:[0]},args:[fromOrigin,expectedMall],
+      func:(origin,mall)=>location.origin === origin && globalThis.wbTemuUsFlowControl?.(mall) === true}) || [];
+    return topFrame?.result === true;
+  } catch { return false; }
+}
+
+async function wbProductWait(tabId, expectedUrl, {
+  sourceOrigin, allowSellerOriginRedirect=false, crossOriginGraceMs=6000, forceUsSwitch=true, expectedMall, checkCancelled
+}={}) {
   const expected = new URL(expectedUrl);
+  const requiresUs = expected.origin === WB_US_SELLER_ORIGIN;
+  const switchBackError = "页面被平台切回全球站，自动切换美国站未成功；请在商家后台右上角点击一次「美国」后再采集";
+  const settle = () => new Promise(resolve => setTimeout(resolve,500));
   let attempt = 0, authDeadline, completeAuthDeadline;
+  let triedUsSwitch = false, clickDeadline = 0, restoredUsUrl = false;
   while (attempt < 80) {
+    await checkCancelled?.();
     const tab = await chrome.tabs.get(tabId);
     const authUrl = globalThis.wbTabAuthUrl?.(tab,sourceOrigin);
     if (authUrl) {
@@ -64,7 +79,37 @@ async function wbProductWait(tabId, expectedUrl, {sourceOrigin, allowSellerOrigi
     }
     attempt++;
     const current = new URL(tab.url || "about:blank");
-    const matchingOrigin = current.origin === expected.origin || (allowSellerOriginRedirect && wbSellerUrl(tab.url));
+    const matchingOrigin = current.origin === expected.origin || (!requiresUs && allowSellerOriginRedirect && wbSellerUrl(tab.url));
+    if (requiresUs && forceUsSwitch && tab.status === "complete" && !tab.pendingUrl) {
+      const onGlobal = current.origin === "https://agentseller.temu.com";
+      if (onGlobal && !triedUsSwitch) {
+        triedUsSwitch = true;
+        authDeadline = completeAuthDeadline = undefined;
+        const clicked = await wbClickUsSellerSite(tabId,current.origin,expectedMall);
+        const afterClick = await chrome.tabs.get(tabId);
+        if (clicked || afterClick.pendingUrl || afterClick.url !== tab.url || afterClick.status !== "complete") {
+          clickDeadline = Date.now()+3500;
+          await settle();
+          continue;
+        }
+      }
+      if (triedUsSwitch) {
+        if (!matchingOrigin && Date.now() < clickDeadline) {
+          await settle();
+          continue;
+        }
+        const lostTarget = matchingOrigin && (current.pathname !== expected.pathname ||
+          [...expected.searchParams].some(([key,value])=>current.searchParams.get(key)!==value));
+        if (onGlobal || lostTarget) {
+          if (restoredUsUrl) throw Error(onGlobal ? switchBackError : "切换美国站后未进入预期的采集页面，请重新采集");
+          restoredUsUrl = true;
+          await checkCancelled?.();
+          await chrome.tabs.update(tabId,{url:expected.href,active:false});
+          await settle();
+          continue;
+        }
+      }
+    }
     if (!matchingOrigin || current.pathname !== expected.pathname) {
       if (tab.status === "complete" && current.protocol !== "about:" && !tab.pendingUrl) throw Error("商品同步未进入预期页面");
     } else if (tab.status === "complete" && (!tab.pendingUrl || tab.pendingUrl === tab.url)) {
@@ -78,7 +123,7 @@ async function wbProductWait(tabId, expectedUrl, {sourceOrigin, allowSellerOrigi
       }
       if (response?.success && response.current_mall_id) return tab;
     }
-    await new Promise(resolve => setTimeout(resolve,500));
+    await settle();
   }
   throw Error("商品同步页面尚未就绪");
 }
@@ -284,7 +329,7 @@ async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", 
     await wbAutoWrite({acceleratorMallId:mall,acceleratorError:"",lastAutoStage:"accelerators",acceleratorStartedAt:Date.now()});
     await report("正在静默核对全部在售商品的加速器：共 "+targetIds.size+" 个，按流量加速中标志判定开关");
     if(targetIds.size){
-      const worker=await wbStageWorker(context,"https://agentseller-us.temu.com","/main/flux-analysis","wb_accelerator_status",mall,sourceTab);
+      const worker=await wbStageWorker(context,WB_US_SELLER_ORIGIN,"/main/flux-analysis","wb_accelerator_status",mall,sourceTab);
       ownTabId=worker.id;
       marker=worker.marker;
       await wbProductGuard(ownTabId,mall,identity.store_name||"",{sourceOrigin:new URL(sourceTab.url).origin});

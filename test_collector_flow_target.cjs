@@ -16,26 +16,25 @@ function harness(options={}){
   wbSellerUrl:url=>/^https:\/\/agentseller(?:-us)?\.temu\.com\//.test(url),
   wbProductHelper:tab=>new URL(tab.url).searchParams.has('wb_auto_flow'),
   wbSellerIdentity:async tab=>({current_mall_id:identities[tab.id],store_name:'shop'}),
-  wbProductGuard:async(id,expected)=>{guards.push(id);if(identities[id]!==expected||options.guardRejectUs&&id===2)throw Error('目标店铺已切换');return tabs.get(id);},
+  wbProductGuard:async(id,expected)=>{guards.push(id);if(identities[id]!==expected)throw Error('目标店铺已切换');return tabs.get(id);},
   wbProductWait:async()=>{},wbEnqueue:async upload=>uploads.push(upload),wbFlush:async()=>({pending:0})};
  vm.createContext(context);require('./test_fixtures/collector-worker.cjs').loadCookieReader(context);vm.runInContext(source+';globalThis.tick=wbAutoTick;',context);
  context.wbAutoCall=async(id,command)=>{calls.push({id,command});if(options.onFlow)options.onFlow({identities,tabs});if(options.fail)throw Error('synthetic flow failure');return {sourceMallId:'123',items:[{data:{result:{impressionCount:1},trend_response:{success:true}}}]};};
  return {run:()=>context.tick(cn,options.force===true,mall),read:()=>local['workbench.auto.v1'],calls,uploads,created,guards};
 }
-test('automatic flow selects same-mall US origin and collects in a separate helper',async()=>{
+test('automatic flow opens a separate US helper without checking existing user tabs',async()=>{
  const h=harness();await h.run();assert.equal(h.created.length,1);assert.equal(h.calls.length,6);
- assert(h.calls.every(call=>call.id===3));assert(h.guards.includes(2));
- assert(!h.guards.includes(1));
+ assert(h.calls.every(call=>call.id===3));assert.deepEqual(h.guards,[3]);
  assert(h.read().scopes[US+':'+mall].updatedAt);assert.equal(h.read().scopes[CN+':'+mall],undefined);
 });
 test('US page for a different mall is not used or navigated',async()=>{
  const h=harness({usMall:'999'});await h.run();assert.equal(h.created.length,1);
- assert.equal(new URL(h.created[0].url).origin,CN);assert(h.calls.every(call=>call.id===3));
- assert.equal(h.guards.includes(2),false);assert(h.read().scopes[CN+':'+mall].updatedAt);
+ assert.equal(new URL(h.created[0].url).origin,US);assert(h.calls.every(call=>call.id===3));
+ assert.deepEqual(h.guards,[3]);assert(h.read().scopes[US+':'+mall].updatedAt);
 });
-test('US candidate with matching identity but failed independent guard is not selected',async()=>{
- const h=harness({guardRejectUs:true});await h.run();assert.equal(h.created.length,1);
- assert(h.calls.every(call=>call.id===3));assert(h.guards.includes(2));
+test('no open US seller tab still creates an independent US flow helper',async()=>{
+ const h=harness({noUs:true});await h.run();assert.equal(h.created.length,1);
+ assert.equal(new URL(h.created[0].url).origin,US);assert.deepEqual(h.guards,[3]);
 });
 test('legacy unscoped retry and CN retry cannot block confirmed US flow',async()=>{
  for(const retryScope of [undefined,CN+':'+mall]){
@@ -43,15 +42,17 @@ test('legacy unscoped retry and CN retry cannot block confirmed US flow',async()
   assert(h.calls.length>0);assert.equal(h.read().retryScope,US+':'+mall);assert.equal(h.read().retryAt,0);
  }
 });
-test('retry for the actual US flow scope remains effective',async()=>{
- const h=harness({state:{retryAt:Date.now()+120000,retryScope:US+':'+mall}});await h.run();
- assert.equal(h.calls.length,0);assert.equal(h.created.length,0);assert.equal(h.uploads.length,0);
+test('current and legacy US retry keys remain effective',async()=>{
+ for(const retryScope of [US+':'+mall,new URL(US).hostname+':'+mall]){
+  const h=harness({state:{retryAt:Date.now()+120000,retryScope}});await h.run();
+  assert.equal(h.calls.length,0);assert.equal(h.created.length,0);assert.equal(h.uploads.length,0);
+ }
 });
-test('failure records the selected target scope and cannot suppress another origin',async()=>{
+test('failure records the US retry scope even if no US tab was open',async()=>{
  const h=harness({fail:true,state:{retryScope:CN+':'+mall}});await h.run();
  assert.equal(h.read().retryScope,US+':'+mall);assert.match(h.read().error,/synthetic/);assert.equal(h.uploads.length,0);
  const cn=harness({noUs:true,fail:true,state:{retryScope:US+':'+mall}});await cn.run();
- assert.equal(cn.read().retryScope,CN+':'+mall);assert.equal(cn.uploads.length,0);
+ assert.equal(cn.read().retryScope,US+':'+mall);assert.equal(cn.uploads.length,0);
 });
 test('user source navigation does not interrupt the independently verified worker',async()=>{
  const h=harness({onFlow:({identities})=>{identities[1]='999';}});await h.run();

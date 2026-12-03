@@ -918,7 +918,62 @@
     const mallIdMatches = Boolean(targetMallId && actualMallId === targetMallId);
     return {success:true, matches:!refreshNotice && mallIdMatches, nameMatches, mallIdMatches, currentShop, currentMallId:actualMallId, identitySource:"mall_id", refreshNotice};
   }
+  const usFlowSite = /^(?:美国(?:站)?|US|USA)$/i;
+  const flowSiteOverlays = "#temuCollectorRoot,#wbDailyBar,#workbench-flow-tools,#temuQuickNavHost";
+  function flowSiteVisible(element, topOnly=false) {
+    if (element.closest?.(flowSiteOverlays) || !element.getBoundingClientRect) return false;
+    const rect = element.getBoundingClientRect(), style = getComputedStyle(element);
+    return rect.width > 0 && rect.height > 0 && style.visibility === "visible" && style.display !== "none" &&
+      (!topOnly || (rect.top >= 0 && rect.top <= 260));
+  }
+  function flowSiteLabel() {
+    const titles = new Set();
+    for (const element of document.querySelectorAll('h1,h2,h3,header,div,span,[class*="title" i]')) {
+      const text = String(element.textContent || "").trim();
+      const title = text.length <= 24 && text.match(/^商品流量\s*[·・—-]\s*(美国|全球|欧区|[^·\n]{1,12})$/);
+      if (title && flowSiteVisible(element)) titles.add(title[1].trim());
+    }
+    if (titles.size) return [...titles].find(label=>!usFlowSite.test(label)) || titles.values().next().value;
+
+    const labels = /^(?:全球|美国(?:站)?|欧区(?:站)?|英国(?:站)?|日本(?:站)?|日区|加拿大(?:站)?|墨西哥(?:站)?|澳洲(?:站)?|澳新|半托管|全托管|商家中心|更多)$/;
+    const selected = new Set();
+    const elements = document.querySelectorAll('a,button,[role="tab"],[aria-selected],[aria-current],[aria-pressed],[data-state],[data-active],div,span,li');
+    for (const element of elements) {
+      const label = String(element.textContent || "").trim();
+      if (!labels.test(label) || !element.matches) continue;
+      const classes = String(element.className || "");
+      const active = element.matches('[aria-selected="true"],[aria-current="page"],[aria-current="true"],[aria-pressed="true"],[data-state="active"],[data-state="selected"],[data-active="true"]') ||
+        /(?:^|[\s_-])(?:active|selected|current)(?=$|[\s_-])/i.test(classes) || /[a-z](?:Active|Selected|Current)(?=$|[\s_-])/.test(classes);
+      if (!active || !flowSiteVisible(element,true)) continue;
+      for (let group=element.parentElement; group && group!==document.body; group=group.parentElement) {
+        const text = String(group.textContent || "").replace(/[\s|｜·•/／]+/g, "");
+        if (text.length > 48 || !flowSiteVisible(group,true)) break;
+        if (!text.includes("全球") || !text.includes("美国")) continue;
+        const completeSiteRail = /欧区/.test(text) && text.includes("商家中心");
+        if (!/^(?:全球|美国(?:站)?|欧区(?:站)?|英国(?:站)?|日本(?:站)?|日区|加拿大(?:站)?|墨西哥(?:站)?|澳洲(?:站)?|澳新|半托管|全托管|商家中心|更多){2,8}$/.test(text) ||
+            group.closest('article,table,form') ||
+            (!completeSiteRail && group.closest('main,[role="main"]'))) break;
+        const topBar = group.closest('header,nav,[role="banner"],[role="navigation"],[class*="siteSwitch" i],[class*="site-switch" i]');
+        const rect = group.getBoundingClientRect();
+        const topRight = rect.left >= window.innerWidth * 0.45 && rect.right >= window.innerWidth * 0.65;
+        if (topRight && (topBar || completeSiteRail)) selected.add(label);
+        break;
+      }
+    }
+    return selected.size === 1 ? selected.values().next().value : null;
+  }
+  function requireUsFlowSite() {
+    if (typeof location !== "undefined" && location.origin && location.origin !== "https://agentseller-us.temu.com") {
+      throw Error("商品流量仅支持在美国站采集，当前处于非美国站页面，请切换到美国站后重试");
+    }
+    const label = flowSiteLabel();
+    if (label && !usFlowSite.test(label)) {
+      throw Error(`当前流量页处于「${label}」站点而非美国站，已拒绝采集；请切换到「美国」后重试`);
+    }
+    return label;
+  }
   async function prepareFlow() {
+    requireUsFlowSite();
     const relevant = (entry) => /\/api\/flow\/analysis\/(?:overview|trend)/.test(String(entry?.name || ""));
     const startedAt = performance.now();
     let lastSignature = "";
@@ -935,9 +990,11 @@
       if (elapsed >= 2500 && performance.now() - quietSince >= 1800) break;
       await sleep(250);
     }
+    requireUsFlowSite();
     return {success:true, waitedMs:Math.round(performance.now() - startedAt)};
   }
   async function flow({dimensions = [0], requestHeaders = {}, capturedMallId = "", capturedPayload = {}, capturedTrendPayload = {}}) {
+    let siteLabel = requireUsFlowSite();
     const items = [];
     const dimensionNames = {0:"实时", 1:"近1日", 2:"本周", 3:"本月", 4:"近7日", 5:"近30日"};
     for (let index = 0; index < dimensions.length; index += 1) {
@@ -946,7 +1003,9 @@
       const overview = await post("/api/flow/analysis/overview", {...(capturedPayload || {}), timeDimension: dimension}, requestHeaders, {label:`${label}概览接口`});
       const overviewReceivedAt = new Date().toISOString();
       await sleep(450);
+      siteLabel = requireUsFlowSite() || siteLabel;
       const trend = await post("/api/flow/analysis/trend", {...(capturedTrendPayload || {}), trendType: 1, timeDimension: dimension}, requestHeaders, {label:`${label}趋势接口`});
+      siteLabel = requireUsFlowSite() || siteLabel;
       if (overview.success !== true) throw new Error(overview.errorMsg || `流量维度 ${dimension} 获取失败`);
       if (trend.success !== true) throw new Error(trend.errorMsg || "流量趋势未完整返回，保留上次数据");
       if (!["impressionCount","clickCount","orderPayOrderNum","orderPayGoodsNum","clickImpressionRate","clickOrderRatio","orderPayImpressionRate"].some(key=>typeof overview.result?.[key]==="number"&&Number.isFinite(overview.result[key]))) {
@@ -954,7 +1013,7 @@
         error.errorCode = "FLOW_EMPTY_SUMMARY";
         throw error;
       }
-      items.push({time_dimension: dimension, data: {result: overview.result || {}, response: overview, trend_response: trend, source_page: location.origin + location.pathname, site_label: Array.from(document.querySelectorAll("h1,h2,h3")).map(el => (el.textContent || "").trim()).find(text => /^商品流量\s*[·・—-]\s*.+/.test(text))?.replace(/^商品流量\s*[·・—-]\s*/, "") || null, request_scope: {timeDimension: dimension, trendType: 1}, overview_received_at: overviewReceivedAt, trend_received_at: new Date().toISOString()}});
+      items.push({time_dimension: dimension, data: {result: overview.result || {}, response: overview, trend_response: trend, source_page: location.origin + location.pathname, site_label: siteLabel, request_scope: {timeDimension: dimension, trendType: 1}, overview_received_at: overviewReceivedAt, trend_received_at: new Date().toISOString()}});
       progress({stage:"flow", message:`${label}流量完成（${items.length}/${dimensions.length}）`, current:items.length, total:dimensions.length});
     }
     return {success: true, items, sourceMallId:capturedMallId};

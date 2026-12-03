@@ -3,6 +3,7 @@ const SETTINGS_KEY = "temuCollectorSettings.v2";
 const HISTORY_KEY = "temuCollectorHistory.v1";
 const ETA_PROFILE_KEY = "temuCollectorEtaProfile.v1";
 const LAUNCH_KEY = "temuCollectorLaunch.v1";
+const COLLECTOR_US_FLOW_URL = "https://agentseller-us.temu.com/main/flux-analysis";
 const $ = (id) => document.getElementById(id);
 if (!$('temuCollectorRoot')) throw new Error('Temu 采集界面未加载');
 
@@ -304,7 +305,7 @@ async function temuTab(kind="seller") {
   const seller=kind!=="ads", sellerMatches=["https://agentseller-us.temu.com/*","https://agentseller.temu.com/*"];
   if (seller && (location.hostname==="agentseller-us.temu.com" || location.hostname==="agentseller.temu.com")) return currentTab();
   if (!seller&&location.hostname==="ads.temu.com"&&pendingLaunchContext.scheduleRunId) return currentTab();
-  const response=await runtime({type:"TEMU_TAB",matches:seller?sellerMatches:["https://ads.temu.com/*"],url:kind==="products"?"https://agentseller.temu.com/goods/list":seller?"https://agentseller.temu.com/main/flux-analysis":"https://ads.temu.com/ad-list.html"});
+  const response=await runtime({type:"TEMU_TAB",matches:kind==="products"?sellerMatches:seller?[COLLECTOR_US_FLOW_URL+"*"]:["https://ads.temu.com/*"],url:kind==="products"?"https://agentseller.temu.com/goods/list":seller?COLLECTOR_US_FLOW_URL:"https://ads.temu.com/ad-list.html"});
   if (response?.error) throw new Error(response.error);
   return response.tabId;
 }
@@ -363,13 +364,18 @@ async function discover() {
   state.shopIndex=0;
   state.phase=state.taskMode==="ads"?"ads":state.taskMode==="products"?"products":"flow";log(`已锁定当前浏览器店铺：${state.shops[0].name}（${mallId}）`);await save();
 }
-function usableFlowItem(item){return ['impressionCount','clickCount','orderPayOrderNum','orderPayGoodsNum','clickImpressionRate','clickOrderRatio','orderPayImpressionRate'].some(key=>typeof item?.data?.result?.[key]==='number'&&Number.isFinite(item.data.result[key]));}
+function usableFlowItem(item){
+  if(item?.data?.source_page!==COLLECTOR_US_FLOW_URL || (item.data.site_label&&!/^(?:美国(?:站)?|US|USA)$/i.test(item.data.site_label)))return false;
+  return ['impressionCount','clickCount','orderPayOrderNum','orderPayGoodsNum','clickImpressionRate','clickOrderRatio','orderPayImpressionRate'].some(key=>typeof item.data.result?.[key]==='number'&&Number.isFinite(item.data.result[key]));
+}
 function flowWarningsText(){return [...new Set((state.shops||[]).map(shop=>shop.flowWarning).filter(Boolean))].join('；');}
 async function runFlow(tabId,shop){
   await setActiveShop(shop);
   let pending=state.pendingFlow?.shopIndex===state.shopIndex&&String(state.pendingFlow.mallId||shop.mall_id)===String(shop.mall_id)?state.pendingFlow:null;
-  if(pending&&!Array.isArray(pending.plannedDimensions)){
-    pending.plannedDimensions=[0,1,4,5,2,3];pending.completedDimensions=(pending.items||[]).filter(usableFlowItem).map(item=>Number(item.time_dimension));
+  if(pending){
+    pending.items=(pending.items||[]).filter(usableFlowItem);
+    pending.plannedDimensions ??= [0,1,4,5,2,3];
+    pending.completedDimensions=pending.items.map(item=>Number(item.time_dimension));
   }
   if(!pending){
     const plan=await api("/api/client/flow/plan",{method:"POST",body:{phone:state.phone,mall_id:databaseMallId(shop),requested_time_dimension:0}});
@@ -381,7 +387,7 @@ async function runFlow(tabId,shop){
   const completed=new Set((pending.completedDimensions||[]).map(Number));
   const empty=new Set((pending.emptyDimensions||[]).map(Number));
   state.message=`等待 ${shop.name} 页面自身流量请求结束，避免与采集请求冲突`;await save();
-  const prepared=await collect(tabId,"PREPARE_FLOW",{},30000,runGeneration,1);
+  const prepared=await collect(tabId,"PREPARE_FLOW",{mallId:String(shop.mall_id||"")},30000,runGeneration,1);
   for(const dimension of dimensions){
     if(completed.has(dimension))continue;
     state.message=`页面已稳定（等待 ${(Number(prepared.waitedMs||0)/1000).toFixed(1)} 秒），正在采集 ${shop.name} ${flowDimensionLabel(dimension)}（${completed.size+1}/${dimensions.length}）`;await save();
@@ -392,6 +398,7 @@ async function runFlow(tabId,shop){
       empty.add(dimension);pending.emptyDimensions=[...empty];state.pendingFlow=pending;
       state.message=`${shop.name} ${flowDimensionLabel(dimension)}流量为空，保留该范围历史有效数据，继续其他范围`;shop.status=state.message;log(state.message);await save();continue;
     }
+    if(String(result.sourceMallId||"")!==String(shop.mall_id||""))throw Error("流量请求店铺不匹配，本批未保存");
     if(!result.items?.length||result.items.some(item=>!usableFlowItem(item))){
       throw Error("流量汇总全部为空，未更新有效报表；请确认商品流量页的站点与查询条件");
     }
@@ -431,7 +438,22 @@ async function runProductActivities(tabId,shop){
   if(state.shopIndex>=state.shops.length){state.phase="done";state.status="done";state.message="当前店铺的商品与活动数据已保存到本机";}else state.phase="products";await save();return "complete";
 }
 function currentSellerOrigin(){return (location.hostname==="agentseller-us.temu.com"||location.hostname==="agentseller.temu.com")?location.origin:"https://agentseller.temu.com";}
-async function enterFlowPage(tabId,shop){if(location.pathname.includes("/main/flux-analysis"))return false;state.message=`正在进入流量页，准备采集 ${shop.name}`;await save();await tabUpdate(tabId,{url:currentSellerOrigin()+"/main/flux-analysis",active:true});return true;}
+async function enterFlowPage(tabId,shop){
+  if(location.origin==="https://agentseller-us.temu.com"&&location.pathname.includes("/main/flux-analysis")){
+    if(state.usFlowSwitchAttempts){delete state.usFlowSwitchAttempts;await save();}
+    return false;
+  }
+  const mallId=String(shop.mall_id||"");
+  const previous=state.usFlowSwitchAttempts;
+  const attempts=previous?.mallId===mallId?previous.count:0;
+  if(attempts>=2)throw Error("自动进入美国站流量页未成功，请在商家后台右上角点击一次「美国」后继续采集");
+  state.usFlowSwitchAttempts={mallId,count:attempts+1};
+  state.message=`正在进入美国站流量页，准备采集 ${shop.name}`;
+  await save();
+  const result=await tabUpdate(tabId,{url:COLLECTOR_US_FLOW_URL,active:true});
+  if(result?.error||result?.success===false)throw Error(result.error||"页面跳转失败");
+  return true;
+}
 function finishSellerShop(shop){shop.status=shop.deferredParents?`本次完成，${shop.deferredParents} 个父订单待补金额`:"有效流量、订单和退货退款已保存";if(shop.flowWarning)shop.status+=`；${shop.flowWarning}`;delete state.pendingReturnRecovery;delete state.returnRecoveryAttempted;delete state.returnDataUploaded;delete state.orderRange;state.shopIndex+=1;if(state.shopIndex>=state.shops.length){state.phase="done";state.status="done";state.message=Number(state.stats.deferredParents||0)>0?`可入库数据已完成；${state.stats.deferredParents} 个父订单已记录，下次优先补金额`:"当前店铺的有效流量、订单、金额和退货退款已保存到本机";if(flowWarningsText())state.message+=`；${flowWarningsText()}`;}else state.phase="flow";}
 async function appendEtaSample(sample) {
   if(!sample||!Number.isFinite(Number(sample.duration))||Number(sample.duration)<=0)return;
@@ -703,7 +725,7 @@ async function startConfirmed(){
     showView("progressView");
     if(pendingMode==="seller"&&location.hostname!=="agentseller-us.temu.com"&&location.hostname!=="agentseller.temu.com"){
       const id=await currentTab();
-      const result=await tabUpdate(id,{url:"https://agentseller.temu.com/main/flux-analysis",active:true});
+      const result=await tabUpdate(id,{url:COLLECTOR_US_FLOW_URL,active:true});
       if(result?.error||result?.success===false)throw new Error(result.error||"页面跳转失败");
       return;
     }

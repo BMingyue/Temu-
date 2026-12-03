@@ -12,7 +12,7 @@ test('automatic activity response and watchdog budgets allow the full large-hist
       messages.push(message);return {success:true};
     }}}};
   vm.createContext(context);
-  vm.runInContext(autoSource.slice(0,autoSource.indexOf('function wbUsFlowCandidate'))+';globalThis.call=wbAutoCall;',context);
+  vm.runInContext(autoSource.slice(0,autoSource.indexOf('function wbUsFlowScope'))+';globalThis.call=wbAutoCall;',context);
   await context.call(7,'ACTIVITIES');
   assert.ok(messages[0].timeout>900000);assert.ok(messages[0].timeout<1800000);
   assert.ok(timers[0]>messages[0].timeout);

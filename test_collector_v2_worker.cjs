@@ -105,7 +105,7 @@ function dailyCommand(options={}){
       nativeCalls.push(url);
       assert.equal(init.headers.mallid,'123');
       const data={success:true,result:{mallId:options.wrongOrder?'999':'123',pageItems:[],totalItemNum:0}};
-      return {ok:true,status:200,url:CN+url,text:async()=>JSON.stringify(data)};
+      return {ok:true,status:200,url:US+url,text:async()=>JSON.stringify(data)};
     }};
   vm.createContext(page);
   const bridge=read('page-bridge.js');
@@ -115,6 +115,8 @@ function dailyCommand(options={}){
     wbIsAuthExpiredError:()=>false,wbPauseOnAuthError:async()=>false,wbCollectionIdentity:async()=>identity,
     setTimeout:fn=>{queueMicrotask(fn);return 1},setInterval:()=>1,clearInterval(){},
     wbCreateSilentTab:async(url,create)=>{
+      assert.equal(create.sourceOrigin,CN);
+      assert.equal(new URL(url).origin,US);
       const tab={id:2,url,windowId:create.windowId,status:'complete'};
       urls.push(new URL(url).pathname);tabs.set(2,tab);return tab;
     },
@@ -134,11 +136,14 @@ function dailyCommand(options={}){
     chrome:{cookies:{get:async()=>({value:'123'})},storage:{local:{set:async patch=>Object.assign(storage,patch)}},
       tabs:{get:async id=>({...tabs.get(id)}),sendMessage:async()=>identity,update:async(id,patch)=>{
         assert.equal(id,2);urls.push(new URL(patch.url).pathname);
+        assert.equal(new URL(patch.url).origin,US);
+        assert.equal(new URL(patch.url).searchParams.get('wb_daily_audit'),new URL(tabs.get(id).url).searchParams.get('wb_daily_audit'));
         Object.assign(tabs.get(id),patch,{status:'complete'});return {...tabs.get(id)};
       }},
       scripting:{executeScript:async({target,func,args})=>{
         assert.equal(target.tabId,2);
         const url=new URL(tabs.get(target.tabId).url);
+        assert.equal(url.origin,US);
         const document={cookie:'mallid=123',title:'商家后台',querySelectorAll:()=>[],
           body:{innerText:url.pathname==='/chat-app/index'?'消费者咨询 未回复 0 条':'订单列表 已取消 0 物流信息异常 0'}};
         return [{result:await vm.runInNewContext('('+func.toString()+')(...args)',{args,location:url,document})}];

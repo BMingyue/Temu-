@@ -13,7 +13,8 @@ exports.loadWorkerFunctions = context => {
   const background = fs.readFileSync('browser_extension/workbench-auto.js','utf8');
   const start = background.indexOf('async function wbReleaseStageWorker');
   const end = background.indexOf('async function wbAutoTick',start);
-  vm.runInContext(background.slice(start,end), context);
+  const usOriginLine = background.match(/^const WB_US_SELLER_ORIGIN=.*;$/m)[0];
+  vm.runInContext(usOriginLine+'\n'+background.slice(start,end), context);
 };
 
 // Isolated cadence/range tests substitute the owned tab without simulating
