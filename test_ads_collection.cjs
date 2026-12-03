@@ -450,8 +450,45 @@ test('unknown summary responses keep failing days and include only safe diagnost
     requestHeaders:{'anti-content':'another-secret'}, capturedPayload:{keyword:'private-value',csrf:'hidden-value'}});
   assert.equal(result.reports.length,0);
   assert.deepEqual(result.failedDates.map(day => day.date),[today,'2026-11-05','2026-11-04']);
-  assert.match(result.failedDates[0].reason,/广告日报缺少汇总.*\/api\/v1\/coconut\/reports\/queryReports.*请求键.*keyword.*result键.*contractDrift.*已观测.*\/ad\/querySummary/);
+  assert.match(result.failedDates[0].reason,/广告日报缺少汇总.*\/api\/v1\/coconut\/reports\/queryReports.*请求键.*keyword.*summary形态：undefined.*result键.*contractDrift.*已观测.*\/ad\/querySummary/);
   assert.doesNotMatch(JSON.stringify(result),/fake-credential|18000000000|private-value|hidden-value|another-secret|anti-content|token|phone/);
+});
+
+test('ads_detail endpoint is observed and supports array summary and alternate value fields', async () => {
+  const endpoint = '/api/v1/coconut/ad/ads_detail';
+  const startMs = Date.parse(today + 'T00:00:00+08:00');
+  const h = pageBridge(() => Response.json({
+    success: true,
+    result: {
+      allowed_start_ts: startMs - 7 * 86400000,
+      summary: [
+        {title: '总花费', value: 30503, display_val: '¥305.03'},
+        {title: '净总花费', value: 30503, display_val: '¥305.03'},
+        {field: 'net_order_pay_amt_all', value: 339188, fmt_val: '¥3,391.88'},
+        {field: 'net_roas_all', value: 11120, fmt_val: '11.12'},
+        {field: 'net_acos_all', value: 899, fmt_val: '8.99%'},
+        {title: '净每笔成交花费（全域）', display_val: '¥2.77'},
+        {field: 'net_order_pay_cnt_all', value: 110, fmt_val: '110'},
+      ],
+    },
+  }));
+  await h.window.fetch(adsOrigin + endpoint + '?is_back=1', {
+    method: 'POST',
+    body: JSON.stringify({start_ts: startMs, end_ts: startMs + 86399999, page_size: 20}),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(await h.call('ADS_OBSERVED_ENDPOINT'), {success: true, observed: true, pathname: endpoint});
+  const result = await h.call('ADS_REPORTS', {dates: [today], mallId: '123'});
+  assert.equal(result.endpointUsed, endpoint);
+  assert.equal(result.reports.length, 1);
+  const {values} = result.reports[0];
+  assert.equal(values.ad_spend_all.trans_val, '¥305.03');
+  assert.equal(values.net_ad_spend.trans_val, '¥305.03');
+  assert.equal(values.total_order_pay_amt.trans_val, '¥3,391.88');
+  assert.equal(values.total_roas.trans_val, '11.12');
+  assert.equal(values.total_acos.trans_val, '8.99%');
+  assert.equal(values.total_transaction_cost.trans_val, '¥2.77');
+  assert.equal(values.total_order_pay_cnt.val, 110);
 });
 
 test('content waits for native advertising evidence and fetches headers by its pathname', async () => {

@@ -325,9 +325,9 @@ async function run() {
     assert(await getText(/本浏览器已暂停/, status).isVisible());
     assert(await getText('自动流量采集异常', status).isVisible());
     assert(await getText('自动推广采集异常', status).isVisible());
-    assert(await getText('推广采集需重载扩展至 0.28.5', status).isVisible());
+    assert(await getText('推广采集需重载扩展至 0.28.6', status).isVisible());
     assert(await getText('商品推广仍待登录', ads).isVisible());
-    assert(await getText(/商品推广采集需要将浏览器扩展重载至 0.28.5/, ads).isVisible());
+    assert(await getText(/商品推广采集需要将浏览器扩展重载至 0.28.6/, ads).isVisible());
     assert.equal(await getText(/流量同步超时/, status).isVisible(), false);
     for (const notice of await page.locator('.tt-notice').all()) await darkMatte(notice);
     assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('*')].filter(element =>
@@ -427,9 +427,9 @@ async function run() {
     assert(await getText(/流量采集请求已受理/, status).isVisible());
     assert(await getText(/商品推广仍待登录/, status).isVisible());
     assert.equal(collectRequests.at(-1).task_type, 'flow');
-    client.version = '0.28.5';
+    client.version = '0.28.6';
     await button('刷新记录').click();
-    await getText(/插件版本：0\.28\.5/, status).waitFor();
+    await getText(/插件版本：0\.28\.6/, status).waitFor();
     await button('立即采集并同步').click();
     await button('仅更新推广').click();
     client.version = '';

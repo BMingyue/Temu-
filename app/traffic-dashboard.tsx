@@ -323,7 +323,7 @@ export default function TrafficDashboard({
   const connected = Boolean(timestamp(connection?.at) && connection?.online !== false &&
     Date.now() - timestamp(connection.at) <= 120000);
   const extensionVersion = /^(\d+)\.(\d+)\.(\d+)/.exec(String(connection?.version || ''))?.slice(1).map(Number);
-  const minimumVersion = [0, 28, 5];
+  const minimumVersion = [0, 28, 6];
   const firstDifference = extensionVersion?.findIndex((part, index) => part !== minimumVersion[index]) ?? -1;
   const olderExtension = Boolean(connected && extensionVersion && firstDifference >= 0 &&
     extensionVersion[firstDifference] < minimumVersion[firstDifference]);
@@ -401,7 +401,7 @@ export default function TrafficDashboard({
           {autoState?.auth_paused && <span className="tt-status-flag">商家后台待登录</span>}
           {autoState?.flow_error && <span className="tt-status-flag">自动流量采集异常</span>}
           {autoState?.ads_error && <span className="tt-status-flag">自动推广采集异常</span>}
-          {olderExtension && <span className="tt-status-flag">推广采集需重载扩展至 0.28.5</span>}
+          {olderExtension && <span className="tt-status-flag">推广采集需重载扩展至 0.28.6</span>}
           {syncMessage && <span className="tt-status-flag" role="status">{syncMessage.failed ? '手动同步失败' : '有手动同步消息'}</span>}
           <span className="tt-status-details-label">采集状态详情</span>
         </summary>
@@ -411,7 +411,7 @@ export default function TrafficDashboard({
           {effectiveAutoEnabled === false && <p>可在扩展或玉兔「采集与通知设置」中重新开启。</p>}
           {autoState?.flow_error && <p>自动流量提示：{autoState.flow_error}</p>}
           {autoState?.ads_error && <p>自动推广提示：{autoState.ads_error}</p>}
-          {olderExtension && <p>当前版本支持流量采集。请将浏览器扩展重载至 0.28.5 后采集商品推广。</p>}
+          {olderExtension && <p>当前版本支持流量采集。请将浏览器扩展重载至 0.28.6 后采集商品推广。</p>}
           {syncMessage && <p>手动同步：{syncMessage.message}</p>}
         </div>
       </details>

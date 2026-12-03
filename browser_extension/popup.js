@@ -31,7 +31,7 @@
   const valOrnament = document.getElementById('val-ornament');
   const resetThemeBtn = document.getElementById('theme-reset');
 
-  const extVersion = chrome.runtime.getManifest?.()?.version || '0.28.5';
+  const extVersion = chrome.runtime.getManifest?.()?.version || '0.28.6';
   let currentTheme = { ...DEFAULT_THEME };
   let busyRestart = false;
 

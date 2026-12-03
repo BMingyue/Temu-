@@ -253,9 +253,18 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
           {customRange && <button type="button" onClick={() => setCustomRange(undefined)}>返回联动顶部范围</button>}
         </div>
       </div>
-      {olderExtension && <p role="status" className="tt-notice">商品推广采集需要将浏览器扩展重载至 0.28.5。</p>}
-      {syncMessage && <p role={syncMessage.failed ? 'alert' : 'status'} className="tt-notice">{syncMessage.message}</p>}
-      {adsError && adsError !== syncMessage?.message && <p role="alert" className="tt-notice">{adsError}</p>}
+      {olderExtension && <p role="status" className="tt-notice">商品推广采集需要将浏览器扩展重载至 0.28.6。</p>}
+      {(() => {
+        const syncText = syncMessage?.message || '';
+        const errText = adsError || '';
+        const overlapping = Boolean(syncText && errText && (errText.includes(syncText.slice(0, 60)) || syncText.includes(errText.slice(0, 60))));
+        const showSync = Boolean(syncText && !(overlapping && errText.length > syncText.length));
+        const showErr = Boolean(errText && !(overlapping && syncText.length >= errText.length));
+        return <>
+          {showSync && <p role={syncMessage?.failed ? 'alert' : 'status'} className="tt-notice">{syncText}</p>}
+          {showErr && <p role="alert" className="tt-notice">{errText}</p>}
+        </>;
+      })()}
       <div id="tt-ads-history" className="tt-ads-history tt-notice" hidden={!historyOpen}>
         <div className="tt-periods" aria-label="推广快捷范围">
           {presets.map(([text, from]) => <button type="button" key={text}

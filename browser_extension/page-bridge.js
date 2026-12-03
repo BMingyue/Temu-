@@ -127,19 +127,31 @@
   const adsOrigin = "https://ads.temu.com";
   const adsDefaultUrl = "/api/v1/coconut/reports/queryReports?is_back=1";
   const adsAliases = {
-    ad_spend_all: ["spend","total_spend"],
-    net_ad_spend: ["net_spend"],
-    total_order_pay_amt: ["net_total_order_pay_amt","net_order_pay_amt","order_pay_amt","gmv","total_gmv"],
-    total_roas: ["net_total_roas","net_roas","roas"],
-    total_acos: ["net_total_acos","net_acos","acos"],
-    total_transaction_cost: ["net_total_transaction_cost","net_transaction_cost"],
-    total_order_pay_cnt: ["net_total_order_pay_cnt","net_order_pay_cnt","order_pay_cnt"],
+    ad_spend_all: ["ad_spend","spend_all","total_ad_spend","total_spend","spend","cost_all","total_cost"],
+    net_ad_spend: ["net_ad_spend_all","net_spend_all","net_spend","net_total_spend","net_cost_all","net_cost"],
+    total_order_pay_amt: ["net_total_order_pay_amt","net_order_pay_amt_all","all_net_order_pay_amt","total_net_order_pay_amt","net_order_pay_amt","order_pay_amt_all","net_pay_amt_all","net_gmv_all","order_pay_amt","net_gmv","gmv","total_gmv","net_sales_amt","pay_amt_all"],
+    total_roas: ["net_total_roas","net_roas_all","all_net_roas","total_net_roas","net_roas","roas_all","roas"],
+    total_acos: ["net_total_acos","net_acos_all","all_net_acos","total_net_acos","net_acos","acos_all","acos"],
+    total_transaction_cost: ["net_total_transaction_cost","net_transaction_cost_all","all_net_transaction_cost","total_net_transaction_cost","net_transaction_cost","transaction_cost_all","net_order_cost","net_cost_per_order","net_cpa","cpa_all"],
+    total_order_pay_cnt: ["net_total_order_pay_cnt","net_order_pay_cnt_all","all_net_order_pay_cnt","total_net_order_pay_cnt","net_order_pay_cnt","order_pay_cnt_all","order_pay_cnt","net_order_cnt","net_sub_order_cnt"],
   };
+  const adsLabelMap = [
+    ["net_ad_spend", /^净总花费/],
+    ["ad_spend_all", /^总花费/],
+    ["total_order_pay_amt", /申报价销售额|净销售额|全域销售额|GMV/i],
+    ["total_roas", /投资回报率|ROAS/i],
+    ["total_acos", /净?费比|ACOS/i],
+    ["total_transaction_cost", /每笔成交花费|单笔成交花费|成交花费/],
+    ["total_order_pay_cnt", /子订单量|成交订单|支付订单/],
+  ];
   const adsMetricKeys = new Set(Object.entries(adsAliases).flatMap(([key, aliases]) => [key,...aliases]));
   const adsSummaryKeys = ["reports_summary","net_reports_summary","summary","overview","report_summary",
     "total_summary","data_summary","data"];
-  const adsTimePairs = [["start_ts","end_ts"],["startTime","endTime"],["start_time","end_time"],
-    ["begin_ts","end_ts"],["start_date","end_date"],["beginTime","endTime"]];
+  const adsTimePairs = [["start_ts","end_ts"],["startTs","endTs"],["startTime","endTime"],["start_time","end_time"],
+    ["begin_ts","end_ts"],["beginTs","endTs"],["begin_time","end_time"],["beginTime","endTime"],
+    ["start_date","end_date"],["startDate","endDate"],["begin_date","end_date"],["beginDate","endDate"],
+    ["query_start_ts","query_end_ts"],["query_start_time","query_end_time"],
+    ["stat_start_ts","stat_end_ts"],["stat_start_time","stat_end_time"]];
   const adsRangeKey = key => /^(?:date|time)_?range$/i.test(key);
   const adsObservations = [], adsDiagnostics = [], adsReplayIds = new Set();
   let latestAdsSummaryTemplate = null;
@@ -155,7 +167,7 @@
     } catch { return null; }
   };
   const adsReadPath = pathname =>
-    /^(?:query|get|fetch|search|list|report|overview|summary|statistics|metrics|(?:total|data)[_-])/i.test(pathname.split("/").at(-1)) &&
+    /^(?:query|get|fetch|search|list|report|overview|summary|statistics|metrics|ads?_detail|(?:total|data)[_-])/i.test(pathname.split("/").at(-1)) &&
     !/(?:^|\/|_)(?:create|update|delete|remove|switch|enable|disable|publish|submit|save|edit|close|stop|start|add|pause|resume|change|modify|set)(?:[\/_A-Z-]|$)/.test(pathname) &&
     !/\/coconut\/(?:account\/|mall\/query_mall_detail\b)/i.test(pathname);
   const safeAdsUrl = url => {
@@ -184,22 +196,69 @@
       const display = adsDisplayValue(metric);
       return display === null ? null : {val:null,trans_val:display};
     }
-    if (!Object.hasOwn(metric,"val") && !Object.hasOwn(metric,"trans_val")) return null;
-    const val = Number.isSafeInteger(metric.val) || typeof metric.val === "string" && /^-?\d+$/.test(metric.val.trim()) && Number.isSafeInteger(Number(metric.val))
-      ? metric.val : null;
-    return {val,trans_val:adsDisplayValue(metric.trans_val) ?? adsDisplayValue(metric.val) ?? "--"};
+    const rawVal = ["val","value","raw_val","raw_value","origin_val","num","amount"].find(key => Object.hasOwn(metric,key));
+    const rawDisplay = ["trans_val","fmt_val","format_val","display_val","display_value","show_val","str_val","text","formatted_val"].find(key => Object.hasOwn(metric,key));
+    if (!rawVal && !rawDisplay) return null;
+    const candidate = rawVal ? metric[rawVal] : null;
+    const val = Number.isSafeInteger(candidate) || typeof candidate === "string" && /^-?\d+$/.test(candidate.trim()) && Number.isSafeInteger(Number(candidate))
+      ? candidate : null;
+    return {val,trans_val:(rawDisplay ? adsDisplayValue(metric[rawDisplay]) : null) ?? adsDisplayValue(candidate) ?? "--"};
   };
   const usableAdsMetric = metric => metric && (metric.val !== null || !["--","—"].includes(metric.trans_val));
+  const adsCanonicalKey = key => {
+    if (adsMetricKeys.has(key)) return key;
+    const text = String(key || "").trim();
+    if (!text) return "";
+    for (const [canonical, pattern] of adsLabelMap) if (pattern.test(text)) return canonical;
+    const lower = text.toLowerCase();
+    if (/^net.*(?:ad_?)?(?:spend|cost)(?:_all)?$/.test(lower)) return "net_ad_spend";
+    if (/^(?:total_?)?(?:ad_?)?(?:spend|cost)(?:_all)?$/.test(lower)) return "ad_spend_all";
+    if (/(?:order_?pay_?amt|pay_?amt|sales_?amt|gmv)/.test(lower) && !/rate|ratio|cnt|num|cost/.test(lower)) return "total_order_pay_amt";
+    if (/(?:^|_)roas(?:_|$)/.test(lower) && !/type|advice|target|num|cnt/.test(lower)) return "total_roas";
+    if (/(?:^|_)acos(?:_|$)/.test(lower) && !/type|target|num|cnt/.test(lower)) return "total_acos";
+    if (/(?:transaction_?cost|cost_?per_?order|order_?cost|cpa)/.test(lower)) return "total_transaction_cost";
+    if (/(?:order_?pay_?cnt|sub_?order_?cnt|pay_?order_?cnt|order_?cnt)/.test(lower) && !/refund|rate|ratio/.test(lower)) return "total_order_pay_cnt";
+    return "";
+  };
+  const adsArrayToMap = items => {
+    if (!Array.isArray(items) || !items.length || items.length > 80) return null;
+    const mapped = {};
+    for (const item of items) {
+      if (!adsObject(item)) continue;
+      const keyField = ["key","field","code","column","column_key","metric","metric_key","name","field_name","data_index","en_name","title","label","metric_name"]
+        .map(k => item[k]).find(v => typeof v === "string" && v.trim());
+      if (!keyField) continue;
+      const canonical = adsCanonicalKey(keyField);
+      const outKey = canonical || (adsSafeKey(keyField) ? keyField : "");
+      const metric = adsMetricValue(item);
+      if (outKey && metric && (!mapped[outKey] || !usableAdsMetric(mapped[outKey]) && usableAdsMetric(metric))) {
+        mapped[outKey] = metric;
+      }
+    }
+    return Object.keys(mapped).length ? mapped : null;
+  };
   function extractAdsSummary(payload) {
     const result = payload?.result;
     const match = (value, path) => {
+      if (Array.isArray(value)) {
+        const mapped = adsArrayToMap(value);
+        return mapped ? match(mapped, path) : null;
+      }
       if (!adsObject(value)) return null;
-      const metrics = Object.entries(value).flatMap(([key, metric]) => {
-        const normalized = adsSafeKey(key) && (adsMetricKeys.has(key) || adsObject(metric)) && adsMetricValue(metric);
-        return normalized ? [[key,normalized]] : [];
-      });
-      if (metrics.filter(([key, metric]) => adsMetricKeys.has(key) && usableAdsMetric(metric)).length < 2) return null;
-      return {values:Object.fromEntries(metrics),path};
+      const entries = [];
+      for (const [key, metric] of Object.entries(value)) {
+        const canonical = adsCanonicalKey(key);
+        const normalized = adsSafeKey(key) && (canonical || adsObject(metric)) && adsMetricValue(metric);
+        if (!normalized) continue;
+        entries.push([key, normalized]);
+        if (canonical && canonical !== key) entries.push([canonical, normalized]);
+      }
+      const values = {};
+      for (const [key, metric] of entries) {
+        if (!values[key] || !usableAdsMetric(values[key]) && usableAdsMetric(metric)) values[key] = metric;
+      }
+      if (Object.entries(values).filter(([key, metric]) => adsMetricKeys.has(key) && usableAdsMetric(metric)).length < 2) return null;
+      return {values, path};
     };
     for (const key of adsSummaryKeys) {
       const summary = match(result?.[key],["result",key]);
@@ -213,13 +272,31 @@
       // Metric rows inside lists are individual campaigns, not shop totals.
       if (depth < 4 && adsObject(value)) {
         for (const [key, child] of Object.entries(value)) {
-          if (adsSafeKey(key) && adsObject(child)) queue.push([child,[...path,key],depth+1]);
+          if (adsSafeKey(key) && (adsObject(child) || (/(?:summary|overview|metric|indicator|card|total)/i.test(key) && Array.isArray(child)))) {
+            queue.push([child,[...path,key],depth+1]);
+          }
           if (queue.length >= 256) break;
         }
       }
     }
     return null;
   }
+  const adsShapeSummary = value => {
+    if (value === null) return "null";
+    if (value === undefined) return "undefined";
+    if (Array.isArray(value)) {
+      const sample = value[0];
+      return `array(${value.length})` + (adsObject(sample) ? `[0:{${adsFields(sample).slice(0,8).join(",")}}]` : "");
+    }
+    if (!adsObject(value)) return typeof value;
+    const keys = adsFields(value).slice(0,12).map(k => {
+      const child = value[k];
+      if (adsObject(child)) return `${k}{${adsFields(child).slice(0,4).join(",")}}`;
+      if (Array.isArray(child)) return `${k}[${child.length}]`;
+      return k;
+    });
+    return `object{${keys.join(",")}}`;
+  };
   const adsTimeFormat = value => {
     if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)) return "date";
     if (!/^\d{10,13}$/.test(String(value))) return null;
@@ -242,6 +319,7 @@
   const describeAdsRequest = (url, body, data) => ({
     pathname:url.pathname, queryKeys:[...new Set(url.searchParams.keys())].filter(adsSafeKey).slice(0,18),
     requestKeys:adsFields(body), topKeys:adsFields(data), resultKeys:adsFields(data?.result),
+    summaryShape:adsShapeSummary(data?.result?.summary ?? data?.result?.reports_summary),
   });
   const adsSucceeded = data => data?.success === true ||
     (data?.success == null && data?.result != null && Number(data.error_code ?? data.errorCode ?? 0) === 0);
@@ -1728,8 +1806,8 @@
     const keys = items => items.join(", ") || "无";
     const diagnostic = describeAdsRequest(new URL(url,adsOrigin),body,data);
     const observed = [...new Map(adsDiagnostics.map(item => [item.pathname,item])).values()].slice(-4)
-      .map(item => `${item.pathname} [${keys(item.resultKeys)}]`);
-    return `（接口 ${diagnostic.pathname}；请求键：${keys([...diagnostic.queryKeys,...diagnostic.requestKeys])}；响应键：${keys(diagnostic.topKeys)}；result键：${keys(diagnostic.resultKeys)}；已观测：${keys(observed)}）`;
+      .map(item => `${item.pathname}(req:${keys(item.requestKeys)};summary:${item.summaryShape})`);
+    return `（接口 ${diagnostic.pathname}；请求键：${keys([...diagnostic.queryKeys,...diagnostic.requestKeys])}；summary形态：${diagnostic.summaryShape}；result键：${keys(diagnostic.resultKeys)}；已观测：${keys(observed)}）`;
   };
   async function adsReports({dates, requestHeaders = {}, capturedPayload = null, capturedUrl = "", mallId = "", batchOffset = 0, totalDays}) {
     const expected = String(mallId || "");
