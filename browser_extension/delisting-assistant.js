@@ -19,6 +19,10 @@
   const state = {
     running: false,
     paused: false,
+    pauseReason: '',
+    cooldownMs: 0,
+    autoResume: false,
+    activeStatus: '',
     stopping: false,
     completed: 0,
     failed: 0,
@@ -87,7 +91,7 @@
     </style>
     <section class="bda-panel bda-hidden" aria-label="商品批量下架助手">
       <header class="bda-head">
-        <div><span class="bda-title">商品批量下架助手</span><span class="bda-version">工作台版 0.25.0</span></div>
+        <div><span class="bda-title">商品批量下架助手</span><span class="bda-version">工作台版 0.28.8</span></div>
         <button class="bda-icon-btn" data-act="hide" title="收起" type="button">−</button>
       </header>
       <div class="bda-body">
@@ -195,10 +199,32 @@
     clearHistory: $('[data-act="clear-history"]'),
     keepFailed: $('[data-act="keep-failed"]')
   };
+  function applyPauseState(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    if ('paused' in payload) state.paused = Boolean(payload.paused);
+    if ('stopping' in payload) state.stopping = Boolean(payload.stopping);
+    if ('reason' in payload) state.pauseReason = String(payload.reason || '');
+    if ('cooldownMs' in payload) state.cooldownMs = Math.max(0, Number(payload.cooldownMs) || 0);
+    if ('autoResume' in payload) state.autoResume = Boolean(payload.autoResume);
+    if (workerMode) {
+      if (state.paused) updateStatus(pauseBannerText(), {keepActive: true});
+      else if (state.activeStatus && !state.stopping) updateStatus(state.activeStatus);
+    }
+  }
+
+  function pauseBannerText() {
+    if (state.pauseReason) {
+      if (state.autoResume && state.cooldownMs > 0) {
+        return `平台繁忙，约 ${Math.ceil(state.cooldownMs / 1000)} 秒后自动继续…`;
+      }
+      return state.autoResume ? state.pauseReason : `已暂停（${state.pauseReason}，请回发起页点继续）`;
+    }
+    return '已暂停（请回发起页点继续）';
+  }
+
   chrome.runtime.onMessage?.addListener((message, sender) => {
     if (sender.id !== chrome.runtime.id || message?.type !== 'DELISTING_CONTROL_STATE' || message.runId !== state.runId) return;
-    state.paused = Boolean(message.paused);
-    state.stopping = Boolean(message.stopping);
+    applyPauseState(message);
   });
   if (workerMode) {
     runWorker().catch(error => updateStatus(error.message));
@@ -607,10 +633,11 @@
       throw Error('无有效下架会话');
     }
     try {
-      const {config, mallId, stop, paused} = await runMessage('DELISTING_WORKER_REGISTER');
+      const registered = await runMessage('DELISTING_WORKER_REGISTER');
+      const {config, mallId, stop} = registered;
       if (stop) return;
       state.mallId = mallId;
-      state.paused = Boolean(paused);
+      applyPauseState(registered);
       await formalLoop(config);
     } catch (error) {
       await runMessage('DELISTING_WORKER_FAULT', {message: error.message, code: error.code}).catch(() => {});
@@ -625,10 +652,12 @@
       const claim = await runMessage('DELISTING_WORKER_CLAIM');
       if (claim.stop) return;
       if (!claim.id) {
-        if (workerMode) updateStatus(claim.paused ? '已暂停' : '等待编号');
+        applyPauseState({paused: Boolean(claim.paused), reason: claim.reason || '', cooldownMs: claim.cooldownMs || 0, autoResume: Boolean(claim.autoResume)});
+        if (workerMode) updateStatus(claim.paused ? pauseBannerText() : '等待编号', {keepActive: Boolean(claim.paused)});
         await sleep(250);
         continue;
       }
+      applyPauseState({paused: false, reason: '', cooldownMs: 0, autoResume: false});
       state.current = claim.id;
       if (workerMode) updateStatus(`处理中 ${claim.id}`);
       let error;
@@ -665,28 +694,45 @@
       const answer = await runMessage('DELISTING_WORKER_GATE', {id, phase});
       if (answer.stop || state.stopping) throw stopped();
       if (answer.permitted) {
-        if (phase !== 'prepare' && state.paused) throw Error('任务已暂停，请核实当前编号');
+        applyPauseState({paused: false, reason: '', cooldownMs: 0, autoResume: false});
         return;
       }
       if (!answer.paused) break;
-      await sleep(150);
+      applyPauseState(answer);
+      await sleep(200);
     }
     throw stopped();
   }
 
-  async function ensureChatReady() {
-    updateStatus('正在打开客服会话…');
-    if (chatText('发商品')) return;
+  function findServiceEntry() {
+    const exact = findByText('客服', { exact: true });
+    if (exact) return exact;
+    return queryDeep('button,a,[role="button"],[title*="客服"],[aria-label*="客服"],[class*="customer-service"],[class*="service-float"]')
+      .find(el => !excluded(el) && isVisible(el) && /客服/.test(
+        `${briefText(el)} ${el.getAttribute('title') || ''} ${el.getAttribute('aria-label') || ''}`
+      )) || null;
+  }
 
-    if (!findByText('联系官方客服', { exact: true })) {
-      const service = await waitFor(() => findByText('客服', { exact: true }), 8000, '未找到顶部“客服”入口');
+  async function ensureChatReady({forceRefresh = false} = {}) {
+    updateStatus(forceRefresh ? '正在刷新客服下架入口…' : '正在打开客服会话…');
+    if (!forceRefresh && chatText('发商品', {latest: true})) return;
+
+    // Stagger concurrent startup slightly so multiple tiled workers do not collide on chat open.
+    const idx = Number(workerIndex) || 1;
+    if (!forceRefresh && workerMode && idx > 1 && !findChatEditor()) {
+      await sleep((idx - 1) * 450);
+      if (chatText('发商品', {latest: true})) return;
+    }
+
+    if (!findChatEditor() && !findByText('联系官方客服', { exact: true })) {
+      const service = await waitFor(findServiceEntry, 8000, '未找到“客服”入口');
       safeClick(service);
     }
 
     const contactOrChat = await waitFor(() =>
       findByText('联系官方客服', { exact: true }) ||
       findChatEditor() ||
-      chatText('发商品'),
+      (!forceRefresh ? chatText('发商品', {latest: true}) : null),
     12000, '客服面板未打开');
 
     if (normalizedText(contactOrChat) === '联系官方客服') {
@@ -694,17 +740,24 @@
     }
 
     const next = await waitFor(() => {
-      const entry = chatText('发商品');
-      if (entry) return {entry};
+      if (!forceRefresh) {
+        const entry = chatText('发商品', {latest: true});
+        if (entry) return {entry};
+      }
       const editor = findChatEditor();
       return editor ? {editor} : null;
     }, 15000, '未找到客服消息输入框');
     if (next.entry) return;
     const {editor} = next;
+    const priorEntries = new Set(chatTextCandidates('发商品'));
     setControlValue(editor, '商品下架');
-    const send = await waitFor(() => chatText('发送'), 5000, '未找到客服“发送”按钮');
+    const send = await waitFor(() => chatText('发送', {latest: true}), 5000, '未找到客服“发送”按钮');
     safeClick(send);
-    await waitFor(() => chatText('发商品'), 20000, '客服未返回“发商品”入口，请稍后重试');
+    await waitFor(() => {
+      const current = chatTextCandidates('发商品');
+      const fresh = current.find(node => !priorEntries.has(node));
+      return fresh || (!forceRefresh && current.at(-1)) || null;
+    }, 20000, '客服未返回“发商品”入口，请稍后重试');
     log('客服下架入口已准备好');
   }
 
@@ -733,9 +786,18 @@
 
     let dialog = findDelistingDialog();
     if (!dialog) {
-      const sendProduct = await waitFor(() => chatText('发商品'), 12000, '未找到“发商品”入口');
+      const sendProduct = await waitFor(() => chatText('发商品', {latest: true}), 12000, '未找到“发商品”入口');
       safeClick(sendProduct);
-      dialog = await waitFor(findDelistingDialog, 12000, '下架商品表单未弹出');
+      try {
+        dialog = await waitFor(findDelistingDialog, 6000, '下架商品表单未弹出');
+      } catch (firstError) {
+        if (firstError?.code || state.stopping) throw firstError;
+        // Older “发商品” links in long chat history may expire; request a fresh card once.
+        await ensureChatReady({forceRefresh: true});
+        const freshEntry = await waitFor(() => chatText('发商品', {latest: true}), 8000, '未找到新的“发商品”入口');
+        safeClick(freshEntry);
+        dialog = await waitFor(findDelistingDialog, 12000, '下架商品表单未弹出');
+      }
     }
 
     await selectField(dialog, '商品ID', config.idType);
@@ -817,9 +879,17 @@
   const CHAT_SELECTOR = '[data-chat],[class*="chat-panel"],[class*="ChatPanel"],[class*="chat-container"],[class*="ChatContainer"]';
   const OWN_SURFACE = `#${ROOT_ID},#wbPanelManager,#temuCollectorRoot`;
 
+  const REAL_TOAST_SELECTOR = '[role="alert"],[role="status"],[aria-live],.el-message,.ant-message-notice,[class*="Toast"],[class*="toast"]';
+
+  function isChatHistoryNoise(element) {
+    if (!element || element.matches?.(REAL_TOAST_SELECTOR)) return false;
+    if (chatScope?.isConnected && insideScope(element, chatScope)) return true;
+    return Boolean(element.closest?.(CHAT_SELECTOR));
+  }
+
   function submissionNotices() {
     const options = {exact: false, selector: NOTICE_SELECTOR, keepNode: true};
-    const notices = textCandidates(['提交成功', '申请成功', '发送成功'], options);
+    const notices = textCandidates(['提交成功', '申请成功', '发送成功'], options).filter(el => !isChatHistoryNoise(el));
     return notices.filter(element => !/未提交|未申请|未发送|失败/.test(normalizedText(element)));
   }
 
@@ -829,7 +899,8 @@
 
   function submissionFailureNotices() {
     const options = {exact: false, selector: NOTICE_SELECTOR, keepNode: true};
-    return textCandidates(['下架失败', '提交失败', '申请失败', '发送失败', '操作失败', '无法下架', '不支持下架', '商品不存在', '参数错误', '编号有误'], options);
+    return textCandidates(['下架失败', '提交失败', '申请失败', '发送失败', '操作失败', '无法下架', '不支持下架', '商品不存在', '参数错误', '编号有误'], options)
+      .filter(el => !isChatHistoryNoise(el));
   }
 
   function newSubmissionFailure(previous) {
@@ -949,11 +1020,17 @@
     return null;
   }
 
-  function chatText(text) {
-    const local = chatScope?.isConnected ? findByText(text, {within: chatScope}) : null;
-    const found = local || findByText(text);
-    if (found) chatScope = found.closest(CHAT_SELECTOR) || chatScope;
+  function chatTextCandidates(text) {
+    const local = chatScope?.isConnected ? textCandidates(text, {within: chatScope}) : [];
+    const found = local.length ? local : textCandidates(text);
+    const pick = found.at(-1);
+    if (pick) chatScope = pick.closest(CHAT_SELECTOR) || chatScope;
     return found;
+  }
+
+  function chatText(text, {latest = false} = {}) {
+    const candidates = chatTextCandidates(text);
+    return (latest ? candidates.at(-1) : candidates[0]) || null;
   }
 
   function findNativeSelectNearLabel(dialog, labelText) {
@@ -1152,10 +1229,12 @@
   }
 
   function platformIssue() {
-    const options = {exact: false, selector: NOTICE_SELECTOR};
-    const limited = findByText(['请求过于频繁', '操作过于频繁', '操作频繁', '系统繁忙', '请求频繁'], options);
+    const options = {exact: false, selector: NOTICE_SELECTOR, keepNode: true};
+    const limited = textCandidates(['请求过于频繁', '操作过于频繁', '操作频繁', '系统繁忙', '请求频繁'], options)
+      .find(el => !isChatHistoryNoise(el));
     if (limited) return Object.assign(Error(normalizedText(limited)), {code: 'rateLimited'});
-    const disconnected = findByText(['客服连接断开', '服务不可用', '客服已断开'], options);
+    const disconnected = textCandidates(['客服连接断开', '服务不可用', '客服已断开'], options)
+      .find(el => !isChatHistoryNoise(el));
     if (disconnected) return Object.assign(Error(normalizedText(disconnected)), {code: 'disconnected'});
     return null;
   }
@@ -1180,7 +1259,26 @@
   }
 
   async function waitWhilePaused() {
-    while (state.paused && !state.stopping) await sleep(150);
+    let lastPing = 0;
+    while (state.paused && !state.stopping) {
+      if (workerMode) updateStatus(pauseBannerText(), {keepActive: true});
+      if (state.runId && Date.now() - lastPing >= 350) {
+        lastPing = Date.now();
+        try {
+          const ping = await runMessage('DELISTING_WORKER_PING');
+          applyPauseState(ping);
+          if (ping.stop || ping.stopping) {
+            state.stopping = true;
+            break;
+          }
+          if (!state.paused) break;
+        } catch {}
+      }
+      await sleep(150);
+    }
+    if (workerMode && !state.paused && !state.stopping && state.activeStatus) {
+      updateStatus(state.activeStatus);
+    }
   }
 
   async function sleep(ms) {
@@ -1212,8 +1310,9 @@
     if (!running) els.pause.textContent = '暂停';
   }
 
-  function updateStatus(message) {
+  function updateStatus(message, {keepActive = false} = {}) {
     if (workerMode) {
+      if (!keepActive) state.activeStatus = message;
       root.textContent = `下架 Worker #${workerIndex || '?'} · ${message}`;
       return;
     }

@@ -14,7 +14,7 @@
     'DELISTING_HISTORY_READ', 'DELISTING_CLEAR_HISTORY', 'DELISTING_CLEAR_PENDING',
     'DELISTING_PREVIEW', 'DELISTING_START', 'DELISTING_STATUS', 'DELISTING_CONTROL',
     'DELISTING_WORKER_REGISTER', 'DELISTING_WORKER_CLAIM', 'DELISTING_WORKER_GATE',
-    'DELISTING_WORKER_REPORT', 'DELISTING_WORKER_FAULT'
+    'DELISTING_WORKER_REPORT', 'DELISTING_WORKER_FAULT', 'DELISTING_WORKER_PING'
   ]);
   const MAX_HISTORY = 2000;
   const validId = id => typeof id === 'string' && /^[A-Za-z0-9_-]{4,}$/.test(id);
@@ -163,10 +163,54 @@
     };
   }
 
+  function clearResumeTimer(run) {
+    if (run?.resumeTimer != null && typeof clearTimeout === 'function') {
+      clearTimeout(run.resumeTimer);
+    }
+    if (run) run.resumeTimer = null;
+  }
+
   function alertWorkers(run) {
-    const message = {type: 'DELISTING_CONTROL_STATE', runId: run.id, paused: run.paused, stopping: run.stopping};
+    const message = {
+      type: 'DELISTING_CONTROL_STATE', runId: run.id, paused: run.paused, stopping: run.stopping,
+      reason: run.reason, cooldownMs: Math.max(0, run.cooldownUntil - Date.now()),
+      autoResume: Boolean(run.autoResumeAt && !run.manualPaused)
+    };
     for (const worker of run.workers.values()) {
       if (worker.registered && !worker.retired) chrome.tabs.sendMessage?.(worker.tabId, message)?.catch(() => {});
+    }
+  }
+
+  function maybeAutoResume(run) {
+    if (!run || run.done || run.stopping || !run.paused || run.manualPaused || !run.autoResumeAt) return false;
+    if (Date.now() < run.autoResumeAt) return false;
+    clearResumeTimer(run);
+    run.paused = false;
+    run.autoResumeAt = 0;
+    run.cooldownUntil = 0;
+    run.reason = '';
+    addLog(run, '平台冷却结束，已自动恢复执行');
+    alertWorkers(run);
+    return true;
+  }
+
+  function pauseForRateLimit(run) {
+    if (!run || run.stopping || run.done) return;
+    run.rateLimitHits = (run.rateLimitHits || 0) + 1;
+    const cooldownMs = run.rateLimitHits <= 1 ? 3000 : run.rateLimitHits === 2 ? 6000 : 10000;
+    run.paused = true;
+    run.cooldownUntil = Date.now() + cooldownMs;
+    run.autoResumeAt = run.manualPaused ? 0 : run.cooldownUntil;
+    run.reason = run.manualPaused
+      ? '用户已暂停'
+      : `平台提示频繁或繁忙，${Math.ceil(cooldownMs / 1000)} 秒后自动继续`;
+    addLog(run, run.reason);
+    alertWorkers(run);
+    clearResumeTimer(run);
+    if (!run.manualPaused && typeof setTimeout === 'function') {
+      run.resumeTimer = setTimeout(() => {
+        serial(() => { maybeAutoResume(run); }).catch(() => {});
+      }, cooldownMs + 80);
     }
   }
 
@@ -185,6 +229,7 @@
   async function finishIfReady(run) {
     if (run.done || [...run.workers.values()].some(worker => worker.claim)) return;
     if (!run.stopping && run.ids.length) return;
+    clearResumeTimer(run);
     run.done = true;
     addLog(run, run.stopping ? '已安全停止' : '处理完成');
     await Promise.all([...run.workers.values()].map(closeWorker));
@@ -194,8 +239,12 @@
 
   function stop(run, reason) {
     if (run.stopping) return;
+    clearResumeTimer(run);
     run.stopping = true;
     run.paused = false;
+    run.manualPaused = false;
+    run.autoResumeAt = 0;
+    run.cooldownUntil = 0;
     run.reason = reason;
     addLog(run, reason);
     alertWorkers(run);
@@ -214,6 +263,7 @@
   }
 
   async function tick(run) {
+    maybeAutoResume(run);
     for (const worker of run.workers.values()) {
       if (!worker.retired && !worker.registered && worker.deadline <= Date.now()) {
         await retire(run, worker, '登录或页面初始化超时');
@@ -229,7 +279,8 @@
     const run = {
       id: crypto.randomUUID(), owner: tab.id, origin: sellerUrl(tab.url).origin, mallId: mall.mallId, store: mall.store,
       config, ids: requested.ids, total: requested.ids.length, workers: new Map(), completed: 0, failedIds: [], pendingIds: [],
-      paused: false, stopping: false, done: false, cooldownUntil: 0, reason: '', logs: [], failures: 0
+      paused: false, manualPaused: false, autoResumeAt: 0, resumeTimer: null, rateLimitHits: 0,
+      stopping: false, done: false, cooldownUntil: 0, reason: '', logs: [], failures: 0
     };
     if (!count) return {...requested, runId: null};
     activeRun = run;
@@ -300,6 +351,16 @@
       await finishIfReady(run);
       return {status: snapshot(run)};
     }
+    if (message.code === 'rateLimited' && !claim.noRetry) {
+      // Transient throttling before submission: return the ID to the queue and auto-resume after cooldown.
+      run.ids.unshift(claim.id);
+      worker.claim = null;
+      addLog(run, `窗口 #${worker.index} · ${claim.id}：触发平台繁忙提示，已放回队列待冷却后继续`);
+      pauseForRateLimit(run);
+      if (run.rateLimitHits >= 6) stop(run, '平台连续限流 6 次，已安全停止，请稍后重试');
+      await finishIfReady(run);
+      return {ok: true, status: snapshot(run)};
+    }
     const success = Boolean(message.ok && claim.noRetry);
     const description = String(message.message || (success ? '提交成功' : '流程失败')).slice(0, 300);
     const {history, pending} = await records();
@@ -314,6 +375,7 @@
     if (success) {
       run.completed += 1;
       run.failures = 0;
+      run.rateLimitHits = 0;
       worker.failures = 0;
     } else {
       (claim.noRetry ? run.pendingIds : run.failedIds).push(claim.id);
@@ -322,11 +384,7 @@
       if (message.code === 'disconnected') stop(run, '客服连接断开，已安全停止');
       if (message.code === 'shopChanged') stop(run, '店铺发生变化，已安全停止');
       if (message.code === 'rateLimited' && !run.stopping) {
-        run.paused = true;
-        run.cooldownUntil = Date.now() + 3000;
-        run.reason = '平台提示频繁或繁忙，已自动暂停，冷却后可继续';
-        addLog(run, run.reason);
-        alertWorkers(run);
+        pauseForRateLimit(run);
       }
       if (run.failures >= 5) stop(run, '连续失败 5 次，已安全停止');
       if (worker.failures >= 3 || message.code === 'dialogPending') await retire(run, worker, '连续失败或存在待核实弹窗');
@@ -373,11 +431,18 @@
       if (!run.done && type === 'DELISTING_CONTROL') {
         if (message.action === 'stop') stop(run, '用户请求安全停止');
         if (!run.stopping && message.action === 'pause') {
+          clearResumeTimer(run);
           run.paused = true;
+          run.manualPaused = true;
+          run.autoResumeAt = 0;
           run.reason = '用户已暂停';
         }
         if (!run.stopping && message.action === 'resume' && Date.now() >= run.cooldownUntil) {
+          clearResumeTimer(run);
           run.paused = false;
+          run.manualPaused = false;
+          run.autoResumeAt = 0;
+          run.cooldownUntil = 0;
           run.reason = '';
         }
         alertWorkers(run);
@@ -398,25 +463,45 @@
       if (!await checkShop(tab, run, worker) || run.stopping) return {stop: true};
       worker.registered = true;
       worker.instance = message.workerInstance;
-      return {config: run.config, mallId: run.mallId, paused: run.paused};
+      maybeAutoResume(run);
+      return {
+        config: run.config, mallId: run.mallId, paused: run.paused, reason: run.reason,
+        cooldownMs: Math.max(0, run.cooldownUntil - Date.now()),
+        autoResume: Boolean(run.autoResumeAt && !run.manualPaused)
+      };
     }
     if (!worker.registered || !worker.main && worker.instance !== message.workerInstance) throw Error('工作窗口尚未注册');
+    if (type === 'DELISTING_WORKER_PING') {
+      maybeAutoResume(run);
+      return {
+        paused: run.paused, stopping: run.stopping, reason: run.reason,
+        cooldownMs: Math.max(0, run.cooldownUntil - Date.now()),
+        autoResume: Boolean(run.autoResumeAt && !run.manualPaused)
+      };
+    }
     if (type === 'DELISTING_WORKER_FAULT') {
       if (message.code === 'disconnected') stop(run, '客服连接断开，已安全停止');
       if (message.code === 'rateLimited' && !run.stopping) {
-        run.paused = true;
-        run.cooldownUntil = Date.now() + 3000;
-        run.reason = '平台提示频繁或繁忙，已自动暂停，冷却后可继续';
-        addLog(run, run.reason);
-        alertWorkers(run);
-        return {paused: true};
+        pauseForRateLimit(run);
+        return {
+          paused: true, reason: run.reason,
+          cooldownMs: Math.max(0, run.cooldownUntil - Date.now()),
+          autoResume: Boolean(run.autoResumeAt && !run.manualPaused)
+        };
       }
       await retire(run, worker, String(message.message || '工作窗口流程失败').slice(0, 300));
       return {stop: true};
     }
     if (type === 'DELISTING_WORKER_REPORT') return report(run, worker, message);
+    maybeAutoResume(run);
     if (run.stopping) return {stop: true};
-    if (run.paused) return {paused: true};
+    if (run.paused) {
+      return {
+        paused: true, reason: run.reason,
+        cooldownMs: Math.max(0, run.cooldownUntil - Date.now()),
+        autoResume: Boolean(run.autoResumeAt && !run.manualPaused)
+      };
+    }
     if (!await checkShop(tab, run, worker)) return {stop: true};
 
     if (type === 'DELISTING_WORKER_CLAIM') {

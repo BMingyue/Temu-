@@ -434,3 +434,126 @@ test('dialog close without toast still succeeds cleanly while failure toast fail
     await browser.close();
   }
 });
+
+test('pre-apply rate limit requeues ID and auto-resumes after cooldown while manual pause stays manual', async () => {
+  const app = coordinator();
+  const {call} = await app.start(['6111', '6222'], {concurrency: 2, windowMode: 'tabs'});
+  const workers = app.opened.map(item => item.tab.id);
+  await Promise.all(workers.map(id => call(id, 'WORKER_REGISTER')));
+  const claim0 = await call(workers[0], 'WORKER_CLAIM');
+  assert.equal(claim0.id, '6111');
+  // Rate limit during ensureChatReady (before apply lock) returns 6111 to queue instead of failing it.
+  await call(workers[0], 'WORKER_REPORT', {id: '6111', ok: false, code: 'rateLimited'});
+  const during = await call(workers[0], 'WORKER_PING');
+  assert.equal(during.paused, true);
+  assert.equal(during.autoResume, true);
+  assert(during.cooldownMs > 0);
+  const blockedClaim = await call(workers[1], 'WORKER_CLAIM');
+  assert.equal(blockedClaim.paused, true);
+  assert.match(blockedClaim.reason, /自动继续/);
+
+  // After cooldown passes, ping/claim auto-resumes and re-issues 6111.
+  app.advance(3100);
+  const after = await call(workers[0], 'WORKER_PING');
+  assert.equal(after.paused, false);
+  const reclaimed = await call(workers[0], 'WORKER_CLAIM');
+  assert.equal(reclaimed.id, '6111');
+  assert.deepEqual((await call(1, 'STATUS')).status.failedIds, []);
+
+  // Manual user pause must NOT auto-resume even after advancing time.
+  await call(1, 'CONTROL', {action: 'pause'});
+  app.advance(15000);
+  const stillPaused = await call(workers[1], 'WORKER_PING');
+  assert.equal(stillPaused.paused, true);
+  assert.equal(stillPaused.autoResume, false);
+});
+
+test('worker ignores chat-history noise, recovers expired 发商品 links when chat is open, and wakes from cooldown via ping', async () => {
+  const browser = await chromium.launch({
+    executablePath: process.env.WORKBENCH_TEST_CHROME || path.resolve('runtime/gpt-chrome/chrome-win64/chrome.exe'),
+    headless: true
+  });
+  try {
+    const app = coordinator();
+    const {call} = await app.start(['7111', '7222'], {concurrency: 2, windowMode: 'tabs'});
+    const w1 = app.opened[0].tab.id;
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const url = app.tabs.get(w1).url;
+    const noisyHtml = `<!doctype html><html><body>
+      <div data-chat class="chat-panel">
+        <div class="chat-message-item">历史消息：系统繁忙，下架失败，请稍后重试</div>
+        <button id="expired-entry">发商品</button>
+        <textarea id="chat-input" placeholder="请用文字简单描述您遇到的问题"></textarea>
+        <button id="chat-send">发送</button>
+      </div>
+      <section id="form" role="dialog" hidden>
+        <h2>发送下架商品信息</h2>
+        <div><label>商品ID</label><button role="combobox" aria-controls="types" id="type">SKC ID</button></div>
+        <input placeholder="输入完整商品ID" id="idInput">
+        <div><label>下架原因</label><button role="combobox" aria-controls="reasons" id="reason">请选择</button></div>
+        <button id="apply">申请下架</button>
+      </section>
+      <div id="types" role="listbox" hidden><div role="option">SKU ID</div></div>
+      <div id="reasons" role="listbox" hidden><div role="option">亏损下架</div></div>
+      <section id="confirmation" role="dialog" hidden>
+        <h2>确认下架？</h2><button>取消</button><button id="confirm">确认</button>
+      </section>
+      <div id="toast" role="alert" hidden></div>
+    </body></html>`;
+    await context.route('**/*', route => route.request().url() === url
+      ? route.fulfill({status: 200, contentType: 'text/html; charset=utf-8', body: noisyHtml}) : route.abort());
+    await page.exposeFunction('delistingMessage', message => {
+      if (message.type === 'WB_SLEEP') return new Promise(resolve => setTimeout(() => resolve({ok: true}), message.ms));
+      const {type, ...payload} = message;
+      return app.send(w1, type, payload);
+    });
+    await page.goto(url);
+    await page.evaluate(() => {
+      window.fixture = {sentTexts: [], refreshed: 0, confirmed: 0, sends: []};
+      window.chrome = {runtime: {id: 'test-extension', sendMessage: message => {
+        window.fixture.sends.push(message);
+        return window.delistingMessage(message);
+      }}};
+      document.cookie = 'mallid=12345';
+      const get = id => document.getElementById(id);
+      const form = get('form');
+      // Expired link does nothing; sending "商品下架" appends a fresh working link.
+      get('chat-send').onclick = () => {
+        window.fixture.sentTexts.push(get('chat-input').value);
+        const fresh = document.createElement('button');
+        fresh.id = 'fresh-entry';
+        fresh.textContent = '发商品';
+        fresh.onclick = () => { window.fixture.refreshed++; form.hidden = false; };
+        document.querySelector('[data-chat]').appendChild(fresh);
+      };
+      for (const [trigger, portal] of [['type', 'types'], ['reason', 'reasons']]) {
+        const dropdown = get(trigger);
+        dropdown.onclick = () => {
+          get(portal).hidden = false;
+          get(portal).firstElementChild.onclick = event => {
+            dropdown.textContent = event.target.textContent;
+            get(portal).hidden = true;
+          };
+        };
+      }
+      get('apply').onclick = () => { get('confirmation').hidden = false; };
+      get('confirm').onclick = () => {
+        window.fixture.confirmed++;
+        get('confirmation').hidden = true;
+        form.hidden = true;
+        get('toast').textContent = '申请成功';
+        get('toast').hidden = false;
+      };
+    });
+    await page.addScriptTag({content: assistant});
+    await page.waitForFunction(() => window.fixture.confirmed >= 1, null, {timeout: 15000});
+    const out = await page.evaluate(() => window.fixture);
+    assert.deepEqual(out.sentTexts, ['商品下架']);
+    assert(out.refreshed >= 1);
+    assert((await call(1, 'STATUS')).status.completed >= 1);
+    await context.close();
+  } finally {
+    await browser.close();
+  }
+});
