@@ -85,7 +85,7 @@ TASK_STAGES = {
     'flow': ['flow'], 'ads': ['ads'], 'analytics': ['flow', 'ads'], 'daily_audit': ['daily_audit'],
 }
 MIN_VERSION = {'product_status': (0,19,2), 'accelerator_status': (0,20,10),
-               'full_sync': (0,21,0), 'daily_audit': (0,18,3), 'ads': (0,28,6), 'analytics': (0,28,6)}
+               'full_sync': (0,21,0), 'daily_audit': (0,18,3), 'ads': (0,28,7), 'analytics': (0,28,7)}
 LIVE = {'queued', 'running'}
 TERMINAL = {'finished', 'partial', 'cancelled', 'failed'}
 

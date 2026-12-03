@@ -30,19 +30,19 @@ class ProgressTests(unittest.TestCase):
     def read(self):
         return control.read(self.data)
 
-    def test_ads_tasks_and_failed_stage_retries_require_0285(self):
+    def test_ads_tasks_and_failed_stage_retries_require_0287(self):
         self.assertEqual(control.TASK_STAGES['full_sync'], ['products','activities','accelerators','flow'])
         for kind, stages in [('ads', ['ads']), ('analytics', ['flow','ads'])]:
             with self.subTest(kind=kind):
-                self.assertEqual(control.MIN_VERSION[kind], (0,28,6))
+                self.assertEqual(control.MIN_VERSION[kind], (0,28,7))
                 self.assertEqual(control.TASK_STAGES[kind], stages)
-                self.bridge(version='0.28.4', claim=False)
-                with self.assertRaisesRegex(ValueError, r'0\.28\.6'):
+                self.bridge(version='0.28.6', claim=False)
+                with self.assertRaisesRegex(ValueError, r'0\.28\.7'):
                     self.enqueue(task_type=kind, stages=['ads'], client_id='browser_001')
                 self.assertFalse(control.compatible({'kind':kind, 'stages':['ads']}, '0.24.0'))
         command_id = self.enqueue(task_type='analytics')
-        self.assertIsNone(self.bridge(version='0.28.4', claim=True)['command'])
-        response = self.bridge(version='0.28.6', claim=True)
+        self.assertIsNone(self.bridge(version='0.28.6', claim=True)['command'])
+        response = self.bridge(version='0.28.7', claim=True)
         self.assertEqual(response['command']['id'], command_id)
         self.assertEqual([stage['key'] for stage in response['command']['progress_state']['stages']], ['flow','ads'])
 
@@ -50,8 +50,8 @@ class ProgressTests(unittest.TestCase):
         auto = {'enabled':True, 'policy_revision':1, 'ads_error':'推广待登录',
                 'ads_finished_at':0, 'ads_retry_at':123, 'flow_error':''}
         arguments = {'claim':True, 'scheduled_stages':['ads'], 'auto_state':auto}
-        self.assertIsNone(self.bridge(version='0.28.4', **arguments)['command'])
-        result = self.bridge(version='0.28.6', **arguments)
+        self.assertIsNone(self.bridge(version='0.28.6', **arguments)['command'])
+        result = self.bridge(version='0.28.7', **arguments)
         self.assertEqual(result['command']['kind'], 'ads')
         self.assertEqual(result['command']['stages'], ['ads'])
         self.assertTrue(result['command']['scheduled'])
@@ -61,13 +61,13 @@ class ProgressTests(unittest.TestCase):
         today = datetime.now(timezone(timedelta(hours=8))).date()
         dates = {'start_date': (today - timedelta(days=180)).isoformat(), 'end_date': today.isoformat()}
         command_id = self.enqueue(task_type='ads', **dates)
-        self.assertIsNone(self.bridge(version='0.28.4', claim=True)['command'])
-        claimed = self.bridge(version='0.28.6', claim=True)['command']
+        self.assertIsNone(self.bridge(version='0.28.6', claim=True)['command'])
+        claimed = self.bridge(version='0.28.7', claim=True)['command']
         self.assertEqual(claimed['id'], command_id)
         self.assertEqual({key: claimed[key] for key in dates}, dates)
-        self.bridge(version='0.28.6', finished_id=command_id, status='failed', failed_stages=['ads'])
+        self.bridge(version='0.28.7', finished_id=command_id, status='failed', failed_stages=['ads'])
         retried = control.retry(self.data, {'command_id': command_id})
-        claimed = self.bridge(version='0.28.6', claim=True)['command']
+        claimed = self.bridge(version='0.28.7', claim=True)['command']
         self.assertEqual(claimed['id'], retried['command_id'])
         self.assertEqual({key: claimed[key] for key in dates}, dates)
 

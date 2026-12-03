@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const {readFileSync} = require('node:fs');
 const {randomUUID} = require('node:crypto');
+const {stripTypeScriptTypes} = require('node:module');
 const {test} = require('node:test');
 const vm = require('node:vm');
 
@@ -13,6 +14,9 @@ const autoKey = 'workbench.auto.v1';
 const silentKey = 'workbench.silentTabs.v1';
 const scopeKey = adsOrigin + ':123';
 const today = '2026-12-03';
+const reportsPath = '/api/v1/coconut/reports/queryReports';
+const detailPath = '/api/v1/coconut/ad/ads_detail';
+const startMs = Date.parse(today + 'T00:00:00+08:00');
 
 test('the old floating bar only mounts on a normal seller page', async () => {
   for (const [url, expected] of [
@@ -328,7 +332,150 @@ function pageBridge(respond) {
   return {window,Xhr,call,posts,progress,changeShop:value => {mall = value;},changeRegion:value => {region = value;}};
 }
 
-test('page bridge safely inherits query fields, preserves metrics and rejects a shop or region change', async () => {
+// Exercise the reader used by the dashboard. It prefers scaled integer val over trans_val.
+const dashboardSource = readFileSync('app/ads-dashboard.tsx', 'utf8');
+const dashboardValues = vm.runInNewContext(stripTypeScriptTypes(
+  between(dashboardSource, 'const metrics =', 'type Metric =') +
+  between(dashboardSource, 'const aliases:', 'const dateTime =') +
+  between(dashboardSource, 'function reportValues(', 'function aggregate(') +
+  '\nreportValues'
+));
+
+const dashboardDay = {
+  ad_spend_all: 305.03, net_ad_spend: 247.33, total_order_pay_amt: 2922.48,
+  total_roas: 11.82, total_acos: 8.46, total_transaction_cost: 2.25, total_order_pay_cnt: 110,
+};
+
+const rawNet = {spend:24733, order_pay_amt:292248, order_pay_cnt:110, roas:11820, acos:846, transaction_cost:225};
+const formattedNet = {spend:'¥247.33', order_pay_amt:'¥2,922.48', order_pay_cnt:'110', roas:'11.82', acos:'8.46%', transaction_cost:'¥2.25'};
+const grossRaw = {spend:30503, order_pay_amt:339188, order_pay_cnt:117, roas:11120, acos:899, transaction_cost:261};
+
+function nestedSummary(netValues, grossSpend = grossRaw.spend) {
+  const summary = {};
+  for (const key of ['spend','order_pay_amt','order_pay_cnt','goods_num','cart_cnt','impr_cnt','clk_cnt','ctr','cvr','roas','acos','transaction_cost']) {
+    summary[key] = {
+      total: key === 'spend' ? grossSpend : grossRaw[key] ?? 401,
+      net_total: netValues[key] ?? 391,
+    };
+  }
+  return summary;
+}
+
+function mapNet(mapValue) {
+  return Object.fromEntries(Object.entries(rawNet).map(([key, raw]) => [key, mapValue(raw, formattedNet[key], key)]));
+}
+
+function observeNative(h, path, body, result) {
+  const xhr = new h.Xhr();
+  xhr.open('POST', path);
+  xhr.send(JSON.stringify(body));
+  xhr.responseType = 'json';
+  xhr.response = {success:true,result};
+  xhr.dispatchEvent(new Event('loadend'));
+}
+
+async function readSummaryDay(summary) {
+  const h = pageBridge(() => Response.json({success:true,result:{summary}}));
+  const result = await h.call('ADS_REPORTS', {dates:[today],mallId:'123',totalDays:1});
+  assert.deepEqual(result.failedDates, []);
+  assert.deepEqual(result.reports.map(report => report.date), [today]);
+  return plain(dashboardValues(result.reports[0]));
+}
+
+for (const [label, netValues, grossSpend] of [
+  ['val/trans_val', mapNet((val, trans_val) => ({val,trans_val})), {val:30503,trans_val:'¥305.03'}],
+  ['value/fmt_val inside current all-area wrappers', mapNet((value, fmt_val) => ({
+    all:{last:{value:19},cur:{metric:{value,fmt_val}}},
+  })), {all:{last:{value:90},cur:{metric:{value:30503,fmt_val:'¥305.03'}}}}],
+  ['incorrect raw scale with accurate display', mapNet((raw, display) => ({value:raw * 10000,fmt_val:display})),
+    {value:305030000,fmt_val:'¥305.03'}],
+  ['formatted strings', formattedNet, '¥305.03'],
+  ['numeric major units and fractional ACOS', {spend:247.33,order_pay_amt:2922.48,order_pay_cnt:110,
+    roas:11.82,acos:0.0846,transaction_cost:2.25}, 305.03],
+  ['integer minor units', rawNet, 30503],
+  ['alternative integer ROAS and ACOS scales', {...rawNet,roas:1182,acos:84600}, 30503],
+]) {
+  test('twelve nested report metrics reach all seven dashboard cards using ' + label, async () => {
+    assert.deepEqual(await readSummaryDay(nestedSummary(netValues,grossSpend)), dashboardDay);
+  });
+}
+
+test('zero-activity and recognized placeholder days remain usable without inventing a ratio', async () => {
+  const emptyDay = {ad_spend_all:0,net_ad_spend:0,total_order_pay_amt:0,total_order_pay_cnt:0};
+  for (const useZero of [true,false]) {
+    const summary = nestedSummary({});
+    for (const [key, metric] of Object.entries(summary)) {
+      const leaf = useZero && !['roas','acos','transaction_cost','ctr','cvr'].includes(key) ? 0 : '--';
+      metric.total = {val:leaf};
+      metric.net_total = {val:leaf};
+    }
+    assert.deepEqual(await readSummaryDay(summary), emptyDay);
+  }
+});
+
+test('unknown nested leaves alongside placeholders and empty campaign rows fail with a private structural diagnostic', async () => {
+  const summary = nestedSummary({});
+  for (const metric of Object.values(summary)) {
+    metric.total = '--';
+    metric.net_total = '--';
+  }
+  summary.spend.net_total = {cur:{orchidmerchant:{val:9821876}}};
+  const h = pageBridge(() => Response.json({success:true,result:{
+    summary,list:[],orchidcompany:'orchid-private-name',
+  }}));
+  const result = await h.call('ADS_REPORTS', {dates:[today],mallId:'123',totalDays:1});
+  assert.deepEqual(result.reports, []);
+  assert.deepEqual(result.failedDates.map(row => row.date), [today]);
+  const diagnostic = result.failedDates[0].reason;
+  assert.match(diagnostic, /spend/);
+  assert.match(diagnostic, /net_total/);
+  assert.match(diagnostic, /cur/);
+  assert.match(diagnostic, /object/);
+  assert.doesNotMatch(JSON.stringify(result), /orchid|9821876/);
+});
+
+test('a later ad list request cannot displace a native daily report or alter its millisecond time range', async () => {
+  const summary = nestedSummary(rawNet);
+  const h = pageBridge(({path}) => Response.json({success:true,result:{
+    summary:path.startsWith(reportsPath) ? summary : nestedSummary({...rawNet,order_pay_cnt:5}),
+  }}));
+  observeNative(h, reportsPath+'?is_back=1', {start_ts:startMs-86400000,end_ts:startMs-1,columns_type:18}, {summary});
+  observeNative(h, detailPath, {start_ts:startMs,end_ts:startMs+86399999,page_size:20}, {summary});
+  assert.equal((await h.call('ADS_OBSERVED_ENDPOINT')).pathname, reportsPath);
+  const result = await h.call('ADS_REPORTS', {dates:[today],mallId:'123',totalDays:1});
+  assert.equal(result.endpointUsed, reportsPath);
+  assert.deepEqual(h.posts.map(post => post.path.split('?')[0]), [reportsPath]);
+  assert.deepEqual(h.posts[0].body, {start_ts:startMs,end_ts:startMs+86399999,columns_type:18});
+  assert.deepEqual(plain(dashboardValues(result.reports[0])), dashboardDay);
+});
+
+test('a default queryReports result takes priority over an observed ad list summary', async () => {
+  const summary = nestedSummary(rawNet);
+  const listSummary = nestedSummary({...rawNet,order_pay_cnt:5});
+  const h = pageBridge(({path}) => Response.json({success:true,result:{summary:path.startsWith(reportsPath) ? summary : listSummary}}));
+  observeNative(h, detailPath, {start_ts:startMs,end_ts:startMs+86399999,page_size:20}, {summary:listSummary});
+  const result = await h.call('ADS_REPORTS', {dates:[today],mallId:'123',totalDays:1});
+  assert.deepEqual(h.posts.map(post => post.path.split('?')[0]), [reportsPath]);
+  assert.deepEqual(plain(dashboardValues(result.reports[0])), dashboardDay);
+});
+
+test('product-filtered ad list totals cannot become shopwide totals when the report contract drifts', async () => {
+  for (const [path, filters] of [
+    [detailPath, {query:{goods_id_list:[207]}}],
+    [detailPath+'?campaign_id=305', {}],
+  ]) {
+    const listSummary = nestedSummary({...rawNet,order_pay_cnt:5});
+    const h = pageBridge(({path}) => Response.json({success:true,result:path.startsWith(reportsPath) ? {contractDrift:true} : {summary:listSummary}}));
+    const body = {start_ts:startMs,end_ts:startMs+86399999,page_size:20,...filters};
+    observeNative(h, path, body, {summary:listSummary});
+    const result = await h.call('ADS_REPORTS', {dates:[today],mallId:'123',totalDays:1,capturedUrl:path,capturedPayload:body});
+    assert.deepEqual(result.reports, []);
+    assert.deepEqual(result.failedDates.map(row => row.date), [today]);
+    assert.deepEqual(h.posts.map(post => post.path.split('?')[0]), [reportsPath]);
+  }
+});
+
+test('page bridge uses report defaults for an unpaired capture, preserves legacy metrics and rejects a shop or region change', async () => {
   const h = pageBridge(() => Response.json({success:true,result:{allowed_start_ts:1790784000000,reports_summary:{
     ad_spend_all:{val:1500},net_ad_spend:{val:1200},net_total_order_pay_amt:{val:4000},
     total_roas:{val:3333},net_roas:{val:6666},net_acos:{val:3000},net_transaction_cost:{val:600},
@@ -339,8 +486,8 @@ test('page bridge safely inherits query fields, preserves metrics and rejects a 
     capturedPayload:{start_ts:1,end_ts:2,columns_type:33,source:7,query_type:'99',sort_type:8,
       extraFilter:{region:'US',token:'not-for-replay'}}});
   assert.deepEqual(h.posts[0].body, {start_ts:Date.parse(today+'T00:00:00+08:00'),
-    end_ts:Date.parse(today+'T23:59:59.999+08:00'),source:7,columns_type:33,query_type:'99',
-    sort_type:8,need_query_last_cycle:false,asc_order:true,extraFilter:{region:'US'}});
+    end_ts:Date.parse(today+'T23:59:59.999+08:00'),source:0,columns_type:18,query_type:0,
+    sort_type:0,need_query_last_cycle:false,asc_order:true});
   assert.ok(h.posts[0].headers['x-ad-request-id']);
   assert.equal(h.posts[0].headers['X-Ad-Request-Id'], undefined);
   assert.deepEqual(result.reports.map(report => report.date),dates);
@@ -403,7 +550,7 @@ test('native fetch supplies the live summary endpoint and seconds-based query ah
   assert.deepEqual(await h.call('ADS_OBSERVED_ENDPOINT'),{success:true,observed:true,pathname:endpoint});
   const days = ['2026-12-01','2026-12-02',today];
   const result = await h.call('ADS_REPORTS',{dates:days,mallId:'123',
-    capturedUrl:'/api/v1/coconut/reports/queryReports?legacy=1', capturedPayload:{start_ts:latest*1000,end_ts:latest*1000}});
+    capturedUrl:reportsPath, capturedPayload:{start_ts:latest*1000,end_ts:latest*1000}});
   assert.equal(result.endpointUsed,endpoint);
   assert.equal(result.earliestTimeMs,(yesterday+3600)*1000);
   assert.equal(result.earliestAdDate,days[1]);
@@ -450,14 +597,14 @@ test('unknown summary responses keep failing days and include only safe diagnost
     requestHeaders:{'anti-content':'another-secret'}, capturedPayload:{keyword:'private-value',csrf:'hidden-value'}});
   assert.equal(result.reports.length,0);
   assert.deepEqual(result.failedDates.map(day => day.date),[today,'2026-11-05','2026-11-04']);
-  assert.match(result.failedDates[0].reason,/广告日报缺少汇总.*\/api\/v1\/coconut\/reports\/queryReports.*请求键.*keyword.*summary形态：undefined.*result键.*contractDrift.*已观测.*\/ad\/querySummary/);
-  assert.doesNotMatch(JSON.stringify(result),/fake-credential|18000000000|private-value|hidden-value|another-secret|anti-content|token|phone/);
+  assert.match(result.failedDates[0].reason,/广告日报缺少汇总.*\/api\/v1\/coconut\/reports\/queryReports.*summary形态：undefined.*已观测.*\/ad\/querySummary/);
+  assert.doesNotMatch(JSON.stringify(result),/contractDrift|fake-credential|18000000000|private-value|hidden-value|another-secret|anti-content|token|phone/);
 });
 
-test('ads_detail endpoint is observed and supports array summary and alternate value fields', async () => {
+test('a safe observed ads_detail falls back from an unknown daily report and preserves legacy array metrics', async () => {
   const endpoint = '/api/v1/coconut/ad/ads_detail';
   const startMs = Date.parse(today + 'T00:00:00+08:00');
-  const h = pageBridge(() => Response.json({
+  const h = pageBridge(({path}) => path.startsWith(reportsPath) ? Response.json({success:true,result:{contractDrift:true}}) : Response.json({
     success: true,
     result: {
       allowed_start_ts: startMs - 7 * 86400000,
@@ -479,6 +626,7 @@ test('ads_detail endpoint is observed and supports array summary and alternate v
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(await h.call('ADS_OBSERVED_ENDPOINT'), {success: true, observed: true, pathname: endpoint});
   const result = await h.call('ADS_REPORTS', {dates: [today], mallId: '123'});
+  assert.deepEqual(h.posts.slice(1).map(post => post.path.split('?')[0]), [reportsPath,endpoint]);
   assert.equal(result.endpointUsed, endpoint);
   assert.equal(result.reports.length, 1);
   const {values} = result.reports[0];

@@ -153,8 +153,10 @@
     ["query_start_ts","query_end_ts"],["query_start_time","query_end_time"],
     ["stat_start_ts","stat_end_ts"],["stat_start_time","stat_end_time"]];
   const adsRangeKey = key => /^(?:date|time)_?range$/i.test(key);
-  const adsObservations = [], adsDiagnostics = [], adsReplayIds = new Set();
-  let latestAdsSummaryTemplate = null;
+  const adsDiagnostics = new Map(), adsReplayIds = new Set(), observedAdsTemplates = new Map();
+  const adsReportPath = adsDefaultUrl.split("?")[0];
+  const adsDetailPath = "/api/v1/coconut/ad/ads_detail";
+  const adsSummaryPaths = new Set(["/api/v1/coconut/ad/querySummary", "/api/v1/coconut/summary/queryDaily"]);
   const adsObject = value => value && typeof value === "object" && !Array.isArray(value);
   const adsSafeKey = key => /^[a-z_][a-z0-9_\-]{0,63}$/i.test(key) && !/\d{7,}/.test(key) &&
     !/cookie|token|anti.?content|csrf|authorization|credential|passw|secret|session|signature|phone|mobile|email|address|account|real.?name|user.?name|contact|identity|__proto__|constructor|prototype/i.test(key);
@@ -170,42 +172,101 @@
     /^(?:query|get|fetch|search|list|report|overview|summary|statistics|metrics|ads?_detail|(?:total|data)[_-])/i.test(pathname.split("/").at(-1)) &&
     !/(?:^|\/|_)(?:create|update|delete|remove|switch|enable|disable|publish|submit|save|edit|close|stop|start|add|pause|resume|change|modify|set)(?:[\/_A-Z-]|$)/.test(pathname) &&
     !/\/coconut\/(?:account\/|mall\/query_mall_detail\b)/i.test(pathname);
-  const safeAdsUrl = url => {
-    const search = new URLSearchParams();
-    for (const [key, value] of url.searchParams) {
-      if (adsSafeKey(key) && (/^-?\d{1,6}(?:\.\d{1,4})?$/.test(value) || /^[a-z][a-z_-]{0,23}$/i.test(value))) search.append(key,value);
+  const adsTemplateKind = path => {
+    if (path === adsDetailPath) return "detail";
+    if (/^\/api\/v1\/coconut\/reports\/[^/]+$/.test(path) && adsReadPath(path)) return "report";
+    return adsSummaryPaths.has(path) ? "summary" : "";
+  };
+  const adsDiagnosticPath = path => {
+    if (path === adsReportPath || path === adsDetailPath || adsSummaryPaths.has(path)) return path;
+    return adsTemplateKind(path) === "report" ? "/api/v1/coconut/reports/…" : "其他接口";
+  };
+  const adsCredentialKey = key => /^(?:(?:access|refresh|auth|session|csrf|xsrf)[_-]?)?token$|^(?:cookie|authorization|anti[_-]?content|csrf|phone|email)$/i.test(key);
+  const adsScopeKey = key => /^(?:target_?|source_?)?mall_?id$/i.test(key);
+  const adsNeutralFilter = key => /^(?:ad_status|search(?:_\w+)?|keyword|specific_query_info)$/i.test(key);
+  const adsEmptyFilter = value => value == null || value === "" || Array.isArray(value) && !value.length ||
+    adsObject(value) && !Object.keys(value).length;
+  const adsTimeFields = new Set(adsTimePairs.flat());
+  const adsRequestKeys = new Set(["source","sort_type","query_type","need_query_last_cycle","asc_order","columns_type",
+    "columns","query","filters","channel","page","page_num","page_no","page_size","is_back","view",
+    "ad_status","search","keyword","specific_query_info",...adsTimeFields]);
+  const adsStructureKeys = new Set([...adsMetricKeys,...adsSummaryKeys,...adsRequestKeys,"result","success","error_code",
+    "allowed_start_ts","allowedStartTs","allowed_end_ts","columns_list","list","items","cards","metrics","indicators",
+    "field","key","name","code","label","title","metric","metric_key","field_name","column_key","value","val","raw_val",
+    "raw_value","amount","num","trans_val","display_val","display_value","fmt_val","format_val","formatted_val",
+    "show_val","str_val","text","date_range","time_range","total","net_total","all","full","cur","current",
+    "transaction_cost","goods_num","cart_cnt","impr_cnt","clk_cnt","ctr","cvr"]);
+  const adsFields = value => adsObject(value) ? Object.keys(value).filter(key => adsStructureKeys.has(key)).slice(0,10) : [];
+  const adsDivisors = {
+    ad_spend_all:100, net_ad_spend:100, total_order_pay_amt:100, total_transaction_cost:100,
+    total_roas:1000, total_acos:100, total_order_pay_cnt:1,
+  };
+  const adsSplitMetrics = {
+    spend:"net_ad_spend", order_pay_amt:"total_order_pay_amt", order_pay_cnt:"total_order_pay_cnt",
+    roas:"total_roas", acos:"total_acos", transaction_cost:"total_transaction_cost",
+  };
+  const adsEmptyMarker = value => value === null || value === undefined || typeof value === "string" && /^(?:|-|--|—)$/.test(value.trim());
+  function adsScalar(value) {
+    if (adsEmptyMarker(value)) return {raw:null, display:null};
+    if (typeof value !== "string" && typeof value !== "number") return null;
+    const text = String(value).trim();
+    if (!/^(?:-[¥￥$€]?\s*|[¥￥$€]\s*-?)?(?:\d+|\d{1,3}(?:[,，]\d{3})+)(?:\.\d+)?\s*[%％]?$/.test(text)) return null;
+    const number = Number(text.replace(/[¥￥$€%％,，\s]/g,""));
+    if (!Number.isFinite(number)) return null;
+    return {raw:number, display:/[¥￥$€%％,，]/.test(text) ? text : null};
+  }
+  function adsLeaf(metric, depth = 0) {
+    if (!adsObject(metric)) return adsScalar(metric);
+    const displayKey = ["trans_val","fmt_val","format_val","display_val","display_value","show_val","str_val","val_str","text","formatted_val"]
+      .find(key => Object.hasOwn(metric,key));
+    const display = displayKey && adsScalar(metric[displayKey])?.raw != null ? String(metric[displayKey]).trim() : null;
+    const rawKey = ["val","value","raw_val","raw_value","origin_val","num","amount","all","full","cur","current","data","metric"]
+      .find(key => Object.hasOwn(metric,key) && !(key === "metric" && typeof metric[key] === "string" && !adsScalar(metric[key])));
+    if (rawKey) {
+      const child = adsObject(metric[rawKey]) && depth >= 4 ? null : adsLeaf(metric[rawKey], depth + 1);
+      if (display) return {raw:child?.raw ?? null, display};
+      if (displayKey && !adsEmptyMarker(metric[displayKey]) && child?.raw == null) return null;
+      return child;
     }
-    return url.pathname + (search.size ? "?" + search : "");
-  };
-  const safeAdsBody = (value, depth = 0) => {
-    if (depth > 8) return undefined;
-    if (value === null || typeof value === "boolean" || Number.isFinite(value)) return value;
-    if (typeof value === "string") return value.length <= 256 && !/[\r\n@]/.test(value) ? value : undefined;
-    if (Array.isArray(value)) return value.slice(0,200).map(item => safeAdsBody(item,depth+1)).filter(item => item !== undefined);
-    if (!adsObject(value)) return undefined;
-    return Object.fromEntries(Object.entries(value).filter(([key]) => adsSafeKey(key))
-      .map(([key, item]) => [key, safeAdsBody(item,depth+1)]).filter(([, item]) => item !== undefined));
-  };
-  const adsFields = value => adsObject(value) ? Object.keys(value).filter(adsSafeKey).slice(0,18) : [];
-  const adsDisplayValue = value => {
-    if (typeof value === "number" && Number.isFinite(value)) return String(value);
-    return typeof value === "string" && /^(?:[¥￥$€]?\s*-?\d[\d,，]*(?:\.\d+)?\s*[%％]?|--|—)$/.test(value.trim()) ? value.trim() : null;
-  };
-  const adsMetricValue = metric => {
-    if (!adsObject(metric)) {
-      const display = adsDisplayValue(metric);
-      return display === null ? null : {val:null,trans_val:display};
+    return display || displayKey && adsEmptyMarker(metric[displayKey]) ? {raw:null, display} : null;
+  }
+  function adsUnitOptions(leaf, key, nested) {
+    const divisor = adsDivisors[key] ?? 1;
+    const {raw, display} = leaf;
+    if (display !== null) {
+      const amount = adsScalar(display).raw;
+      const digits = display.match(/\.(\d+)/)?.[1].length ?? 0;
+      const rounding = 0.5 / 10 ** digits + Math.abs(amount) * Number.EPSILON;
+      const consistent = Number.isSafeInteger(raw) && Math.abs(raw / divisor - amount) <= rounding;
+      return [{amount:consistent ? raw / divisor : amount, scale:consistent ? divisor : raw === amount ? 1 : null,
+        metric:{val:consistent ? raw : null, trans_val:display}}];
     }
-    const rawVal = ["val","value","raw_val","raw_value","origin_val","num","amount"].find(key => Object.hasOwn(metric,key));
-    const rawDisplay = ["trans_val","fmt_val","format_val","display_val","display_value","show_val","str_val","text","formatted_val"].find(key => Object.hasOwn(metric,key));
-    if (!rawVal && !rawDisplay) return null;
-    const candidate = rawVal ? metric[rawVal] : null;
-    const val = Number.isSafeInteger(candidate) || typeof candidate === "string" && /^-?\d+$/.test(candidate.trim()) && Number.isSafeInteger(Number(candidate))
-      ? candidate : null;
-    return {val,trans_val:(rawDisplay ? adsDisplayValue(metric[rawDisplay]) : null) ?? adsDisplayValue(candidate) ?? "--"};
-  };
-  const usableAdsMetric = metric => metric && (metric.val !== null || !["--","—"].includes(metric.trans_val));
+    if (raw === null) return [{amount:null, scale:null, metric:{val:null, trans_val:"--"}}];
+    const integer = Number.isSafeInteger(raw);
+    let scales = [integer ? divisor : 1];
+    if (nested && raw !== 0) {
+      if (key === "total_roas" && integer) scales = [1000, 100, 1];
+      else if (key === "total_acos") scales = integer ? [100, 10000, 1, 0.01] : [1, 0.01];
+      else if (integer && divisor !== 1) scales.push(1);
+    }
+    return scales.map(scale => {
+      const amount = integer && scale === 1 ? raw : scale === 0.01 ? Number((raw * 100).toPrecision(12)) : Number((raw / scale).toPrecision(15));
+      return {amount, scale, metric:{val:integer && scale === divisor ? raw : null, trans_val:String(amount)}};
+    });
+  }
+  function adsMetricValue(metric, canonical) {
+    const leaf = adsLeaf(metric);
+    if (!leaf) return null;
+    // Flat primitives from older endpoints already contain display units.
+    if (!adsObject(metric) && leaf.raw !== null) leaf.display = String(metric).trim();
+    const key = Object.keys(adsAliases).find(key => key === canonical || adsAliases[key].includes(canonical));
+    return adsUnitOptions(leaf,key,false)[0].metric;
+  }
+  const usableAdsMetric = metric => metric && (metric.val !== null || metric.trans_val !== "--");
+  const adsComparisonKey = key => /(?:^|[_-])(?:compare|comparison|last|prev|previous|history|historical|delta|change|baseline|yoy|mom)(?:$|[_-])/.test(
+    key.replace(/([a-z])([A-Z])/g,"$1_$2").toLowerCase());
   const adsCanonicalKey = key => {
+    if (adsComparisonKey(String(key))) return "";
     if (adsMetricKeys.has(key)) return key;
     const text = String(key || "").trim();
     if (!text) return "";
@@ -230,13 +291,80 @@
       if (!keyField) continue;
       const canonical = adsCanonicalKey(keyField);
       const outKey = canonical || (adsSafeKey(keyField) ? keyField : "");
-      const metric = adsMetricValue(item);
-      if (outKey && metric && (!mapped[outKey] || !usableAdsMetric(mapped[outKey]) && usableAdsMetric(metric))) {
-        mapped[outKey] = metric;
+      const metric = adsMetricValue(item, canonical);
+      if (outKey && metric && (!mapped[outKey] || !usableAdsMetric(adsMetricValue(mapped[outKey],canonical)) && usableAdsMetric(metric))) {
+        mapped[outKey] = item;
       }
     }
     return Object.keys(mapped).length ? mapped : null;
   };
+  const adsHasTotals = value => adsObject(value) && (Object.hasOwn(value,"total") || Object.hasOwn(value,"net_total"));
+  function adsDashboardUnits(leaves) {
+    const options = Object.fromEntries(Object.keys(adsDivisors).map(key =>
+      [key,adsUnitOptions(leaves[key] ?? {raw:null, display:null},key,true)]));
+    const orders = options.total_order_pay_cnt[0];
+    // Prefer the usual storage units unless the same day's independent cards
+    // corroborate another scale. Integer amounts alone cannot distinguish yuan from fen.
+    function agreement(option, expected) {
+      if (option.amount == null || expected == null || expected <= 0) return 0;
+      const distance = Math.abs(option.amount - expected);
+      return distance <= Math.max(0.0051, expected * 0.01) ? 1 : 0;
+    }
+    function corroborated(choices, expected) {
+      return choices.find(option => agreement(option,expected)) ?? choices[0];
+    }
+    let best, bestScore = -Infinity;
+    for (const spend of options.net_ad_spend) {
+      for (const sales of options.total_order_pay_amt) {
+        const expectedRoas = spend.amount > 0 && sales.amount != null ? sales.amount / spend.amount : null;
+        const expectedAcos = sales.amount > 0 && spend.amount != null ? 100 * spend.amount / sales.amount : null;
+        const expectedCost = orders.amount > 0 && spend.amount != null ? spend.amount / orders.amount : null;
+        const roas = corroborated(options.total_roas,expectedRoas);
+        const acos = corroborated(options.total_acos,expectedAcos);
+        const cost = corroborated(options.total_transaction_cost,expectedCost);
+        const gross = options.ad_spend_all.find(option => option.scale === spend.scale) ?? options.ad_spend_all[0];
+        const currency = [gross,spend,sales,cost].filter(option => option.amount && option.scale != null);
+        const sameUnits = currency.filter(option => option.scale === 1).length;
+        const agreementCount = agreement(roas,expectedRoas) + agreement(acos,expectedAcos) + agreement(cost,expectedCost);
+        // Matched relationships dominate. For ties, prefer a common currency
+        // representation (including fractional amounts), then the default scales.
+        const score = 10 * agreementCount - Math.min(sameUnits,currency.length - sameUnits);
+        if (score > bestScore) {
+          bestScore = score;
+          best = {ad_spend_all:gross, net_ad_spend:spend, total_order_pay_amt:sales, total_order_pay_cnt:orders,
+            total_roas:roas, total_acos:acos, total_transaction_cost:cost};
+        }
+      }
+    }
+    return Object.fromEntries(Object.entries(best).map(([key,option]) => [key,option.metric]));
+  }
+  function adsSplitSummary(value) {
+    if (!adsObject(value) || !Object.entries(value).some(([key,metric]) =>
+      Object.hasOwn(adsSplitMetrics,key) && adsHasTotals(metric))) return null;
+    const leaves = {};
+    let hasActivity = false, unknownExtra = false;
+    for (const [key,metric] of Object.entries(value)) {
+      if (adsComparisonKey(key)) continue;
+      const dashboard = Object.hasOwn(adsSplitMetrics,key);
+      const parts = adsHasTotals(metric) ? ["total","net_total"].filter(part => Object.hasOwn(metric,part)) : [];
+      const fields = parts.length ? Object.fromEntries(parts.map(part => [part,adsLeaf(metric[part])])) : {total:adsLeaf(metric)};
+      const readings = Object.values(fields);
+      if (dashboard) {
+        if (readings.some(leaf => !leaf)) return {invalid:true};
+        // A present net zero is authoritative. Fall back only if the branch is missing.
+        leaves[adsSplitMetrics[key]] = fields.net_total ?? fields.total;
+        if (key === "spend") leaves.ad_spend_all = fields.total ?? fields.net_total;
+      }
+      unknownExtra ||= !dashboard && readings.some(leaf => !leaf);
+      hasActivity ||= readings.some(leaf => leaf && (leaf.display ? adsScalar(leaf.display).raw : leaf.raw ?? 0) !== 0);
+    }
+    const values = adsDashboardUnits(leaves);
+    const nonzero = Object.values(values).some(metric => usableAdsMetric(metric) && adsScalar(metric.trans_val)?.raw !== 0);
+    if (!nonzero && unknownExtra) return {invalid:true};
+    if (!hasActivity) return {empty:true};
+    if (!Object.values(values).some(usableAdsMetric)) return {invalid:true};
+    return {values};
+  }
   function extractAdsSummary(payload) {
     const result = payload?.result;
     const match = (value, path) => {
@@ -245,10 +373,14 @@
         return mapped ? match(mapped, path) : null;
       }
       if (!adsObject(value)) return null;
+      const split = adsSplitSummary(value);
+      if (split) return {...split,path};
       const entries = [];
       for (const [key, metric] of Object.entries(value)) {
+        if (adsComparisonKey(key)) continue;
         const canonical = adsCanonicalKey(key);
-        const normalized = adsSafeKey(key) && (canonical || adsObject(metric)) && adsMetricValue(metric);
+        const normalized = adsSafeKey(key) && (canonical || adsObject(metric)) && adsMetricValue(metric,canonical);
+        if (canonical && !normalized) return null;
         if (!normalized) continue;
         entries.push([key, normalized]);
         if (canonical && canonical !== key) entries.push([canonical, normalized]);
@@ -262,17 +394,18 @@
     };
     for (const key of adsSummaryKeys) {
       const summary = match(result?.[key],["result",key]);
-      if (summary) return summary;
+      if (summary) return summary.values ? summary : null;
     }
     const queue = [[result,["result"],0]];
     for (let index = 0; index < queue.length && index < 256; index++) {
       const [value,path,depth] = queue[index];
       const summary = match(value,path);
-      if (summary) return summary;
+      if (summary) return summary.values ? summary : null;
       // Metric rows inside lists are individual campaigns, not shop totals.
       if (depth < 4 && adsObject(value)) {
         for (const [key, child] of Object.entries(value)) {
-          if (adsSafeKey(key) && (adsObject(child) || (/(?:summary|overview|metric|indicator|card|total)/i.test(key) && Array.isArray(child)))) {
+          if (adsSafeKey(key) && !adsComparisonKey(key) && !adsCanonicalKey(key) && !adsHasTotals(child) &&
+            (adsObject(child) || (/(?:summary|overview|metric|indicator|card|total)/i.test(key) && Array.isArray(child)))) {
             queue.push([child,[...path,key],depth+1]);
           }
           if (queue.length >= 256) break;
@@ -281,26 +414,38 @@
     }
     return null;
   }
-  const adsShapeSummary = value => {
+  const adsShapeSummary = (value, depth = 0) => {
     if (value === null) return "null";
     if (value === undefined) return "undefined";
-    if (Array.isArray(value)) {
-      const sample = value[0];
-      return `array(${value.length})` + (adsObject(sample) ? `[0:{${adsFields(sample).slice(0,8).join(",")}}]` : "");
+    if (typeof value === "boolean") return "bool";
+    if (typeof value === "number") return Number.isInteger(value) ? "int" : "float";
+    if (typeof value === "string") {
+      const scalar = adsScalar(value);
+      return scalar ? (scalar.display ? "str(fmt)" : scalar.raw === null ? "str(empty)" : "str(num)") : "str";
     }
-    if (!adsObject(value)) return typeof value;
-    const keys = adsFields(value).slice(0,12).map(k => {
-      const child = value[k];
-      if (adsObject(child)) return `${k}{${adsFields(child).slice(0,4).join(",")}}`;
-      if (Array.isArray(child)) return `${k}[${child.length}]`;
-      return k;
-    });
-    return `object{${keys.join(",")}}`;
+    if (Array.isArray(value)) return !value.length || depth >= 4 ? "[]" : `[${adsShapeSummary(value[0],depth+1)}]`;
+    if (!adsObject(value) || depth >= 4) return "object";
+    const keys = Object.keys(value);
+    const known = keys.filter(key => adsStructureKeys.has(key));
+    // Unknown business keys may be names or IDs. Show one anonymous example
+    // so that a new wrapper still reveals the types below it.
+    const unknown = keys.find(key => !adsStructureKeys.has(key));
+    const sample = known.slice(0,depth ? 3 : 4);
+    if (unknown && sample.length < 3) sample.push(unknown);
+    return (depth ? "{" : "object{") + sample.map(key => (adsStructureKeys.has(key) ? key : "?") + ":" +
+      adsShapeSummary(value[key],depth+1)).join(",") + "}";
   };
+  const adsDateTimePattern = /^(\d{4}-\d{2}-\d{2})(?:([ T])(\d{2}:\d{2}:\d{2})(\.\d{1,3})?(Z|[+-]\d{2}:\d{2})?)?$/;
   const adsTimeFormat = value => {
-    if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)) return "date";
-    if (!/^\d{10,13}$/.test(String(value))) return null;
-    return Number(value) < 100000000000 ? "s" : "ms";
+    if (typeof value !== "number" && typeof value !== "string") return null;
+    if (/^\d{10}$/.test(String(value))) return "s";
+    if (/^\d{13}$/.test(String(value))) return "ms";
+    const parts = typeof value === "string" && value.match(adsDateTimePattern);
+    if (!parts) return null;
+    const date = new Date(parts[1] + "T00:00:00Z");
+    if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0,10) !== parts[1]) return null;
+    if (!parts[2]) return "date";
+    return Number.isFinite(Date.parse(parts[1]+"T"+parts[3]+(parts[4] || "")+(parts[5] || "+08:00"))) ? "datetime" : null;
   };
   function adsTimeKeys(body, path = []) {
     if (!adsObject(body)) return [];
@@ -317,31 +462,31 @@
     return pairs;
   }
   const describeAdsRequest = (url, body, data) => ({
-    pathname:url.pathname, queryKeys:[...new Set(url.searchParams.keys())].filter(adsSafeKey).slice(0,18),
+    pathname:adsDiagnosticPath(url.pathname), queryKeys:[...new Set(url.searchParams.keys())].filter(key => adsRequestKeys.has(key)).slice(0,8),
     requestKeys:adsFields(body), topKeys:adsFields(data), resultKeys:adsFields(data?.result),
-    summaryShape:adsShapeSummary(data?.result?.summary ?? data?.result?.reports_summary),
+    summaryShape:adsShapeSummary(adsObject(data?.result) && Object.hasOwn(data.result,"summary") ?
+      data.result.summary : data?.result?.reports_summary).slice(0,270),
   });
   const adsSucceeded = data => data?.success === true ||
     (data?.success == null && data?.result != null && Number(data.error_code ?? data.errorCode ?? 0) === 0);
   const rememberAdsResponse = (url, method, requestBody, responseBody, observedAt) => {
-    const body = safeAdsBody(parseJsonValue(requestBody));
+    const body = parseJsonValue(requestBody);
     const diagnostic = describeAdsRequest(url,body,responseBody);
-    const safeUrl = safeAdsUrl(url);
-    adsObservations.push({url:safeUrl,body,...diagnostic});
-    adsDiagnostics.push(diagnostic);
-    if (adsObservations.length > 60) adsObservations.shift();
-    if (adsDiagnostics.length > 60) adsDiagnostics.shift();
-    if (method !== "POST" || !adsSucceeded(responseBody) || !adsReadPath(url.pathname)) return;
+    adsDiagnostics.delete(diagnostic.pathname);
+    adsDiagnostics.set(diagnostic.pathname,diagnostic);
+    if (adsDiagnostics.size > 40) adsDiagnostics.delete(adsDiagnostics.keys().next().value);
+    const kind = adsTemplateKind(url.pathname);
+    if (method !== "POST" || !adsSucceeded(responseBody) || !kind) return;
     const summary = extractAdsSummary(responseBody);
-    const timeKeys = adsTimeKeys(body);
-    if (summary && timeKeys.length && (latestAdsSummaryTemplate?.observedAt ?? -1) <= observedAt) {
-      latestAdsSummaryTemplate = {url:safeUrl,body,timeKeys,timeFormat:timeKeys[0].format,summaryPath:summary.path,observedAt};
+    const template = nativeAdsTemplate(url,body);
+    if (template && (kind === "report" || summary) && (observedAdsTemplates.get(kind)?.observedAt ?? -1) <= observedAt) {
+      observedAdsTemplates.set(kind,{...template,summaryPath:summary?.path,observedAt});
     }
   };
-  const adsObservedEndpoint = () => ({
-    success:true,observed:Boolean(latestAdsSummaryTemplate),
-    pathname:latestAdsSummaryTemplate?.url.split("?")[0] || "",
-  });
+  const adsObservedEndpoint = () => {
+    const template = observedAdsTemplates.get("report") || observedAdsTemplates.get("summary") || observedAdsTemplates.get("detail");
+    return {success:true,observed:Boolean(template),pathname:template?.url.split("?")[0] || ""};
+  };
   const nativeFetch = window.fetch.bind(window);
   window.fetch = async function activityAwareFetch(input, init) {
     const url = typeof input === "string" || input instanceof URL ? String(input) : String(input?.url || "");
@@ -435,7 +580,9 @@
           ...(requestContext.adsAuth ? {signal:AbortSignal.timeout(20000)} : {})});
         status = response.status;
         const text = await response.text();
-        progress({stage:"network", metric:{url:String(url).split("?")[0], bytes:new TextEncoder().encode(text).length, durationMs:performance.now() - startedAt}});
+        const pathname = String(url).split("?")[0];
+        progress({stage:"network", metric:{url:requestContext.adsAuth ? adsDiagnosticPath(pathname) : pathname,
+          bytes:new TextEncoder().encode(text).length, durationMs:performance.now() - startedAt}});
         try { data = JSON.parse(text); } catch {}
         if((guarded || requestContext.adsAuth) && (Number(data?.error_code ?? data?.errorCode)===40001 || response.status===401 ||
             /\/(?:auth|login|signin|authorize)(?:[/.?#_-]|$)/i.test(response.url||""))){
@@ -456,6 +603,15 @@
         const errorCode = Number(data?.error_code ?? data?.errorCode);
         const errorMessage = String(data?.error_msg || data?.errorMsg || "");
         visitorLimited = response.status === 429 || /too many visitors/i.test(errorMessage);
+        if (requestContext.adsAuth) {
+          if (/invalid login state|not logged|login.*expired|登录.*(?:过期|失效)/i.test(errorMessage)) {
+            throw Object.assign(Error("Temu 账号未登录或登录已失效，请重新登录"),{authExpired:true});
+          }
+          const adsForbidden = response.status === 403 || errorCode === 400020037 || /permission denied|forbidden|没有权限|无权限/i.test(errorMessage);
+          const adsLimited = visitorLimited || response.status >= 500 || errorCode === 40002 ||
+            /too many requests|rate.?limit|try again later|network timeout|操作太快|请求频繁|限流/i.test(errorMessage);
+          if (adsForbidden || adsLimited) throw Object.assign(Error("广告平台暂时不可用"),{adsForbidden,adsLimited});
+        }
         const transient = response.status === 429 || errorCode === 40002 || /network timeout|try again later|操作太快/i.test(errorMessage);
         if (response.ok && data && !transient) return data;
         lastError = friendlyTemuError({status:response.status,errorCode,errorMessage,fallback:text.slice(0,300)});
@@ -467,9 +623,9 @@
         const rawError = String(error?.message || error);
         visitorLimited ||= /429|too many visitors/i.test(rawError);
         if (requestContext.adsAuth) {
-          throw Object.assign(Error("广告平台请求失败"),
-            {adsResponse:data, adsLimited:visitorLimited || status >= 500 || status === 0,
-              adsForbidden:status === 403 || Number(data?.error_code ?? data?.errorCode) === 400020037});
+          throw Object.assign(Error("广告平台请求失败"), {adsResponse:data,adsStatus:status,
+            adsLimited:Boolean(error?.adsLimited || visitorLimited || status >= 500 || status === 0),
+            adsForbidden:Boolean(error?.adsForbidden)});
         }
         const transient = /429|40002|network timeout|try again later|操作太快|failed to fetch|networkerror|load failed/i.test(rawError);
         lastError = friendlyTemuError({errorMessage:rawError,fallback:rawError});
@@ -1735,50 +1891,116 @@
     const encode = (value, format, last = false) => {
       if (format === "date") return day;
       const ms = last ? end : start;
+      if (format === "datetime") {
+        const [, , separator, , fraction, zone] = value.match(adsDateTimePattern);
+        const offset = zone === "Z" ? 0 : zone ? (zone[0] === "-" ? -1 : 1) *
+          (Number(zone.slice(1,3))*60 + Number(zone.slice(4,6))) : 480;
+        const iso = new Date(ms + offset*60000).toISOString();
+        return iso.slice(0,10) + separator + iso.slice(11,19) +
+          (fraction ? iso.slice(19,19+fraction.length) : "") + (zone || "");
+      }
       const time = format === "s" ? Math.floor(ms / 1000) : ms;
       return typeof value === "string" ? String(time) : time;
     };
-    const body = safeAdsBody(template.body);
+    const body = JSON.parse(JSON.stringify(template.body));
     for (const {path,keys,format} of template.timeKeys) {
       const target = path.reduce((value,key) => value[key], body);
       keys.forEach((key,index) => { target[key] = encode(target[key],format,index === 1); });
     }
-    const replaceRanges = value => {
-      for (const [key, child] of Object.entries(value)) {
-        if (adsRangeKey(key) && Array.isArray(child) && child.length === 2) {
-          value[key] = child.map((point,index) => encode(point,adsTimeFormat(point) ?? template.timeFormat,index === 1));
-        } else if (adsObject(child)) replaceRanges(child);
-      }
-    };
-    replaceRanges(body);
     return body;
   }
-  function adsReportTemplate(capturedUrl, capturedPayload) {
-    if (latestAdsSummaryTemplate) return latestAdsSummaryTemplate;
-    const url = adsUrl(capturedUrl);
-    const body = safeAdsBody(capturedPayload);
+  function nativeAdsTemplate(url, rawBody) {
+    if (!url || !adsTemplateKind(url.pathname) || !adsObject(rawBody)) return null;
+    const query = new URLSearchParams();
+    const detail = url.pathname === adsDetailPath;
+    for (const [key,value] of url.searchParams) {
+      if (adsCredentialKey(key)) continue;
+      if (query.has(key) || !(key === "is_back" && /^[01]$/.test(value) ||
+          key === "view" && value === "daily" || adsScopeKey(key) && /^\d+$/.test(value))) return null;
+      query.append(key,value);
+    }
+    // Use native templates only when every selector is understood and the
+    // complete time range can be replaced. A partial filter is not a total.
+    function clean(object,depth) {
+      if (depth > 6) return null;
+      const copy = {};
+      const validPairs = adsTimePairs.filter(([a,b]) => adsTimeFormat(object[a]) &&
+        adsTimeFormat(object[a]) === adsTimeFormat(object[b]));
+      for (const [key,value] of Object.entries(object)) {
+        if (adsCredentialKey(key)) continue;
+        if (adsTimeFields.has(key)) {
+          if (!validPairs.some(pair => pair.includes(key))) return null;
+        } else if (adsRangeKey(key)) {
+          if (!Array.isArray(value) || value.length !== 2 || !adsTimeFormat(value[0]) ||
+              adsTimeFormat(value[0]) !== adsTimeFormat(value[1])) return null;
+        } else if (key === "query" || key === "filters") {
+          const nested = adsObject(value) && clean(value,depth+1);
+          if (!nested) return null;
+          copy[key] = nested;
+          continue;
+        } else if (adsNeutralFilter(key)) {
+          if (!adsEmptyFilter(value) && !(detail && key === "ad_status" && [0,-1,"0","-1"].includes(value))) return null;
+          if (detail) continue;
+        } else if (detail && ["ad_advice_types","selected_roas_type","selected_ad_managed_type",
+          "filter_cooperative_ad_type","auto_rule_type","ad_phase"].includes(key)) {
+          // The list UI has endpoint-specific sentinel values. Leave these
+          // optional selectors out of the new whole-store request entirely.
+          continue;
+        } else if (detail && key === "need_calculate_goods_summary") {
+          copy[key] = true;
+          continue;
+        } else if (detail && key === "page_number") {
+          copy[key] = 1;
+          continue;
+        } else if (detail && key === "sort_by") {
+          continue;
+        } else if (adsScopeKey(key)) {
+          if (!/^\d+$/.test(String(value)) || typeof value !== "string" && !Number.isSafeInteger(value)) return null;
+        } else if (key === "columns") {
+          if (!Array.isArray(value) || !value.every(column => adsMetricKeys.has(column))) return null;
+        } else if (key === "channel") {
+          if (value !== "US") return null;
+        } else if (["source","query_type"].includes(key)) {
+          if (value !== 0 && value !== "0") return null;
+        } else if (["asc_order","need_query_last_cycle"].includes(key)) {
+          if (typeof value !== "boolean") return null;
+        } else if (["sort_type","columns_type","page_size","page_no","page_num","page"].includes(key)) {
+          if (!["number","string"].includes(typeof value) || !/^\d{1,4}$/.test(String(value))) return null;
+        } else return null;
+        copy[key] = value;
+      }
+      return copy;
+    }
+    const body = clean(rawBody,0);
     const timeKeys = adsTimeKeys(body);
-    if (url && timeKeys.length && /^\/api\/v1\/coconut\/(?:reports|ad|overview|summary|mall)\//i.test(url.pathname) &&
-        adsReadPath(url.pathname)) {
-      return {url:safeAdsUrl(url),body,timeKeys,timeFormat:timeKeys[0].format};
-    }
+    return timeKeys.length ? {url:url.pathname+(query.size ? "?"+query : ""),body,timeKeys} : null;
+  }
+  function adsReportTemplates(capturedUrl, capturedPayload) {
+    const url = capturedUrl && adsUrl(capturedUrl);
+    const captured = url && adsTemplateKind(url.pathname) !== "detail" ? nativeAdsTemplate(url,capturedPayload) : null;
     const defaults = {source:0,sort_type:0,query_type:0,need_query_last_cycle:false,asc_order:true,columns_type:18};
-    const timeFields = new Set(adsTimePairs.flat());
-    function withoutTimeFields(value) {
-      if (Array.isArray(value)) return value.map(withoutTimeFields);
-      if (!adsObject(value)) return value;
-      return Object.fromEntries(Object.entries(value).filter(([key]) => !timeFields.has(key))
-        .map(([key, item]) => [key, withoutTimeFields(item)]));
-    }
-    const fields = withoutTimeFields(adsObject(body) ? body : {});
-    return {url:adsDefaultUrl,body:{...defaults,...fields},timeKeys:[{path:[],keys:["start_ts","end_ts"],format:"ms"}],timeFormat:"ms"};
+    const standard = {url:adsDefaultUrl,body:defaults,timeKeys:[{path:[],keys:["start_ts","end_ts"],format:"ms"}]};
+    const candidates = [observedAdsTemplates.get("report"),observedAdsTemplates.get("summary"),
+      captured,standard,observedAdsTemplates.get("detail")];
+    const seen = new Set();
+    return candidates.filter(template => {
+      if (!template) return false;
+      const key = template.url + "\0" + JSON.stringify(template.body);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
   }
   const adsAllowedStart = (data, summary) => {
     for (const candidate of [data?.result, summary?.path.reduce((value,key) => value?.[key],data), data]) {
       const value = candidate?.allowed_start_ts ?? candidate?.allowedStartTs;
-      const time = Number(value);
-      if (!Number.isFinite(time) || time <= 0) continue;
-      const ms = time < 100000000000 ? time * 1000 : time;
+      const format = adsTimeFormat(value);
+      if (!format) continue;
+      const parts = typeof value === "string" && value.match(adsDateTimePattern);
+      let ms;
+      if (format === "date") ms = Date.parse(value+"T00:00:00+08:00");
+      else if (format === "datetime") ms = Date.parse(parts[1]+"T"+parts[3]+(parts[4] || "")+(parts[5] || "+08:00"));
+      else ms = Number(value) * (format === "s" ? 1000 : 1);
       if (Number.isFinite(new Date(ms).getTime())) return ms;
     }
     return null;
@@ -1786,26 +2008,43 @@
   function emptyAdsDay(data, knownPath) {
     const {result} = data;
     if (Array.isArray(result)) return result.length === 0;
-    const emptySummary = value => adsObject(value) && (Object.keys(value).length === 0 ||
-      Object.keys(value).some(key => adsMetricKeys.has(key)) &&
-      Object.entries(value).filter(([key]) => adsMetricKeys.has(key)).every(([, metric]) => {
-        const normalized = adsMetricValue(metric);
-        return metric == null || normalized?.val === null && ["--","—"].includes(normalized.trans_val);
-      }));
-    if (adsSummaryKeys.some(key => emptySummary(result?.[key]))) return true;
-    if (["reports","list","report_list","rows","records","items","data"].some(key => Array.isArray(result?.[key]) && result[key].length === 0)) return true;
-    if (!knownPath) return false;
-    const parent = knownPath.slice(0,-1).reduce((value,key) => value?.[key],data);
-    const field = knownPath.at(-1);
-    if (!adsObject(parent)) return false;
-    if (Object.hasOwn(parent,field)) return parent[field] === null || emptySummary(parent[field]);
-    const keys = Object.keys(parent);
-    return keys.length > 0 && keys.every(key => /^(?:allowed_start_ts|allowedStartTs|allowed_end_ts|allowedEndTs)$/.test(key));
+    const emptySummary = value => {
+      if (adsEmptyMarker(value) || value === 0) return true;
+      if (Array.isArray(value)) {
+        if (!value.length) return true;
+        const mapped = adsArrayToMap(value);
+        return mapped && Object.keys(mapped).length === value.length && emptySummary(mapped);
+      }
+      if (!adsObject(value)) return false;
+      const split = adsSplitSummary(value);
+      if (split) return split.empty === true;
+      const keys = Object.keys(value);
+      if (!keys.length) return true;
+      return keys.some(key => adsCanonicalKey(key)) && keys.filter(key => !adsComparisonKey(key)).every(key => {
+        const normalized = adsMetricValue(value[key],adsCanonicalKey(key));
+        return normalized && (!usableAdsMetric(normalized) || adsScalar(normalized.trans_val)?.raw === 0);
+      });
+    };
+    if (!adsObject(result)) return false;
+    // A malformed summary must take precedence over an unrelated empty campaign list.
+    const summaryKeys = adsSummaryKeys.filter(key => key !== "data" && Object.hasOwn(result,key));
+    if (summaryKeys.length) return summaryKeys.every(key => emptySummary(result[key]));
+    if (knownPath) {
+      const parent = knownPath.slice(0,-1).reduce((value,key) => value?.[key],data);
+      const field = knownPath.at(-1);
+      if (adsObject(parent)) {
+        if (Object.hasOwn(parent,field)) return emptySummary(parent[field]);
+        const keys = Object.keys(parent);
+        if (keys.length && keys.every(key => /^(?:allowed_start_ts|allowedStartTs|allowed_end_ts|allowedEndTs)$/.test(key))) return true;
+      }
+    }
+    if (Object.hasOwn(result,"data")) return emptySummary(result.data);
+    return ["reports","list","report_list","rows","records","items"].some(key => Array.isArray(result[key]) && result[key].length === 0);
   }
   const adsDiagnosticText = (url, body, data) => {
     const keys = items => items.join(", ") || "无";
     const diagnostic = describeAdsRequest(new URL(url,adsOrigin),body,data);
-    const observed = [...new Map(adsDiagnostics.map(item => [item.pathname,item])).values()].slice(-4)
+    const observed = [...adsDiagnostics.values()].slice(-4)
       .map(item => `${item.pathname}(req:${keys(item.requestKeys)};summary:${item.summaryShape})`);
     return `（接口 ${diagnostic.pathname}；请求键：${keys([...diagnostic.queryKeys,...diagnostic.requestKeys])}；summary形态：${diagnostic.summaryShape}；result键：${keys(diagnostic.resultKeys)}；已观测：${keys(observed)}）`;
   };
@@ -1828,7 +2067,7 @@
     if (location.origin !== adsOrigin || !Array.isArray(dates) || !dates.every(validDay)) {
       throw Error("商品推广采集页面或日期无效");
     }
-    const template = adsReportTemplate(capturedUrl,capturedPayload);
+    let templates = adsReportTemplates(capturedUrl,capturedPayload);
     if (expected) {
       const assertTemplateShop = object => {
         if (!object || typeof object !== "object") return;
@@ -1839,61 +2078,71 @@
           assertTemplateShop(value);
         }
       };
-      assertTemplateShop(template.body);
-      assertTemplateShop(Object.fromEntries(new URL(template.url,adsOrigin).searchParams));
+      for (const candidate of templates) {
+        assertTemplateShop(candidate.body);
+        assertTemplateShop(Object.fromEntries(new URL(candidate.url,adsOrigin).searchParams));
+      }
     }
-    const endpointUsed = template.url.split("?")[0];
+    let endpointUsed = templates[0].url.split("?")[0];
     const headers = Object.fromEntries(Object.entries(requestHeaders).filter(([key]) => key.toLowerCase() !== "x-ad-request-id"));
     const ordered = [...new Set(dates)].sort().reverse();
     const reports = [];
     const failedDates = [];
     let earliestTimeMs = null;
-    let knownPath = template.summaryPath;
+    let knownPath = templates[0].summaryPath;
     let limited = false;
     let attemptedDays = 0;
     for (const [index, day] of ordered.entries()) {
       const start = new Date(`${day}T00:00:00+08:00`).getTime(), end = start + 86400000 - 1;
       if (earliestTimeMs !== null && end < earliestTimeMs) break;
       await verifyScope();
-      const body = adsDailyBody(template,day,start,end);
-      const requestId = crypto.randomUUID();
-      let data;
-      adsReplayIds.add(requestId);
       attemptedDays++;
-      try {
-        data = await post(template.url,body,{...headers,"x-ad-request-id":requestId},{label:`${day} 广告日报`,adsAuth:true});
-      } catch (error) {
-        if (error?.authExpired) throw error;
-        limited = error?.adsLimited === true;
-        const reason = limited ? "广告平台暂时不可用" : error?.adsForbidden ? "当前账号没有推广数据权限" : "广告数据获取失败";
-        failedDates.push({date:day,reason:`${day} ${reason}` +
-          adsDiagnosticText(template.url,body,error?.adsResponse)});
-      } finally {
-        adsReplayIds.delete(requestId);
-      }
-      if (limited) break;
-      if (adsSucceeded(data)) {
-        const summary = extractAdsSummary(data);
-        earliestTimeMs = adsAllowedStart(data,summary) ?? earliestTimeMs;
-        if (earliestTimeMs !== null && end < earliestTimeMs) break;
-        const empty = !summary && emptyAdsDay(data,knownPath);
-        if (summary || empty) {
-          if (summary) knownPath = summary.path;
-          const values = summary?.values ?? {};
-          for (const [key, alternatives] of Object.entries(adsAliases)) {
-            const zero = empty && ["ad_spend_all","net_ad_spend","total_order_pay_amt","total_order_pay_cnt"].includes(key);
-            if (!usableAdsMetric(values[key])) {
-              values[key] = alternatives.map(alias => values[alias]).find(usableAdsMetric) ||
-                (zero ? {val:0,trans_val:"0"} : {val:null,trans_val:"--"});
-            }
-          }
-          reports.push({date:day,response_ok:true,values});
-        } else {
-          failedDates.push({date:day,reason:`${day} 广告日报缺少汇总` + adsDiagnosticText(template.url,body,data)});
+      let saved = false, stoppedByEarliest = false, firstFailure = null;
+      for (const template of templates) {
+        const body = adsDailyBody(template,day,start,end);
+        const requestId = crypto.randomUUID();
+        let data;
+        adsReplayIds.add(requestId);
+        try {
+          data = await post(template.url,body,{...headers,"x-ad-request-id":requestId},{label:`${day} 广告日报`,adsAuth:true});
+        } catch (error) {
+          if (error?.authExpired) throw error;
+          limited = error?.adsLimited === true;
+          const reason = limited ? "广告平台暂时不可用" : error?.adsForbidden ? "当前账号没有推广数据权限" : "广告数据获取失败";
+          firstFailure ??= `${day} ${reason}` + adsDiagnosticText(template.url,body,error?.adsResponse);
+          if (limited) break;
+          continue;
+        } finally {
+          adsReplayIds.delete(requestId);
         }
-      } else if (data !== undefined) {
-        failedDates.push({date:day,reason:`${day} 广告数据获取失败` + adsDiagnosticText(template.url,body,data)});
+        if (adsSucceeded(data)) {
+          const summary = extractAdsSummary(data);
+          earliestTimeMs = adsAllowedStart(data,summary) ?? earliestTimeMs;
+          if (earliestTimeMs !== null && end < earliestTimeMs) { stoppedByEarliest = true; break; }
+          const empty = !summary && emptyAdsDay(data,knownPath);
+          if (summary || empty) {
+            if (summary) knownPath = summary.path;
+            endpointUsed = template.url.split("?")[0];
+            if (templates[0] !== template) templates = [template, ...templates.filter(item => item !== template)];
+            const values = summary?.values ?? {};
+            for (const [key, alternatives] of Object.entries(adsAliases)) {
+              const zero = empty && ["ad_spend_all","net_ad_spend","total_order_pay_amt","total_order_pay_cnt"].includes(key);
+              if (!usableAdsMetric(values[key])) {
+                values[key] = alternatives.map(alias => values[alias]).find(usableAdsMetric) ||
+                  (zero ? {val:0,trans_val:"0"} : {val:null,trans_val:"--"});
+              }
+            }
+            reports.push({date:day,response_ok:true,values});
+            saved = true;
+            break;
+          }
+          firstFailure ??= `${day} 广告日报缺少汇总` + adsDiagnosticText(template.url,body,data);
+        } else if (data !== undefined) {
+          firstFailure ??= `${day} 广告数据获取失败` + adsDiagnosticText(template.url,body,data);
+        }
       }
+      if (limited || stoppedByEarliest) break;
+      if (!saved && firstFailure) failedDates.push({date:day,reason:firstFailure});
       const current = batchOffset + index + 1, total = totalDays ?? ordered.length;
       progress({stage:"ads",message:`正在采集商品推广 ${current}/${total} 天`,current,total,unit:"天"});
     }

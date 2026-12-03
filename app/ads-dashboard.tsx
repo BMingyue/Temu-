@@ -253,7 +253,7 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
           {customRange && <button type="button" onClick={() => setCustomRange(undefined)}>返回联动顶部范围</button>}
         </div>
       </div>
-      {olderExtension && <p role="status" className="tt-notice">商品推广采集需要将浏览器扩展重载至 0.28.6。</p>}
+      {olderExtension && <p role="status" className="tt-notice">商品推广采集需要将浏览器扩展重载至 0.28.7。</p>}
       {(() => {
         const syncText = syncMessage?.message || '';
         const errText = adsError || '';

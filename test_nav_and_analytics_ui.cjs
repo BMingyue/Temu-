@@ -12,7 +12,7 @@ const mall = '111';
 const shops = [{mall_id: mall, name: '明月测试店'}, {mall_id: '222', name: '青瓷测试店'}];
 const client = {
   client_id: 'ui', mall_id: mall, store_name: shops[0].name, browser: 'Chrome', online: true, at: now,
-  version: '0.28.4', message: '等待下一次采集',
+  version: '0.28.6', message: '等待下一次采集',
   auto_state: {enabled: false, policy_revision: 12, product_finished_at: now, accelerator_finished_at: now,
     flow_error: '流量同步超时，记录已保留', ads_error: '商品推广仍待登录'},
 };
@@ -325,9 +325,9 @@ async function run() {
     assert(await getText(/本浏览器已暂停/, status).isVisible());
     assert(await getText('自动流量采集异常', status).isVisible());
     assert(await getText('自动推广采集异常', status).isVisible());
-    assert(await getText('推广采集需重载扩展至 0.28.6', status).isVisible());
+    assert(await getText('推广采集需重载扩展至 0.28.7', status).isVisible());
     assert(await getText('商品推广仍待登录', ads).isVisible());
-    assert(await getText(/商品推广采集需要将浏览器扩展重载至 0.28.6/, ads).isVisible());
+    assert(await getText(/商品推广采集需要将浏览器扩展重载至 0.28.7/, ads).isVisible());
     assert.equal(await getText(/流量同步超时/, status).isVisible(), false);
     for (const notice of await page.locator('.tt-notice').all()) await darkMatte(notice);
     assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('*')].filter(element =>
@@ -427,9 +427,9 @@ async function run() {
     assert(await getText(/流量采集请求已受理/, status).isVisible());
     assert(await getText(/商品推广仍待登录/, status).isVisible());
     assert.equal(collectRequests.at(-1).task_type, 'flow');
-    client.version = '0.28.6';
+    client.version = '0.28.7';
     await button('刷新记录').click();
-    await getText(/插件版本：0\.28\.6/, status).waitFor();
+    await getText(/插件版本：0\.28\.7/, status).waitFor();
     await button('立即采集并同步').click();
     await button('仅更新推广').click();
     client.version = '';
