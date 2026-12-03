@@ -74,6 +74,11 @@ const priceReviewState = {ok:true,mall_id:'111',counts:{activity_eligible:0,bare
     return route.fulfill({ json: data });
   });
   const guide = page.getByRole('dialog', { name: '青瓷玉兔向导 · 快捷搜索' });
+  const openCollector = async () => {
+    await page.keyboard.press('Control+k');
+    await guide.getByRole('option', { name: /^采集任务中心/ }).click();
+    await guide.waitFor({ state: 'hidden' });
+  };
   const mode = async (professional) => {
     await page.keyboard.press('Control+k');
     await guide.getByRole('option', { name: professional ? /^切换到专业模式/ : /^切回普通模式/ }).click();
@@ -144,13 +149,13 @@ const priceReviewState = {ok:true,mall_id:'111',counts:{activity_eligible:0,bare
     assert.equal(await page.getByRole('button', { name: '维护类目与规格', exact: true }).isVisible(), false);
     assert.equal(await page.getByLabel('批量归类目标', { exact: true }).isVisible(), false);
     await mode(true);
-    await storeContext.getByLabel('静默自动采集控制台', { exact: true }).waitFor();
     assert(await page.getByRole('button', { name: '维护类目与规格', exact: true }).isVisible());
     assert(await page.getByLabel('批量归类目标', { exact: true }).isVisible());
+    await openCollector();
+    await storeContext.getByLabel('静默自动采集控制台', { exact: true }).waitFor();
     await mode(false);
-    result.checks.push('维护页普通模式收纳采集条，玉兔可跨板块打开设置，专业模式直接展示采集和类目规则维护');
+    result.checks.push('玉兔可跨板块打开采集设置，专业模式在商品状态提供类目规则维护、在采集任务中心展示控制台');
 
-    await page.getByRole('navigation', { name: '板块工具', exact: true }).getByRole('button', { name: '采集任务中心', exact: true }).click();
     const collectorSummary = page.getByLabel('采集任务摘要', { exact: true });
     await collectorSummary.waitFor();
     assert.deepEqual(await collectorSummary.locator('.stat strong').allTextContents(), ['10', '6', '2']);
@@ -164,7 +169,7 @@ const priceReviewState = {ok:true,mall_id:'111',counts:{activity_eligible:0,bare
     result.checks.push('采集中心普通3卡并保留实时进度，连接诊断/历史仅专业');
 
     await mode(false);
-    await page.getByRole('navigation',{name:'板块工具',exact:true}).getByRole('button',{name:'商品状态',exact:true}).click();
+    await page.getByRole('navigation',{name:'板块工具',exact:true}).getByRole('button',{name:'采集状态',exact:true}).click();
     await page.getByLabel('商品状态店铺',{exact:true}).selectOption('222');
     await page.evaluate(() => {
       window.collectorWakes = [];
@@ -220,6 +225,7 @@ const priceReviewState = {ok:true,mall_id:'111',counts:{activity_eligible:0,bare
     await getCard.getByText('另一家店 · 同步完成',{exact:true}).waitFor();
     assert.equal(performed[3].body.task_type,'accelerator_status');
     await mode(true);
+    await openCollector();
     await storeContext.getByRole('button',{name:'一键静默全量同步',exact:true}).click();
     await page.waitForFunction(() => window.collectorWakes.length===5);
     assert.equal(new Set(await page.evaluate(()=>window.collectorWakes)).size, 5);

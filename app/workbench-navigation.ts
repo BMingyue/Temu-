@@ -1,7 +1,7 @@
 export type SectionId = 'patrol' | 'maintenance' | 'launch';
 export const sections = [
   {id: 'patrol', title: '巡店', detail: '查预警 · 看数据 · 做巡检', first: 'patrol'},
-  {id: 'maintenance', title: '维护', detail: '管商品 · 报活动 · 处理异常', first: 'product-status'},
+  {id: 'maintenance', title: '维护', detail: '商品状态 · 采集 · 资质', first: 'product-status'},
   {id: 'launch', title: '上新', detail: '上新工作台 · 生图画布', first: 'images'},
 ] as const;
 export const tools = [
@@ -9,14 +9,14 @@ export const tools = [
   {id:'daily', title:'日常巡检', section:'patrol'},
   {id:'analysis', title:'数据分析', section:'patrol'},
   {id:'product-status', title:'商品状态', section:'maintenance'},
-  {id:'activity', title:'活动作业', section:'maintenance'},
-  {id:'traffic-accelerator', title:'流量加速器', section:'maintenance'},
+  {id:'product-sync', title:'采集状态', section:'maintenance'},
   {id:'qualification', title:'商品资质与合规', section:'maintenance'},
-  {id:'features', title:'运营辅助', section:'maintenance'},
-  {id:'delisting', title:'商品批量下架', section:'maintenance'},
-  {id:'collector', title:'采集任务中心', section:'maintenance'},
-  {id:'filetools', title:'长文件名迁移', section:'maintenance'},
-  {id:'more', title:'辅助与设置', section:'maintenance'},
+  {id:'traffic-accelerator', title:'流量加速器', section:'maintenance', extra:true},
+  {id:'features', title:'运营辅助', section:'maintenance', extra:true},
+  {id:'delisting', title:'商品批量下架', section:'maintenance', extra:true},
+  {id:'collector', title:'采集任务中心', section:'maintenance', extra:true},
+  {id:'filetools', title:'长文件名迁移', section:'maintenance', extra:true},
+  {id:'more', title:'辅助与设置', section:'maintenance', extra:true},
   {id:'images', title:'上新工作台', section:'launch'},
   {id:'price-review', title:'上新核价分类', section:'launch'},
   {id:'traffic', title:'历史页面快照', section:'maintenance', extra:true},

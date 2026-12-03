@@ -1220,6 +1220,168 @@ h2 {
   border-color: color-mix(in srgb, var(--celadon) 42%, var(--moon-hairline)) !important;
 }
 
+.view-stage .product-status-head.panel {
+  padding-bottom: 8px !important;
+  margin-bottom: 0 !important;
+}
+
+.product-status-title {
+  display: flex;
+  align-items: baseline;
+  gap: 4px 12px;
+  flex-wrap: wrap;
+}
+
+.product-status-title p { margin: 0; }
+.product-status-message { margin: 8px 0 0; }
+.view-stage .product-status-head > .sectionhead { align-items: center; margin-bottom: 8px; padding-bottom: 8px; }
+.view-stage .product-status-list.panel { padding-top: 8px !important; }
+.product-status-head .filterbar,
+.product-status-list .filterbar { gap: 6px; margin-bottom: 6px; }
+.product-status-list .filterbar > select { min-width: min(126px, 100%); }
+.product-status-list .filterbar > [aria-label='平台类目筛选'] { max-width: min(242px, 100%) !important; }
+.product-status-list .filterbar > [aria-label='商品类目筛选'] { max-width: min(155px, 100%) !important; }
+.product-status-list .site-join-filter { padding: 6px 10px; margin-block: 6px; }
+.product-status-list .site-join-controls + .site-join-controls { margin-top: 4px; }
+.product-status-list input:not([type='checkbox']),
+.product-status-list select,
+.product-status-head select { min-height: 32px; padding-block: 3px; }
+.product-filter-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 14px; margin: 6px 0; }
+.product-filter-summary .panelnote,
+.product-filter-hint { margin: 0; }
+.product-filter-hint { display: block; }
+.product-status-list .product-list-actions { margin-block: 8px; }
+
+@media (min-width: 1280px) {
+  .product-status-list .site-join-filter[aria-label='加站时间筛选'] {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    align-items: center;
+  }
+  .product-status-list .site-join-filter[aria-label='加站时间筛选'] .site-join-controls { margin: 0; }
+}
+
+.tt-notice,
+.tt-audit pre,
+.tt-status-fold > summary,
+.tt-compare-bar {
+  background: color-mix(in srgb, var(--moon-porcelain) 88%, transparent) !important;
+  border: 1px solid var(--moon-hairline) !important;
+  color: var(--ink-deep) !important;
+  border-radius: 6px !important;
+  backdrop-filter: none !important;
+}
+
+.temu-traffic { padding: 12px 0 22px; min-width: 0; }
+.tt-top { align-items: center; margin-bottom: 10px; padding-bottom: 10px; gap: 8px 20px; }
+.tt-top h2 { margin: 0; white-space: nowrap; }
+
+@media (min-width: 1200px) {
+  .tt-top { padding-inline-end: min(260px, 20vw); }
+}
+
+.tt-status-fold > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  width: fit-content;
+  max-width: 100%;
+  gap: 4px 12px;
+  padding: 6px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.tt-status-fold > summary::-webkit-details-marker { display: none; }
+.tt-status-dot { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: var(--ink-muted); }
+.tt-status-dot[data-state='connected'] { background: var(--jade-green); }
+.tt-status-dot[data-state='attention'] { background: var(--moon-gold); }
+.tt-status-details-label { color: var(--celadon); }
+.tt-status-details-label::after { content: ' ▾'; }
+.tt-status-fold[open] .tt-status-details-label::after { content: ' ▴'; }
+.tt-status-details { margin: 6px 0; padding: 8px 12px; overflow-wrap: anywhere; }
+.tt-status-details p { margin: 3px 0; }
+
+.tt-status-flag,
+.tt-compare-status > span {
+  color: var(--ink-deep);
+  background: var(--moon-gold-soft);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+
+.tt-summary { margin: 12px 0 8px; gap: 5px 12px; }
+.tt-summary strong { border-color: var(--celadon); }
+.tt-summary small { color: var(--ink-secondary); }
+.tt-quality-link { margin-inline-start: 8px; color: var(--celadon); }
+.tt-periods { max-width: 100%; flex-wrap: wrap; }
+.tt-periods button { padding: 4px 9px; }
+
+.tt-compare-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 10px;
+  padding: 7px 9px;
+  margin-bottom: 9px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.tt-compare-status,
+.tt-compare-controls,
+.tt-compare-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  gap: 4px;
+}
+
+.tt-compare-controls { gap: 5px 9px; }
+.tt-compare-bar :is(button, select) { height: 26px; max-width: 100%; padding-inline: 6px; font-size: 12px; border-radius: 5px; }
+.tt-compare-bar button[aria-pressed='true'] {
+  background: var(--celadon-soft) !important;
+  border-color: var(--celadon) !important;
+  font-weight: 650;
+}
+.tt-compare-bar button:disabled { opacity: 0.55; cursor: default; }
+.tt-compare-table { margin-top: 10px; }
+.tt-compare-table[hidden] { display: none; }
+.tt-compare-table table { min-width: 420px; }
+
+.tt-card { padding: 9px 10px; }
+.tt-card.selected { border-color: var(--celadon) !important; }
+.tt-card > strong { margin: 4px 0; overflow-wrap: anywhere; }
+.tt-card-compare { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; border-top: 1px solid var(--moon-hairline); padding-top: 4px; margin-top: 4px; }
+.tt-card-compare span { min-width: 0; overflow-wrap: anywhere; }
+.tt-card-compare b { white-space: nowrap; }
+.tt-card b.up, .tt-compare-table .up { color: var(--cinnabar); }
+.tt-card b.down, .tt-compare-table .down { color: var(--jade-green); }
+.tt-charts { margin-top: 12px; }
+.tt-chart h3 { color: var(--ink-deep); }
+.tt-chart h3::before, .tt-audit summary { color: var(--celadon); }
+.tt-chart .recharts-cartesian-grid line { stroke: var(--moon-hairline); }
+.tt-chart .recharts-text { fill: var(--ink-secondary); }
+.tt-chart :is(.recharts-cartesian-axis-line, .recharts-cartesian-axis-tick-line) { stroke: var(--border-strong); }
+.tt-chart .recharts-default-tooltip {
+  background: var(--moon-porcelain) !important;
+  border: 1px solid var(--border-strong) !important;
+  color: var(--ink-deep);
+  border-radius: 6px;
+}
+
+.tt-chart .recharts-tooltip-item { color: var(--ink-deep) !important; }
+
+@media (max-width: 520px) {
+  .tt-summary small { display: block; margin: 4px 0 0; }
+  .tt-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tt-top .tt-actions > * { max-width: 100%; }
+}
+
 /* 卷首眉条与巡店长卷 */
 .workspace-context-card {
   position: relative;

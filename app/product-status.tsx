@@ -37,12 +37,29 @@ function platformLeaf(row:Row){
  return row.platformCategoryName?{key:'name:'+row.platformCategoryName,label:row.platformCategoryName}:{key:'missing',label:'平台类目待采集'};
 }
 const catalogQueryReady=(version:string)=>{const parts=String(version||'').split('.').map(Number);return parts.length>=3&&parts.every(Number.isInteger)&&(parts[0]>0||parts[1]>20||parts[1]===20&&parts[2]>=11)};
+export function resolveAutoCollection(policies:Row|undefined, client:Row|undefined, mall:string) {
+ const clientPolicy=client?.client_id?policies?.[client.client_id]:undefined;
+ const shopPolicy=mall?policies?.['mall:'+mall]:undefined;
+ const override=clientPolicy??shopPolicy;
+ const policy=override??policies?.default;
+ const reported=client?.auto_state;
+ const useReport=typeof reported?.enabled==='boolean'&&
+  (!override||Number(reported.policy_revision||0)>=Number(policy?.revision||0));
+ return {
+  enabled:useReport?reported.enabled:policy?.enabled,
+  pausedInBrowser:useReport&&reported.enabled===false,
+  interval:policy?.interval_minutes??reported?.interval_minutes??60,
+ };
+}
 async function api(path:string,body?:Row,signal?:AbortSignal){
  const response=await fetch(path,{cache:'no-store',signal:signal||AbortSignal.timeout(20000),...(body?{method:'POST',headers:{'Content-Type':'application/json','X-Workbench':'local'},body:JSON.stringify(body)}:{})});
  const value=await response.json() as Row;if(!response.ok)throw Error(value.error||'读取失败');return value;
 }
-export default function ProductStatus({preferredMall='',clientId=''}:{preferredMall?:string;clientId?:string}){
+export default function ProductStatus({preferredMall='',clientId='',mode='products',onOpenSync,onOpenProducts}:{
+ preferredMall?:string;clientId?:string;mode?:'products'|'sync';onOpenSync?:()=>void;onOpenProducts?:()=>void;
+}){
  const {professional}=useWorkbenchMode();
+ const showSync=mode==='sync';
  const [mall,setMall]=useState(preferredMall),[shops,setShops]=useState<Row[]>([]),[data,setData]=useState<Row|null>(null);
  const [query,setQuery]=useState(''),[pool,setPool]=useState('on_sale'),[category,setCategory]=useState(''),[platformCategory,setPlatformCategory]=useState(''),[activity,setActivity]=useState('all'),[boost,setBoost]=useState('all');
  const [joinDates,setJoinDates]=useState<string[]>([]);
@@ -70,6 +87,7 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
   return()=>{controller.abort();clearInterval(timer);window.removeEventListener('focus',load)};
  },[mall,reload]);
  useEffect(()=>{setMessage('');setEditingRules(false);setEditingProduct(null)},[mall]);
+ useEffect(()=>{setMessage('');setEditingRules(false);setEditingProduct(null);setPriceScope(null)},[mode]);
  const clearJoinFilters=useCallback(()=>{setJoinDates([]);setJoinStart('');setJoinEnd('')},[]);
  const clearPriceFilters=useCallback(()=>{
   setSelectedPriceTiers([]);setNeedsAdjustment(false);setMinPrice('');setMaxPrice('');
@@ -178,89 +196,102 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
    wakeCollector();setMessage(value.message);setReload(value=>value+1);
   }catch(reason:any){setError(reason.message)}finally{setBusy(false)}
  },[mall,targetClient]);
- const policyEnabled=control?.auto_policies?.[targetClient]?.enabled ?? control?.auto_policies?.['mall:'+mall]?.enabled ?? control?.auto_policies?.default?.enabled ?? client?.auto_state?.enabled;
- const policyInterval=control?.auto_policies?.[targetClient]?.interval_minutes ?? control?.auto_policies?.['mall:'+mall]?.interval_minutes ?? control?.auto_policies?.default?.interval_minutes ?? client?.auto_state?.interval_minutes ?? 60;
+ const {enabled:policyEnabled,pausedInBrowser,interval:policyInterval}=resolveAutoCollection(control?.auto_policies,client,mall);
  const pendingCommand=control?.commands?.find((row:Row)=>row.mall_id===mall&&['product_status','accelerator_status','full_sync'].includes(row.kind)&&['queued','running'].includes(row.status));
  const lastCommand=control?.commands?.find((row:Row)=>row.mall_id===mall&&['product_status','accelerator_status','full_sync'].includes(row.kind));
+ const progressTask=pendingCommand||lastCommand;
+ const autoState=client?.auto_state;
+ const productSyncError=autoState?.product_error;
+ const acceleratorError=autoState?.accelerator_error;
+ const needsAttention=Boolean(productSyncError)||policyEnabled===false;
+ const productError=error?friendlySyncText(error):client?.auto_state?.auth_paused
+  ?'所选店铺已暂停采集，请重新登录商家后台。'
+  :mall&&control&&!client?'浏览器暂未连接，仍可查看本地商品。':'';
+ const coverage=data&&<p className="panelnote" aria-label="平台类目采集覆盖">
+  平台类目已采集 {data.categoryCoverage?.matched??data.products.filter((row:Row)=>!row.platformCategoryConflict&&!!platformLabel(row)).length} / {data.products.length} 个 SPU · 待采集 {data.categoryCoverage?.missing??data.products.filter((row:Row)=>platformLeaf(row).key==='missing').length} · 冲突待核对 {data.categoryCoverage?.conflicts??data.products.filter((row:Row)=>row.platformCategoryConflict).length}。
+  {showSync&&<>平台类目缺失的商品仍保留在列表中。{data.products.some((row:Row)=>!platformLabel(row)&&!row.platformCategoryConflict)&&'可更新商品＋活动补采。'}</>}
+ </p>;
  return <div>
    {editingRules&&data?.mallId===mall&&data.categoryConfig&&<div hidden={!professional}><ProductRuleEditor key={mall} mall={mall} config={data.categoryConfig} onSaved={()=>setReload(value=>value+1)} onClose={()=>setEditingRules(false)}/></div>}
    {editingProduct&&data?.mallId===mall&&data.categoryConfig&&<div hidden={!professional}><ProductMaintenance key={mall+'|'+editingProduct.spuId} mall={mall} config={data.categoryConfig} product={editingProduct} onSaved={()=>setReload(value=>value+1)} onClose={()=>setEditingProduct(null)}/></div>}
 
-  <section className="panel">
-   <div className="sectionhead"><div><h2>商品状态</h2><p>按平台类目查找在售商品，按商品编号关联活动报名，展开查看每个规格的价格与活动。</p></div><span className="tag green">默认只看在售</span></div>
+  <section className="panel product-status-head">
+   <div className="sectionhead">
+    <div className="product-status-title">
+     <h2>{showSync?'采集状态':'商品状态'}</h2>
+     {!showSync&&data&&<p>在售 {data.counts.onSale} · 有报名 {data.counts.enrolled}</p>}
+    </div>
+    {showSync
+     ?onOpenProducts&&<Button variant="ghost" onClick={onOpenProducts}>返回商品状态 →</Button>
+     :onOpenSync&&<Button variant="ghost" onClick={onOpenSync}>查看采集状态 →</Button>}
+   </div>
    <div className="filterbar">
     <select aria-label="商品状态店铺" value={mall} onChange={event=>setMall(event.target.value)}>
      <option value="">选择店铺</option>
      {preferredMall&&!shops.some(shop=>shop.mall_id===preferredMall)&&<option value={preferredMall}>当前浏览器店铺</option>}
      {shops.map(shop=><option key={shop.mall_id} value={shop.mall_id}>{shop.name||shop.mall_id}</option>)}
     </select>
-    <Button disabled={!mall||busy||!!pendingCommand||client?.auto_state?.auth_paused} onClick={()=>sync()}>{pendingCommand?.kind==='product_status'?(pendingCommand.status==='running'?'正在采集…':'等待插件领取…'):busy?'请求中…':'立即更新商品＋活动'}</Button>
+    {showSync&&<>
+     <Button disabled={!mall||busy||!!pendingCommand||client?.auto_state?.auth_paused} onClick={()=>sync()}>{pendingCommand?.kind==='product_status'?(pendingCommand.status==='running'?'正在采集…':'等待插件领取…'):busy?'请求中…':'立即更新商品＋活动'}</Button>
      <Button variant="outline" disabled={!mall||busy||!!pendingCommand||client?.auto_state?.auth_paused||!!client&&!catalogQueryReady(client.version)} onClick={()=>sync('accelerator_status')}>{pendingCommand?.kind==='accelerator_status'?(pendingCommand.status==='running'?'正在采集加速器…':'加速器等待领取…'):'更新加速器状态'}</Button>
+    </>}
     <Button variant="outline" disabled={!mall} onClick={()=>setReload(value=>value+1)}>刷新本地列表</Button>
      {professional&&<Button variant="outline" disabled={!data?.categoryConfig||data.mallId!==mall} onClick={()=>setEditingRules(value=>!value)}>维护类目与规格</Button>}
-    {professional&&client&&<span className="tag">当前浏览器 {client.browser} · 扩展 {client.version}</span>}
+    {showSync&&client&&<span className="tag">当前浏览器 {client.browser} · 扩展 {client.version||'未上报'}</span>}
    </div>
-   {error&&<div className="banner danger"><AlertCircle size={17}/><span>{friendlySyncText(error)}</span></div>}
+   {!showSync&&productError&&<p className="panelnote product-status-message" role={error?'alert':'status'}>{productError}</p>}
    {message&&<div className="banner success" role="status"><CheckCircle2 size={17}/><span>{message}</span></div>}
+   {showSync&&<>
+   {error&&<div className="banner danger" role="alert"><AlertCircle size={17}/><span>{friendlySyncText(error)}</span></div>}
    {client&&!catalogQueryReady(client.version)&&<div className="banner warning"><AlertCircle size={17}/><span>按“流量加速中”标志核对全部在售商品，需要重新加载助手到 0.20.11，并刷新商家后台和工作台。</span></div>}
    {client?.auto_state?.auth_paused&&<p className="panelnote">所选店铺已暂停采集，请重新登录商家后台。</p>}
-   {(typeof policyEnabled==='boolean' || lastCommand) && (
     <div className="status-notice-deck">
-     {typeof policyEnabled==='boolean'&&(() => {
-      const hasErr = Boolean(client?.auto_state?.product_error);
-      return (
-       <div className={'status-notice-card ' + (hasErr ? 'is-warn' : 'is-ok')} aria-label="自动采集状态">
+       <div className={'status-notice-card ' + (needsAttention ? 'is-warn' : policyEnabled ? 'is-ok' : '')} aria-label="自动采集状态">
         <span className="status-notice-icon" aria-hidden="true">
-         {hasErr ? <AlertCircle size={16}/> : <CheckCircle2 size={16}/>}
+         {policyEnabled&&!needsAttention ? <CheckCircle2 size={16}/> : <AlertCircle size={16}/>}
         </span>
         <div className="status-notice-body">
          <div className="status-notice-head">
-          <strong>静默自动采集{policyEnabled?'已开启':'已暂停'}</strong>
-          <span className={'tag ' + (hasErr ? 'amber' : 'green')}>{hasErr ? '待自动补传' : `每 ${policyInterval} 分钟无感巡航`}</span>
-          {client?.auto_state?.product_finished_at && <span className="status-notice-meta"><Clock3 size={12}/>最近完整同步：{stamp(client.auto_state.product_finished_at)}</span>}
-          {hasErr && client?.auto_state?.product_retry_at && <span className="status-notice-meta">下次自动重试：{stamp(client.auto_state.product_retry_at)}</span>}
+          <strong>静默自动采集{pausedInBrowser?'已暂停（本浏览器）':policyEnabled===false?'已暂停':policyEnabled?'已开启':'状态未上报'}</strong>
+          {policyEnabled&&<span className={'tag ' + (productSyncError ? 'amber' : 'green')}>{productSyncError ? '待自动补传' : `每 ${policyInterval} 分钟无感巡航`}</span>}
+          {autoState?.product_finished_at && <span className="status-notice-meta"><Clock3 size={12}/>最近完整同步：{stamp(autoState.product_finished_at)}</span>}
+          {policyEnabled&&productSyncError&&autoState.product_retry_at&&<span className="status-notice-meta">下次自动重试：{stamp(autoState.product_retry_at)}</span>}
          </div>
          <p className="status-notice-detail">
-          {hasErr ? friendlySyncText(client?.auto_state?.product_error) : `手动刷新优先；商家后台在线时每 ${policyInterval} 分钟后台无感更新商品与报名记录`}
+          {policyEnabled===false?'可在扩展或玉兔「采集与通知设置」中重新开启。':policyEnabled?`商家后台在线时每 ${policyInterval} 分钟更新商品与报名记录。`:'等待浏览器上报采集状态。'}
+          {productSyncError&&` ${friendlySyncText(productSyncError)}`}
          </p>
         </div>
        </div>
-      );
-     })()}
-     {typeof policyEnabled==='boolean'&&(() => {
-      const hasErr = Boolean(client?.auto_state?.accelerator_error);
-      return (
-       <div className={'status-notice-card ' + (hasErr ? 'is-warn' : '')} aria-label="加速器采集状态">
+       <div className={'status-notice-card ' + (acceleratorError ? 'is-warn' : '')} aria-label="加速器采集状态">
         <span className="status-notice-icon" aria-hidden="true">
-         {hasErr ? <AlertCircle size={16}/> : <Zap size={16}/>}
+         {acceleratorError ? <AlertCircle size={16}/> : <Zap size={16}/>}
         </span>
         <div className="status-notice-body">
          <div className="status-notice-head">
           <strong>加速器状态同步</strong>
-          <span className={'tag ' + (hasErr ? 'amber' : 'green')}>{hasErr ? '暂存待补传' : '自动巡航中'}</span>
-          {client?.auto_state?.accelerator_finished_at && <span className="status-notice-meta"><Clock3 size={12}/>最近完成：{stamp(client.auto_state.accelerator_finished_at)}</span>}
+          <span className={'tag ' + (acceleratorError||policyEnabled===false ? 'amber' : policyEnabled?'green':'')}>{acceleratorError ? '暂存待补传' : policyEnabled ? '自动巡航中' : policyEnabled===false?'自动采集已暂停':'等待采集状态'}</span>
+          {autoState?.accelerator_finished_at && <span className="status-notice-meta"><Clock3 size={12}/>最近完成：{stamp(autoState.accelerator_finished_at)}</span>}
          </div>
          <p className="status-notice-detail">
-          {hasErr ? friendlySyncText(client?.auto_state?.accelerator_error) : `可随时手动刷新；静默自动采集开启时每 ${policyInterval} 分钟从美国站无感读取`}
+          {acceleratorError ? friendlySyncText(acceleratorError) : `可手动刷新；自动采集开启时每 ${policyInterval} 分钟从美国站读取。`}
          </p>
         </div>
        </div>
-      );
-     })()}
-     {lastCommand && <CollectorProgress key={lastCommand.id} task={pendingCommand || lastCommand} />}
+     {progressTask&&<CollectorProgress key={progressTask.id} task={progressTask} />}
     </div>
-   )}
-   {professional?<p className="panelnote">批量上品后可主动刷新，手动请求优先于下一阶段的自动采集；已有采集阶段会先完成并显示排队进度。静默自动采集开启且商家后台在线时，商品、报名记录、加速器与流量默认每 60 分钟在后台静音标签页完成巡航（不抢窗口焦点、防休眠节流），失败后按阶梯退避自动重试。页面采集时每 1.5 秒查看进度、每 15 秒读取本地列表，不会触发平台抓取。加速器按商品信息的“流量加速中”标志判断：有标志为已开启，无标志为未开启。商品、活动、加速器及流量标记的数据有效期为 {(data?.freshnessWindowMinutes ?? 720) / 60} 小时；未采集或过期的状态标为待确认，始终保留采集时间。<a className="external" style={{marginLeft:6}} href="https://agentseller-us.temu.com/main/flux-analysis" target="_blank" rel="noreferrer">打开加速器来源页 ↗</a></p>:<p className="panelnote">按类目查商品，展开查看规格与报名。数据未采集或过期时显示“待确认”。</p>}
+   {professional&&<p className="panelnote">手动请求优先于下一阶段的自动采集。商品、活动、加速器及流量标记的数据有效期为 {(data?.freshnessWindowMinutes ?? 720) / 60} 小时，未采集或过期时标为待确认。</p>}
    {data&&<><div className="metricgrid">
-    <div><strong>{data.counts.onSale}</strong><span>在售 SPU</span></div>{professional&&<div><strong>{data.counts.skus}</strong><span>在售规格</span></div>}
+    <div><strong>{data.counts.onSale}</strong><span>在售 SPU</span></div>
     <div><strong>{data.counts.enrolled}</strong><span>有报名记录</span></div>
     <div><strong>{data.counts.acceleratorSwitchEnabled??0} / {data.counts.onSale}</strong><span>加速器已开启</span></div>
     <div><strong>{data.counts.acceleratorSwitchDisabled??0} / {data.counts.onSale}</strong><span>加速器未开启</span></div>
     <div><strong>{data.counts.acceleratorSwitchUnknown??data.counts.onSale} / {data.counts.onSale}</strong><span>加速器待确认</span></div>
-   </div><p className="panelnote">商品：{stamp(data.sources.products.captured)}（{fresh(data.sources.products)}） · 活动：{stamp(data.sources.activities.captured)}（{fresh(data.sources.activities)}）{professional&&<> · 加速器：{stamp(data.sources.accelerators?.captured)} · 有效期内已确认开启或未开启 {data.sources.accelerators?.switchFreshProducts??0} / {data.counts.onSale}</>}</p>
-   <p className="panelnote" aria-label="平台类目采集覆盖">平台类目已采集 {data.categoryCoverage?.matched??data.products.filter((row:Row)=>!row.platformCategoryConflict&&!!platformLabel(row)).length} / {data.products.length} 个 SPU · 待采集 {data.categoryCoverage?.missing??data.products.filter((row:Row)=>platformLeaf(row).key==='missing').length} · 冲突待核对 {data.categoryCoverage?.conflicts??data.products.filter((row:Row)=>row.platformCategoryConflict).length}。{data.products.some((row:Row)=>!platformLabel(row)&&!row.platformCategoryConflict)&&'请重新加载统一助手到 0.20.13，刷新商家后台和工作台，再点击“立即更新商品＋活动”补采平台类目。'}平台类目缺失的商品仍保留在列表中。</p></>}
+   </div><p className="panelnote">商品：{stamp(data.sources.products.captured)}（{fresh(data.sources.products)}） · 活动：{stamp(data.sources.activities.captured)}（{fresh(data.sources.activities)}） · 加速器：{stamp(data.sources.accelerators?.captured)}{professional&&<> · 有效期内已确认开启或未开启 {data.sources.accelerators?.switchFreshProducts??0} / {data.counts.onSale}</>}</p>
+   {coverage}</>}
+   </>}
   </section>
-  <section className="panel">
+  {!showSync&&<section className="panel product-status-list">
    <div className="filterbar">
     <Button variant={pool==='on_sale'?'default':'outline'} onClick={()=>setPool('on_sale')}>在售 {data?.counts.onSale??'—'}</Button>
     <Button variant={pool==='not_on_sale'?'default':'outline'} onClick={()=>setPool('not_on_sale')}>垃圾堆 · 不在售 {data?.counts.notOnSale??'—'}</Button>
@@ -294,7 +325,7 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
      {joinRangeInvalid?<small role="alert">开始日期须早于或等于结束日期。</small>:
       joinRangeActive&&joinDates.length>0&&<small>同时满足所选节点和日期区间的商品才会显示。</small>}
     </div>
-    {missingJoins>0&&<small className="panelnote" style={{display:'block',marginTop:6}}>当前有 {missingJoins} 个商品加站时间待采集；扩展重载至 0.27.1 后点击「更新加速器状态」即可从近 1 日 / 近 30 日 / 实时流量页自动补查。</small>}
+    {missingJoins>0&&<small className="panelnote product-filter-hint">{missingJoins} 个商品加站时间待采集，可在「采集状态」更新加速器状态补采。</small>}
    </fieldset>}
    {pool==='on_sale'&&data?.mallId===mall&&<fieldset className="site-join-filter" aria-label="价格筛选">
     <legend>价格筛选 · 整款活动/裸跑档位与价格区间</legend>
@@ -314,18 +345,23 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
       invalidPriceFormat&&<small role="alert">请输入有效的非负申报价。</small>}
     </div>
    </fieldset>}
-   {pool==='on_sale'&&data?.mallId===mall&&<><p className="panelnote" aria-label="类目筛选结果">当前{category?'「'+category+'」':'全部类目'}{platformCategory?' · '+(platformCategories.find(item=>item.key===platformCategory)?.label||'所选平台类目'):''} · 符合筛选 {rows.length} / {data.products.length} 个 SPU。优先按平台类目归类；本地映射可合并业务类目，人工归类保留优先。缺少平台类目时使用货号或规格规则。{(category||platformCategory||query||activity!=='all'||boost!=='all'||joinTimeActive||priceFilterActive)&&<Button variant="ghost" onClick={()=>{setCategory('');setPlatformCategory('');setQuery('');setActivity('all');setBoost('all');clearJoinFilters();clearPriceFilters()}}>清除筛选</Button>}</p><p className="panelnote" aria-label="筛选商品报名情况">当前筛选：有报名 {rows.filter(row=>row.activityStatus==='enrolled').length} · 当前无生效活动 {rows.filter(row=>row.activityStatus==='none').length} · 待确认 {rows.filter(row=>row.activityStatus==='unknown').length}。报名按同店 SPU、SKC、SKU 编号核对；活动快照较旧时以采集时间为准。</p></>}
+   {pool==='on_sale'&&data?.mallId===mall&&<div className="product-filter-summary">
+    <p className="panelnote" aria-label="类目筛选结果">当前{category?'「'+category+'」':'全部类目'}{platformCategory?' · '+(platformCategories.find(item=>item.key===platformCategory)?.label||'所选平台类目'):''} · 符合筛选 {rows.length} / {data.products.length} 个 SPU</p>
+    <p className="panelnote" aria-label="筛选商品报名情况">有报名 {rows.filter(row=>row.activityStatus==='enrolled').length} · 当前无生效活动 {rows.filter(row=>row.activityStatus==='none').length} · 待确认 {rows.filter(row=>row.activityStatus==='unknown').length}</p>
+    {(category||platformCategory||query||activity!=='all'||boost!=='all'||joinTimeActive||priceFilterActive)&&<Button variant="ghost" onClick={()=>{setCategory('');setPlatformCategory('');setQuery('');setActivity('all');setBoost('all');clearJoinFilters();clearPriceFilters()}}>清除筛选</Button>}
+   </div>}
    <BatchSelectionTools selection={batch} total={rows.length} label="商品状态" copyFields={[{label:'SPU',value:row=>row.spuId},{label:'SKC',value:row=>skcIdsOf(row)}]} columns={[{label:'SPU',value:row=>row.spuId},{label:'类目',value:row=>row.categoryName},{label:'平台类目',value:row=>platformLabel(row)},{label:'平台类目ID',value:row=>row.platformCategoryId},{label:'归类依据',value:row=>row.categorySourceLabel},{label:'在售状态',value:row=>row.saleStatusLabel},{label:'活动',value:row=>row.activityStatusLabel},{label:'活动名称',value:row=>(row.activityNames||[]).join('；')},{label:'加速器',value:row=>row.acceleratorSwitchStatusLabel},{label:'采集时间',value:row=>stamp(row.freshness?.captured||row.captured)},{label:'加站时间',value:row=>pool==='on_sale'?(row.siteJoinDate||'待采集'):''},{label:'SKC',value:row=>skcIdsOf(row).join('；')}]}/>
-   {pool==='on_sale'&&<div className="buttons">
+   {pool==='on_sale'&&<div className="buttons product-list-actions">
     <Button disabled={!rows.length} onClick={openPriceAdjustment}>
      智能生成调价表格（{selected.length?`已选 ${selected.length}`:`当前筛选 ${rows.length}`} 个 SPU）
     </Button>
+    {professional&&<>
+     <select aria-label="批量归类目标" value={batchCategory} disabled={!selected.length||busy||!canBatch} onChange={event=>setBatchCategory(event.target.value)}><option value="">恢复自动匹配</option>{data?.categoryConfig?.rules.map((rule:Row)=><option key={rule.name} value={rule.name}>{rule.name}</option>)}</select>
+     <Button disabled={!selected.length||selected.length>500||busy||!canBatch} onClick={categorize}>批量归类（{selected.length}）</Button>
+    </>}
    </div>}
    {pool==='on_sale'&&priceScope?.mall===mall&&<PriceAdjustmentModal {...priceScope} onClose={()=>setPriceScope(null)}/>}
-   {professional&&pool==='on_sale'&&<>
-    <div className="buttons"><select aria-label="批量归类目标" value={batchCategory} disabled={!selected.length||busy||!canBatch} onChange={event=>setBatchCategory(event.target.value)}><option value="">恢复自动匹配</option>{data?.categoryConfig?.rules.map((rule:Row)=><option key={rule.name} value={rule.name}>{rule.name}</option>)}</select><Button disabled={!selected.length||selected.length>500||busy||!canBatch} onClick={categorize}>批量归类（{selected.length}）</Button></div>
-    <p className="panelnote">已勾选 {selected.length} 个 SPU，每批最多 500 个。仅维护本地类目，保留已维护规格。切换店铺或筛选条件会清空勾选。</p>
-   </>}
+   {professional&&pool==='on_sale'&&selected.length>0&&<p className="panelnote">已勾选 {selected.length} 个 SPU。每次最多修改 500 个商品的本地类目，保留已维护规格。</p>}
     {pool==='not_on_sale'&&<p className="panelnote">显示 SPU、已知 SKC 与不在售状态。未出现在最新完整在售快照中的已知商品归入此处，再次上架后自动回到在售池。</p>}
    {!data?<p>{mall?'正在读取商品状态…':'请先选择店铺。'}</p>:!rows.length?<p>当前筛选没有商品。</p>:<>
     <div className="tablewrap"><table><thead><tr><th>选择</th><th>SPU</th><th>在售状态</th>{pool==='on_sale'?<><th>活动</th><th>流量加速器</th><th>规格与价格</th></>:<th>状态更新时间</th>}</tr></thead><tbody>
@@ -362,7 +398,7 @@ export default function ProductStatus({preferredMall='',clientId=''}:{preferredM
     </tbody></table></div>
     {batch.pageCount>1&&<div className="buttons"><Button variant="outline" aria-label="底部上一页" disabled={batch.page<=1} onClick={()=>batch.setPage(batch.page-1)}>上一页</Button><span>第 {batch.page} / {batch.pageCount} 页 · {batch.pageStart}–{batch.pageEnd} / {batch.totalVisible} 个 SPU</span><Button variant="outline" aria-label="底部下一页" disabled={batch.page>=batch.pageCount} onClick={()=>batch.setPage(batch.page+1)}>下一页</Button></div>}
    </>}
-  </section>
-  {professional&&<section className="panel"><h3>后续待办</h3><p>逐商品流量诊断与长期跟踪：共同确定指标、采样频率和保存周期后再做。</p><p className="panelnote">后续一键开启加速器将使用这里的商品、活动与实际报价状态。</p></section>}
+   {coverage}
+  </section>}
  </div>;
 }

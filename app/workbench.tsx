@@ -24,7 +24,6 @@ import FileTools from './file-tools';
 import MoreTools from './more-tools';
 import Qualification from './qualification';
 import TrafficDashboard from './traffic-dashboard';
-import ActivityJobs from './activity-jobs';
 import PriceReview from './price-review';
 import Delisting from './delisting';
 import FeatureCenter from './feature-center';
@@ -183,7 +182,7 @@ function WorkbenchContent() {
   const sectionNavRef = useRef<HTMLElement>(null);
   const toolNavRef = useRef<HTMLElement>(null);
   const [sectionPill, setSectionPill] = useState({ top: 0, height: 0 });
-  const [toolPill, setToolPill] = useState({ top: 0, height: 0 });
+  const [toolPill, setToolPill] = useState({ top: 0, height: 0, visible: false });
   const setTab = useCallback((next: string) => {
     updateTab(next);
     setMessage('');
@@ -223,12 +222,10 @@ function WorkbenchContent() {
     };
     const syncTool = () => {
       const box = toolNavRef.current;
-      const activeBtn = box?.querySelector<HTMLButtonElement>('button.active');
-      if (activeBtn) {
-        setToolPill({ top: activeBtn.offsetTop, height: activeBtn.offsetHeight });
-      } else {
-        setToolPill({ top: 0, height: 0 });
-      }
+      const activeBtn = box?.querySelector<HTMLButtonElement>('button[aria-current="page"]');
+      setToolPill(previous => activeBtn
+        ? { top: activeBtn.offsetTop, height: activeBtn.offsetHeight, visible: true }
+        : previous.visible ? { ...previous, visible: false } : previous);
     };
     syncSection();
     syncTool();
@@ -761,6 +758,8 @@ function WorkbenchContent() {
   const collectorBar = scopeClientId && scopeMall && heartbeat !== 'offline' ? <SilentCollectorBar
     key={scopeKey} mallId={scopeMall} storeName={storeName} clientId={scopeClientId}
   /> : null;
+  const showInlineCollector = professional && !settingsOpen &&
+    !['patrol', 'product-status', 'product-sync', 'analysis'].includes(tab);
   return (
     <>
       <div className="mingyue-eyecare-lift" aria-hidden="true" />
@@ -841,13 +840,13 @@ function WorkbenchContent() {
               style={{
                 transform: `translateY(${toolPill.top}px)`,
                 height: toolPill.height || undefined,
-                opacity: toolPill.height ? 1 : 0,
+                opacity: toolPill.visible ? 1 : 0,
               }}
             />
             {nav.filter(tool=>tool.section===sectionId && !('extra' in tool)).map(({id, title}) => (
               <button
                 key={`${sectionId}:${id}`}
-                className={tab === id || (id==='more' && currentTool && 'extra' in currentTool) ? 'active' : ''}
+                className={tab === id ? 'active' : ''}
                 aria-current={tab === id ? 'page' : undefined}
                 onClick={() => setTab(id)}
               >
@@ -936,7 +935,7 @@ function WorkbenchContent() {
                   切换本机店铺{otherShopCount > 0 && ` (${otherShopCount})`}
                 </Button>
               </div>
-              {professional && tab !== 'patrol' && !settingsOpen && collectorBar}
+              {showInlineCollector && collectorBar}
             </section>
           )}
           <dialog ref={shopSwitcher} className="shop-switcher-dialog" aria-labelledby="shop-switcher-title"
@@ -1000,15 +999,22 @@ function WorkbenchContent() {
           />
         )}
         {tab === 'qualification' && <Qualification />}
-        {tab === 'activity' && <ActivityJobs preferredMall={scopeMall} />}
         {tab === 'price-review' && <PriceReview preferredMall={scopeMall} />}
         {tab === 'traffic-accelerator' && (selectedShop && scopeMall ? (
           <div className="banner">
-            <span>打开加速器面板需要在所选店铺所在的浏览器操作。{storeName || scopeMall} 的采集记录可在商品状态中查看。</span>
-            <Button variant="outline" onClick={() => setTab('product-status')}>查看商品状态</Button>
+            <span>打开加速器面板需要在所选店铺所在的浏览器操作。{storeName || scopeMall} 的采集记录可在采集状态中查看。</span>
+            <Button variant="outline" onClick={() => setTab('product-sync')}>查看采集状态</Button>
           </div>
         ) : <TrafficAccelerator preferredMall={scopeMall} preferredStore={storeName} />)}
-        {tab === 'product-status' && <ProductStatus preferredMall={scopeMall} clientId={scopeClientId} />}
+        {(tab === 'product-status' || tab === 'product-sync') && (
+          <ProductStatus
+            mode={tab === 'product-sync' ? 'sync' : 'products'}
+            preferredMall={scopeMall}
+            clientId={scopeClientId}
+            onOpenSync={() => setTab('product-sync')}
+            onOpenProducts={() => setTab('product-status')}
+          />
+        )}
         {tab === 'features' && <FeatureCenter preferredMall={scopeMall} open={setTab} />}
         {tab === 'delisting' && <Delisting />}
         {tab === 'more' && <MoreTools open={setTab} />}
