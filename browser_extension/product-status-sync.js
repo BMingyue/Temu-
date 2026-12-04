@@ -167,7 +167,9 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
     const ownTabId=worker.id;
     const urlFor=path=>origin+path+"?wb_product_status="+worker.marker;
     await wbProductGuard(ownTabId,mall,identity.store_name || "",{sourceOrigin});
-    await wbAutoWrite({productMallId:mall,productStartedAt:Date.now(),lastAutoStage:"products",productError:"",error:""});
+    await wbAutoWrite(status=>({productMallId:mall,
+      ...(status.productMallId!==mall&&status.productFinishedAt?{productFinishedAt:0}:{}),
+      productStartedAt:Date.now(),lastAutoStage:"products",productError:"",error:""}));
     const failures = [], summaries = [];
     for (const [command,path,dataset,label] of [
       ["PRODUCTS","/goods/list","products","在售商品"],
@@ -231,15 +233,18 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
       }
     }
     if (failures.length) throw Error([...summaries,...failures].join("；"));
-    state = await wbAutoRead();
     const stamp = Date.now();
-    const scope={...state.scopes?.[scopeKey]};
-    for(const key of context.stage?[context.stage]:["products","activities"])scope[key+"UpdatedAt"]=stamp;
-    scope.productUpdatedAt=Math.min(scope.productsUpdatedAt||0,scope.activitiesUpdatedAt||0);
-    await wbAutoWrite({scopes:{...state.scopes,[scopeKey]:scope},
-      productRetryAt:0,productFailures:0,productError:"",error:"",finishedAt:stamp,
-      ...(context.stage?{[context.stage+"FinishedAt"]:stamp}:{productFinishedAt:stamp}),
-      message:summaries.join("；")+"；已静默同步本地"});
+    await wbAutoWrite(status=>{
+      const scope={...status.scopes?.[scopeKey]};
+      for(const key of context.stage?[context.stage]:["products","activities"])scope[key+"UpdatedAt"]=stamp;
+      scope.productUpdatedAt=Math.min(scope.productsUpdatedAt||0,scope.activitiesUpdatedAt||0);
+      const completedAt=context.stage?scope.productUpdatedAt:stamp;
+      return {scopes:{...status.scopes,[scopeKey]:scope},
+        productMallId:mall,productRetryAt:0,productFailures:0,productError:"",error:"",finishedAt:stamp,
+        ...(completedAt>0?{productFinishedAt:completedAt}:{}),
+        ...(context.stage?{[context.stage+"FinishedAt"]:stamp}:{}),
+        message:summaries.join("；")+"；已静默同步本地"};
+    });
   } catch (error) {
     let message = String(error.message || error);
     if (error?.crossOriginAuth === true) {
@@ -250,7 +255,8 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
     const prev = await wbAutoRead();
     const failures = Number(prev.productFailures || 0) + 1;
     const delay = typeof globalThis.wbRetryBackoffMs === "function" ? globalThis.wbRetryBackoffMs(failures) : WB_PRODUCT_INTERVAL;
-    await wbAutoWrite({productMallId:attemptMall,productFailures:failures,productRetryAt:Date.now()+delay,productError:message,
+    await wbAutoWrite({productMallId:attemptMall,...(prev.productMallId!==attemptMall&&prev.productFinishedAt?{productFinishedAt:0}:{}),
+      productFailures:failures,productRetryAt:Date.now()+delay,productError:message,
       error:force?message:"",message:"商品状态更新未完成："+message});
     return {...await wbAutoRead(),scopeMismatch:wbScopeMismatch(message)};
   } finally {

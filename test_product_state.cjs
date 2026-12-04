@@ -77,12 +77,12 @@ function harness(options={}) {
   const saved=[],closed=[],created=[];
   let switched=false;
   const context={
-    URL,Date,crypto:require('node:crypto').webcrypto,setTimeout,
+    URL,Date:options.clock||Date,crypto:require('node:crypto').webcrypto,setTimeout,
     wbAutoRunning:false,
     wbSellerUrl:url=>/^https:\/\/agentseller(?:-us)?\.temu\.com\//.test(url||''),
     wbSellerIdentity:async()=>({current_mall_id:switched?'999':'123',store_name:'shop'}),
     wbAutoRead:async()=>structuredClone(state),
-    wbAutoWrite:async patch=>{state={...state,...patch};},
+    wbAutoWrite:async patch=>{state={...state,...(typeof patch==='function'?patch(state):patch)};},
     wbEnqueue:async item=>saved.push(item),wbFlush:async()=>({pending:options.pending||0}),
     wbAutoCall:async(id,command)=>{
       if(command==='VERIFY_SELLER_SHOP')return {matches:!switched};
@@ -127,6 +127,31 @@ test('automatic collection uses own inactive tab and stores both complete datase
   assert.equal(h.saved[1].path,'/api/client/products/activities/upload');
   assert.deepEqual(h.closed,[2]);assert.equal(h.context.wbAutoRunning,false);
   assert.ok(h.read().productFinishedAt);
+});
+test('V2 staged sync moves the shop timestamp only after paired snapshots are complete',async()=>{
+  let now=1_800_000_000_000;
+  class Clock extends Date { static now(){return now;} }
+  const h=harness({clock:Clock,state:{productMallId:'999',productFinishedAt:now-1000}});
+  const identity={current_mall_id:'123'};
+  const runStage=async stage=>{
+    const context={identity,stage};
+    await h.context.runTick(h.sourceTab,true,'123',async()=>{},context);
+    await h.context.wbReleaseStageWorker(context);
+    return h.read();
+  };
+  const products=await runStage('products');
+  assert.equal(products.productMallId,'123');
+  assert.equal(products.productFinishedAt,0);
+  assert.equal(products.productsFinishedAt,now);
+  const productsAt=now;
+  now+=1000;
+  const pair=await runStage('activities');
+  assert.equal(pair.productMallId,'123');
+  assert.equal(pair.activitiesFinishedAt,now);
+  assert.equal(pair.productFinishedAt,productsAt);
+  assert.equal(pair.scopes['agentseller-us.temu.com:123'].productUpdatedAt,productsAt);
+  now+=1000;
+  assert.equal((await runStage('products')).productFinishedAt,now-1000);
 });
 test('activity retry reuses the catalog helper and navigates exactly once when the direct read requires its native page',async()=>{
   const paths=[];

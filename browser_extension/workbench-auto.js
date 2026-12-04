@@ -849,6 +849,12 @@ const wbAuthStateFields=state=>({
 async function wbControlAutoState(status,mall){
  const sidebar=(await chrome.storage.local.get('workbench.sidebar.status.v1'))['workbench.sidebar.status.v1']||{};
  const ads=status.scopes?.[wbAdsScope(mall)]||{};
+ let productFinishedAt=status.productMallId===mall?Number(status.productFinishedAt||0):0;
+ for(const [scopeKey,scope] of Object.entries(status.scopes||{})){
+  if(!scopeKey.endsWith(':'+mall)||!scope||typeof scope!=='object')continue;
+  productFinishedAt=Math.max(productFinishedAt,Number(scope.productUpdatedAt||0),
+   Math.min(Number(scope.productsUpdatedAt||0),Number(scope.activitiesUpdatedAt||0)));
+ }
  return {
   enabled:status.enabled!==false,interval_minutes:Number(status.intervalMinutes)||60,
   silent_mode:status.silentMode!==false,policy_revision:Number(status.policyRevision||0),
@@ -857,7 +863,7 @@ async function wbControlAutoState(status,mall){
   flow_error:status.error||'',
   flow_finished_at:Number(status.flowFinishedAt||status.finishedAt||0),flow_retry_at:Number(status.retryAt||0),
   ads_error:ads.adsError||'',ads_finished_at:Number(ads.adsFinishedAt||0),ads_retry_at:Number(ads.adsRetryAt||0),
-  product_finished_at:status.productMallId===mall?Number(status.productFinishedAt||0):0,
+  product_finished_at:productFinishedAt,
   product_retry_at:status.productMallId===mall?Number(status.productRetryAt||0):0,
   accelerator_error:status.acceleratorMallId===mall?status.acceleratorError||'':'',
   accelerator_finished_at:status.acceleratorMallId===mall?Number(status.acceleratorFinishedAt||0):0,

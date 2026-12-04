@@ -629,6 +629,24 @@ class ProductOperationsTests(unittest.TestCase):
         self.assertEqual(row["acceleratorStatus"], "unknown")
         self.assertEqual(row["accelerators"], [])
 
+    def test_accelerator_source_accuracy_requires_fresh_confirmation_if_products_are_expected(self):
+        recent = datetime.now(product_operations.BEIJING_TZ).date().isoformat()
+        self.upload([self.product(productCreatedDate=recent)])
+        self.upload([self.boost(status="disabled", siteName="美国站", fluxListed=False, fluxFallbackChecked=True,
+                                sourceUrl="https://agentseller-us.temu.com/main/flux-analysis")], kind="accelerators")
+        self.assertTrue(self.state()["products"][0]["fluxNewProductPending"])
+        source = self.state()["sources"]["accelerators"]
+        self.assertEqual((source["expectedProducts"], source["freshProducts"], source["accurate"]), (0, 0, True))
+
+        self.upload([self.product(productCreatedDate=recent), self.product("100002", "200002", "300002")])
+        source = self.state()["sources"]["accelerators"]
+        self.assertFalse(source["stale"])
+        self.assertEqual((source["expectedProducts"], source["freshProducts"], source["accurate"]), (1, 0, False))
+
+        self.upload([self.boost() | {"spuId": "100002"}], kind="accelerators")
+        source = self.state()["sources"]["accelerators"]
+        self.assertEqual((source["expectedProducts"], source["freshProducts"], source["accurate"]), (1, 1, True))
+
     def test_explicit_accelerator_price_and_site_are_preserved(self):
         self.upload([self.product()])
         self.upload([self.boost(price=75.34,currency="CNY",priceKind="current",skuId="300001")], kind="accelerators", complete=False)

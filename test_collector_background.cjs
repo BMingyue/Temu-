@@ -28,6 +28,25 @@ test('captured headers are tied to actual sender tab, expire, and clear on navig
  h.capture(2,'999');h.listeners.remove(2);assert.equal(h.send(2).headers.mallid,undefined);
 });
 const source=fs.readFileSync('./browser_extension/workbench-auto.js','utf8');
+test('control state recovers complete V2 timestamps per shop from stored scopes',async()=>{
+ const chrome={runtime:{onMessage:{addListener(){}}},storage:{local:{get:async()=>({})}}};
+ const context=vm.createContext({chrome});
+ vm.runInContext(source+';globalThis.readControlState=wbControlAutoState;',context);
+ const scopes={
+  'agentseller.temu.com:123':{productUpdatedAt:400,productsUpdatedAt:300,activitiesUpdatedAt:200},
+  'agentseller-us.temu.com:123':{productsUpdatedAt:700,activitiesUpdatedAt:600},
+  'agentseller.temu.com:999':{productUpdatedAt:900},
+  'agentseller-us.temu.com:999':{productsUpdatedAt:1000},
+  'agentseller.temu.com:9123':{productUpdatedAt:1200},
+  'invalid:123':null,
+ };
+ const timestamp=async (status,mall)=>(await context.readControlState({...status,scopes},mall)).product_finished_at;
+ assert.equal(await timestamp({productMallId:'123',productFinishedAt:100},'123'),600);
+ assert.equal(await timestamp({productMallId:'123',productFinishedAt:1100},'999'),900);
+ assert.equal(await timestamp({productMallId:'123',productFinishedAt:1100},'123'),1100);
+ assert.equal(await timestamp({},'999'),900);
+ assert.equal(await timestamp({},'555'),0);
+});
 test('background alarm selects one ready seller tab and never selects helper pages',async()=>{
  const events=[],alarms=[];
  const chrome={

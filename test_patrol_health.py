@@ -3,7 +3,7 @@ import json
 import sqlite3
 import unittest
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import patrol_health as patrol
@@ -26,6 +26,47 @@ class PatrolHealthTests(unittest.TestCase):
     def tearDown(self):
         self.mock.stop()
         self.db.close()
+
+    def test_collector_source_freshness_uses_latest_valid_row_per_shop(self):
+        now = datetime(2026, 12, 4, 4, tzinfo=timezone.utc)
+        self.assertEqual(patrol.snapshot(self.connect, '123', now)['sources'], {})
+
+        self.db.execute('CREATE TABLE collector_records(dataset TEXT, mall_id TEXT, payload TEXT, captured TEXT)')
+        empty = {'captured': '', 'ageMinutes': None, 'stale': True, 'accurate': False, 'hasHistory': False}
+        self.assertEqual(patrol.snapshot(self.connect, '123', now)['sources'], {'flow': empty, 'ads': empty})
+
+        def capture(dataset, row, age, mall='123'):
+            payload = row if isinstance(row, str) else json.dumps(row)
+            captured = (now - timedelta(minutes=age)).isoformat()
+            self.db.execute('INSERT INTO collector_records VALUES(?,?,?,?)', (dataset, mall, payload, captured))
+            return captured
+
+        flow = {'data': {'response': {'errorCode': 0, 'result': {'impressionCount': 0}}}}
+        ads = {'response_ok': True, 'values': {'spend': 0}}
+        for bad in ('{', [], {'data': []}, {'data': {'response': None}},
+                    {'data': {'response': {'result': {}}}}, {'data': {'response': {'result': [0]}}},
+                    {'data': {'response': {'errorCode': 401, 'result': {'impressionCount': 1}}}}):
+            capture('flow', bad, 1)
+        for bad in ('{', [], {'response_ok': 1, 'values': {'spend': 0}},
+                    {'response_ok': False, 'values': {'spend': 0}}, {'response_ok': True, 'values': {}},
+                    {'response_ok': True, 'values': [0]}):
+            capture('ads', bad, 2)
+        capture('flow', flow, 0, mall='999')
+        capture('ads', ads, 0, mall='999')
+        bad_history = {**empty, 'hasHistory': True}
+        self.assertEqual(patrol.snapshot(self.connect, '123', now)['sources'], {'flow': bad_history, 'ads': bad_history})
+
+        flow_time = capture('flow', flow, 719.9)
+        capture('flow', {'data': {'response': {'result': {'impressionCount': 0}}}}, 721)
+        ads_time = capture('ads', ads, 720.1)
+        capture('ads', ads, 721)
+        sources = patrol.snapshot(self.connect, '123', now)['sources']
+        self.assertEqual(sources['flow'], {'captured': flow_time, 'ageMinutes': 719.9, 'stale': False,
+                                           'accurate': True, 'hasHistory': True})
+        self.assertEqual(sources['ads'], {'captured': ads_time, 'ageMinutes': 720.1, 'stale': True,
+                                          'accurate': True, 'hasHistory': True})
+        flow_time = capture('flow', {'data': {'response': {'errorCode': 1000000, 'result': {'clickCount': 0}}}}, 719.8)
+        self.assertEqual(patrol.snapshot(self.connect, '123', now)['sources']['flow']['captured'], flow_time)
 
     def test_only_on_sale_is_healthy(self):
         self.assertEqual(patrol.health_anomalies(self.connect, '123'), [])

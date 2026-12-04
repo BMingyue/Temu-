@@ -138,7 +138,7 @@ after(async () => {
   }
 });
 
-async function openPage(t, {rejectFirstExport = false, statusFixtures = {}} = {}) {
+async function openPage(t, {rejectFirstExport = false, statusFixtures = {}, autoState = {}} = {}) {
   const browser = await chromium.launch({
     executablePath: process.env.WORKBENCH_TEST_CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe',
     headless: true,
@@ -182,7 +182,7 @@ async function openPage(t, {rejectFirstExport = false, statusFixtures = {}} = {}
         body = {ok: true, version: '2026.11.26.1'};
         break;
       case '/api/collector/control':
-        body = {clients: {ui: {client_id: 'ui', browser: 'Chrome', mall_id: mall, store_name: shops[0].name, at: now, version: '0.27.0'}}, commands: []};
+        body = {clients: {ui: {client_id: 'ui', browser: 'Chrome', mall_id: mall, store_name: shops[0].name, at: now, version: '0.27.0', auto_state: autoState}}, commands: []};
         break;
       case '/api/collector/state':
         body = {shops, records: {}, receipts: [], counts: {}};
@@ -218,6 +218,24 @@ async function openPage(t, {rejectFirstExport = false, statusFixtures = {}} = {}
   await page.getByRole('group', {name: '加站时间筛选', exact: true}).waitFor();
   return {page, errors, writes, presetReads};
 }
+
+test('sync status prefers the older of two newer verified snapshots over a frozen extension timestamp', async t => {
+  const productsCaptured = '2026-12-04T03:24:02Z';
+  const activitiesCaptured = '2026-12-04T03:29:02Z';
+  const legacyTimestamp = Date.parse('2026-11-30T02:24:02Z');
+  const {page, errors} = await openPage(t, {
+    autoState: {product_finished_at: legacyTimestamp},
+    statusFixtures: {[mall]: {sources: {
+      products: {captured: productsCaptured}, activities: {captured: activitiesCaptured}, accelerators: {captured: now},
+    }}},
+  });
+  await page.getByRole('navigation', {name: '板块工具', exact: true}).getByRole('button', {name: '采集状态', exact: true}).click();
+  const expected = await page.evaluate(captured => new Date(captured).toLocaleString('zh-CN'), productsCaptured);
+  const stamp = page.getByText(`最近完整同步：${expected}`, {exact: true});
+  await stamp.waitFor();
+  assert.equal(await page.getByText(/最近完整同步：.*2026\/11\/30/).count(), 0);
+  assert.deepEqual(errors, []);
+});
 
 test('trash categories preserve filtered selection and page copying, and new products show pending flow', async t => {
   const manual = {spuId: '90001', saleStatusLabel: '不在售', skcIds: ['89001'], captured: now};

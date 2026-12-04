@@ -281,9 +281,53 @@ def shop_attention(connect, mall_id, now=None):
             'unknownCount':sum(i['status']=='unknown' for i in items),'freshnessMinutes':SHOP_BADGE_FRESH_MINUTES}
 
 
+def _collector_source_freshness(connect, mall, now=None):
+    now = now or datetime.now(timezone.utc)
+    sources = {}
+    with connect() as db:
+        exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='collector_records'").fetchone()
+        if not exists:
+            return sources
+        for dataset in ('flow', 'ads'):
+            latest_valid = ''
+            has_history = False
+            rows = db.execute('''SELECT payload, captured FROM collector_records
+                                 WHERE dataset=? AND mall_id=? ORDER BY captured DESC''', (dataset, mall))
+            for payload, captured in rows:
+                has_history = True
+                try:
+                    row = json.loads(payload)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(row, dict) or not captured:
+                    continue
+                if dataset == 'flow':
+                    data = row.get('data')
+                    response = data.get('response') if isinstance(data, dict) else None
+                    if not isinstance(response, dict) or response.get('errorCode') not in (None, 1000000, 0):
+                        continue
+                    values = response.get('result')
+                else:
+                    if row.get('response_ok') is not True:
+                        continue
+                    values = row.get('values')
+                if isinstance(values, dict) and values:
+                    latest_valid = captured
+                    break
+            sources[dataset] = {**product_operations.freshness(latest_valid, now),
+                                'accurate': bool(latest_valid), 'hasHistory': has_history}
+    return sources
+
+
 def snapshot(connect, mall_id, now=None):
     mall = _mall(mall_id)
-    ops = product_operations.state(connect, mall)
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=SHANGHAI)
+    now = now.astimezone(timezone.utc)
+    ops = product_operations.state(connect, mall, now=now)
+    sources = dict(ops.get('sources') or {})
+    sources.update(_collector_source_freshness(connect, mall, now))
     health = health_anomalies(connect, mall, data=ops)
     traffic = traffic_attention(connect, mall, data=ops)
     shop = shop_attention(connect, mall, now)
@@ -293,7 +337,7 @@ def snapshot(connect, mall_id, now=None):
     pending += traffic['unclearedCount']
     pending += shop['unclearedCount']
     return {'success': True, 'mallId': mall, 'generatedAt': ops.get('generatedAt') or window['now'],
-            'sources': ops.get('sources') or {},
+            'sources': sources,
             'health': {'items': health, 'unclearedCount': sum(not i['cleared'] for i in health)},
             'trafficAttention': traffic, 'shopAttention':shop, 'strategyMonitoring': strategy, 'window': window,
             # warnModal: any uncleared alerts (dismissible UI). forceModal kept as alias for older clients.

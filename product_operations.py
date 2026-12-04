@@ -485,11 +485,11 @@ def _product_age(item, created, activity_dates, today):
             "productAgeSource": source, "productAgeDays": max(0, (today - observed).days) if observed else None}
 
 
-def state(connect, mall_id):
+def state(connect, mall_id, now=None):
     mall = str(mall_id or "").strip()
     if not re.fullmatch(r"\d{1,40}", mall):
         raise ValueError("请选择有效店铺")
-    now = datetime.now(timezone.utc)
+    now = now or datetime.now(timezone.utc)
     today = now.astimezone(BEIJING_TZ).date()
     with connect() as db:
         category_config = product_rules.load(db, mall)
@@ -710,6 +710,8 @@ def state(connect, mall_id):
     join_observed = sum(join_dates.values())
     price_tiers = Counter(p["priceTier"] for p in active)
     trash_types = Counter(p["trashType"] for p in trash)
+    expected_accelerators = sum(p.get("fluxNewProductPending") is not True for p in active)
+    fresh_accelerators = sum(p["acceleratorStatus"] != "unknown" for p in active)
     return {
         "success": True, "mallId": mall, "generatedAt": now.isoformat(),
         "products": active, "trash": trash, "pending": pending, "categoryConfig": category_config,
@@ -740,7 +742,9 @@ def state(connect, mall_id):
                     "activities": freshness(activity_scope["captured"] if activity_scope else "", now),
                     "accelerators": {**freshness(max((b["_captured"] for b in boosts), default=""), now),
                                      "observedProducts": sum(bool(p["accelerators"]) for p in active),
-                                     "freshProducts": sum(p["acceleratorStatus"] != "unknown" for p in active),
+                                     "freshProducts": fresh_accelerators,
+                                     "expectedProducts": expected_accelerators,
+                                     "accurate": expected_accelerators == 0 or fresh_accelerators > 0,
                                      "switchFreshProducts": sum(p["acceleratorSwitchStatus"] != "unknown" for p in active)},
                     "trafficAttention": {**freshness(max((p["trafficAttentionFreshness"]["captured"] for p in active), default=""), now),
                                          "observedProducts": sum(bool(p["trafficAttentionSource"]) for p in active),

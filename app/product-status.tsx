@@ -218,6 +218,12 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
  const lastCommand=control?.commands?.find((row:Row)=>row.mall_id===mall&&['product_status','accelerator_status','full_sync'].includes(row.kind));
  const progressTask=pendingCommand||lastCommand;
  const autoState=client?.auto_state;
+ const snapshotSources=data?.mallId===mall?data?.sources:undefined;
+ const productsMs=Date.parse(snapshotSources?.products?.captured||'');
+ const activitiesMs=Date.parse(snapshotSources?.activities?.captured||'');
+ const snapshotCompleteAt=Number.isFinite(productsMs)&&productsMs>0&&Number.isFinite(activitiesMs)&&activitiesMs>0
+  ?Math.min(productsMs,activitiesMs):0;
+ const latestCompleteSync=Math.max(Number(autoState?.product_finished_at||0),snapshotCompleteAt);
  const productSyncError=autoState?.product_error;
  const acceleratorError=autoState?.accelerator_error;
  const needsAttention=Boolean(productSyncError)||policyEnabled===false;
@@ -271,7 +277,7 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
          <div className="status-notice-head">
           <strong>静默自动采集{pausedInBrowser?'已暂停（本浏览器）':policyEnabled===false?'已暂停':policyEnabled?'已开启':'状态未上报'}</strong>
           {policyEnabled&&<span className={'tag ' + (productSyncError ? 'amber' : 'green')}>{productSyncError ? '待自动补传' : `每 ${policyInterval} 分钟无感巡航`}</span>}
-          {autoState?.product_finished_at && <span className="status-notice-meta"><Clock3 size={12}/>最近完整同步：{stamp(autoState.product_finished_at)}</span>}
+          {latestCompleteSync>0 && <span className="status-notice-meta"><Clock3 size={12}/>最近完整同步：{stamp(latestCompleteSync)}</span>}
           {policyEnabled&&productSyncError&&autoState.product_retry_at&&<span className="status-notice-meta">下次自动重试：{stamp(autoState.product_retry_at)}</span>}
          </div>
          <p className="status-notice-detail">

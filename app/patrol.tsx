@@ -7,7 +7,7 @@ import {useWorkbenchMode} from './workbench-mode';
 import {useMingyueDialog} from './mingyue-rabbit';
 
 import {batchCellText,BatchSelectionTools,useBatchSelection} from './batch-selection';
-import {MingyueNumber, MingyueSkeleton} from './mingyue-motion';
+import {MingyueNumber, MingyueSkeleton, mingyueToast} from './mingyue-motion';
 import {playMingyueSound} from './mingyue-sound';
 import workbenchRelease from '../workbench-release.json';
 const STALE_MINUTES = 12 * 60;
@@ -24,9 +24,10 @@ const CORE_SOURCES = [
   ['activities', '活动'],
   ['accelerators', '加速器与流量'],
 ] as const;
+const ANALYTICS_SOURCES = [['flow', '商品流量'], ['ads', '商品推广']] as const;
 
-type Freshness = {captured?: string; ageMinutes?: number | null; stale?: boolean; observedProducts?: number; freshProducts?: number};
-type Sources = Partial<Record<(typeof CORE_SOURCES)[number][0] | 'trafficAttention', Freshness>>;
+type Freshness = {captured?: string; ageMinutes?: number | null; stale?: boolean; accurate?: boolean; hasHistory?: boolean; observedProducts?: number; freshProducts?: number};
+type Sources = Partial<Record<(typeof CORE_SOURCES)[number][0] | (typeof ANALYTICS_SOURCES)[number][0] | 'trafficAttention', Freshness | null>>;
 type TrafficCoverage = {total: number; observed: number; fresh: number; attention: number; clear: number; unknown: number; stale: number};
 const strategyLabels = {
   eligible_not_enrolled: '可报活动未报名',
@@ -133,7 +134,7 @@ function exportStrategyCsv(items: Alert[]) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function ageText(row?: Freshness) {
+function ageText(row?: Freshness | null) {
   if (!row) return '无';
   if (row.ageMinutes == null) return stamp(row.captured);
   const minutes = Math.round(row.ageMinutes);
@@ -143,23 +144,37 @@ function ageText(row?: Freshness) {
 function collectionNotice(sources?: Sources) {
   if (!sources) return null;
   const overdue = [];
+  const inaccurate = [];
   const missing = [];
+  let needsCoreSync = false;
+  let needsAdsSync = false;
   let maxMinutes = 0;
-  for (const [key, label] of CORE_SOURCES) {
+  for (const [key, label] of [...CORE_SOURCES, ...ANALYTICS_SOURCES]) {
     const row = sources[key];
+    if (key === 'flow' && (!('flow' in sources) || row == null)) continue;
+    if (key === 'ads' && (!('ads' in sources) || row == null || (row.hasHistory !== true && !row.captured))) continue;
     const minutes = row?.ageMinutes;
     if (!row?.captured && minutes == null) {
       missing.push(label);
     } else if (row?.stale === true || (minutes != null && minutes >= STALE_MINUTES)) {
       overdue.push(label);
       maxMinutes = Math.max(maxMinutes, minutes ?? 0);
+    } else if (row?.accurate === false) {
+      inaccurate.push(label);
+    } else {
+      continue;
     }
+    if (key === 'ads') needsAdsSync = true;
+    else needsCoreSync = true;
   }
-  if (!missing.length && !overdue.length) return null;
+  if (!needsCoreSync && !needsAdsSync) return null;
   const hours = maxMinutes > STALE_MINUTES ? (maxMinutes / 60).toFixed(1) : '';
+  const overdueBadge = hours ? `最久已 ${hours} 小时未更新` : '超过 12 小时未采集';
   return {
-    badge: overdue.length ? hours ? `最久已 ${hours} 小时未更新` : '超过 12 小时未采集' : '尚未完成首次采集',
+    needsCoreSync, needsAdsSync,
+    badge: overdue.length ? overdueBadge : inaccurate.length ? '近 12 小时未获取准确数据' : '尚未完成首次采集',
     details: [overdue.length ? `「${overdue.join('、')}」采集已超期。` : '',
+      inaccurate.length ? `「${inaccurate.join('、')}」近 12 小时未获取到准确数据。` : '',
       missing.length ? `「${missing.join('、')}」尚未完成首次采集。` : ''].join(''),
   };
 }
@@ -320,7 +335,7 @@ export default function Patrol({
   const current = data?.mallId === preferredMall ? data : null;
   const notice = collectionNotice(current?.sources);
   const dismissalKey = `mingyue.patrol.staleNoticeDismissed.${preferredMall}`;
-  const showNotice = active && !settingsOpen && !!notice && dismissal?.key === dismissalKey && Date.now() - dismissal.at >= NOTICE_SNOOZE_MS;
+  const showNotice = !settingsOpen && !!notice && dismissal?.key === dismissalKey && Date.now() - dismissal.at >= NOTICE_SNOOZE_MS;
 
   useEffect(() => {
     if (!preferredMall) return;
@@ -351,7 +366,7 @@ export default function Patrol({
     setCollectionError('');
   }
 
-  async function collectNow() {
+  async function collectNow(taskTypeOverride?: 'full_sync' | 'ads') {
     if (collectorAuthPaused) {
       setCollectionError(COLLECTOR_LOGIN_REQUIRED);
       return COLLECTOR_LOGIN_REQUIRED;
@@ -362,27 +377,37 @@ export default function Patrol({
       return message;
     }
     if (collecting.current) return '正在下发后台静默同步。';
+    const taskType = taskTypeOverride ?? (notice?.needsAdsSync && !notice.needsCoreSync ? 'ads' : 'full_sync');
+    const needsBoth = showNotice && notice?.needsCoreSync && notice.needsAdsSync;
     collecting.current = true;
     setCollectionBusy(true);
     setCollectionError('');
     try {
-      const control = await api<{clients?: Record<string, {mall_id?: string; at?: string; auto_state?: {auth_paused?: boolean}}>}>('/api/collector/control');
+      const control = await api<{
+        clients?: Record<string, {mall_id?: string; at?: string; auto_state?: {auth_paused?: boolean}}>;
+        commands?: {mall_id: string; kind: string; status: string; scheduled?: boolean}[];
+      }>('/api/collector/control');
       if (scope.current !== preferredMall) return '店铺已切换，请重新确认采集范围。';
       const client = control.clients?.[collectorClientId];
       if (client?.auto_state?.auth_paused === true) throw Error(COLLECTOR_LOGIN_REQUIRED);
       if (!client) throw Error('所选浏览器助手未连接，请刷新后重试。');
       if (client.mall_id !== preferredMall) throw Error('浏览器店铺已切换，请刷新后重试。');
       if (!(Date.now() - Date.parse(client.at || '') <= 120_000)) throw Error('所选浏览器助手已离线，请恢复连接后重试。');
+      if (showNotice && control.commands?.some(command => command.mall_id === preferredMall && !command.scheduled
+          && ['queued', 'running'].includes(command.status) && command.kind !== taskType)) {
+        throw Error('这个店铺已有其他手动采集任务，请等它完成后再补采。');
+      }
       const result = await api<{message?: string; command_id?: string}>('/api/collector/collect-now', {
         mall_id: preferredMall,
-        task_type: 'full_sync',
+        task_type: taskType,
         client_id: collectorClientId,
       });
       wakeCollector();
       const feedback = result.command_id ? '已下发后台静默同步。' : result.message || '已下发后台静默同步。';
       if (scope.current !== preferredMall) return feedback;
       setCollectionFeedback(feedback);
-      dismissNotice();
+      if (!active || needsBoth) mingyueToast({title: feedback, tone: 'jade', seal: '采'});
+      if (!needsBoth) dismissNotice();
       return feedback;
     } catch (reason: unknown) {
       const message = reason instanceof Error ? reason.message : '静默采集发起失败。';
@@ -394,7 +419,7 @@ export default function Patrol({
     }
   }
   useImperativeHandle(guideActions, () => ({
-    collect: collectNow,
+    collect: () => collectNow('full_sync'),
     refresh: () => busy ? Promise.resolve('正在处理巡店事务，请稍后刷新。') : load(undefined, true),
   }));
 
@@ -744,11 +769,15 @@ export default function Patrol({
     {status ? <div className="banner" role="status">{status}</div> : <p className="panelnote">本次打开后尚未手动刷新预警。</p>}
     {current.sources && (
       <dl className="patrol-source-details">
-        {[...CORE_SOURCES, ['trafficAttention', '商品流量标记'] as const].map(([key, label]) => {
+        {[...CORE_SOURCES, ...ANALYTICS_SOURCES, ['trafficAttention', '商品流量标记'] as const].map(([key, label]) => {
           const source = current.sources?.[key];
+          if ((key === 'flow' || key === 'ads') && !source) return null;
+          const inaccurate = source?.accurate === false && (key !== 'ads' || source.hasHistory || source.captured);
           return <div key={key}>
             <dt>{label}</dt>
-            <dd>{ageText(source)}{source?.freshProducts != null && ` · 新鲜确认 ${source.freshProducts}/${source.observedProducts ?? '—'}`}</dd>
+            <dd>{inaccurate && !source.captured ? '未获取到准确数据' : ageText(source)}
+              {inaccurate && source.captured && ' · 未获取到准确数据'}
+              {source?.freshProducts != null && ` · 新鲜确认 ${source.freshProducts}/${source.observedProducts ?? '—'}`}</dd>
           </div>;
         })}
       </dl>
@@ -804,10 +833,12 @@ export default function Patrol({
       {notice && <>
         <span className="tag amber">{notice.badge}</span>
         <h2>数据采集提醒公告</h2>
-        <p id="patrol-stale-description">{notice.details}当前巡店预警可能有延迟，建议同步一次。</p>
+        <p id="patrol-stale-description">{notice.details}超过 12 小时未获取到准确数据，建议立即手动采集一次。{notice.needsAdsSync ? '（商品推广需确认已登录推广后台）' : ''}</p>
         {noticeError && <p className="banner danger" role="alert">{noticeError}</p>}
         <div className="patrol-notice-actions">
           <Button disabled={collectionBusy} onClick={() => void collectNow()}>{collectionBusy ? '正在下发…' : '立即一键静默采集'}</Button>
+          {notice.needsCoreSync && notice.needsAdsSync && <Button variant="outline" disabled={collectionBusy}
+            onClick={() => void collectNow('ads')}>手动补采商品推广</Button>}
           <Button variant="outline" disabled={collectionBusy} onClick={dismissNotice}>知道了（2 小时内不再提醒）</Button>
         </div>
       </>}

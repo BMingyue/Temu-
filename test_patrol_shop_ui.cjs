@@ -18,6 +18,7 @@ const row=(kind,label,patch={})=>({badgeKind:kind,label,kind:'shop_attention',sp
 let items=[row('customer_service','客服中心 / 消费者咨询'),row('cancellations','取消订单',{count:2}),
  row('refunds','退货 / 退款',{status:'unknown',message:'菜单未展开或尚未识别，请在后台展开对应菜单',captured:''})];
 let sources, authPaused=false, collectorVersion='0.20.20';
+let expectedTaskType='full_sync';
 let heartbeatAt, collectorName='巡店测试店铺', collectorPresent=true, controlAvailable=true, extraClients={};
 const edgeClientId='patrol_edge_test';
 let edgeItems=[row('cancellations','Edge 店待处理订单',{count:7})];
@@ -72,7 +73,7 @@ const snapshot=mall=>{
     if(p==='/api/collector/collect-now'){
      assert.equal(authPaused,false);
      const expectedClient=body.mall_id==='222'?edgeClientId:clientId;
-     assert.deepEqual(body,{mall_id:body.mall_id==='222'?'222':'111',task_type:'full_sync',client_id:expectedClient});
+     assert.deepEqual(body,{mall_id:body.mall_id==='222'?'222':'111',task_type:expectedTaskType,client_id:expectedClient});
      return route.fulfill({json:{command_id:'test-command'}});
     }
     if(p==='/api/collector/auto-settings'){
@@ -756,6 +757,69 @@ const snapshot=mall=>{
   shopRows.splice(1);
   result.checks.push('跨浏览器保留同店独立客户端，Edge 采集和消警准确路由，历史店可巡查，支持向导搜索、回本店与全部汇总');
   result.checks.push('店铺切换器在 375px 视口内可操作，Esc 和点击外部均可关闭');
+
+  const pollSources=async nextSources=>{
+   sources=nextSources;
+   const loaded=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/patrol/state');
+   await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+   await loaded;
+  };
+  const accurate={...fresh,accurate:true,hasHistory:true};
+  const accurateButStale={...stale,accurate:true,hasHistory:true};
+  const freshCore={products:fresh,activities:fresh,accelerators:accurate,flow:accurate};
+  const adsNeverUsed={...missing,accurate:false,hasHistory:false};
+  await pollSources({...freshCore,ads:adsNeverUsed});
+  await page.getByRole('button',{name:'维护',exact:true}).click();
+  await page.getByRole('button',{name:'采集状态',exact:true}).click();
+  await page.getByRole('heading',{name:'采集状态',exact:true,level:1}).waitFor();
+  await chooseGuide('采集与通知设置',/^采集与通知设置/);
+  const sourceDetails=settings.locator('.patrol-source-details');
+  const sourceRow=label=>sourceDetails.locator('div').filter({has:page.getByText(label,{exact:true})});
+  await sourceRow('商品流量').getByText(/分钟前/).waitFor();
+  await sourceRow('商品推广').getByText('尚未采集',{exact:true}).waitFor();
+  assert.equal(await notice.count(),0);
+  await pollSources({...freshCore,flow:accurateButStale,ads:adsNeverUsed});
+  await sourceRow('商品流量').getByText(/已过期/).waitFor();
+  assert.equal(await notice.count(),0);
+  await settings.getByRole('button',{name:'关闭',exact:true}).click();
+  await notice.getByText('「商品流量」采集已超期。',{exact:false}).waitFor();
+  await notice.getByRole('button',{name:'知道了（2 小时内不再提醒）',exact:true}).click();
+  await notice.waitFor({state:'hidden'});
+  await pollSources({...freshCore,ads:adsNeverUsed});
+  await page.waitForFunction(key=>localStorage.getItem(key)===null,dismissalKey);
+  result.checks.push('采集状态页全局提醒商品流量过期，采集设置打开时优先显示设置，未投放店铺不提醒推广');
+
+  await pollSources({...freshCore,ads:accurateButStale});
+  await notice.getByText(/「商品推广」采集已超期.*已登录推广后台/).waitFor();
+  expectedTaskType='ads';
+  await notice.getByRole('button',{name:'立即一键静默采集',exact:true}).click();
+  await notice.waitFor({state:'hidden'});
+  const adsToast=page.locator('.mingyue-toast-item').filter({hasText:'已下发后台静默同步'});
+  await adsToast.waitFor();
+  await adsToast.click();
+  await adsToast.waitFor({state:'detached'});
+  assert.equal(result.writes.at(-1).body.task_type,'ads');
+  await pollSources({...freshCore,ads:accurate});
+  await page.waitForFunction(key=>localStorage.getItem(key)===null,dismissalKey);
+  result.checks.push('仅推广过期时精准下发 ads，非巡店页面显示成功反馈');
+
+  await pollSources({...freshCore,accelerators:{...accurate,accurate:false},ads:accurate});
+  await notice.getByText('近 12 小时未获取准确数据',{exact:true}).waitFor();
+  await notice.getByText(/「加速器与流量」近 12 小时未获取到准确数据/).waitFor();
+  await pollSources({...freshCore,accelerators:{...accurate,accurate:false},ads:accurateButStale});
+  const adsDispatch=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/collector/collect-now');
+  await notice.getByRole('button',{name:'手动补采商品推广',exact:true}).click();
+  assert((await adsDispatch).ok());
+  await notice.locator('.mingyue-toast-item').filter({hasText:'已下发后台静默同步'}).waitFor();
+  assert.equal(result.writes.at(-1).body.task_type,'ads');
+  await pollSources({...freshCore,ads:{...adsNeverUsed,hasHistory:true}});
+  await notice.getByText(/「商品推广」尚未完成首次采集/).waitFor();
+  await pollSources({...freshCore,ads:accurate});
+  await notice.waitFor({state:'hidden'});
+  expectedTaskType='full_sync';
+  await page.getByRole('button',{name:'巡店',exact:true}).click();
+  await overview.waitFor();
+  result.checks.push('加速器无准确结果会提醒，核心与推广同时异常可单独补采推广，推广无有效历史仍提示已尝试的店铺');
 
   heartbeatAt=await page.evaluate(()=>new Date().toISOString());
   await pollHeartbeat();
