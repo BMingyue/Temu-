@@ -65,6 +65,12 @@ function beijingClock(at: number) {
     minutes: Number(parts.hour) * 60 + Number(parts.minute),
   };
 }
+function nearestSnapshot<T extends {minutes: number}>(entries: T[], targetMinutes: number) {
+  return entries.reduce<T | undefined>((best, entry) => {
+    if (!best || Math.abs(entry.minutes - targetMinutes) < Math.abs(best.minutes - targetMinutes)) return entry;
+    return best;
+  }, undefined);
+}
 type FlowSnapshot = { id: string; captured: string; records?: Row[] };
 type FlowHistory = { dates?: string[]; day?: string; snapshots?: FlowSnapshot[]; error?: string };
 type HistoryResponse = { mall: string; day: string; data?: FlowHistory; error?: string };
@@ -242,8 +248,9 @@ export default function TrafficDashboard({
       return matched && at ? [{...entry, row: matched, at, ...beijingClock(at)}] : [];
     }).sort((a, b) => a.at - b.at);
   const viewComparable = isHistoricalView ? extractSnapshots(viewDayHistory) : [];
+  const nearestView = nearestSnapshot(viewComparable, liveClock.minutes);
   const viewEntry = isHistoricalView
-    ? (viewComparable.find(entry => entry.id === activeViewChoice?.id) || viewComparable.at(-1))
+    ? (viewComparable.find(entry => entry.id === activeViewChoice?.id) || nearestView)
     : undefined;
   const viewEntryIndex = viewEntry ? viewComparable.findIndex(entry => entry.id === viewEntry.id) : -1;
   const records = currentRecords;
@@ -256,8 +263,7 @@ export default function TrafficDashboard({
     ? (isHistoricalView ? '前日同期' : '昨日同期')
     : '最近有记录日';
   const compareComparable = compareDay ? extractSnapshots(compareDayHistory) : [];
-  const nearest = compareComparable.reduce<(typeof compareComparable)[number] | undefined>((best, entry) =>
-    !best || Math.abs(entry.minutes - target.minutes) < Math.abs(best.minutes - target.minutes) ? entry : best, undefined);
+  const nearest = nearestSnapshot(compareComparable, target.minutes);
   const baseline = compareDisabled
     ? undefined
     : (compareComparable.find(entry => entry.id === activeCompareChoice?.id) || nearest);
@@ -550,8 +556,8 @@ export default function TrafficDashboard({
                   onClick={() => chooseViewDay(activeViewDay, viewComparable[viewEntryIndex - 1]?.id)}>‹</button>
                 <select aria-label="查看时刻" value={viewEntry?.id || ''}
                   onChange={event => chooseViewDay(activeViewDay, event.target.value)}>
-                  {viewComparable.map((entry, idx) => <option key={entry.id} value={entry.id}>
-                    {entry.clock}{idx === viewComparable.length - 1 ? ' · 最新' : ''}
+                  {viewComparable.map(entry => <option key={entry.id} value={entry.id}>
+                    {entry.clock}{entry.id === nearestView?.id ? ' · 最近' : ''}
                   </option>)}
                 </select>
                 <button type="button" aria-label="查看下一时段" disabled={viewEntryIndex < 0 || viewEntryIndex >= viewComparable.length - 1}
