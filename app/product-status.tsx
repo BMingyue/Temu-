@@ -376,7 +376,8 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
        {!row.accelerators.length&&<p className="panelnote">开启后价格待采集</p>}
       </td>
       <td>{row.priceTierLabel&&<>
-       <span className={'tag '+(row.priceTier==='below_bare'?'red':row.priceTier==='activity_eligible'?'green':'amber')}
+       <span className={'tag '+(row.priceTier==='below_bare'?'red':
+        row.priceTier==='activity_eligible'||row.priceTier==='dual_boost_active'?'green':'amber')}
         title={row.priceTierReason}>{row.priceTierLabel}</span>
        <small className="site-join-source">申报价：{declaredPriceRange(row)}{row.needsPriceAdjustment&&' · 待降价对齐'}</small>
        {row.priceTier==='below_bare'&&<small className="red">整款跳过，待人工处理</small>}

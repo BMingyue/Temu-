@@ -82,6 +82,61 @@ class PatrolHealthTests(unittest.TestCase):
         self.product.update(activityStatus='enrolled', acceleratorStatus='enabled', activityFreshness={'stale': True})
         self.assertIn('活动记录过期/可能误报', patrol.health_anomalies(self.connect, '123')[0]['reasons'])
 
+    def test_price_health_rules_keep_unknown_evidence_and_official_traffic_separate(self):
+        def reasons():
+            return [reason for item in patrol.health_anomalies(self.connect, '123') for reason in item['reasons']]
+
+        self.product.update(activityStatus='unknown', acceleratorStatus='enabled')
+        self.assertEqual(reasons(), [])
+        self.product['activityStatus'] = 'none'
+        self.assertEqual(reasons(), ['无活动却有加速器'])
+        strategy = {'presetMatched': True, 'enrolledMatchesAllowedTier': False, 'hasActivityBelowBare': True,
+                    'minActivityPrice': 17, 'maxActivityPrice': 17, 'summary': '申报 ¥19.00 · 活动价 ¥17.00'}
+        self.product.update(activityStatus='enrolled', acceleratorStatus='disabled', strategy=strategy,
+                            priceTier='bare_only', matchedPresetName='T恤', minDeclaredPrice=19, maxDeclaredPrice=19)
+        self.assertEqual(reasons(), ['有活动无加速器', '活动价低于裸跑底线', '不该报活动却已报名'])
+        item = patrol.health_anomalies(self.connect, '123')[0]
+        self.assertEqual((item['matchedPresetName'], item['minDeclaredPrice'], item['minActivityPrice'], item['strategySummary']),
+                         ('T恤', 19, 17, strategy['summary']))
+        self.product['acceleratorStatus'] = 'unknown'
+        self.assertEqual(reasons(), ['加速器状态无法确认', '活动价低于裸跑底线'])
+        self.product['acceleratorStatus'] = 'enabled'
+        strategy.update(hasBoostPriceBelowFloorOrActivity=True, hasBoostPriceSpreadTooWide=True)
+        self.assertEqual(reasons(), ['活动价低于裸跑底线', '加速器申报价异常（低于活动价或底线）'])
+        strategy['hasBoostPriceBelowFloorOrActivity'] = False
+        self.assertEqual(reasons(), ['活动价低于裸跑底线', '加速器未压价到位'])
+        self.product.update(trafficAttentionStatus='attention', trafficAttentionFreshness={'stale': False})
+        self.assertEqual(reasons(), [])
+
+    def test_strategy_combines_categories_clears_by_price_and_never_prompts(self):
+        self.product.update(acceleratorStatus='disabled', matchedPresetName='地垫',
+                            minDeclaredPrice=105, maxDeclaredPrice=105, needsPriceAdjustment=True,
+                            strategy={'presetMatched': True, 'eligibleForActivity': True})
+        healthy = {**self.product, 'spuId': '2', 'activityStatus': 'enrolled', 'acceleratorStatus': 'enabled',
+                   'needsPriceAdjustment': False, 'strategy': {'presetMatched': True, 'dualBoostHealthy': True}}
+        unknown = {**self.product, 'spuId': '3', 'activityStatus': 'unknown'}
+        with patch('product_operations.state', return_value={'products': [self.product, dict(self.product), healthy, unknown]}):
+            snapshot = patrol.snapshot(self.connect, '123')
+            monitoring = snapshot['strategyMonitoring']
+            self.assertEqual(monitoring['counts'], {'eligible_not_enrolled': 1, 'needs_price_adjustment': 2})
+            self.assertEqual(monitoring['dualBoostHealthyCount'], 1)
+            self.assertEqual(monitoring['unclearedCount'], 2)
+            self.assertFalse(snapshot['warnModal'])
+            self.assertFalse(snapshot['forceModal'])
+            item = monitoring['items'][0]
+            categories = ['eligible_not_enrolled', 'needs_price_adjustment']
+            identity = ['1', categories, 105, 105, '地垫']
+            key = 'strategy:' + hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+            self.assertEqual((item['alertKey'], item['categories'], item['reasons']),
+                             (key, categories, ['可报活动未报名', '待调价对齐']))
+            patrol.clear_alert({'mall_id': '123', 'kind': 'strategy', 'alert_key': key, 'spu_id': '1'}, self.connect)
+            self.assertEqual(self.db.execute('SELECT kind FROM patrol_alert_clears').fetchone()[0], 'strategy')
+            updated = patrol.strategy_monitoring(self.connect, '123')
+            self.assertTrue(updated['items'][0]['cleared'])
+            self.assertEqual(updated['unclearedCount'], 1)
+            self.product['maxDeclaredPrice'] = 106
+            self.assertFalse(patrol.strategy_monitoring(self.connect, '123')['items'][0]['cleared'])
+
     def test_shanghai_windows_and_boundaries(self):
         for hour, slot in [(8, ''), (9, 'morning'), (11, 'morning'), (12, ''), (14, 'afternoon'), (17, 'afternoon'), (18, '')]:
             self.assertEqual(patrol.windows_for(datetime(2026, 10, 28, hour))['slot'], slot)

@@ -12,6 +12,8 @@ SHANGHAI = ZoneInfo('Asia/Shanghai')
 SHOP_BADGE_LABELS = {'customer_service':'客服中心 / 消费者咨询', 'cancellations':'取消订单',
                      'refunds':'退货 / 退款', 'order_center':'订单管理'}
 SHOP_BADGE_FRESH_MINUTES = 5
+STRATEGY_REASON_LABELS = {"eligible_not_enrolled": "可报活动未报名",
+                          "needs_price_adjustment": "待调价对齐"}
 
 
 def init(db):
@@ -43,21 +45,6 @@ def windows_for(now_shanghai=None):
     return {'active': bool(slot), 'slot': slot, 'date': now.date().isoformat(),
             'timezone': 'Asia/Shanghai', 'now': now.isoformat(),
             'schedule': ['09:00–12:00', '14:00–18:00']}
-
-
-def resolve_accelerator(product):
-    """Prefer fresh status from product_operations; if all rows are stale, fall
-    back to a unanimous last-known status so patrol does not flood 无法确认.
-    Product-status page still shows unknown for stale; only patrol uses this.
-    """
-    boost = product.get('acceleratorStatus')
-    if boost and boost != 'unknown':
-        return boost, False
-    known = {row.get('status') for row in product.get('accelerators') or []
-             if row.get('status') not in (None, '', 'unknown')}
-    if len(known) == 1:
-        return next(iter(known)), True
-    return 'unknown', False
 
 
 def resolve_traffic_attention(product):
@@ -95,9 +82,26 @@ def _product_skc_ids(product):
     }))
 
 
+def _product_alert_details(product, boost, from_stale):
+    images = [url for url in (product.get('images') or []) if isinstance(url, str) and url.startswith('https://')]
+    strategy = product.get('strategy') or {}
+    return {k: product.get(k) for k in (
+        'spuId', 'tags', 'activityStatus', 'acceleratorStatus', 'saleStatus', 'priceTier', 'priceTierLabel',
+        'matchedPresetName', 'minDeclaredPrice', 'maxDeclaredPrice')} | {
+        'skcIds': _product_skc_ids(product),
+        'acceleratorResolved': boost, 'acceleratorFromStale': from_stale,
+        'imageUrl': images[0] if images else '', 'images': images[:3],
+        'activityNames': product.get('activityNames') or [],
+        'acceleratorStatusLabel': product_operations.BOOST_LABELS.get(boost, '待确认'),
+        'activityStatusLabel': product.get('activityStatusLabel') or '',
+        'saleStatusLabel': product.get('saleStatusLabel') or '',
+        'minActivityPrice': strategy.get('minActivityPrice'), 'maxActivityPrice': strategy.get('maxActivityPrice'),
+        'strategySummary': strategy.get('summary', '')}
+
+
 def health_anomalies(connect, mall_id, data=None):
     mall = _mall(mall_id)
-    data = data or product_operations.state(connect, mall)
+    data = data if data is not None else product_operations.state(connect, mall)
     with connect() as db:
         cleared = {row[0] for row in db.execute('SELECT alert_key FROM patrol_alert_clears WHERE mall_id=?', (mall,))}
     items = []
@@ -109,7 +113,8 @@ def health_anomalies(connect, mall_id, data=None):
         if resolve_traffic_attention(product)[0] == 'attention':
             continue
         activity = product.get('activityStatus')
-        boost, from_stale = resolve_accelerator(product)
+        boost, from_stale = product_operations.resolve_effective_accelerator(product)
+        strategy = product.get('strategy') or {}
         reasons = []
         if activity == 'enrolled':
             if boost == 'unknown':
@@ -118,21 +123,69 @@ def health_anomalies(connect, mall_id, data=None):
                 reasons.append('有活动无加速器')
             if product.get('activityFreshness', {}).get('stale'):
                 reasons.append('活动记录过期/可能误报')
+            if strategy.get('presetMatched'):
+                if product.get('priceTier') not in {'missing_price', 'unmatched'}:
+                    if strategy.get('hasActivityBelowBare'):
+                        reasons.append('活动价低于裸跑底线')
+                    if boost not in {'enabled', 'unknown'} and not strategy.get('enrolledMatchesAllowedTier'):
+                        reasons.append('不该报活动却已报名')
+                if boost == 'enabled' and strategy.get('minActivityPrice') is not None:
+                    if strategy.get('hasBoostPriceBelowFloorOrActivity'):
+                        reasons.append('加速器申报价异常（低于活动价或底线）')
+                    elif strategy.get('hasBoostPriceSpreadTooWide'):
+                        reasons.append('加速器未压价到位')
+        elif activity == 'none' and boost == 'enabled':
+            reasons.append('无活动却有加速器')
         if not reasons:
             continue
         identity = [product['spuId'], activity, boost, from_stale, reasons]
         key = 'health:' + hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
-        images = [url for url in (product.get('images') or []) if isinstance(url, str) and url.startswith('https://')]
-        items.append({k: product.get(k) for k in ('spuId', 'tags', 'activityStatus', 'acceleratorStatus', 'saleStatus')} | {
+        items.append(_product_alert_details(product, boost, from_stale) | {
             'alertKey': key, 'kind': 'health', 'reasons': reasons, 'adsStatus': 'not_available',
-            'skcIds': _product_skc_ids(product),
-            'acceleratorResolved': boost, 'acceleratorFromStale': from_stale, 'cleared': key in cleared,
-            'imageUrl': images[0] if images else '', 'images': images[:3],
-            'activityNames': product.get('activityNames') or [],
-            'acceleratorStatusLabel': product_operations.BOOST_LABELS.get(boost, '待确认'),
-            'activityStatusLabel': product.get('activityStatusLabel') or '',
-            'saleStatusLabel': product.get('saleStatusLabel') or ''})
+            'cleared': key in cleared})
     return items
+
+
+def strategy_monitoring(connect, mall_id, data=None):
+    mall = _mall(mall_id)
+    data = data if data is not None else product_operations.state(connect, mall)
+    with connect() as db:
+        cleared = {row[0] for row in db.execute(
+            "SELECT alert_key FROM patrol_alert_clears WHERE mall_id=? AND kind='strategy'", (mall,))}
+    by_spu = {}
+    healthy_spus = set()
+    for product in data['products']:
+        strategy = product.get('strategy') or {}
+        if product.get('saleStatus') != 'on_sale' or not strategy.get('presetMatched'):
+            continue
+        spu = product['spuId']
+        if strategy.get('dualBoostHealthy'):
+            healthy_spus.add(spu)
+        activity = product.get('activityStatus')
+        boost, from_stale = product_operations.resolve_effective_accelerator(product)
+        categories = []
+        if activity == 'none' and boost != 'enabled' and strategy.get('eligibleForActivity') is True:
+            categories.append('eligible_not_enrolled')
+        if product.get('needsPriceAdjustment') is True and activity != 'enrolled':
+            categories.append('needs_price_adjustment')
+        if categories:
+            if spu not in by_spu:
+                by_spu[spu] = _product_alert_details(product, boost, from_stale) | {'categories': set()}
+            by_spu[spu]['categories'].update(categories)
+
+    items = []
+    counts = dict.fromkeys(STRATEGY_REASON_LABELS, 0)
+    for spu, item in by_spu.items():
+        categories = [key for key in STRATEGY_REASON_LABELS if key in item['categories']]
+        identity = [spu, categories, item['minDeclaredPrice'], item['maxDeclaredPrice'], item['matchedPresetName']]
+        key = 'strategy:' + hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+        items.append(item | {'alertKey': key, 'kind': 'strategy', 'categories': categories,
+                            'reasons': [STRATEGY_REASON_LABELS[category] for category in categories],
+                            'cleared': key in cleared})
+        for category in categories:
+            counts[category] += 1
+    return {'items': items, 'unclearedCount': sum(not item['cleared'] for item in items),
+            'counts': counts, 'dualBoostHealthyCount': len(healthy_spus)}
 
 
 def traffic_attention(connect, mall_id, data=None):
@@ -157,7 +210,7 @@ def traffic_attention(connect, mall_id, data=None):
         key = 'traffic_attention:' + hashlib.sha256(json.dumps(
             [product['spuId'], 'temu_native_flow_limit_v1', 2], ensure_ascii=False).encode()).hexdigest()
         images = [url for url in (product.get('images') or []) if isinstance(url, str) and url.startswith('https://')]
-        boost, from_stale = resolve_accelerator(product)
+        boost, from_stale = product_operations.resolve_effective_accelerator(product)
         items.append({k: product.get(k) for k in ('spuId', 'tags', 'activityStatus', 'acceleratorStatus', 'saleStatus')} | {
             'alertKey': key, 'kind': 'traffic_attention', 'reasons': ['商品流量待关注'],
             'skcIds': _product_skc_ids(product),
@@ -233,6 +286,7 @@ def snapshot(connect, mall_id, now=None):
     health = health_anomalies(connect, mall, data=ops)
     traffic = traffic_attention(connect, mall, data=ops)
     shop = shop_attention(connect, mall, now)
+    strategy = strategy_monitoring(connect, mall, data=ops)
     window = windows_for(now)
     pending = sum(not item['cleared'] for item in health)
     pending += traffic['unclearedCount']
@@ -240,7 +294,7 @@ def snapshot(connect, mall_id, now=None):
     return {'success': True, 'mallId': mall, 'generatedAt': ops.get('generatedAt') or window['now'],
             'sources': ops.get('sources') or {},
             'health': {'items': health, 'unclearedCount': sum(not i['cleared'] for i in health)},
-            'trafficAttention': traffic, 'shopAttention':shop, 'window': window,
+            'trafficAttention': traffic, 'shopAttention':shop, 'strategyMonitoring': strategy, 'window': window,
             # warnModal: any uncleared alerts (dismissible UI). forceModal kept as alias for older clients.
             'warnModal': pending > 0, 'forceModal': pending > 0}
 
@@ -254,10 +308,16 @@ def _record(db, mall, action, note, payload):
 def clear_alert(body, connect, now=None):
     mall = _mall(body.get('mall_id'))
     kind = body.get('kind')
-    if kind not in {'health', 'traffic_attention', 'shop_attention'}:
+    if kind == 'health':
+        items = health_anomalies(connect, mall)
+    elif kind == 'traffic_attention':
+        items = traffic_attention(connect, mall)['items']
+    elif kind == 'strategy':
+        items = strategy_monitoring(connect, mall)['items']
+    elif kind == 'shop_attention':
+        items = [item for item in shop_attention(connect, mall, now=now)['items'] if item['status'] == 'attention']
+    else:
         raise ValueError('无效预警类型')
-    items = (health_anomalies(connect, mall) if kind == 'health' else traffic_attention(connect, mall)['items']
-             if kind == 'traffic_attention' else [i for i in shop_attention(connect,mall,now=now)['items'] if i['status']=='attention'])
     item = next((i for i in items if i['alertKey'] == body.get('alert_key') and i['spuId'] == str(body.get('spu_id', ''))), None)
     if not item:
         raise ValueError('预警已变化，请刷新后核对')

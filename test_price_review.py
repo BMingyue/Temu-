@@ -27,6 +27,21 @@ def sku(platform=5000, original=7500, count=1, **changes):
 
 
 class PriceReviewEngineTests(unittest.TestCase):
+    def test_optional_activity_tiers_are_validated_in_cents(self):
+        tier = {"name": " Profit ", "activity_price": "26", "floor": "22.0"}
+        self.assertEqual(activity_jobs.config_from({"extra_activity_tiers": []}), activity_jobs.config_from())
+        self.assertEqual(activity_jobs.config_from({"extra_activity_tiers": [tier]})["extra_activity_tiers"],
+                         [{"name": "Profit", "activity_price": "26.00", "floor": "22.00"}])
+        max_amount = "90071992547409.91"
+        self.assertEqual(activity_jobs.config_from({"extra_activity_tiers": [
+            dict(tier, activity_price=max_amount, floor=max_amount)]})["extra_activity_tiers"][0]["floor"], max_amount)
+        for tiers in (None, {}, [False], [tier] * 11, [tier, dict(tier, name="profit")],
+                      [dict(tier, name="")], [dict(tier, name=123)], [dict(tier, name="x" * 31)],
+                      [dict(tier, name="Profit\x7f")], [dict(tier, floor="0")], [dict(tier, floor="22.001")],
+                      [dict(tier, floor="26.01")], [dict(tier, activity_price="90071992547409.92")]):
+            with self.subTest(tiers=tiers), self.assertRaises(ValueError):
+                activity_jobs.config_from({"extra_activity_tiers": tiers})
+
     def test_integer_amounts_and_discount(self):
         for bare, line in [(3200, 4267), (5200, 6934), (7400, 9867), (7800, 10400)]:
             with self.subTest(bare=bare):
@@ -241,6 +256,24 @@ class PriceReviewStorageTests(unittest.TestCase):
         self.assertEqual(record["rows"][0]["sku_id"], "9007199254740991991")
         self.assertEqual(review.state(self.connect, "222")["counts"]["activity_eligible"], 1)
         self.assertEqual(len(review.state(self.connect)["groups"]), 3)
+
+    def test_extra_activity_tiers_persist_update_and_leave_new_listing_review_unchanged(self):
+        rules = {"全部规格": {"floor": "18.00", "activity_price": "30.00"}}
+        extra = {"name": "利润期", "activity_price": "26.00", "floor": "22.00"}
+        config = {"category": "T恤", "size_prices": rules, "extra_activity_tiers": [extra]}
+        saved = self.save(name="T恤", config=config)
+        persisted = review.bridge_presets({"mall_id": "111"}, self.connect)["price_presets"][0]["config"]
+        self.assertEqual(persisted["extra_activity_tiers"], [extra])
+        self.assertEqual(review.evaluate_review_row(sku(2600, spec="M"), persisted["size_prices"])["tier"], "bare")
+        with self.assertRaises(ValueError):
+            self.save(name="T恤", config={**config, "extra_activity_tiers": [dict(extra, floor="26.01")]})
+        legacy = self.save(name="T恤", config={"size_prices": rules}, preset_updated=saved["preset_updated"])
+        self.assertEqual(legacy["config"]["extra_activity_tiers"], [extra])
+        removed = self.save(name="T恤", config={**config, "extra_activity_tiers": []},
+                            preset_updated=legacy["preset_updated"])
+        self.assertNotIn("extra_activity_tiers", removed["config"])
+        self.assertNotIn("extra_activity_tiers",
+                         review.bridge_presets({"mall_id": "111"}, self.connect)["price_presets"][0]["config"])
 
     def test_shared_template_can_sync_across_shops_and_restore_after_override(self):
         config = {"size_prices": {"*": {"floor": "74.00", "activity_price": "98.00"}}, "category": "毛毯",

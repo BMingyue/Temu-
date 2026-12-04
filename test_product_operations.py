@@ -51,8 +51,8 @@ class ProductOperationsTests(unittest.TestCase):
     def state(self, mall="123"):
         return product_operations.state(self.connect, mall)
 
-    def price_preset(self, name, size_prices, *, category="未分类", category_match=None, scope="shared"):
-        config = {"category": category, "size_prices": size_prices}
+    def price_preset(self, name, size_prices, *, category="未分类", category_match=None, scope="shared", **options):
+        config = {"category": category, "size_prices": size_prices, **options}
         if category_match:
             config["category_match"] = category_match
         return price_review.save_preset({"preset_name": name, "scope": scope, "mall_id": "123", "config": config},
@@ -96,8 +96,64 @@ class ProductOperationsTests(unittest.TestCase):
                         self.assertIn("整款跳过", sku["smartReason"])
         self.assertEqual(result["priceSummary"], {
             "activity_eligible": 1, "mixed_to_bare": 1, "bare_only": 2, "below_bare": 1, "unmatched": 0,
-            "missing_price": 1, "needsPriceAdjustment": 3, "priceAdjustSkuCount": 5, "total": 6,
+            "missing_price": 1, "dual_boost_active": 0, "needsPriceAdjustment": 3, "priceAdjustSkuCount": 5, "total": 6,
         })
+
+    def test_dual_boost_uses_lowest_current_cny_activity_and_protects_the_whole_spu(self):
+        self.price_preset("T恤", {"全部规格": {"floor": "18", "activity_price": "30"}}, category="T恤")
+        self.upload([self.product(title="T恤", declaredPrice=20.70),
+                     self.product(sku="300002", title="T恤", declaredPrice=23)])
+        self.upload([self.activity(activityPrice=20),
+                     self.activity(enrollId="400002", sessionStatus=1, activityPrice=18.2),
+                     self.activity(enrollId="400003", statusKey="cancelled", activityPrice=17),
+                     self.activity(enrollId="400004", currency="USD", activityPrice=10),
+                     self.activity(enrollId="400005", skuId="300002", cancelReviewStatus=1, activityPrice=22.10)],
+                    kind="activities")
+        old = (datetime.now(timezone.utc) - timedelta(hours=13)).isoformat()
+        self.upload([self.boost()], kind="accelerators", complete=False, captured=old)
+        row = self.state()["products"][0]
+        self.assertEqual(product_operations.resolve_effective_accelerator(row), ("enabled", True))
+        self.assertEqual((row["priceTier"], row["priceTargetTier"], row["priceAdjustSkuCount"]),
+                         ("dual_boost_active", "skip", 0))
+        self.assertFalse(row["needsPriceAdjustment"])
+        self.assertTrue(row["strategy"]["dualBoostHealthy"])
+        self.assertEqual((row["strategy"]["minActivityPrice"], row["strategy"]["maxActivityPrice"]), (18.2, 22.1))
+        self.assertEqual([(sku["enrolledActivityPriceCents"], sku["smartAction"], sku["smartTargetPrice"])
+                          for sku in row["skus"]], [(1820, "skip_dual_boost", None), (2210, "skip_dual_boost", None)])
+
+        for price, activity, flag in [
+            (20.71, 18.2, "hasBoostPriceSpreadTooWide"),
+            (18.19, 18.2, "hasBoostPriceBelowFloorOrActivity"),
+            (18.5, 17.99, "hasActivityBelowBare"),
+            (None, 18.2, None),
+        ]:
+            with self.subTest(price=price, activity=activity):
+                self.upload([self.product(title="T恤", declaredPrice=price)])
+                self.upload([self.activity(activityPrice=activity)], kind="activities",
+                            meta={"enrollment_scope": "current", "session_status_filter": 10})
+                abnormal = self.state()["products"][0]["strategy"]
+                self.assertFalse(abnormal["dualBoostHealthy"])
+                if flag:
+                    self.assertTrue(abnormal[flag])
+
+    def test_extra_tiers_are_ranked_and_protect_missing_enrollment_from_bare_adjustment(self):
+        self.price_preset("T恤", {"全部规格": {"floor": "18", "activity_price": "30"}}, category="T恤",
+                          extra_activity_tiers=[{"name": "利润期", "activity_price": "26", "floor": "22"},
+                                                {"name": "高利润期", "activity_price": "28", "floor": "24"}])
+        self.upload([self.product(str(100001+i), str(200001+i), str(300001+i), title="T恤", declaredPrice=price)
+                     for i, price in enumerate((30, 29, 27, 25))])
+        self.upload([], kind="activities")
+        self.upload([self.boost("disabled", spuId=str(100001+i)) for i in range(4)], kind="accelerators", complete=False)
+        main, high, profit, bare = self.state()["products"]
+        self.assertEqual([row["strategy"]["matchedActivityTier"] for row in (main, high, profit, bare)],
+                         ["标准活动档", "高利润期", "利润期", ""])
+        self.assertEqual([row["needsPriceAdjustment"] for row in (main, high, profit, bare)], [False, False, False, True])
+        self.assertEqual(profit["skus"][0]["smartAction"], "skip_extra_activity_tier")
+        for activity, allowed in [(22.10, True), (21.99, False)]:
+            self.upload([self.activity(spuId="100002", skcId="200002", skuId="300002", activityPrice=activity)],
+                        kind="activities")
+            enrolled = self.state()["products"][1]
+            self.assertEqual(enrolled["strategy"]["enrolledMatchesAllowedTier"], allowed)
 
     def test_uniform_price_needs_category_title_or_sku_code_and_ignores_global(self):
         self.price_preset("T恤", {"全部规格": {"floor": "18", "activity_price": "30"}}, category="T恤",

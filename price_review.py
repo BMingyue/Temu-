@@ -14,7 +14,7 @@ import activity_jobs
 import product_rules
 
 
-MAX_CENTS = 9_007_199_254_740_991
+MAX_CENTS = activity_jobs.MAX_CENTS
 UNIFORM_SPEC = "全部规格"
 SHARED_PREFIX = "price_review_shared:"
 SOURCE_PATH = "/newon/product-select"
@@ -728,7 +728,9 @@ def save_preset(body, connect):
                 target = max(line, parse_cents(rule.get("target_daily") or old_rule.get("target_daily")) or 0)
             rules[spec] = {**saved_rule, "target_daily": _amount(target)}
         category_match = {"category_match": supplied["category_match"]} if "category_match" in supplied else {}
-        config = activity_jobs.config_from({**previous, **category_match, "two_price_mode": previous.get("two_price_mode", True),
+        extra_tiers = {"extra_activity_tiers": supplied["extra_activity_tiers"]} if "extra_activity_tiers" in supplied else {}
+        config = activity_jobs.config_from({**previous, **category_match, **extra_tiers,
+                                            "two_price_mode": previous.get("two_price_mode", True),
                                             "category": supplied.get("category", previous.get("category", name)),
                                             "discount_rate": rate, "size_prices": rules})
         if scope == "shop":

@@ -11,8 +11,13 @@ const now=new Date().toISOString();
 const alert=(id,kind='traffic_attention',patch={})=>({alertKey:kind+':'+id,spuId:String(id),kind,reasons:[kind==='health'?'有活动无加速器':'商品流量待关注'],cleared:false,activityNames:['限时秒杀'],activityStatusLabel:'已报名',acceleratorStatusLabel:'未开启',saleStatusLabel:'在售',...patch});
 const coverage=(patch={})=>({total:3,observed:2,fresh:2,attention:1,clear:1,unknown:1,stale:0,...patch});
 let health=[alert(101,'health')],traffic=[alert(201,'traffic_attention',{trafficAttentionFromStale:true})],cov=coverage({fresh:0,attention:0,clear:0,unknown:3,stale:1}),gap='3 件红标状态待确认',available=false;
+let strategy=[];
 const result={at:now,mode:'isolated headless browser; API reads and clear writes mocked; platform requests blocked',sourceSha256:crypto.createHash('sha256').update(fs.readFileSync(path.join(__dirname,'app/patrol.tsx'))).digest('hex'),checks:[],writes:[],errors:[],externalRequests:[]};
-const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,unclearedCount:health.filter(row=>!row.cleared).length},trafficAttention:{items:traffic,available,gap,unclearedCount:traffic.filter(row=>!row.cleared).length,coverage:cov},window:{active:false,date:'2026-11-01',slot:''},warnModal:health.concat(traffic).some(row=>!row.cleared),forceModal:false});
+const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,unclearedCount:health.filter(row=>!row.cleared).length},trafficAttention:{items:traffic,available,gap,unclearedCount:traffic.filter(row=>!row.cleared).length,coverage:cov},
+ strategyMonitoring:{items:strategy,unclearedCount:strategy.filter(row=>!row.cleared).length,dualBoostHealthyCount:228,
+  counts:{eligible_not_enrolled:strategy.filter(row=>row.categories.includes('eligible_not_enrolled')).length,
+   needs_price_adjustment:strategy.filter(row=>row.categories.includes('needs_price_adjustment')).length}},
+ window:{active:false,date:'2026-11-01',slot:''},warnModal:health.concat(traffic).some(row=>!row.cleared),forceModal:false});
 (async()=>{
  const browser=await chromium.launch({executablePath:process.env.WORKBENCH_TEST_CHROME||path.join(__dirname,'runtime/gpt-chrome/chrome-win64/chrome.exe'),headless:true});
  const page=await browser.newPage({viewport:{width:1540,height:1100},locale:'zh-CN'});
@@ -28,7 +33,7 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
   if(req.method()!=='GET'){
    result.writes.push({path:p,body:req.postDataJSON()});
    if(p!=='/api/patrol/clear')return route.abort('blockedbyclient');
-   const body=req.postDataJSON(),row=traffic.concat(health).find(row=>row.alertKey===body.alert_key&&row.spuId===body.spu_id&&row.kind===body.kind);
+   const body=req.postDataJSON(),row=traffic.concat(health,strategy).find(row=>row.alertKey===body.alert_key&&row.spuId===body.spu_id&&row.kind===body.kind);
    assert(row,'clear must target a fixture alert');row.cleared=true;return route.fulfill({json:{success:true}});
   }
   let data={};
@@ -144,7 +149,70 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
   await page.getByRole('group',{name:'流量待关注批量选择',exact:true}).getByText('已选 0 / 1 条',{exact:true}).waitFor();
   await page.getByLabel('选择流量待关注 SPU 401',{exact:true}).waitFor();
   result.checks.push('清单变更重置流量选择并收回合法页码');
-  assert.equal(result.errors.length,0);assert.equal(result.externalRequests.length,0);assert.equal(result.writes.length,1);
+
+  traffic=[];cov=coverage({total:0,observed:0,fresh:0,attention:0,clear:0,unknown:0});
+  strategy=Array.from({length:21},(_,index)=>alert(500+index,'strategy',{
+   categories:index===20 ? ['eligible_not_enrolled','needs_price_adjustment'] : ['needs_price_adjustment'],
+   reasons:index===20 ? ['可报活动未报名','待调价对齐'] : ['待调价对齐'],
+   skcIds:[String(50000+index)],
+   strategySummary:index===20 ? '申报 ¥105.00 · 达到 地垫 标准活动价' : '申报 ¥95.00 · 地垫',
+  }));
+  await refresh();
+  const strategyPanel=page.locator('#patrol-strategy');
+  assert.equal(await page.locator('.patrol-product-lists + #patrol-strategy').count(),1);
+  await strategyPanel.getByText('双扶持正常在跑 228 件 · 可报活动未报名 1 件 · 待调价对齐 21 件',{exact:true}).waitFor();
+  assert.equal(await page.getByRole('alertdialog').count(),0);
+  const strategyBatch=strategyPanel.getByRole('group',{name:'策略与价格监控批量选择'});
+  await strategyBatch.getByLabel('策略与价格监控每页条数',{exact:true}).selectOption('20');
+  await strategyBatch.getByRole('button',{name:'下一页',exact:true}).click();
+  await strategyBatch.getByRole('button',{name:'复制本页 SPU（1）',exact:true}).click();
+  assert.equal(await page.evaluate(()=>window.__copied),'520');
+  await strategyBatch.getByRole('button',{name:'复制本页 SKC（1）',exact:true}).click();
+  assert.equal(await page.evaluate(()=>window.__copied),'50020');
+  const strategyFilters=strategyPanel.getByRole('group',{name:'策略与价格监控筛选'});
+  await strategyFilters.getByRole('button',{name:'可报活动未报名（1）',exact:true}).click();
+  assert.equal(await strategyPanel.locator('article').count(),1);
+  await strategyPanel.getByText('申报 ¥105.00 · 达到 地垫 标准活动价',{exact:true}).waitFor();
+  await page.getByLabel('选择策略与价格监控 SPU 520',{exact:true}).check();
+  const downloadEvent=page.waitForEvent('download');
+  await strategyPanel.getByRole('button',{name:'导出所选 CSV',exact:true}).click();
+  const download=await downloadEvent;
+  assert.equal(download.suggestedFilename(),'巡店策略与价格监控.csv');
+  const csv=fs.readFileSync(await download.path(),'utf8');
+  assert.match(csv,/"520","可报活动未报名；待调价对齐"/);
+  assert.doesNotMatch(csv,/"500",/);
+  await strategyPanel.getByRole('button',{name:'确认已处理并消警',exact:true}).click();
+  await strategyPanel.getByText('已消警',{exact:true}).waitFor();
+  assert.deepEqual(result.writes.at(-1).body,{mall_id:'111',kind:'strategy',alert_key:'strategy:520',spu_id:'520',note:''});
+  assert.equal(await page.getByRole('alertdialog').count(),0);
+  result.checks.push('策略待办不触发弹窗，同款合并展示，分类分页复制 SPU/SKC、导出与消警可用');
+
+  health=[alert(601,'health',{skcIds:['60001'],strategySummary:'申报 ¥26.00 · 活动价 ¥22.10 · T恤（利润期）'}),
+   alert(602,'health',{skcIds:['60002'],reasons:['无活动却有加速器']})];
+  await refresh();await dismiss();
+  const filteredHealth=page.locator('#patrol-health');
+  const reasonFilters=filteredHealth.getByRole('group',{name:'健康预警原因筛选'});
+  await reasonFilters.getByRole('button',{name:'有活动无加速器（1）',exact:true}).click();
+  await filteredHealth.getByText('申报 ¥26.00 · 活动价 ¥22.10 · T恤（利润期）',{exact:true}).waitFor();
+  assert.equal(await filteredHealth.locator('article').count(),1);
+  await filteredHealth.getByRole('button',{name:'复制本页 SKC（1）',exact:true}).click();
+  assert.equal(await page.evaluate(()=>window.__copied),'60001');
+  await reasonFilters.getByRole('button',{name:'全部（2）',exact:true}).click();
+  assert.equal(await filteredHealth.locator('article').count(),2);
+  result.checks.push('健康预警按原因筛选，可复制命中商品并展示价格依据');
+
+  await page.setViewportSize({width:375,height:820});
+  await page.waitForFunction(()=>innerWidth===375 && document.documentElement.scrollWidth<=innerWidth);
+  for(const preset of ['celadon-soft','ink-night','parchment-warm','moon-ivory']){
+   await page.evaluate(preset=>{document.documentElement.dataset.mingyuePreset=preset;},preset);
+   const layout=await strategyPanel.evaluate(panel=>({
+    fits:panel.scrollWidth<=panel.clientWidth && document.documentElement.scrollWidth<=innerWidth,
+    backdrop:getComputedStyle(panel).backdropFilter,
+   }));
+   assert.deepEqual(layout,{fits:true,backdrop:'none'},preset);
+  }
+  result.checks.push('策略面板在四套护眼主题下均无磨砂，375px 无横向溢出');
+  assert.equal(result.errors.length,0);assert.equal(result.externalRequests.length,0);assert.equal(result.writes.length,2);
   result.passed=true;
  }catch(error){result.passed=false;result.error=error.stack;await page.screenshot({path:path.join(evidence,'failure.png')}).catch(()=>{});throw error;}
  finally{fs.writeFileSync(path.join(evidence,'ui-verification.json'),JSON.stringify(result,null,2));await browser.close();}

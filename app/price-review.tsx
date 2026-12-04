@@ -31,9 +31,11 @@ type Product = {
 };
 type SaveScope = 'shop'|'shared';
 type PriceRule = {floor:string; activity_price?:string; target_daily?:string};
+type ExtraActivityTier = {name:string; activity_price:string; floor:string};
 type PresetConfig = {
   category?:string; discount_rate?:string; size_prices:Record<string,PriceRule>;
   category_match?:{keywords:string[]; platform_category_ids:string[]};
+  extra_activity_tiers?:ExtraActivityTier[];
 };
 type Preset = {name:string; scope:SaveScope|'global'; updated:string; config:PresetConfig; has_shared_base?:boolean};
 type SavedPreset = {preset_name:string; scope:SaveScope; preset_updated:string; config:PresetConfig};
@@ -45,9 +47,11 @@ type DraftRule = {spec:string; floor:string; activity:string};
 type Draft = {
   source:Preset|null; name:string; category:string; rate:string; scope:SaveScope;
   keywords:string; categoryIds:string[]; mode:'specific'|'uniform'; rules:DraftRule[]; uniformRule:DraftRule;
+  extraTiers:ExtraActivityTier[];
 };
 
 const UNIFORM_SPEC = '全部规格';
+const MAX_EXTRA_TIERS = 10;
 const blankRule = (spec = ''):DraftRule => ({spec, floor:'', activity:''});
 const keywordsOf = (value:string) => [...new Set([...value.matchAll(/(?:^|[,，、\r\n])\s*(?:"((?:[^"]|"")*)"(?=\s*(?:[,，、\r\n]|$))|([^,，、\r\n]+))/g)]
   .map(([,quoted,plain]) => (quoted === undefined ? plain : quoted.replace(/""/g,'"')).trim()).filter(Boolean))];
@@ -291,14 +295,19 @@ function PriceReviewScope({preferredMall}:{preferredMall:string}) {
   </>;
 }
 
-type BuiltInPreset = {name:string; label:string; keywords:string[]; sizePrices:Record<string,{floor:string; activity_price:string}>};
+type BuiltInPreset = {
+  name:string; label:string; keywords:string[]; sizePrices:Record<string,{floor:string; activity_price:string}>;
+  extra_activity_tiers:ExtraActivityTier[];
+};
 const builtInPresets:BuiltInPreset[] = [
   {
     name:'T恤', label:'预填 T恤（全规格 30 / 18）', keywords:['男装T恤','女装T恤','T恤','短袖T恤','t-shirt','tshirt','tee'],
     sizePrices:{[UNIFORM_SPEC]:{activity_price:'30.00',floor:'18.00'}},
+    extra_activity_tiers:[{name:'利润期',activity_price:'26.00',floor:'22.00'}],
   },
   {
     name:'毛毯', label:'预填 毛毯（107/80 · 98/74 · 75/56）', keywords:['小盖毯、午休毯','毛毯','盖毯','午休毯','法兰绒毯','blanket'],
+    extra_activity_tiers:[],
     sizePrices:{
       '60×80in':{activity_price:'107.00',floor:'80.00'},
       '50×60in':{activity_price:'98.00',floor:'74.00'},
@@ -307,6 +316,7 @@ const builtInPresets:BuiltInPreset[] = [
   },
   {
     name:'地垫', label:'预填 地垫（4 尺寸参考）', keywords:['门口地垫','地垫','门垫','户外地毯','doormat'],
+    extra_activity_tiers:[],
     sizePrices:{
       '60×40cm':{activity_price:'38.00',floor:'28.00'},
       '80×50cm':{activity_price:'67.00',floor:'50.00'},
@@ -328,12 +338,14 @@ function fromPreset(mall:string, preset?:Preset):Draft {
     scope:mall && preset?.scope !== 'shared' ? 'shop' : 'shared', keywords:keywordsText(config?.category_match?.keywords || []),
     categoryIds:config?.category_match?.platform_category_ids || [], mode:uniform && !specific.length ? 'uniform' : 'specific',
     rules:specific.length ? specific : [blankRule()], uniformRule:uniform ? {...uniform,spec:UNIFORM_SPEC} : blankRule(UNIFORM_SPEC),
+    extraTiers:config?.extra_activity_tiers || [],
   };
 }
 
 function builtInConfig(template:BuiltInPreset):PresetConfig {
   const rules = Object.entries(template.sizePrices).map(([spec,rule]) => [spec,{...rule,target_daily:rule.activity_price}]);
   return {category:template.name,discount_rate:'0.75',
+    extra_activity_tiers:template.extra_activity_tiers,
     category_match:{keywords:template.keywords,platform_category_ids:[]},size_prices:Object.fromEntries(rules)};
 }
 
@@ -394,6 +406,11 @@ function PresetEditor({mall,preferredMall,data,busyMall,onSwitchMall,onSave}:{
     setDraft(old => ({...old,rules:old.rules.map((rule,position) => position === index ? {...rule,[field]:value} : rule)}));
   }
 
+  function editExtraTier(index:number, field:keyof ExtraActivityTier, value:string) {
+    setDraft(old => ({...old,extraTiers:old.extraTiers.map((tier,position) =>
+      position === index ? {...tier,[field]:value} : tier)}));
+  }
+
   function toggleKeyword(keyword:string) {
     setDraft(old => {
       const words = keywordsOf(old.keywords);
@@ -448,12 +465,20 @@ function PresetEditor({mall,preferredMall,data,busyMall,onSwitchMall,onSave}:{
       const inherited = draft.scope === 'shop' && !target ? data.price_presets.find(preset => preset.name === name) : undefined;
       const updated = source?.name === name && (source.scope === draft.scope || inherited?.scope === source.scope) ?
         source.updated : inherited?.scope === 'global' ? inherited.updated : null;
+      const extraTiers = draft.extraTiers.map(tier => {
+        const floor = priceCents(tier.floor);
+        const activity = priceCents(tier.activity_price);
+        if (!tier.name.trim() || !floor || !activity || activity < floor)
+          throw Error('请填写档位名称和正数金额，活动申报价须精确到分且不低于活动底线价。');
+        return {name:tier.name.trim(),floor:centsText(floor),activity_price:centsText(activity)};
+      });
       const saved = await saveRequest(draft.scope,name,{
         category:draft.category.trim() || name, discount_rate:draft.rate, size_prices:prices,
         category_match:{keywords:keywordsOf(draft.keywords),platform_category_ids:draft.categoryIds},
+        extra_activity_tiers:extraTiers,
       },updated);
       const next = {name:saved.preset_name, scope:saved.scope, updated:saved.preset_updated, config:saved.config};
-      setDraft(old => ({...old,source:next,name:next.name}));
+      setDraft(old => ({...old,source:next,name:next.name,extraTiers:saved.config.extra_activity_tiers || []}));
       setResult({text:saved.scope === 'shared' ? '全店通用模板已保存。' : '本店价格预设已保存并生效。',success:true});
       onSave();
     } catch (error) {
@@ -586,6 +611,24 @@ function PresetEditor({mall,preferredMall,data,busyMall,onSwitchMall,onSave}:{
           </tr>;
         })}</tbody></table></div>}
         <p className="panelnote">还价预演按平台价低于裸跑价格计算。旧预设的活动价格留空时，按活动折扣向上取整到分。</p>
+        <section aria-labelledby="extra-activity-tiers-title" className="extra-activity-tiers">
+          <h3 id="extra-activity-tiers-title">附加活动档（可选 · 后期利润期监控，如 T恤 26 / 22）</h3>
+          {draft.extraTiers.map((tier,index) => <div className="formgrid extra-activity-tier-row" key={index}>
+            <label className="field"><span>档位名称</span><input required maxLength={30}
+              aria-label={'档位名称 ' + (index + 1)} value={tier.name}
+              onChange={event => editExtraTier(index,'name',event.target.value)}/></label>
+            <label className="field"><span>活动申报价（元）</span><input required inputMode="decimal"
+              aria-label={'活动申报价 ' + (index + 1)} value={tier.activity_price}
+              onChange={event => editExtraTier(index,'activity_price',event.target.value)}/></label>
+            <label className="field"><span>活动底线价（元）</span><input required inputMode="decimal"
+              aria-label={'活动底线价 ' + (index + 1)} value={tier.floor}
+              onChange={event => editExtraTier(index,'floor',event.target.value)}/></label>
+            <Button type="button" variant="ghost" aria-label={'移除附加活动档 ' + (index + 1)}
+              onClick={() => setDraft(old => ({...old,extraTiers:old.extraTiers.filter((_,position) => position !== index)}))}>移除</Button>
+          </div>)}
+          <Button type="button" variant="outline" disabled={draft.extraTiers.length >= MAX_EXTRA_TIERS}
+            onClick={() => setDraft(old => ({...old,extraTiers:[...old.extraTiers,{name:'',activity_price:'',floor:''}]}))}>添加附加活动档</Button>
+        </section>
         <div className="buttons">
           <Button type="button" variant="outline" onClick={() => load()}>新建空白预设</Button>
           {draft.mode === 'specific' && <Button type="button" variant="outline" disabled={draft.rules.length >= 100}

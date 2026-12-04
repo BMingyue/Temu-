@@ -22,10 +22,14 @@ BOOST_LABELS = {"enabled": "加速中", "eligible": "待开启", "max_eligible":
 BOOST_SWITCH_LABELS = {"enabled": "已开启", "disabled": "未开启", "unknown": "待确认"}
 ACTIVITY_LABELS = {"active": "活动中", "scheduled": "待生效", "exit_review": "退出审核中",
                    "ended": "已结束", "cancelled": "已退出", "unknown": "状态待确认"}
+CURRENT_ACTIVITY_STATES = {"active", "scheduled", "exit_review"}
+DUAL_BOOST_MAX_SPREAD_CENTS = 250
+STANDARD_ACTIVITY_TIER = "标准活动档"
 PRICE_TIER_LABELS = {
     "activity_eligible": "可报活动", "mixed_to_bare": "混合档·需统一裸跑",
     "bare_only": "仅裸跑", "below_bare": "含低于裸跑价",
     "unmatched": "待匹配预设/规格", "missing_price": "价格待采集",
+    "dual_boost_active": "双扶持运行中",
 }
 
 
@@ -158,6 +162,18 @@ def accelerator_targets(connect, mall_id, now=None):
             "targetHash": hashlib.sha256("\n".join(spu_ids).encode("utf-8")).hexdigest()}
 
 
+def resolve_effective_accelerator(product):
+    """Prefer the fresh aggregate, then a unanimous known observation."""
+    boost = product.get("acceleratorStatus")
+    if boost and boost != "unknown":
+        return boost, False
+    known = {row.get("status") for row in product.get("accelerators") or []
+             if row.get("status") not in (None, "", "unknown")}
+    if len(known) == 1:
+        return next(iter(known)), True
+    return "unknown", False
+
+
 def accelerator_switch_status(observations):
     # Ordinary eligibility explicitly means not yet enabled. Max eligibility
     # alone says nothing about the ordinary switch; absence/staleness is unknown.
@@ -235,6 +251,79 @@ def _price_amount(cents):
     return cents / 100 if cents is not None else None
 
 
+def _enrolled_activity_price(sku):
+    return min((price for row in sku["activities"]
+                if row["status"] in CURRENT_ACTIVITY_STATES and row.get("currency") == "CNY"
+                and (price := price_review.parse_cents(row.get("activityPrice")))), default=None)
+
+
+def _price_range(prices):
+    low, high = min(prices), max(prices)
+    start = f"¥{low // 100}.{low % 100:02}"
+    return start if low == high else f"{start}–¥{high // 100}.{high % 100:02}"
+
+
+def _evaluate_strategy(item, preset, declared, lines, enrolled_prices, rules_valid):
+    observed_declared = [price for price in declared if price is not None]
+    observed_activity = [price for price in enrolled_prices if price is not None]
+    min_activity = min(observed_activity, default=None)
+    valid_declared = bool(declared) and len(observed_declared) == len(declared)
+    enrolled = item["activityStatus"] == "enrolled"
+    boost, _ = resolve_effective_accelerator(item)
+    boosted = enrolled and boost == "enabled"
+    at_standard = rules_valid and valid_declared and all(
+        price >= activity for price, (_, activity) in zip(declared, lines))
+    qualifying_extra = []
+    if rules_valid and valid_declared and not at_standard:
+        min_declared = min(declared)
+        for tier in preset["config"].get("extra_activity_tiers", []):
+            threshold = price_review.parse_cents(tier["activity_price"])
+            if threshold is not None and min_declared >= threshold:
+                qualifying_extra.append((threshold, tier))
+        qualifying_extra.sort(key=lambda entry: entry[0], reverse=True)
+    extra = qualifying_extra[0][1] if qualifying_extra else None
+    matched_tier = STANDARD_ACTIVITY_TIER if at_standard else extra["name"] if extra else ""
+    below_bare = False
+    boost_below = False
+    boost_spread = False
+    for price, (bare, _), activity in zip(declared, lines, enrolled_prices):
+        if activity is not None and bare is not None and activity < bare:
+            below_bare = True
+        if boosted and price is not None:
+            if (bare is not None and price < bare) or (activity is not None and price < activity):
+                boost_below = True
+            if activity is not None and price - activity > DUAL_BOOST_MAX_SPREAD_CENTS:
+                boost_spread = True
+    # Price comparisons for the healthy tier cover the SKUs with observed activity prices.
+    dual_healthy = (rules_valid and valid_declared and boosted and min_activity is not None
+                    and not below_bare and not boost_below and not boost_spread
+                    and all(activity is None or price >= activity for price, activity in zip(declared, enrolled_prices)))
+    allowed_extra = min_activity is not None and any(
+        (floor := price_review.parse_cents(tier["floor"])) is not None and min_activity >= floor
+        for _, tier in qualifying_extra)
+    summary = []
+    if observed_declared:
+        summary.append("申报 " + _price_range(observed_declared))
+    if observed_activity:
+        summary.append("活动价 " + _price_range(observed_activity))
+    if preset:
+        if at_standard and not observed_activity:
+            summary.append(f"达到 {preset['name']} 标准活动价")
+        else:
+            summary.append(preset["name"] + (f"（{matched_tier}）" if matched_tier else ""))
+    return {
+        "presetMatched": bool(preset), "matchedActivityTier": matched_tier, "eligibleForActivity": bool(matched_tier),
+        "dualBoostHealthy": dual_healthy,
+        "minActivityPrice": _price_amount(min_activity),
+        "maxActivityPrice": _price_amount(max(observed_activity, default=None)),
+        "hasActivityBelowBare": below_bare,
+        "hasBoostPriceBelowFloorOrActivity": boost_below,
+        "hasBoostPriceSpreadTooWide": boost_spread,
+        "enrolledMatchesAllowedTier": bool(enrolled and preset and (at_standard or allowed_extra)),
+        "summary": " · ".join(summary),
+    }
+
+
 def _evaluate_prices(item, presets, category_rules):
     skus = item["skus"]
     declared = [price_review.parse_cents(sku["declaredPrice"]) if sku["currency"] == "CNY" else None
@@ -250,8 +339,13 @@ def _evaluate_prices(item, presets, category_rules):
             except ValueError as error:
                 invalid_rule = str(error)
 
+    enrolled_prices = [_enrolled_activity_price(sku) for sku in skus]
+    strategy = _evaluate_strategy(item, preset, declared, lines, enrolled_prices, bool(preset and not invalid_rule))
     target_tier = "skip"
-    if len(observed) != len(skus):
+    if strategy["dualBoostHealthy"]:
+        tier, action, reason = ("dual_boost_active", "skip_dual_boost",
+                                "已报活动并开启加速器（双扶持运行中），跳过裸跑调价")
+    elif len(observed) != len(skus):
         tier, action, reason = "missing_price", "skip_missing_price", "整款含未采集或无有效人民币申报价的规格，待更新商品采集"
     elif not preset or invalid_rule:
         tier, action, reason = "unmatched", "skip_unmatched", invalid_rule or match_reason
@@ -269,9 +363,12 @@ def _evaluate_prices(item, presets, category_rules):
             tier, target_tier = "bare_only", "bare"
             reason = "所有规格均低于标准活动价且达到裸跑价，按各规格的标准裸跑价对齐"
         action = ""
+        if target_tier == "bare" and strategy["eligibleForActivity"]:
+            target_tier, action = "skip", "skip_extra_activity_tier"
+            reason = f"所有规格均达到{strategy['matchedActivityTier']}申报价，跳过裸跑调价"
 
     adjust_count = 0
-    for sku, price, (bare, activity) in zip(skus, declared, lines):
+    for sku, price, (bare, activity), enrolled_price in zip(skus, declared, lines, enrolled_prices):
         target = None
         sku_action, sku_reason = action, reason
         if target_tier != "skip":
@@ -282,8 +379,10 @@ def _evaluate_prices(item, presets, category_rules):
             else:
                 sku_action, sku_reason = "already_aligned", "申报价已对齐标准价"
         sku.update(priceTier=tier, activityPrice=_price_amount(activity), barePrice=_price_amount(bare),
+                   enrolledActivityPriceCents=enrolled_price,
                    smartAction=sku_action, smartTargetPrice=_price_amount(target), smartReason=sku_reason)
     item.update(
+        strategy=strategy,
         priceTier=tier, priceTierLabel=PRICE_TIER_LABELS[tier], priceTargetTier=target_tier,
         needsPriceAdjustment=adjust_count > 0, priceAdjustSkuCount=adjust_count,
         matchedPresetName=preset["name"] if preset else "", matchedPresetScope=preset["scope"] if preset else "",
@@ -457,9 +556,8 @@ def state(connect, mall_id):
         item["categoryOverride"] = category_config["overrides"].get(item["spuId"], {}).get("category", "")
         if item["categoryOverride"]:
             item.update(categoryName=item["categoryOverride"], categorySource="local_maintenance", categorySourceLabel="手动归类")
-        _evaluate_prices(item, presets, category_config["rules"])
         linked = [a for sku in item["skus"] for a in sku["activities"]]
-        current_activities = [a for a in linked if a["status"] in {"active", "scheduled", "exit_review"}]
+        current_activities = [a for a in linked if a["status"] in CURRENT_ACTIVITY_STATES]
         item["activityNames"] = sorted({a.get("activityName") or a.get("activityTypeName") or a["enrollId"] for a in current_activities})
         item["activityFreshness"] = freshness(activity_scope["captured"] if activity_scope else "", now)
         item["activityCoverage"] = {"complete": activity_complete,
@@ -481,6 +579,7 @@ def state(connect, mall_id):
         item["acceleratorStatusLabel"] = BOOST_LABELS.get(item["acceleratorStatus"], "待确认")
         item["acceleratorSwitchStatus"] = accelerator_switch_status(item["accelerators"])
         item["acceleratorSwitchStatusLabel"] = BOOST_SWITCH_LABELS[item["acceleratorSwitchStatus"]]
+        _evaluate_prices(item, presets, category_config["rules"])
         attention = traffic_attention_state(item["accelerators"], now)
         item["trafficAttentionStatus"] = attention["status"]
         item["trafficAttentionFreshness"] = attention["freshness"]

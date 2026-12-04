@@ -8,6 +8,7 @@ const legacy = {name:'测试地垫',scope:'shop',updated:'legacy-revision',confi
   category:'地垫', discount_rate:'0.75',size_prices:{'60.21×39.86cm':{floor:'52.00'}},
 }};
 const shirt = {floor:'18.00',activity_price:'30.00',target_daily:'30.00'};
+const profit = {name:'利润期',activity_price:'26.00',floor:'22.00'};
 const blanket = {
   '60×80in':{floor:'80.00',activity_price:'107.00',target_daily:'107.00'},
   '50×60in':{floor:'74.00',activity_price:'98.00',target_daily:'98.00'},
@@ -106,10 +107,14 @@ test('price review presets editor supports shared templates, store overrides, re
     assert.equal(await field('定价方式').inputValue(),'uniform');
     assert.equal(await field('活动价格（元）').inputValue(),'30.00');
     assert.equal(await field('裸跑价格（元）').inputValue(),'18.00');
+    assert.equal(await field('档位名称 1').inputValue(),profit.name);
+    assert.equal(await field('活动申报价 1').inputValue(),profit.activity_price);
+    assert.equal(await field('活动底线价 1').inputValue(),profit.floor);
     await field('参考原申报价（可选）').fill('40');
     assert.match(await field('全规格还价预演').textContent(),/第 1 轮 ¥35.00 · 第 2 轮 ¥31.00 · 第 3 轮 ¥19.00/);
 
     await button('预填 毛毯（107/80 · 98/74 · 75/56）').click();
+    assert.equal(await field('档位名称 1').count(),0);
     await field('参考原申报价（可选）').fill('120');
     for (const [index,[spec,prices]] of Object.entries(Object.entries(blanket))) {
       assert.equal(await field('核价规格 ' + (Number(index) + 1)).inputValue(),spec);
@@ -119,11 +124,17 @@ test('price review presets editor supports shared templates, store overrides, re
     assert.deepEqual((await editor.locator('tbody tr').nth(1).locator('td').allTextContents()).slice(3,7),
       ['¥98.00','¥115.00','¥99.00','¥75.00']);
     await button('预填 地垫（4 尺寸参考）').click();
+    assert.equal(await field('档位名称 1').count(),0);
     assert.deepEqual(await editor.locator('tbody input[aria-label^="核价规格"]').evaluateAll(inputs => inputs.map(input => input.value)),
       ['60×40cm','80×50cm','90×60cm','120×45cm']);
 
     await button('预填 T恤（全规格 30 / 18）').click();
     await field('预设名称').fill('T恤·样例');
+    await button('添加附加活动档').click();
+    await field('档位名称 2').fill('旺季');
+    await field('活动申报价 2').fill('29');
+    await field('活动底线价 2').fill('24');
+    const peak = {name:'旺季',activity_price:'29.00',floor:'24.00'};
     await button('定制男装').click();
     await button('小盖毯、午休毯').click();
     assert.equal(await button('小盖毯、午休毯').getAttribute('aria-pressed'),'true');
@@ -139,13 +150,14 @@ test('price review presets editor supports shared templates, store overrides, re
     assert.deepEqual(writes[0],{path:'/api/price-review/preset',marker:'local',body:{
       mall_id:'',scope:'shared',preset_name:'T恤·样例',preset_updated:null,config:{category:'T恤',discount_rate:'0.75',
         category_match:{keywords:['男装T恤','女装T恤','T恤','短袖T恤','t-shirt','tshirt','tee','小盖毯、午休毯'],platform_category_ids:[]},
-        size_prices:{'全部规格':shirt}},
+        size_prices:{'全部规格':shirt},extra_activity_tiers:[profit,peak]},
     }});
 
     await button('一键保存 T恤＋毛毯 为全店通用模板').click();
     await status('已保存全店通用模板 T恤、毛毯。');
     assert.deepEqual(writes.slice(1,3).map(({body}) => [body.scope,body.mall_id,body.preset_name,body.preset_updated,body.config.size_prices]),
       [['shared','','T恤',null,{'全部规格':shirt}],['shared','','毛毯',null,blanket]]);
+    assert.deepEqual(writes.slice(1,3).map(({body}) => body.config.extra_activity_tiers),[[profit],[]]);
     await button('一键保存 T恤＋毛毯 为全店通用模板').waitFor({state:'hidden'});
 
     await page.getByLabel('店铺',{exact:true}).selectOption('111');
@@ -153,12 +165,15 @@ test('price review presets editor supports shared templates, store overrides, re
     await editor.getByText('¥70.99',{exact:true}).waitFor();
     assert.equal(await field('活动价格 1').inputValue(),'');
     await loaded('shared','T恤');
+    assert.equal(await field('活动申报价 1').inputValue(),'26.00');
+    await button('移除附加活动档 1').click();
+    assert.equal(await field('档位名称 1').count(),0);
     await field('保存范围').selectOption('shop');
     await field('裸跑价格（元）').fill('19');
     await button('保存并生效').click();
     await status('本店价格预设已保存并生效。');
     assert.deepEqual(writes[3].body,{mall_id:'111',scope:'shop',preset_name:'T恤',preset_updated:shared.get('T恤').updated,
-      config:{...shared.get('T恤').config,size_prices:{'全部规格':{...shirt,floor:'19.00'}}}});
+      config:{...shared.get('T恤').config,size_prices:{'全部规格':{...shirt,floor:'19.00'}},extra_activity_tiers:[]}});
 
     const restore = button('移除本店覆盖（恢复使用通用模板）');
     page.once('dialog',dialog => dialog.dismiss());
@@ -169,8 +184,10 @@ test('price review presets editor supports shared templates, store overrides, re
     await status('已移除本店覆盖，恢复使用全店通用模板。');
     assert.deepEqual(writes[4],{path:'/api/price-review/preset/delete',marker:'local',body:{scope:'shop',mall_id:'111',preset_name:'T恤'}});
     assert.equal(await field('裸跑价格（元）').inputValue(),'18.00');
+    assert.equal(await field('档位名称 1').inputValue(),'利润期');
 
     await loaded('shared','T恤·样例');
+    assert.equal(await field('档位名称 2').inputValue(),'旺季');
     page.once('dialog',dialog => dialog.accept());
     await button('删除该预设').click();
     await status('已删除预设。');

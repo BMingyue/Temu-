@@ -20,6 +20,7 @@ import collector
 MONEY = Decimal("0.01")
 SIZE_TOLERANCE = Decimal("2")
 TWO_PRICE_TOLERANCE_CENTS = 200
+MAX_CENTS = 9_007_199_254_740_991
 DEFAULT_CONFIG = {
     "currency": "CNY",
     "discount_rate": "0.75",
@@ -208,9 +209,30 @@ def activity_price_cents(value, floor_cents, spec):
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]{1,2})?", value.strip()):
         raise ValueError(f"{spec} 的活动价格必须为正数且精确到分")
     activity = cents(_money(value, f"{spec} 活动价格"))
-    if activity <= 0 or activity < floor_cents or activity > 9_007_199_254_740_991:
+    if activity <= 0 or activity < floor_cents or activity > MAX_CENTS:
         raise ValueError(f"{spec} 的活动价格无效或低于裸跑价格")
     return activity
+
+
+def extra_activity_tiers_from(value):
+    if not isinstance(value, list) or len(value) > 10:
+        raise ValueError("附加活动档须为数组，最多 10 项")
+    tiers, names = [], set()
+    for entry in value:
+        if not isinstance(entry, dict):
+            raise ValueError("附加活动档格式无效")
+        raw_name = entry.get("name")
+        name = raw_name.strip() if isinstance(raw_name, str) else ""
+        if not 1 <= len(name) <= 30 or any(unicodedata.category(char) == "Cc" for char in raw_name):
+            raise ValueError("附加活动档名称须为 1～30 个字符且不含控制字符")
+        if name.casefold() in names:
+            raise ValueError(f"附加活动档名称重复：{name}")
+        names.add(name.casefold())
+        floor = activity_price_cents(entry.get("floor"), 0, f"{name} 活动底线")
+        activity = activity_price_cents(entry.get("activity_price"), floor, name)
+        tiers.append({"name": name, "activity_price": f"{activity // 100}.{activity % 100:02}",
+                      "floor": f"{floor // 100}.{floor % 100:02}"})
+    return tiers
 
 
 def config_from(body=None):
@@ -232,6 +254,10 @@ def config_from(body=None):
     config["category"] = category
     if "category_match" in body:
         config["category_match"] = category_match_from(body["category_match"])
+    if "extra_activity_tiers" in body:
+        tiers = extra_activity_tiers_from(body["extra_activity_tiers"])
+        if tiers:
+            config["extra_activity_tiers"] = tiers
     if config["inventory_rule"] not in ("platform_reference", "sales_stock", "fixed"):
         raise ValueError("库存规则不受支持")
     if config["inventory_rule"] == "fixed":

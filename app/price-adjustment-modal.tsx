@@ -12,6 +12,7 @@ type Adjustment = 'amount' | 'percent';
 export const priceTierLabels = {
   activity_eligible: '可报活动', mixed_to_bare: '混合档·需统一裸跑', bare_only: '仅裸跑',
   below_bare: '含低于裸跑价', unmatched: '待匹配预设/规格', missing_price: '价格待采集',
+  dual_boost_active: '双扶持运行中',
 };
 export type PriceTier = keyof typeof priceTierLabels;
 type Variant = {
@@ -47,6 +48,12 @@ const priceModes: {value: PriceMode; label: string}[] = [
   {value: 'smart', label: '按整款档位智能调价'},
 ];
 const smartStrategies = {activity_eligible: '活动价', mixed_to_bare: '统一裸跑价', bare_only: '裸跑价'} as const;
+const dualBoostReason = '已报活动并开启加速器（双扶持运行中），跳过裸跑调价';
+
+function isDualBoostRow(row: PriceRow) {
+  return row.variants.some(({product, variant}) =>
+    product.priceTier === 'dual_boost_active' || variant.smartAction === 'skip_dual_boost');
+}
 
 function validCents(price: number | null): price is number {
   return price !== null && Number.isSafeInteger(price) && price > 0 && price <= MAX_PRICE_CENTS;
@@ -126,6 +133,10 @@ function smartRows(rows: PriceRow[], productType: ProductType) {
   const skipped: {row: PriceRow; reason: string; belowBare: boolean}[] = [];
   const aligned: PriceRow[] = [];
   for (const row of rows) {
+    if (isDualBoostRow(row)) {
+      skipped.push({row, belowBare: false, reason: dualBoostReason});
+      continue;
+    }
     const belowBare = row.variants.some(({product, variant}) =>
       product.priceTier === 'below_bare' || variant.smartAction === 'skip_below_bare');
     if (belowBare) {
@@ -139,7 +150,8 @@ function smartRows(rows: PriceRow[], productType: ProductType) {
     let reason = '';
     for (const {variant, product, original} of row.variants) {
       const tier = product.priceTier;
-      if (!tier || tier === 'unmatched' || tier === 'missing_price' || tier === 'below_bare') {
+      if ((tier !== 'activity_eligible' && tier !== 'mixed_to_bare' && tier !== 'bare_only') ||
+        product.priceTargetTier === 'skip') {
         reason = product.priceTierReason || variant.smartReason || '整款价格档位待核对。';
         break;
       }
@@ -287,7 +299,8 @@ function PriceDetails({productType, products, presetState}: {
   productType: ProductType; products: PriceAdjustmentProduct[];
   presetState: {items: Preset[]; active: string; error: string} | null;
 }) {
-  const {rows, invalid} = useMemo(() => prepareRows(products, productType), [products, productType]);
+  const {rows: preparedRows, invalid} = useMemo(() => prepareRows(products, productType), [products, productType]);
+  const rows = useMemo(() => preparedRows.filter(row => !isDualBoostRow(row)), [preparedRows]);
   const groups = useMemo(() => {
     const result = new Map<string, {label: string; rows: PriceRow[]}>();
     for (const row of rows) {
@@ -310,10 +323,11 @@ function PriceDetails({productType, products, presetState}: {
   const [error, setError] = useState('');
   const [exporting, setExporting] = useState(false);
   const [exportedFiles, setExportedFiles] = useState<{index: number; filename: string; count: number; blob: Blob}[]>([]);
-  const [smartPlan, setSmartPlan] = useState<ReturnType<typeof smartRows> | null>(null);
   const exportRequest = useRef<AbortController | null>(null);
   useEffect(() => () => exportRequest.current?.abort(), []);
   const smartMode = mode === 'smart';
+  const smartPlan = useMemo(() => smartMode ? smartRows(preparedRows, productType) : null,
+    [preparedRows, productType, smartMode]);
   const exportRows = useMemo(() => smartMode ? rows.filter(row => smartPlan?.targets.has(row.id)) : rows,
     [rows, smartMode, smartPlan]);
   const batches = useMemo(() => {
@@ -333,8 +347,7 @@ function PriceDetails({productType, products, presetState}: {
   const units = adjustmentUnits(changes[adjustment], adjustment);
 
   function calculateSmartPlan() {
-    const plan = smartRows(rows, productType);
-    setSmartPlan(plan);
+    const plan = smartPlan || smartRows(preparedRows, productType);
     setFeedback('已计算 ' + plan.targets.size + ' 行待降价明细。');
     setError('');
     setExportedFiles([]);
@@ -509,6 +522,7 @@ function PriceDetails({productType, products, presetState}: {
         <ul>{invalid.map((item, index) => <li key={index}>{item}</li>)}</ul>
       </details>}
       {smartMode && smartPlan && <SmartExclusions plan={smartPlan}/>}
+      {!smartMode && preparedRows.length > rows.length && <p>{dualBoostReason}（{preparedRows.length - rows.length} 行）</p>}
       <p role="status">共 {exportRows.length} 行可导出 · 已填有效价格 {filled} / {exportRows.length} 行{batches.length > 1 ? ` · 将自动拆分为 ${batches.length} 个 .xlsx 文件（每批最多 ${BATCH_SIZE} 行）` : ''}</p>
       {exportRows.length > MAX_ROWS && <p role="alert">单次最多处理 {MAX_ROWS} 行，请缩小调价范围后分批导出。</p>}
       {exportRows.length > 0 && <div className="tablewrap price-adjustment-preview" tabIndex={0} aria-label="调价明细表">
@@ -559,12 +573,17 @@ function smartOriginalRange(row: PriceRow) {
 
 function SmartExclusions({plan}: {plan: ReturnType<typeof smartRows>}) {
   const belowBare = plan.skipped.filter(item => item.belowBare);
-  const needsReview = plan.skipped.filter(item => !item.belowBare);
+  const dualBoost = plan.skipped.filter(item => isDualBoostRow(item.row));
+  const needsReview = plan.skipped.filter(item => !item.belowBare && !isDualBoostRow(item.row));
   const label = (row: PriceRow) => 'SPU ' + [...row.spus].join('、') + ' · ' + row.id;
   return <>
     {belowBare.length > 0 && <details>
       <summary className="red">含低于裸跑价 · 整款跳过（{belowBare.length} 行）</summary>
       <ul>{belowBare.map(({row, reason}) => <li key={row.id}>{label(row)} · {reason}</li>)}</ul>
+    </details>}
+    {dualBoost.length > 0 && <details>
+      <summary>双扶持运行中 · 已跳过（{dualBoost.length} 行）</summary>
+      <ul>{dualBoost.map(({row, reason}) => <li key={row.id}>{label(row)} · {reason}</li>)}</ul>
     </details>}
     {needsReview.length > 0 && <details>
       <summary>待核对 · 已跳过（{needsReview.length} 行）</summary>
