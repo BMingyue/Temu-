@@ -687,10 +687,14 @@
   const ASSISTANT_UI = '#wbPriceReview,#wbPriceReviewFab,#wbPriceReviewNotice';
   const BUTTON = 'button,[role="button"],[data-testid*="button" i],input[type="button"],input[type="submit"]';
   const POPUP = '[role="dialog"],[role="alertdialog"],[role="tooltip"],[aria-modal="true"],[class*="popconfirm" i],[class*="popover" i],[class*="tooltip" i],[class*="modal" i],[data-testid*="popup" i]';
+  const MODAL_MARKER = '[role="dialog"],[role="alertdialog"],[aria-modal="true"],[data-testid*="modal" i],[class*="modal" i],[class*="dialog" i],[class*="MDL_" i]';
   const CONFIRM_LABEL = /^(?:确认|确定|确认提交|继续提交)$/;
   const CANCEL_LABEL = /^(?:取消|返回|继续编辑)$/;
+  const ACK_LABEL = /^(?:我知道了|知道了)$/;
   const SUBMIT_PROMPT = /确认提交(?:\s*\d+\s*项)?|共\s*\d+\s*个站点/;
   const DISCARD_PROMPT = /放弃(?:本次)?修改|取消(?:本次)?修改|确认(?:取消|关闭)|修改.{0,30}(?:未保存|不会保存|不保存|丢失)|(?:不保存|退出编辑|离开弹窗)/;
+  const SKIP_NOTICE_PROMPT = /(?:请至少选择\s*\d+\s*个.{0,20}待卖家确认|申报价格状态为\s*[【\[]?待卖家确认[】\]]?|暂无.{0,12}待卖家确认|无可确认.{0,12}申报价格)/;
+  const PAUSE_ERROR = /系统繁忙|请求过于频繁|操作过于频繁|网络异常|登录已过期/;
   const buttonLabel = node => text(node) || clean(node.value);
   const enabled = node => !!node &&
     !node.closest(':disabled,[disabled],[aria-disabled="true"],[inert],[class*="BTN_disabled"]');
@@ -703,6 +707,10 @@
 
   function confirmationButtons() {
     return platformButtons(document, label => CONFIRM_LABEL.test(label) || CANCEL_LABEL.test(label));
+  }
+
+  function ackButtons() {
+    return platformButtons(document, label => ACK_LABEL.test(label));
   }
 
   function popupPrompt(root) {
@@ -747,6 +755,33 @@
     return matches;
   }
 
+  function skipNoticePopups(buttons, before = new Set()) {
+    const enabledAcks = buttons.filter(button => enabled(button));
+    const matches = new Map();
+    for (const button of enabledAcks) {
+      if (before.has(button)) continue;
+      let candidate = null;
+      for (let root = button.parentElement; root && !['BODY','HTML','MAIN'].includes(root.tagName); root = root.parentElement) {
+        if (root.querySelector('table') || platformButtons(root, isSubmitButton).length || isListPageContainer(root)) break;
+        if (platformButtons(root, label => CONFIRM_LABEL.test(label) || CANCEL_LABEL.test(label)).length ||
+            enabledAcks.filter(ack => root.contains(ack)).length > 1) continue;
+        const label = popupPrompt(root);
+        if (label.length > 260) break;
+        if (!label || SUBMIT_PROMPT.test(label) || DISCARD_PROMPT.test(label)) continue;
+        const specific = SKIP_NOTICE_PROMPT.test(label);
+        if (!specific && !root.matches(MODAL_MARKER)) continue;
+        const match = {root, button, prompt:label, preferred:specific, pauseRequired:PAUSE_ERROR.test(label)};
+        if (specific) {
+          candidate = match;
+          break;
+        }
+        candidate ||= match;
+      }
+      if (candidate && !matches.get(candidate.root)?.preferred) matches.set(candidate.root, candidate);
+    }
+    return [...matches.values()];
+  }
+
   function drawerDiagnostic(root) {
     const scope = root || document.body;
     const controls = ['select','input','textarea','[role="combobox"]','[role="listbox"]','[role="option"]'];
@@ -782,7 +817,7 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {normalizeSpec, parseCents, parseAdjustCount, calcActivityLineCents, matchSizeRule, evaluateReviewRow,
       matchReviewRule, productTitle, productCategory, productSkuCodes, matchPresetCategory, buildReviewPlan, chooseBestPreset,
-      chooseBatchPreset, summarizeSpuClassification, inspectDrawerFromRoot, drawerDiagnostic};
+      chooseBatchPreset, summarizeSpuClassification, inspectDrawerFromRoot, drawerDiagnostic, ackButtons, skipNoticePopups};
     return;
   }
 
@@ -1106,7 +1141,6 @@
   const LOADING_MARKERS = '[aria-busy="true"],[class*="loading-spinning" i],[class*="spin-spinning" i]';
   const NOTICE_MARKERS = '[role="alert"],[role="status"],[aria-live],[class*="toast" i],[class*="message" i],[class*="error" i]';
   const SUBMIT_ERROR = /提交失败|操作失败|系统繁忙|请求过于频繁|操作过于频繁|参数错误|不能低于|不能高于|不能为空|请填写|请选择|网络异常|登录已过期/;
-  const PAUSE_ERROR = /系统繁忙|请求过于频繁|操作过于频繁|网络异常|登录已过期/;
   const SUCCESS_NOTICE = /^(?:已提交|提交成功)[。！!]?$/;
 
   function loadingVisible(root = document) {
@@ -1589,12 +1623,16 @@
   async function handleBatchProduct(run, trigger, expected) {
     run.handledTriggers.add(trigger);
     batchStatus(run, `正在打开核价商品${expected?.skc ? ' SKC ' + expected.skc : ''}…`);
+    const preAckButtons = new Set(ackButtons());
     openTrigger(trigger, expected);
     let seenShell = null;
     let issue = '未识别到核价抽屉或完整 SKC';
     const opened = await batchPoll(run, () => {
       const shell = findDrawer();
-      if (!shell) return null;
+      if (!shell) {
+        const notices = skipNoticePopups(ackButtons(), preAckButtons);
+        return notices.length === 1 ? {blockedPopup:notices[0]} : null;
+      }
       seenShell = shell;
       if (loadingVisible(shell.root)) return null;
       try {
@@ -1607,6 +1645,26 @@
         return null;
       }
     }, 8000);
+    if (opened?.blockedPopup) {
+      const {button, prompt, pauseRequired} = opened.blockedPopup;
+      if (pauseRequired) {
+        run.failed.push(resultItem(null, expected, trigger, prompt || '平台提示异常'));
+        await pauseForRecovery(run, (prompt || '平台提示异常') + '。请核对当前页面后继续。');
+        return;
+      }
+      await batchReady(run);
+      if (onScreen(button) && enabled(button)) button.click();
+      const dismissed = await batchPoll(run, () => !onScreen(button), 2500);
+      if (!dismissed) {
+        run.failed.push(resultItem(null, expected, trigger, prompt || '平台提示弹窗未能自动关闭'));
+        await pauseForRecovery(run, (prompt || '平台提示弹窗') + '未能自动关闭，请手动点击「我知道了」后继续。');
+        return;
+      }
+      if (expected?.skc) run.handledSkcs.add(expected.skc);
+      run.skipped.push(resultItem(null, expected, trigger, prompt || '平台提示商品非待卖家确认，已自动跳过'));
+      batchStatus(run, `已跳过${expected?.skc ? ' SKC ' + expected.skc : '当前商品'}（${prompt}），继续核价下一件…`);
+      return;
+    }
     if (!opened) {
       if (expected?.skc) run.handledSkcs.add(expected.skc);
       run.failed.push(resultItem(null, expected, trigger, issue));

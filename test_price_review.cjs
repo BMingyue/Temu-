@@ -609,6 +609,22 @@ async function withBatchPage(products, callback, bridge) {
         cancel.onclick = () => { box.remove(); onCancel?.(); };
         popups.append(box);
       }
+      function openingNotice({prompt, label = '我知道了', className, role, staysOpen}) {
+        const box = document.createElement('div');
+        if (className) box.className = className;
+        if (role) box.setAttribute('role', role);
+        box.innerHTML = '<p></p><div><button></button></div>';
+        box.querySelector('p').textContent = prompt;
+        const button = box.querySelector('button');
+        button.textContent = label;
+        button.onclick = () => {
+          stamp('opening-ack');
+          if (staysOpen) return;
+          box.remove();
+          renderList(); // Replace the original trigger so the SKC must also be tracked.
+        };
+        popups.append(box);
+      }
       renderList();
       list.onclick = event => {
         const trigger = event.target.closest('[data-open]');
@@ -617,11 +633,19 @@ async function withBatchPage(products, callback, bridge) {
         stamp('opened', {loading:!loading.hidden});
         popups.replaceChildren();
         notice.hidden = true;
-        drawer.hidden = false;
-        if (current.loadDelay) {
-          content.innerHTML = '<div aria-busy="true">加载中</div>';
-          setTimeout(renderDrawer, current.loadDelay);
-        } else renderDrawer();
+        const open = () => {
+          if (current.openNotice) {
+            openingNotice(current.openNotice);
+            return;
+          }
+          drawer.hidden = false;
+          if (current.loadDelay) {
+            content.innerHTML = '<div aria-busy="true">加载中</div>';
+            setTimeout(renderDrawer, current.loadDelay);
+          } else renderDrawer();
+        };
+        if (current.openDelay) setTimeout(open, current.openDelay);
+        else open();
       };
       function cancelDrawer() {
         stamp('cancel-click');
@@ -888,6 +912,144 @@ test('browser auto submits through a bare Popover, ignores old confirms, support
       assert.deepEqual(records()[0].body.rows.map(row => row.sku_id), ['730000000010','730000000011']);
       assert.equal(records()[0].body.capture_kind, 'submit_click');
       assert.match(await page.locator(batchButton('summary')).textContent(), /已提交 2 · 待人工跳过 0 · 失败 0/);
+    });
+  });
+
+const noPendingPricePrompt = '请至少选择 1 个申报价格状态为【待卖家确认】的商品';
+
+test('DOM notice detector recognizes new single-action notices and rejects unrelated controls',
+  batchBrowser, async () => {
+    const {chromium} = require(playwrightPath);
+    const browser = await chromium.launch({executablePath:executable,headless:true});
+    try {
+      const page = await browser.newPage();
+      await page.setContent('<main><div id="old" role="dialog"><p>已有提示</p><button>我知道了</button></div></main>');
+      await page.addScriptTag({content:`(() => {
+        const module = {exports:{}};
+        ${source}
+        window.noticeDetector = module.exports;
+      })();`});
+      const notices = await page.evaluate(prompt => {
+        const {ackButtons, skipNoticePopups} = window.noticeDetector;
+        const before = new Set(ackButtons());
+        document.querySelector('main').insertAdjacentHTML('beforeend', `
+          <div id="specific" class="MDL_innerWrapper_5-120-0"><p>${prompt}</p><button>我知道了</button></div>
+          <div id="generic" role="dialog"><p>商品信息已更新</p><button>知道了</button></div>
+          <div id="limited" role="alertdialog"><p>请求过于频繁，请稍后重试</p><button>我知道了</button></div>
+          <div id="preferred"><p>暂无</p><div class="dialog-inner"><p>待卖家确认</p><button>知道了</button></div></div>
+          <div role="dialog"><p>禁用控件</p><button disabled>我知道了</button></div>
+          <div role="dialog" hidden><p>隐藏提示</p><button>我知道了</button></div>
+          <div><p>普通页面文案</p><button>我知道了</button></div>
+          <div role="dialog"><p>${prompt}</p><button>我知道了</button><button>取消</button></div>
+          <div role="dialog"><p>${prompt}</p><button>我知道了</button><button>确认</button></div>
+          <div role="dialog"><p>${prompt}</p><button>我知道了</button><button>知道了</button></div>
+          <div role="dialog"><p>${prompt}</p><button>我知道了</button><button>全部提交(1项)</button></div>
+          <div role="dialog"><p>${prompt}</p><table><tr><td>价格</td></tr></table><button>我知道了</button></div>
+          <div role="dialog"><p>价格申报中 已下架/终止</p><button>我知道了</button></div>
+          <div role="dialog"><p>确认提交1项 · 共1个站点</p><button>我知道了</button></div>
+          <div role="dialog"><p>确认放弃本次修改？</p><button>我知道了</button></div>
+          <div role="dialog"><p>${'长'.repeat(261)}</p><button>我知道了</button></div>
+        `);
+        return skipNoticePopups(ackButtons(), before).map(({root, prompt, preferred, pauseRequired}) =>
+          ({id:root.id, prompt, preferred, pauseRequired}));
+      }, noPendingPricePrompt);
+      assert.deepEqual(notices, [
+        {id:'specific', prompt:noPendingPricePrompt, preferred:true, pauseRequired:false},
+        {id:'generic', prompt:'商品信息已更新', preferred:false, pauseRequired:false},
+        {id:'limited', prompt:'请求过于频繁，请稍后重试', preferred:false, pauseRequired:true},
+        {id:'preferred', prompt:'暂无 待卖家确认', preferred:true, pauseRequired:false},
+      ]);
+    } finally { await browser.close(); }
+  });
+
+test('browser auto acknowledges the roleless Beast notice and immediately submits the next SKC',
+  batchBrowser, async () => {
+    const blocked = batchProduct(23, {openNotice:{prompt:noPendingPricePrompt, className:'MDL_innerWrapper_5-120-0'}});
+    const next = batchProduct(24);
+    await withBatchPage([blocked, next], async ({page, records, readTimeline}) => {
+      await page.locator(batchButton('start')).click();
+      // The next product must open before the original eight-second drawer timeout.
+      await page.waitForFunction(skc => window.batchTimeline.some(event => event.event === 'opened' && event.skc === skc),
+      next.skc, {timeout:5000});
+      await finishBatch(page);
+      const timeline = await readTimeline();
+      assert.deepEqual(timeline.filter(event => event.skc === blocked.skc).map(event => event.event),
+        ['opened','opening-ack']);
+      assert.deepEqual(timeline.filter(event => event.event === 'opened').map(event => event.skc), [blocked.skc, next.skc]);
+      assert.deepEqual(records().map(record => record.body.skc_id), [next.skc]);
+      assert.deepEqual(await page.locator(batchButton('manual')).locator('li p').allTextContents(), [noPendingPricePrompt]);
+      assert.equal(await page.locator(batchButton('summary')).textContent(), '已提交 1 · 待人工跳过 1 · 失败 0');
+    });
+  });
+
+test('browser relay acknowledges a generic dialog with 知道了 and opens the next SKC for manual submission',
+  batchBrowser, async () => {
+    const prompt = '该商品信息已更新';
+    const blocked = batchProduct(25, {openNotice:{prompt, label:'知道了', role:'dialog'}});
+    const next = batchProduct(26, {submitMode:'direct'});
+    await withBatchPage([blocked, next], async ({page, records, readTimeline}) => {
+      await page.locator(batchButton('mode')).selectOption('relay');
+      await page.locator(batchButton('start')).click();
+      await page.locator('#wbPriceReview [data-batch-bar]').getByText(/已填好并核验全部 1 行/).waitFor({timeout:5000});
+      assert.deepEqual((await readTimeline()).filter(event => event.skc === blocked.skc).map(event => event.event),
+        ['opened','opening-ack']);
+      assert.equal(records().length, 0);
+      await page.locator('#submit').click();
+      await finishBatch(page);
+      assert.deepEqual(records().map(record => record.body.skc_id), [next.skc]);
+      assert.deepEqual(await page.locator(batchButton('manual')).locator('li p').allTextContents(), [prompt]);
+      assert.equal(await page.locator(batchButton('summary')).textContent(), '已提交 1 · 待人工跳过 1 · 失败 0');
+    });
+  });
+
+test('browser pauses on an opening rate-limit alert without acknowledging it or opening the next SKC',
+  batchBrowser, async () => {
+    const prompt = '请求过于频繁，请稍后重试';
+    const limited = batchProduct(27, {openNotice:{prompt, role:'alertdialog'}});
+    await withBatchPage([limited, batchProduct(28)], async ({page, records, readTimeline}) => {
+      await page.locator(batchButton('start')).click();
+      await waitBatchText(page, prompt + '。请核对当前页面后继续。', 5000);
+      assert.equal(await page.locator(batchButton('pause')).textContent(), '继续');
+      assert.equal(await page.locator(batchButton('summary')).textContent(), '已提交 0 · 待人工跳过 0 · 失败 1');
+      await page.getByRole('alertdialog').getByRole('button',{name:'我知道了'}).waitFor();
+      assert.deepEqual((await readTimeline()).map(event => [event.event, event.skc]), [['opened', limited.skc]]);
+      assert.equal(records().length, 0);
+    });
+  });
+
+test('browser ignores a visible pre-existing acknowledgment while waiting for a new drawer',
+  batchBrowser, async () => {
+    const next = batchProduct(29, {openDelay:350, submitMode:'direct'});
+    await withBatchPage([next], async ({page, records, readTimeline}) => {
+      await page.evaluate(() => {
+        const dialog = document.createElement('div');
+        dialog.setAttribute('role', 'dialog');
+        dialog.innerHTML = '<p>另一个已有提示</p><button>我知道了</button>';
+        dialog.querySelector('button').onclick = () => window.batchTimeline.push({event:'old-ack'});
+        document.body.append(dialog);
+      });
+      const oldAck = page.getByRole('button',{name:'我知道了'});
+      await oldAck.waitFor();
+      await page.locator(batchButton('start')).click();
+      await finishBatch(page);
+      assert.ok(await oldAck.isVisible());
+      assert.equal((await readTimeline()).filter(event => event.event === 'old-ack').length, 0);
+      assert.deepEqual(records().map(record => record.body.skc_id), [next.skc]);
+      assert.equal(await page.locator(batchButton('summary')).textContent(), '已提交 1 · 待人工跳过 0 · 失败 0');
+    });
+  });
+
+test('browser pauses if the acknowledged opening notice stays visible',
+  batchBrowser, async () => {
+    const blocked = batchProduct(30, {openNotice:{prompt:noPendingPricePrompt, role:'dialog', staysOpen:true}});
+    await withBatchPage([blocked, batchProduct(31)], async ({page, records, readTimeline}) => {
+      await page.locator(batchButton('start')).click();
+      await waitBatchText(page, /未能自动关闭，请手动点击「我知道了」后继续/, 6500);
+      assert.equal(await page.locator(batchButton('pause')).textContent(), '继续');
+      assert.equal(await page.locator(batchButton('summary')).textContent(), '已提交 0 · 待人工跳过 0 · 失败 1');
+      assert.deepEqual((await readTimeline()).map(event => [event.event, event.skc]),
+        [['opened', blocked.skc], ['opening-ack', blocked.skc]]);
+      assert.equal(records().length, 0);
     });
   });
 
