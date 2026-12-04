@@ -253,6 +253,56 @@ class PatrolHealthTests(unittest.TestCase):
                 self.assertTrue(get_alert('123')['cleared'])
                 self.assertFalse(get_alert('456')['cleared'])
 
+    def test_product_category_fields_across_patrol_sections(self):
+        products = [
+            {**self.product, 'spuId': '101', 'activityStatus': 'enrolled', 'acceleratorStatus': 'disabled'},
+            {**self.product, 'spuId': '102', 'trafficAttentionStatus': 'attention',
+             'trafficAttentionSource': 'temu_native_flow_limit_v1', 'trafficAttentionFreshness': {'stale': False}},
+            {**self.product, 'spuId': '103', 'strategy': {'presetMatched': True, 'eligibleForActivity': True}},
+        ]
+        data = {'products': products}
+        fields = ('matchedPresetName', 'categoryName', 'platformCategoryName', 'categoryLabel')
+        cases = [
+            ((' T恤 ', ' 男装 ', ' 男士新奇睡衣上衣 '), ('T恤', '男装', '男士新奇睡衣上衣', 'T恤')),
+            ((' T恤 ', ' 男装 ', ' 男士睡衣、家居服上衣 '), ('T恤', '男装', '男士睡衣、家居服上衣', 'T恤')),
+            ((' ', ' 小盖毯、午休毯 ', ' 家纺 '), ('', '小盖毯、午休毯', '家纺', '小盖毯、午休毯')),
+            ((None, '', ' 小盖毯、午休毯 '), ('', '', '小盖毯、午休毯', '小盖毯、午休毯')),
+            ((None, ' ', ''), ('', '', '', '未分类')),
+        ]
+        keys_without_preset = {}
+        for raw, expected in cases:
+            with self.subTest(category=raw):
+                for product in products:
+                    product.update(zip(fields[:3], raw))
+                alerts = [
+                    *patrol.health_anomalies(self.connect, '123', data),
+                    *patrol.traffic_attention(self.connect, '123', data)['items'],
+                    *patrol.strategy_monitoring(self.connect, '123', data)['items'],
+                ]
+                self.assertEqual([alert['spuId'] for alert in alerts], ['101', '102', '103'])
+                for alert in alerts:
+                    self.assertEqual(tuple(alert[field] for field in fields), expected)
+                    if alert['kind'] != 'strategy':
+                        self.assertEqual(alert['alertKey'], keys_without_preset.setdefault(alert['kind'], alert['alertKey']))
+
+                # Strategy has always included the raw preset in its identity,
+                # including whitespace or None for pre-existing alert clears.
+                identity = ['103', ['eligible_not_enrolled'], None, None, raw[0]]
+                legacy_key = 'strategy:' + hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+                self.assertEqual(alerts[-1]['alertKey'], legacy_key)
+
+    def test_strategy_category_changes_keep_legacy_clear(self):
+        self.product.update(strategy={'presetMatched': True, 'eligibleForActivity': True},
+                            matchedPresetName=' T恤 ', platformCategoryName='男士新奇睡衣上衣')
+        alert = patrol.strategy_monitoring(self.connect, '123')['items'][0]
+        patrol.clear_alert({'mall_id': '123', 'kind': 'strategy', 'alert_key': alert['alertKey'], 'spu_id': '1'},
+                           self.connect)
+        self.product.update(categoryName='男装', platformCategoryName='男士睡衣、家居服上衣')
+        updated = patrol.strategy_monitoring(self.connect, '123')['items'][0]
+        self.assertEqual(updated['alertKey'], alert['alertKey'])
+        self.assertEqual(updated['categoryLabel'], 'T恤')
+        self.assertTrue(updated['cleared'])
+
     def test_snapshot_exposes_sources(self):
         self.mock.stop()
         self.product.update(activityStatus='enrolled', acceleratorStatus='disabled')

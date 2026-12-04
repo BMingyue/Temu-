@@ -285,7 +285,8 @@ const snapshot=mall=>{
   healthItems=[{kind:'health',spuId:'11100000001',alertKey:'health:11100000001',reasons:['有活动无加速器'],
    activityNames:['限时秒杀'],activityStatusLabel:'已报名',acceleratorStatusLabel:'未开启'}];
   trafficItems=['11100000002','11100000003'].map(spuId=>({kind:'traffic_attention',spuId,alertKey:'traffic_attention:'+spuId,
-   reasons:['商品流量待关注'],activityStatusLabel:'未报名',acceleratorStatusLabel:'已开启',trafficAttentionFromStale:true}));
+   reasons:['商品流量待关注'],categoryLabel:spuId.endsWith('2')?'T恤':'毛毯',activityStatusLabel:'未报名',
+   acceleratorStatusLabel:'已开启',trafficAttentionFromStale:true}));
   sources={...sources,trafficAttention:{...fresh,observedProducts:2,freshProducts:2}};
   importedSpuTitles=[{level:'SPU',shop:collectorName,product_id:'11100000001',title:'冬日针织围巾'}];
   await page.setViewportSize({width:1540,height:1040});
@@ -422,6 +423,10 @@ const snapshot=mall=>{
   await footer.getByLabel('流量待关注覆盖',{exact:true}).waitFor();
   await chooseGuide('切回普通模式',/^切回普通模式/);
   assert.equal(await footer.count(),0);
+  const trafficFilters=page.getByRole('group',{name:'流量待关注类目筛选',exact:true});
+  const trafficTarget=page.locator('#patrol-traffic').getByLabel('选择流量待关注 SPU 11100000003',{exact:true});
+  await trafficFilters.getByRole('button',{name:'T恤（1）',exact:true}).click();
+  assert.equal(await trafficTarget.count(),0);
   await chooseGuide('商品状态',/^商品状态/);
   await page.getByLabel('平台类目筛选',{exact:true}).waitFor();
   await openGuide();
@@ -433,6 +438,7 @@ const snapshot=mall=>{
   const located=page.locator('#patrol-traffic [data-guide-highlight]').filter({hasText:'SPU 11100000003'});
   await located.waitFor();
   assert.equal(await located.evaluate(el=>el===document.activeElement),true);
+  assert.equal(await trafficFilters.getByRole('button',{pressed:true}).innerText(),'全部类目（2）');
   await located.waitFor({state:'detached'});
   await chooseGuide('订单',/^取消订单/);
   await panel.locator('[data-guide-highlight]').filter({hasText:'取消订单'}).waitFor();

@@ -43,7 +43,27 @@ type Alert = {
   acceleratorStatus?: string; acceleratorResolved?: string; acceleratorStatusLabel?: string;
   acceleratorFromStale?: boolean; trafficAttentionFromStale?: boolean; saleStatusLabel?: string;
   categories?: StrategyCategory[]; strategySummary?: string;
+  categoryLabel?: string; matchedPresetName?: string; categoryName?: string; platformCategoryName?: string;
 };
+
+function alertCategory(item: Alert) {
+  return (item.categoryLabel || item.matchedPresetName || item.categoryName || item.platformCategoryName || '').trim();
+}
+
+function categoryFilterOptions(items: Alert[]) {
+  if (!items.some(item => Boolean(alertCategory(item)))) return [];
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    const category = alertCategory(item) || '未分类';
+    counts.set(category, (counts.get(category) || 0) + 1);
+  }
+  const categories = Array.from(counts).sort(([first, firstCount], [second, secondCount]) =>
+    Number(first === '未分类') - Number(second === '未分类')
+    || secondCount - firstCount || first.localeCompare(second, 'zh-CN'));
+  return [{value:'',label:'全部类目',count:items.length},
+    ...categories.map(([category, count]) => ({value:category,label:category,count}))];
+}
+
 const patrolColumns = [
   {label:'SPU',value:(item:Alert)=>item.spuId},
   {label:'原因',value:(item:Alert)=>item.reasons.join('；')},
@@ -51,6 +71,7 @@ const patrolColumns = [
   {label:'活动',value:(item:Alert)=>(item.activityNames||[]).join('；')},
   {label:'加速器',value:(item:Alert)=>item.acceleratorStatusLabel},
   {label:'SKC',value:(item:Alert)=>(item.skcIds||[]).join('；')},
+  {label:'类目',value:(item:Alert)=>alertCategory(item) || '未分类'},
 ];
 const strategyColumns = [...patrolColumns,{label:'价格与策略',value:(item:Alert)=>item.strategySummary}];
 type ShopAlert = {
@@ -220,7 +241,10 @@ export default function Patrol({
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [expanded, setExpanded] = useState<Partial<Record<PatrolDetail, boolean>>>({});
   const [healthReason, setHealthReason] = useState('');
+  const [healthCategory, setHealthCategory] = useState('');
+  const [trafficCategory, setTrafficCategory] = useState('');
   const [strategyCategory, setStrategyCategory] = useState('');
+  const [strategyProductCategory, setStrategyProductCategory] = useState('');
   const [status, setStatus] = useState('');
   const [dismissal, setDismissal] = useState<{key: string; at: number} | null>(null);
   const [collectionBusy, setCollectionBusy] = useState(false);
@@ -316,7 +340,10 @@ export default function Patrol({
     setStatus('');
     setNotifyNotice('');
     setHealthReason('');
+    setHealthCategory('');
+    setTrafficCategory('');
     setStrategyCategory('');
+    setStrategyProductCategory('');
     lastFingerprint.current = '';
     const controller = new AbortController();
     const initial = setTimeout(() => { void load(controller.signal); }, 0);
@@ -440,17 +467,29 @@ export default function Patrol({
   const reasonCounts = new Map<string, number>();
   healthItems.forEach(item => item.reasons.forEach(reason => reasonCounts.set(reason, (reasonCounts.get(reason) || 0) + 1)));
   const activeHealthReason = reasonCounts.size > 1 && reasonCounts.has(healthReason) ? healthReason : '';
-  const filteredHealth = activeHealthReason ? healthItems.filter(item => item.reasons.includes(activeHealthReason)) : healthItems;
+  const reasonFilteredHealth = activeHealthReason ? healthItems.filter(item => item.reasons.includes(activeHealthReason)) : healthItems;
+  const healthCategoryOptions = categoryFilterOptions(reasonFilteredHealth);
+  const activeHealthCategory = healthCategoryOptions.some(option => option.value === healthCategory) ? healthCategory : '';
+  const filteredHealth = activeHealthCategory
+    ? reasonFilteredHealth.filter(item => (alertCategory(item) || '未分类') === activeHealthCategory) : reasonFilteredHealth;
   const trafficItems = current?.trafficAttention.items || [];
+  const trafficCategoryOptions = categoryFilterOptions(trafficItems);
+  const activeTrafficCategory = trafficCategoryOptions.some(option => option.value === trafficCategory) ? trafficCategory : '';
+  const filteredTraffic = activeTrafficCategory
+    ? trafficItems.filter(item => (alertCategory(item) || '未分类') === activeTrafficCategory) : trafficItems;
   const strategy = current?.strategyMonitoring;
   const strategyItems = strategy?.items || [];
-  const filteredStrategy = strategyCategory
+  const reasonFilteredStrategy = strategyCategory
     ? strategyItems.filter(item => item.categories?.some(category => category === strategyCategory)) : strategyItems;
+  const strategyCategoryOptions = categoryFilterOptions(reasonFilteredStrategy);
+  const activeStrategyProductCategory = strategyCategoryOptions.some(option => option.value === strategyProductCategory) ? strategyProductCategory : '';
+  const filteredStrategy = activeStrategyProductCategory
+    ? reasonFilteredStrategy.filter(item => (alertCategory(item) || '未分类') === activeStrategyProductCategory) : reasonFilteredStrategy;
   const trafficCoverage = current?.trafficAttention.coverage;
   const trafficComplete = !!trafficCoverage && trafficCoverage.fresh === trafficCoverage.total && trafficCoverage.unknown === 0 && trafficCoverage.stale === 0;
-  const healthBatch=useBatchSelection(filteredHealth,preferredMall+'|health|'+activeHealthReason,item=>item.alertKey);
-  const trafficBatch=useBatchSelection(trafficItems,preferredMall+'|traffic',item=>item.alertKey);
-  const strategyBatch=useBatchSelection(filteredStrategy,preferredMall+'|strategy|'+strategyCategory,item=>item.alertKey);
+  const healthBatch=useBatchSelection(filteredHealth,preferredMall+'|health|'+activeHealthReason+'|'+activeHealthCategory,item=>item.alertKey);
+  const trafficBatch=useBatchSelection(filteredTraffic,preferredMall+'|traffic|'+activeTrafficCategory,item=>item.alertKey);
+  const strategyBatch=useBatchSelection(filteredStrategy,preferredMall+'|strategy|'+strategyCategory+'|'+activeStrategyProductCategory,item=>item.alertKey);
 
   async function updateNotifySettings(patch: Record<string, unknown>) {
     setNotifyBusy(true);
@@ -526,8 +565,9 @@ export default function Patrol({
       columns={label === '流量待关注' ? patrolColumns : strategyColumns}/>;
   }
   function alerts(items: Alert[],batch:typeof healthBatch,label:string) {
-    return items.map((item) => (
-      <article key={item.alertKey} className="patrol-alert-item" data-guide-key={item.alertKey} tabIndex={-1}>
+    return items.map(item => {
+      const category = alertCategory(item);
+      return <article key={item.alertKey} className="patrol-alert-item" data-guide-key={item.alertKey} tabIndex={-1}>
         <div className="patrol-alert-thumb">
           {item.imageUrl
             ? <img src={item.imageUrl} alt={'SPU ' + item.spuId} width={74} height={74} style={{width: '100%', height: '100%', objectFit: 'cover'}} loading="lazy" referrerPolicy="no-referrer" />
@@ -543,6 +583,7 @@ export default function Patrol({
             <span key={reason} className={item.kind === 'strategy' ? 'tag patrol-strategy-reason' : 'tag red'}>{reason}</span>)}</div>
           <p className="panelnote" style={{marginTop:8}}>
             {[item.saleStatusLabel || '在售',
+              category ? '类目：' + category : '',
               item.activityStatusLabel || '',
               item.activityNames?.length ? item.activityNames.join(' / ') : '',
               '加速器：' + (item.acceleratorStatusLabel || '待确认') + (item.acceleratorFromStale && !item.trafficAttentionFromStale ? '（加速器快照较旧）' : ''),
@@ -557,8 +598,8 @@ export default function Patrol({
                 <Button size="sm" disabled={busy || refreshing} onClick={() => clear(item)}>确认已处理并消警</Button>
               </div>}
         </div>
-      </article>
-    ));
+      </article>;
+    });
   }
 
   const pendingText = `健康预警 ${healthUncleared} 条、流量待关注 ${trafficUncleared} 条、客服与订单提醒 ${shopUncleared} 项未处理`;
@@ -635,14 +676,24 @@ export default function Patrol({
     if (detail !== 'shop') {
       const [batch, items] = detail === 'health' ? [healthBatch, healthItems] : [trafficBatch, trafficItems];
       const index = batch.allVisibleRows.findIndex(item => item.alertKey === key);
-      if (index < 0 && detail === 'health' && activeHealthReason
-        && items.some(item => item.alertKey === key && !item.reasons.includes(activeHealthReason))) {
-        setHealthReason('');
-        return;
-      }
-      if (index < 0 && batch.onlySelected && items.some(item => item.alertKey === key)) {
-        batch.toggleView();
-        return;
+      if (index < 0) {
+        const targetItem = items.find(item => item.alertKey === key);
+        if (targetItem) {
+          const category = alertCategory(targetItem) || '未分类';
+          const activeCategory = detail === 'health' ? activeHealthCategory : activeTrafficCategory;
+          const hiddenByCategory = Boolean(activeCategory && activeCategory !== category);
+          const hiddenByReason = detail === 'health' && activeHealthReason && !targetItem.reasons.includes(activeHealthReason);
+          if (hiddenByReason) setHealthReason('');
+          if (hiddenByCategory) {
+            if (detail === 'health') setHealthCategory('');
+            else setTrafficCategory('');
+          }
+          if (hiddenByReason || hiddenByCategory) return;
+          if (batch.onlySelected) {
+            batch.toggleView();
+            return;
+          }
+        }
       }
       const targetPage = batch.pageSize > 0 ? Math.floor(index / batch.pageSize) + 1 : 1;
       if (index >= 0 && batch.page !== targetPage) {
@@ -660,7 +711,8 @@ export default function Patrol({
     lists.current?.querySelector('[data-guide-highlight]')?.removeAttribute('data-guide-highlight');
     target.setAttribute('data-guide-highlight', '');
     highlightTimer.current = window.setTimeout(() => target.removeAttribute('data-guide-highlight'), 2000);
-  }, [active, activeHealthReason, current, expanded, guideTarget, healthBatch, healthItems, healthFolded, shopItems, showNotice, trafficBatch, trafficItems, trafficFolded]);
+  }, [active, activeHealthCategory, activeHealthReason, activeTrafficCategory, current, expanded, guideTarget,
+    healthBatch, healthItems, healthFolded, shopItems, showNotice, trafficBatch, trafficItems, trafficFolded]);
 
   useEffect(() => () => window.clearTimeout(highlightTimer.current), []);
   function toggleDetail(detail: PatrolDetail) {
@@ -943,6 +995,8 @@ export default function Patrol({
             {reasonCounts.size > 1 && <PatrolFilters label="健康预警原因筛选" value={activeHealthReason} onChange={setHealthReason}
               options={[{value:'',label:'全部',count:healthItems.length},
                 ...Array.from(reasonCounts, ([reason,count]) => ({value:reason,label:reason,count}))]}/>}
+            {healthCategoryOptions.length > 0 && <PatrolFilters label="健康预警类目筛选" value={activeHealthCategory}
+              onChange={setHealthCategory} options={healthCategoryOptions}/>}
             {filteredHealth.length > 0 && batchTools(healthBatch,filteredHealth.length,'健康预警')}
             {alerts(healthBatch.visibleRows,healthBatch,'健康预警')}
             {!healthItems.length && <p className="panelnote">当前快照未发现健康异常。</p>}
@@ -951,12 +1005,14 @@ export default function Patrol({
         <section className="panel patrol-list" id="patrol-traffic" ref={trafficList}>
           {ledgerHeading('traffic', '商品流量待关注', trafficUncleared, trafficItems.length ? '当前无待处理商品' : trafficEmpty)}
           <div id="patrol-traffic-details" hidden={trafficFolded}>
-            {trafficItems.length
+            {trafficCategoryOptions.length > 0 && <PatrolFilters label="流量待关注类目筛选" value={activeTrafficCategory}
+              onChange={setTrafficCategory} options={trafficCategoryOptions}/>}
+            {filteredTraffic.length
               ? <>
-                  {batchTools(trafficBatch,trafficItems.length,'流量待关注')}
+                  {batchTools(trafficBatch,filteredTraffic.length,'流量待关注')}
                   {alerts(trafficBatch.visibleRows,trafficBatch,'流量待关注')}
                 </>
-              : <p className="panelnote">{trafficEmpty}</p>}
+              : <p className="panelnote">{trafficItems.length ? '当前筛选暂无商品。' : trafficEmpty}</p>}
           </div>
         </section>
         {zen && <div className="patrol-zen-space">
@@ -981,6 +1037,8 @@ export default function Patrol({
         <PatrolFilters label="策略与价格监控筛选" value={strategyCategory} onChange={setStrategyCategory}
           options={[{value:'',label:'全部',count:strategyItems.length},
             ...strategyCategories.map(category => ({value:category,label:strategyLabels[category],count:strategy.counts[category]}))]}/>
+        {strategyCategoryOptions.length > 0 && <PatrolFilters label="策略与价格监控类目筛选" value={activeStrategyProductCategory}
+          onChange={setStrategyProductCategory} options={strategyCategoryOptions}/>}
         {filteredStrategy.length > 0
           ? <>{batchTools(strategyBatch,filteredStrategy.length,'策略与价格监控')}
               <div className="buttons"><Button type="button" size="sm" variant="outline"

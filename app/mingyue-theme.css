@@ -1813,7 +1813,8 @@ h2 {
 .patrol-alert-item > div:last-child { min-width: 0; }
 .patrol-alert-item .patrol-strategy-reason { color: var(--ink-secondary); }
 .patrol-filters { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 10px; }
-.patrol-filters .site-join-chip { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.patrol-filters + .patrol-filters { margin-block-start: 0; }
+.patrol-filters .site-join-chip { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 
 .extra-activity-tiers {
   border-block-start: 1px solid var(--moon-hairline);

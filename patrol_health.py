@@ -82,12 +82,24 @@ def _product_skc_ids(product):
     }))
 
 
+def _product_category_fields(product):
+    matched_preset = str(product.get('matchedPresetName') or '').strip()
+    category_name = str(product.get('categoryName') or '').strip()
+    platform_category_name = str(product.get('platformCategoryName') or '').strip()
+    return {
+        'matchedPresetName': matched_preset,
+        'categoryName': category_name,
+        'platformCategoryName': platform_category_name,
+        'categoryLabel': matched_preset or category_name or platform_category_name or '未分类',
+    }
+
+
 def _product_alert_details(product, boost, from_stale):
     images = [url for url in (product.get('images') or []) if isinstance(url, str) and url.startswith('https://')]
     strategy = product.get('strategy') or {}
     return {k: product.get(k) for k in (
         'spuId', 'tags', 'activityStatus', 'acceleratorStatus', 'saleStatus', 'priceTier', 'priceTierLabel',
-        'matchedPresetName', 'minDeclaredPrice', 'maxDeclaredPrice')} | {
+        'minDeclaredPrice', 'maxDeclaredPrice')} | _product_category_fields(product) | {
         'skcIds': _product_skc_ids(product),
         'acceleratorResolved': boost, 'acceleratorFromStale': from_stale,
         'imageUrl': images[0] if images else '', 'images': images[:3],
@@ -171,14 +183,16 @@ def strategy_monitoring(connect, mall_id, data=None):
             categories.append('needs_price_adjustment')
         if categories:
             if spu not in by_spu:
-                by_spu[spu] = _product_alert_details(product, boost, from_stale) | {'categories': set()}
-            by_spu[spu]['categories'].update(categories)
+                details = _product_alert_details(product, boost, from_stale) | {'categories': set()}
+                # Keep the original preset value in the existing alert identity.
+                by_spu[spu] = (details, product.get('matchedPresetName'))
+            by_spu[spu][0]['categories'].update(categories)
 
     items = []
     counts = dict.fromkeys(STRATEGY_REASON_LABELS, 0)
-    for spu, item in by_spu.items():
+    for spu, (item, original_preset_name) in by_spu.items():
         categories = [key for key in STRATEGY_REASON_LABELS if key in item['categories']]
-        identity = [spu, categories, item['minDeclaredPrice'], item['maxDeclaredPrice'], item['matchedPresetName']]
+        identity = [spu, categories, item['minDeclaredPrice'], item['maxDeclaredPrice'], original_preset_name]
         key = 'strategy:' + hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
         items.append(item | {'alertKey': key, 'kind': 'strategy', 'categories': categories,
                             'reasons': [STRATEGY_REASON_LABELS[category] for category in categories],
@@ -212,7 +226,8 @@ def traffic_attention(connect, mall_id, data=None):
             [product['spuId'], 'temu_native_flow_limit_v1', 2], ensure_ascii=False).encode()).hexdigest()
         images = [url for url in (product.get('images') or []) if isinstance(url, str) and url.startswith('https://')]
         boost, from_stale = product_operations.resolve_effective_accelerator(product)
-        items.append({k: product.get(k) for k in ('spuId', 'tags', 'activityStatus', 'acceleratorStatus', 'saleStatus')} | {
+        items.append({k: product.get(k) for k in ('spuId', 'tags', 'activityStatus', 'acceleratorStatus', 'saleStatus')}
+                     | _product_category_fields(product) | {
             'alertKey': key, 'kind': 'traffic_attention', 'reasons': ['商品流量待关注'],
             'skcIds': _product_skc_ids(product),
             'cleared': key in cleared, 'imageUrl': images[0] if images else '', 'images': images[:3],

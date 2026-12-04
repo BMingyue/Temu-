@@ -54,6 +54,7 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
   await page.getByRole('navigation',{name:'板块工具',exact:true}).getByRole('button',{name:'巡店预警',exact:true}).click();
   await page.getByRole('heading',{name:'商品流量待关注 · 待处理 1',exact:true}).waitFor();
   let trafficPanel=section('商品流量待关注 · 待处理 1');
+  assert.equal(await page.getByRole('group',{name:/类目筛选$/}).count(),0);
   assert((await trafficPanel.innerText()).includes('SPU 201'));
   assert(!(await section('健康预警 · 待处理 1').innerText()).includes('SPU 201'));
   assert((await trafficPanel.innerText()).includes('快照较旧'));
@@ -201,6 +202,91 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
   assert.equal(await filteredHealth.locator('article').count(),2);
   result.checks.push('健康预警按原因筛选，可复制命中商品并展示价格依据');
 
+  const longCategory='小盖毯、午休毯'.repeat(8);
+  health=[
+   alert(601,'health',{categoryLabel:' T恤 '}),
+   alert(602,'health',{categoryName:'地垫'}),
+   alert(603,'health',{matchedPresetName:'T恤',platformCategoryName:'男士睡衣、家居服上衣'}),
+   alert(604,'health',{categoryLabel:'毛毯',reasons:['无活动却有加速器']}),
+  ];
+  traffic=[
+   alert(801,'traffic_attention',{categoryLabel:'T恤'}),
+   alert(802,'traffic_attention',{platformCategoryName:longCategory}),
+   alert(803),
+  ];
+  cov=coverage({total:3,observed:3,fresh:3,attention:3,clear:0,unknown:0});
+  strategy=[
+   alert(701,'strategy',{categoryLabel:'T恤',categories:['eligible_not_enrolled'],reasons:['可报活动未报名'],skcIds:['70001']}),
+   alert(702,'strategy',{categoryLabel:'T恤',categories:['eligible_not_enrolled'],reasons:['可报活动未报名'],skcIds:['70002']}),
+   alert(703,'strategy',{categoryLabel:'地垫',categories:['eligible_not_enrolled'],reasons:['可报活动未报名'],skcIds:['70003']}),
+   alert(704,'strategy',{categories:['eligible_not_enrolled'],reasons:['可报活动未报名']}),
+   alert(705,'strategy',{categoryLabel:'毛毯',categories:['needs_price_adjustment'],reasons:['待调价对齐']}),
+  ];
+  await refresh();
+  await page.getByRole('heading',{name:'健康预警 · 待处理 4',exact:true}).waitFor();
+  await dismiss();
+  const categoryButtons=group=>group.getByRole('button').allTextContents();
+  const visibleSpus=panel=>panel.locator('article strong').allTextContents();
+  const strategyProductFilters=strategyPanel.getByRole('group',{name:'策略与价格监控类目筛选',exact:true});
+  await strategyFilters.getByRole('button',{name:'可报活动未报名（4）',exact:true}).click();
+  assert.deepEqual(await categoryButtons(strategyProductFilters),['全部类目（4）','T恤（2）','地垫（1）','未分类（1）']);
+  await strategyProductFilters.getByRole('button',{name:'T恤（2）',exact:true}).click();
+  assert.deepEqual(await visibleSpus(strategyPanel),['SPU 701','SPU 702']);
+  assert.equal(await strategyPanel.getByText('类目：T恤',{exact:false}).count(),2);
+  await strategyBatch.getByRole('button',{name:'全选当前筛选（2）',exact:true}).click();
+  assert.equal(await strategyPanel.locator('article input:checked').count(),2);
+  await strategyBatch.getByRole('button',{name:'复制所选 SPU',exact:true}).click();
+  assert.equal(await page.evaluate(()=>window.__copied),'701\n702');
+  await strategyBatch.getByRole('button',{name:'复制本页 SKC（2）',exact:true}).click();
+  assert.equal(await page.evaluate(()=>window.__copied),'70001\n70002');
+  const categoryDownloadEvent=page.waitForEvent('download');
+  await strategyPanel.getByRole('button',{name:'导出所选 CSV',exact:true}).click();
+  const categoryDownload=await categoryDownloadEvent;
+  const [categoryHeader,...categoryRows]=fs.readFileSync(await categoryDownload.path(),'utf8').trim().split('\r\n');
+  assert.match(categoryHeader,/"类目"/);
+  assert.deepEqual(categoryRows.map(row=>row.match(/^"(\d+)"/)[1]),['701','702']);
+  assert(categoryRows.every(row=>row.includes('"T恤"')));
+  await strategyProductFilters.getByRole('button',{name:'地垫（1）',exact:true}).click();
+  assert.deepEqual(await visibleSpus(strategyPanel),['SPU 703']);
+  assert.equal(await strategyPanel.locator('article input:checked').count(),0);
+  assert(await strategyPanel.getByRole('button',{name:'导出所选 CSV',exact:true}).isDisabled());
+  await strategyFilters.getByRole('button',{name:'待调价对齐（1）',exact:true}).click();
+  assert.deepEqual(await categoryButtons(strategyProductFilters),['全部类目（1）','毛毯（1）']);
+  assert.equal(await strategyProductFilters.getByRole('button',{pressed:true}).innerText(),'全部类目（1）');
+  assert.deepEqual(await visibleSpus(strategyPanel),['SPU 705']);
+  result.checks.push('策略原因内重算类目数量，分类全选、复制和 CSV 只包含筛中的商品');
+
+  const healthCategoryFilters=filteredHealth.getByRole('group',{name:'健康预警类目筛选',exact:true});
+  await reasonFilters.getByRole('button',{name:'有活动无加速器（3）',exact:true}).click();
+  assert.deepEqual(await categoryButtons(healthCategoryFilters),['全部类目（3）','T恤（2）','地垫（1）']);
+  await healthCategoryFilters.getByRole('button',{name:'T恤（2）',exact:true}).click();
+  assert.deepEqual(await visibleSpus(filteredHealth),['SPU 601','SPU 603']);
+  assert.equal(await filteredHealth.getByText('类目：T恤',{exact:false}).count(),2);
+  assert(await filteredHealth.getByRole('button',{name:'全选当前筛选（2）',exact:true}).isVisible());
+  await page.keyboard.press('Control+k');
+  await search.fill('604');
+  await guide.getByRole('option',{name:/^SPU 604/}).waitFor();
+  await search.press('Enter');
+  await filteredHealth.locator('article[data-guide-highlight]').filter({hasText:'SPU 604'}).waitFor();
+  assert.equal(await reasonFilters.getByRole('button',{pressed:true}).innerText(),'全部（4）');
+  assert.equal(await healthCategoryFilters.getByRole('button',{pressed:true}).innerText(),'全部类目（4）');
+  result.checks.push('健康原因与类目联动，玉兔可恢复两项筛选以定位隐藏商品');
+
+  trafficPanel=page.locator('#patrol-traffic');
+  const trafficCategoryFilters=trafficPanel.getByRole('group',{name:'流量待关注类目筛选',exact:true});
+  assert.equal((await categoryButtons(trafficCategoryFilters)).at(-1),'未分类（1）');
+  await trafficCategoryFilters.getByRole('button',{name:longCategory+'（1）',exact:true}).click();
+  assert.deepEqual(await visibleSpus(trafficPanel),['SPU 802']);
+  assert(await trafficPanel.getByText('类目：'+longCategory,{exact:false}).isVisible());
+  await trafficCategoryFilters.getByRole('button',{name:'未分类（1）',exact:true}).click();
+  assert.deepEqual(await visibleSpus(trafficPanel),['SPU 803']);
+  assert.deepEqual(await visibleSpus(strategyPanel),['SPU 705']);
+  result.checks.push('流量类目单独生效，兼容平台类目兜底与混合清单的未分类商品');
+
+  const filterLayoutFits=()=>page.locator('#patrol-health,#patrol-traffic,#patrol-strategy').evaluateAll(panels=>
+   panels.every(panel=>panel.scrollWidth<=panel.clientWidth&&Array.from(panel.querySelectorAll('.patrol-filters'))
+    .every(group=>group.scrollWidth<=group.clientWidth)));
+  assert(await filterLayoutFits(),'desktop patrol filter rows fit within their panels');
   await page.setViewportSize({width:375,height:820});
   await page.waitForFunction(()=>innerWidth===375 && document.documentElement.scrollWidth<=innerWidth);
   for(const preset of ['celadon-soft','ink-night','parchment-warm','moon-ivory']){
@@ -210,8 +296,9 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
     backdrop:getComputedStyle(panel).backdropFilter,
    }));
    assert.deepEqual(layout,{fits:true,backdrop:'none'},preset);
+   assert(await filterLayoutFits(),preset+' patrol filter rows overflow at 375px');
   }
-  result.checks.push('策略面板在四套护眼主题下均无磨砂，375px 无横向溢出');
+  result.checks.push('三面板筛选组桌面和 375px 无横向溢出，策略面板四套护眼主题均无磨砂');
   assert.equal(result.errors.length,0);assert.equal(result.externalRequests.length,0);assert.equal(result.writes.length,2);
   result.passed=true;
  }catch(error){result.passed=false;result.error=error.stack;await page.screenshot({path:path.join(evidence,'failure.png')}).catch(()=>{});throw error;}
