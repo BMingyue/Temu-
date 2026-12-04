@@ -161,9 +161,9 @@ function AdsTooltip({active, payload}: {active?: boolean; payload?: Array<{paylo
   );
 }
 
-export default function AdsDashboard({mall, dimension, comparisonDay, revision, busy, collectOnly,
+export default function AdsDashboard({mall, dimension, selectedDay, comparisonDay, revision, busy, collectOnly,
   adsError, syncMessage, olderExtension}: {
-  mall: string; dimension: number; comparisonDay?: string; revision: number; busy: boolean;
+  mall: string; dimension: number; selectedDay?: string; comparisonDay?: string; revision: number; busy: boolean;
   collectOnly: (range?: AdsDateRange) => void; adsError?: string;
   syncMessage?: {message: string; failed?: boolean} | null; olderExtension: boolean;
 }) {
@@ -179,12 +179,13 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
   const [compareChoice, setCompareChoice] = useState<{mall: string; day: string; snapId?: string} | null>(null);
   const [dateError, setDateError] = useState('');
 
-  // Sync smoothly when top-level Traffic dimension or shop changes.
+  // Sync smoothly when top-level Traffic dimension, selectedDay, or shop changes.
   useEffect(() => {
     setAdsDimOverride(null);
-    setViewDay(null);
+    setCustomRange(undefined);
+    setViewDay(selectedDay ?? null);
     setCompareChoice(null);
-  }, [dimension, mall]);
+  }, [dimension, mall, selectedDay]);
 
   const activeDim = adsDimOverride ?? dimension;
   const [start, end, label] = customRange
@@ -205,22 +206,25 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
 
   // Single-day comparison date: manual choice > Traffic linked comparisonDay (for today) > previous day / latest earlier recorded day.
   const activeCompareChoice = compareChoice?.mall === mall ? compareChoice : null;
+  const compareDisabled = activeCompareChoice?.day === 'none';
   const defaultPrevDay = shiftDay(start, -1);
   const fallbackEarlierDay = availableDates.find(day => day < start) || defaultPrevDay;
-  const baselineDay = activeCompareChoice?.day && activeCompareChoice.day !== start
-    ? activeCompareChoice.day
-    : start === today && comparisonDay && comparisonDay < today
-      ? comparisonDay
-      : byDate.has(defaultPrevDay) || start === today
-        ? defaultPrevDay
-        : fallbackEarlierDay;
+  const baselineDay = compareDisabled
+    ? ''
+    : activeCompareChoice?.day && activeCompareChoice.day !== start
+      ? activeCompareChoice.day
+      : start === today && comparisonDay && comparisonDay < today
+        ? comparisonDay
+        : byDate.has(defaultPrevDay) || start === today
+          ? defaultPrevDay
+          : fallbackEarlierDay;
   const compareDateOptions = [...new Set([
     ...availableDates.filter(day => day !== start),
     ...(baselineDay && baselineDay !== start ? [baselineDay] : []),
   ])].sort().reverse();
 
   // Intraday snapshots (used when viewing today and comparing against a historical day with snapshots).
-  const wantsIntraday = single && start === today && Boolean(currentCapture && baselineDay && baselineDay < today);
+  const wantsIntraday = !compareDisabled && single && start === today && Boolean(currentCapture && baselineDay && baselineDay < today);
   const currentHistory = history?.mall === mall && history.day === baselineDay && history.captured === currentCapture ? history : undefined;
   const sameTime = currentCapture - dateAt(today) + dateAt(baselineDay);
   const intradayEntries = (currentHistory?.entries || []).flatMap(snapshot => {
@@ -246,9 +250,11 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
     .filter(values => Object.keys(values).length > 0);
   const prevPeriodTotals = prevPeriodCovered.length ? aggregate(prevPeriodCovered) : undefined;
 
-  const baseline = single
-    ? (chosenSnapshot?.values ?? (hasBaselineDayFull ? baselineDayFull : undefined))
-    : prevPeriodTotals;
+  const baseline = compareDisabled
+    ? undefined
+    : single
+      ? (chosenSnapshot?.values ?? (hasBaselineDayFull ? baselineDayFull : undefined))
+      : prevPeriodTotals;
   const compareLabel = single
     ? chosenSnapshot
       ? `${baselineDay === yesterday ? '昨日' : baselineDay.slice(5)}同期 ${chosenSnapshot.clock}`
@@ -256,10 +262,10 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
         ? `对比 ${baselineDay === yesterday ? '昨日' : baselineDay.slice(5)}全天`
         : ''
     : `对比上期 ${prevPeriodStart.slice(5)}~${prevPeriodEnd.slice(5)}`;
-  const compareStatus = single
+  const compareStatus = single && baselineDay
     ? (wantsIntraday && !currentHistory ? '读取对比数据中…' : `暂无 ${baselineDay.slice(5)} 推广数据`)
     : '';
-  const showCardCompare = Boolean(single || baseline);
+  const showCardCompare = !compareDisabled && Boolean(single || baseline);
 
   const october = today.slice(5) >= '10-01' ? today.slice(0, 4) : String(Number(today.slice(0, 4)) - 1);
   const presets = [
@@ -357,13 +363,20 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
   const hasSalesOrSpend = points.some(point => point.total_order_pay_amt !== undefined || point.net_ad_spend !== undefined);
   const hasEfficiency = points.some(point => point.total_roas !== undefined || point.total_acos !== undefined);
   const quickDates = availableDates.length ? availableDates.slice(0, 4) : [today, yesterday];
-  const barStatusText = single
-    ? `查看：${start} · ${chosenSnapshot
-      ? `对比 ${baselineDay} ${chosenSnapshot.clock}${activeCompareChoice ? '' : (baselineDay === yesterday ? '（昨日同期）' : '（同期）')}`
-      : hasBaselineDayFull
-        ? `对比 ${baselineDay}（全天）`
-        : compareStatus}`
-    : `统计：${start} 至 ${end}（已覆盖 ${covered.length}/${rangeSize} 天）${baseline ? ` · 对比上期 ${prevPeriodStart.slice(5)} 至 ${prevPeriodEnd.slice(5)}` : ''}`;
+  const primaryStatusText = single
+    ? `查看：${start}`
+    : `统计：${start} 至 ${end}（已覆盖 ${covered.length}/${rangeSize} 天）`;
+  const secondaryStatusText = compareDisabled
+    ? ''
+    : single
+      ? chosenSnapshot
+        ? `对比 ${baselineDay} ${chosenSnapshot.clock}${activeCompareChoice ? '' : (baselineDay === yesterday ? '（昨日同期）' : '（同期）')}`
+        : hasBaselineDayFull
+          ? `对比 ${baselineDay}（全天）`
+          : compareStatus
+      : baseline
+        ? `对比上期 ${prevPeriodStart.slice(5)} 至 ${prevPeriodEnd.slice(5)}`
+        : '';
 
   const xAxisProps = chartDays > 400
     ? {type: 'number' as const, dataKey: 'at', domain: [dateAt(chartStart), dateAt(end)] as [number, number],
@@ -405,13 +418,15 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
         </div>
       </div>
 
-      <div className="tt-compare-bar" aria-label="推广日期对比">
+      <div className="tt-compare-bar" aria-label="推广日期选择与对比">
         <div className="tt-compare-status" aria-live="polite">
-          <strong>{barStatusText}</strong>
+          <strong>{primaryStatusText}</strong>
+          {single && start !== today && <span className="tt-compare-badge">历史日</span>}
+          {secondaryStatusText && <span className="tt-compare-meta">· {secondaryStatusText}</span>}
         </div>
         <div className="tt-compare-controls tt-actions">
-          <div className="tt-compare-control" role="group" aria-label="推广快捷日期">
-            <span className="tt-compare-label">日期</span>
+          <div className="tt-compare-control tt-compare-primary" role="group" aria-label="推广快捷日期">
+            <span className="tt-compare-label tt-compare-label-primary">日期</span>
             {quickDates.map(day => (
               <button key={day} type="button" aria-pressed={single && start === day} title={day}
                 onClick={() => selectViewDay(day)}>{day.slice(5)}</button>
@@ -425,28 +440,30 @@ export default function AdsDashboard({mall, dimension, comparisonDay, revision, 
             </select>
           </div>
           {single && (
-            <div className="tt-compare-control" role="group" aria-label="选择推广对比日期">
+            <div className="tt-compare-control tt-compare-secondary" role="group" aria-label="选择推广对比日期">
               <span className="tt-compare-label">对比</span>
-              <select aria-label="推广对比日期" value={baselineDay} disabled={!compareDateOptions.length}
+              <select aria-label="推广对比日期" value={compareDisabled ? 'none' : baselineDay}
+                disabled={!compareDateOptions.length && !compareDisabled}
                 onChange={event => selectCompareDay(event.target.value)}>
                 {!compareDateOptions.length && <option value="">暂无可比日</option>}
                 {compareDateOptions.map(day => <option key={day} value={day}>{day}</option>)}
+                {compareDateOptions.length > 0 && <option value="none">不对比</option>}
               </select>
-            </div>
-          )}
-          {wantsIntraday && intradayEntries.length > 0 && (
-            <div className="tt-compare-control" role="group" aria-label="选择推广对比时刻">
-              <button type="button" aria-label="推广上一时段" disabled={chosenSnapIndex <= 0}
-                onClick={() => selectCompareDay(baselineDay, intradayEntries[chosenSnapIndex - 1]?.id)}>‹</button>
-              <select aria-label="推广对比时刻" value={chosenSnapshot ? chosenSnapshot.id : 'full'}
-                onChange={event => selectCompareDay(baselineDay, event.target.value)}>
-                {intradayEntries.map(entry => <option key={entry.id} value={entry.id}>
-                  {entry.clock}{entry.id === nearestSnapshot?.id ? ' · 最近' : ''}
-                </option>)}
-                {hasBaselineDayFull && <option value="full">全天汇总</option>}
-              </select>
-              <button type="button" aria-label="推广下一时段" disabled={chosenSnapIndex < 0 || chosenSnapIndex >= intradayEntries.length - 1}
-                onClick={() => selectCompareDay(baselineDay, intradayEntries[chosenSnapIndex + 1]?.id)}>›</button>
+              {!compareDisabled && wantsIntraday && intradayEntries.length > 0 && (
+                <>
+                  <button type="button" aria-label="推广上一时段" disabled={chosenSnapIndex <= 0}
+                    onClick={() => selectCompareDay(baselineDay, intradayEntries[chosenSnapIndex - 1]?.id)}>‹</button>
+                  <select aria-label="推广对比时刻" value={chosenSnapshot ? chosenSnapshot.id : 'full'}
+                    onChange={event => selectCompareDay(baselineDay, event.target.value)}>
+                    {intradayEntries.map(entry => <option key={entry.id} value={entry.id}>
+                      {entry.clock}{entry.id === nearestSnapshot?.id ? ' · 最近' : ''}
+                    </option>)}
+                    {hasBaselineDayFull && <option value="full">全天汇总</option>}
+                  </select>
+                  <button type="button" aria-label="推广下一时段" disabled={chosenSnapIndex < 0 || chosenSnapIndex >= intradayEntries.length - 1}
+                    onClick={() => selectCompareDay(baselineDay, intradayEntries[chosenSnapIndex + 1]?.id)}>›</button>
+                </>
+              )}
             </div>
           )}
         </div>

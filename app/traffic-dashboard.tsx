@@ -109,9 +109,10 @@ export default function TrafficDashboard({
   preferredClient?: string;
 }) {
   const {professional} = useWorkbenchMode();
-  const [historyChoice, setHistoryChoice] = useState<{mall: string; day: string; id?: string} | null>(null);
+  const [viewChoice, setViewChoice] = useState<{mall: string; day: string; id?: string} | null>(null);
+  const [compareChoice, setCompareChoice] = useState<{mall: string; day: string; id?: string} | null>(null);
   const [historyIndex, setHistoryIndex] = useState<HistoryResponse | null>(null);
-  const [historyResult, setHistoryResult] = useState<HistoryResponse | null>(null);
+  const [dayCache, setDayCache] = useState<Record<string, {data?: FlowHistory; error?: string}>>({});
   const [historyRefresh, setHistoryRefresh] = useState(0);
   const [adsRevision, setAdsRevision] = useState(0);
   const [control, setControl] = useState<Row>({}),
@@ -123,7 +124,8 @@ export default function TrafficDashboard({
     [error, setError] = useState('');
   useEffect(() => {
     setMall(preferredMall);
-    setHistoryChoice(null);
+    setViewChoice(null);
+    setCompareChoice(null);
   }, [preferredMall]);
   const load = useCallback(async () => {
     try {
@@ -166,22 +168,35 @@ export default function TrafficDashboard({
       ? preferredMall
       : shops[0]?.mall_id || '';
   const currentRecords: Row[] = snapshot.records?.flow || [];
-  const currentRow = currentRecords.find(r => r._mall_id === selected && r.time_dimension === dimension);
-  const mainCaptured = currentRow?.data?.overview_received_at || currentRow?._captured;
-  const target = beijingClock(timestamp(mainCaptured) || Date.now());
+  const liveRow = currentRecords.find(r => r._mall_id === selected && r.time_dimension === dimension);
+  const liveCaptured = liveRow?.data?.overview_received_at || liveRow?._captured;
+  const liveClock = beijingClock(timestamp(liveCaptured) || Date.now());
+  const liveDay = liveClock.day;
   const index = historyIndex?.mall === selected ? historyIndex : null;
   const dates = [...new Set(index?.data?.dates || [])].sort().reverse();
-  const defaultDay = dates.find(day => day < target.day) ||
-    (dates.includes(target.day) ? target.day : dates.at(-1) || '');
-  const yesterday = beijingClock(Date.parse(target.day + 'T00:00:00+08:00') - 86400000).day;
-  const defaultMatch = defaultDay === yesterday ? '昨日同期' : defaultDay === target.day ? '同日最近' : '最近有记录日';
-  const choice = historyChoice?.mall === selected && dates.includes(historyChoice.day) ? historyChoice : null;
-  const historyDay = choice?.day || defaultDay;
-  const indexedDay = index?.data?.day === historyDay && Array.isArray(index.data.snapshots) ? index : null;
-  const dayResult = historyResult?.mall === selected && historyResult.day === historyDay ? historyResult : null;
-  const dayHistory = indexedDay || dayResult;
-  const historyLoading = Boolean(selected && (!index || (historyDay && !dayHistory)));
-  const historyError = index?.error || dayHistory?.error;
+  const viewDates = [...new Set([...(liveRow ? [liveDay] : []), ...dates])].sort().reverse();
+  const activeViewChoice = viewChoice?.mall === selected && viewDates.includes(viewChoice.day) ? viewChoice : null;
+  const isHistoricalView = Boolean(activeViewChoice && (activeViewChoice.day !== liveDay || activeViewChoice.id));
+  const activeDimension = isHistoricalView ? 0 : dimension;
+  const singleDayMode = isHistoricalView || dimension === 0;
+  const activeViewDay = activeViewChoice?.day || liveDay;
+  const cachedDay = (day: string) => {
+    if (!selected || !day) return null;
+    if (index?.data?.day === day && Array.isArray(index.data.snapshots)) return {data: index.data};
+    return dayCache[`${selected}|${day}`] || null;
+  };
+  const viewDayHistory = isHistoricalView ? cachedDay(activeViewDay) : null;
+  const viewHistoryLoading = Boolean(selected && isHistoricalView && (!index || !viewDayHistory));
+  const viewHistoryError = isHistoricalView ? (index?.error || viewDayHistory?.error) : undefined;
+  const activeCompareChoice = compareChoice?.mall === selected &&
+    (compareChoice.day === 'none' || dates.includes(compareChoice.day)) ? compareChoice : null;
+  const compareDisabled = activeCompareChoice?.day === 'none';
+  const defaultCompareDay = dates.find(day => day < activeViewDay) || '';
+  const compareDay = compareDisabled ? '' : (activeCompareChoice?.day || defaultCompareDay);
+  const compareDateOptions = dates.filter(day => day !== activeViewDay);
+  const compareDayHistory = compareDay ? cachedDay(compareDay) : null;
+  const compareLoading = Boolean(selected && !compareDisabled && (!index || (compareDay && !compareDayHistory)));
+  const compareError = !compareDisabled ? (index?.error || compareDayHistory?.error) : undefined;
   useEffect(() => {
     if (!selected) return;
     const controller = new AbortController();
@@ -195,44 +210,103 @@ export default function TrafficDashboard({
     return () => controller.abort();
   }, [selected, historyRefresh]);
   useEffect(() => {
-    if (!historyDay || indexedDay) return;
+    if (!selected || !isHistoricalView || !activeViewDay || viewDayHistory) return;
     const controller = new AbortController();
-    readFlowHistory(selected, historyDay, controller.signal)
+    const key = `${selected}|${activeViewDay}`;
+    readFlowHistory(selected, activeViewDay, controller.signal)
       .then(data => {
-        if (!controller.signal.aborted) setHistoryResult({mall: selected, day: historyDay, data});
+        if (!controller.signal.aborted) setDayCache(prev => ({...prev, [key]: {data}}));
       })
       .catch(error => {
-        if (!controller.signal.aborted) setHistoryResult({mall: selected, day: historyDay, error: error.message});
+        if (!controller.signal.aborted) setDayCache(prev => ({...prev, [key]: {error: error.message}}));
       });
     return () => controller.abort();
-  }, [selected, historyDay, indexedDay]);
-  const comparable = (dayHistory?.data?.snapshots || []).flatMap(entry => {
-    const row = entry.records?.find(r => r._mall_id === selected && r.time_dimension === dimension);
-    const at = timestamp(entry.captured);
-    return row && at ? [{...entry, row, at, ...beijingClock(at)}] : [];
-  }).sort((a, b) => a.at - b.at);
-  const nearest = comparable.reduce<(typeof comparable)[number] | undefined>((best, entry) =>
-    !best || Math.abs(entry.minutes - target.minutes) < Math.abs(best.minutes - target.minutes) ? entry : best, undefined);
-  const baseline = comparable.find(entry => entry.id === choice?.id) || nearest;
-  const baselineIndex = comparable.findIndex(entry => entry.id === baseline?.id);
+  }, [selected, isHistoricalView, activeViewDay, viewDayHistory]);
+  useEffect(() => {
+    if (!selected || !compareDay || compareDayHistory) return;
+    const controller = new AbortController();
+    const key = `${selected}|${compareDay}`;
+    readFlowHistory(selected, compareDay, controller.signal)
+      .then(data => {
+        if (!controller.signal.aborted) setDayCache(prev => ({...prev, [key]: {data}}));
+      })
+      .catch(error => {
+        if (!controller.signal.aborted) setDayCache(prev => ({...prev, [key]: {error: error.message}}));
+      });
+    return () => controller.abort();
+  }, [selected, compareDay, compareDayHistory]);
+  const extractSnapshots = (dayHistory: {data?: FlowHistory; error?: string} | null) =>
+    (dayHistory?.data?.snapshots || []).flatMap(entry => {
+      const matched = entry.records?.find(r => r._mall_id === selected && r.time_dimension === activeDimension);
+      const at = timestamp(entry.captured);
+      return matched && at ? [{...entry, row: matched, at, ...beijingClock(at)}] : [];
+    }).sort((a, b) => a.at - b.at);
+  const viewComparable = isHistoricalView ? extractSnapshots(viewDayHistory) : [];
+  const viewEntry = isHistoricalView
+    ? (viewComparable.find(entry => entry.id === activeViewChoice?.id) || viewComparable.at(-1))
+    : undefined;
+  const viewEntryIndex = viewEntry ? viewComparable.findIndex(entry => entry.id === viewEntry.id) : -1;
   const records = currentRecords;
-  const row = currentRow;
+  const row = isHistoricalView ? viewEntry?.row : liveRow;
+  const target = isHistoricalView && viewEntry
+    ? {day: viewEntry.day, clock: viewEntry.clock, minutes: viewEntry.minutes}
+    : liveClock;
+  const yesterdayOfView = beijingClock(Date.parse(activeViewDay + 'T00:00:00+08:00') - 86400000).day;
+  const defaultMatch = defaultCompareDay === yesterdayOfView
+    ? (isHistoricalView ? '前日同期' : '昨日同期')
+    : '最近有记录日';
+  const compareComparable = compareDay ? extractSnapshots(compareDayHistory) : [];
+  const nearest = compareComparable.reduce<(typeof compareComparable)[number] | undefined>((best, entry) =>
+    !best || Math.abs(entry.minutes - target.minutes) < Math.abs(best.minutes - target.minutes) ? entry : best, undefined);
+  const baseline = compareDisabled
+    ? undefined
+    : (compareComparable.find(entry => entry.id === activeCompareChoice?.id) || nearest);
+  const baselineIndex = baseline ? compareComparable.findIndex(entry => entry.id === baseline.id) : -1;
   const data = row?.data || {};
   const summary = data.result || {};
   const baselineSummary = baseline?.row.data?.result || {};
-  const currentSummary = currentRow?.data?.result || {};
-  const noBaseline = historyLoading ? '读取对比数据中…' : historyError || (historyDay ? '该日暂无此范围记录' : '暂无历史记录');
-  function chooseHistory(day: string, id?: string) {
-    setHistoryChoice({mall: selected, day, id});
+  const noBaseline = compareLoading
+    ? '读取对比数据中…'
+    : compareError || (compareDay ? '该日暂无此范围记录' : '暂无更早可对比日期');
+  const mainCaptured = row?.data?.overview_received_at || row?._captured;
+  const dimensionLabel = dimensions.find(d => d[0] === activeDimension)?.[1] || '实时（今日）';
+  function chooseViewDay(day: string, id?: string) {
+    if (!day) return;
+    const dayChanged = day !== activeViewDay;
+    setDimension(0);
+    if (day === liveDay && !id) {
+      setViewChoice(null);
+    } else {
+      setViewChoice({mall: selected, day, id});
+    }
+    if (dayChanged) {
+      setCompareChoice(null);
+    } else if (activeCompareChoice && activeCompareChoice.day !== 'none' && activeCompareChoice.id) {
+      setCompareChoice({mall: selected, day: activeCompareChoice.day});
+    }
+  }
+  function chooseCompare(day: string, id?: string) {
+    if (day === 'none') {
+      setCompareChoice({mall: selected, day: 'none'});
+      return;
+    }
+    if (!day) {
+      setCompareChoice(null);
+      return;
+    }
+    setCompareChoice({mall: selected, day, id});
   }
   function chooseDimension(next: number) {
-    if (next === dimension) return;
+    if (next === dimension && !isHistoricalView) return;
     setDimension(next);
-    if (choice?.id) chooseHistory(historyDay);
+    setViewChoice(null);
+    if (activeCompareChoice && activeCompareChoice.day !== 'none' && activeCompareChoice.id) {
+      setCompareChoice({mall: selected, day: activeCompareChoice.day});
+    }
   }
   function refreshRecords() {
     setHistoryIndex(null);
-    setHistoryResult(null);
+    setDayCache({});
     setHistoryRefresh(count => count + 1);
     void load();
   }
@@ -362,7 +436,8 @@ export default function TrafficDashboard({
             value={selected || ''}
             onChange={(e) => {
               setMall(e.target.value);
-              setHistoryChoice(null);
+              setViewChoice(null);
+              setCompareChoice(null);
             }}
           >
             {!shops.length && <option>尚未同步店铺</option>}
@@ -419,71 +494,125 @@ export default function TrafficDashboard({
         <div>
           <strong>汇总分析</strong>
           <small>
-            采集时间：北京时间 {time(captured)}
-            {stale ? ' · 历史数据，待更新' : ''}
+            {isHistoricalView ? `历史记录：北京时间 ${time(captured)} · 查看 ${activeViewDay}` : `采集时间：北京时间 ${time(captured)}`}
+            {!isHistoricalView && stale ? ' · 历史数据，待更新' : ''}
             {row?._quality && <a className="tt-quality-link" href="#tt-quality-notice">数据已回退</a>}
           </small>
         </div>
         <div className="tt-periods" aria-label="统计范围">
-          {dimensions.map(([id, label]) => (
-            <button
-              key={id}
-              aria-pressed={dimension === id}
-              className={dimension === id ? 'selected' : ''}
-              onClick={() => chooseDimension(id)}
-            >
-              {label}
-            </button>
-          ))}
+          {dimensions.map(([id, label]) => {
+            const pressed = !isHistoricalView && dimension === id;
+            return (
+              <button
+                key={id}
+                aria-pressed={pressed}
+                className={pressed ? 'selected' : ''}
+                onClick={() => chooseDimension(id)}
+              >
+                {label}
+              </button>
+            );
+          })}
         </div>
       </div>
-      <div className="tt-compare-bar" aria-label="流量日期对比">
+      <div className="tt-compare-bar" aria-label="流量日期选择与对比">
         <div className="tt-compare-status" aria-live="polite">
-          <strong>{baseline
-            ? `对比日期：${baseline.day} ${baseline.clock}${choice ? '' : `（${defaultMatch}）`}`
-            : `对比日期：${noBaseline}`}</strong>
+          <strong>
+            {singleDayMode
+              ? `查看：${activeViewDay}${timestamp(captured) ? ' ' + beijingClock(timestamp(captured)).clock : ''}`
+              : `查看：${dimensionLabel}`}
+          </strong>
+          {isHistoricalView && <span className="tt-compare-badge">历史日</span>}
+          {!compareDisabled && (
+            <span className="tt-compare-meta">
+              {baseline
+                ? `· 对比 ${baseline.day} ${baseline.clock}${activeCompareChoice ? '' : `（${defaultMatch}）`}`
+                : `· ${noBaseline}`}
+            </span>
+          )}
         </div>
         <div className="tt-compare-controls tt-actions">
-          <div className="tt-compare-control" role="group" aria-label="快捷对比日期">
-            {dates.slice(0, 4).map(day => (
-              <button key={day} type="button" aria-pressed={historyDay === day} title={day}
-                onClick={() => chooseHistory(day)}>{day.slice(5)}</button>
+          <div className="tt-compare-control tt-compare-primary" role="group" aria-label="快捷查看日期">
+            <span className="tt-compare-label tt-compare-label-primary">日期</span>
+            {viewDates.slice(0, 4).map(day => (
+              <button key={day} type="button" aria-pressed={singleDayMode && activeViewDay === day} title={day}
+                onClick={() => chooseViewDay(day)}>{day.slice(5)}</button>
             ))}
-            <select aria-label="对比日期" value={historyDay} disabled={!dates.length} onChange={event => chooseHistory(event.target.value)}>
-              {!dates.length && <option value="">暂无日期</option>}
-              {dates.map(day => <option key={day} value={day}>{day}</option>)}
+            <select aria-label="查看日期" value={singleDayMode ? activeViewDay : ''} disabled={!viewDates.length}
+              onChange={event => chooseViewDay(event.target.value)}>
+              {!singleDayMode && <option value="">按范围查看</option>}
+              {!viewDates.length && <option value="">暂无日期</option>}
+              {viewDates.map(day => <option key={day} value={day}>{day}</option>)}
             </select>
+            {isHistoricalView && viewComparable.length > 1 && (
+              <>
+                <button type="button" aria-label="查看上一时段" disabled={viewEntryIndex <= 0}
+                  onClick={() => chooseViewDay(activeViewDay, viewComparable[viewEntryIndex - 1]?.id)}>‹</button>
+                <select aria-label="查看时刻" value={viewEntry?.id || ''}
+                  onChange={event => chooseViewDay(activeViewDay, event.target.value)}>
+                  {viewComparable.map((entry, idx) => <option key={entry.id} value={entry.id}>
+                    {entry.clock}{idx === viewComparable.length - 1 ? ' · 最新' : ''}
+                  </option>)}
+                </select>
+                <button type="button" aria-label="查看下一时段" disabled={viewEntryIndex < 0 || viewEntryIndex >= viewComparable.length - 1}
+                  onClick={() => chooseViewDay(activeViewDay, viewComparable[viewEntryIndex + 1]?.id)}>›</button>
+              </>
+            )}
           </div>
-          <div className="tt-compare-control" role="group" aria-label="选择对比时刻">
-            <button type="button" aria-label="上一时段" disabled={baselineIndex <= 0}
-              onClick={() => chooseHistory(historyDay, comparable[baselineIndex - 1]?.id)}>‹</button>
-            <select aria-label="对比时刻" value={baseline?.id || ''} disabled={!comparable.length}
-              onChange={event => chooseHistory(historyDay, event.target.value)}>
-              {!comparable.length && <option value="">{historyLoading ? '读取中…' : '暂无时刻'}</option>}
-              {comparable.map(entry => <option key={entry.id} value={entry.id}>
-                {entry.clock}{entry.id === nearest?.id ? ' · 最近' : ''}
-              </option>)}
+          <div className="tt-compare-control tt-compare-secondary" role="group" aria-label="对比设置">
+            <span className="tt-compare-label">对比</span>
+            <select aria-label="对比日期" value={compareDisabled ? 'none' : compareDay}
+              disabled={!compareDateOptions.length && !compareDisabled}
+              onChange={event => chooseCompare(event.target.value)}>
+              {!compareDateOptions.length && <option value="">暂无可比日</option>}
+              {!compareDisabled && !compareDay && compareDateOptions.length > 0 && <option value="">暂无更早日期</option>}
+              {compareDateOptions.map(day => <option key={day} value={day}>{day}</option>)}
+              {compareDateOptions.length > 0 && <option value="none">不对比</option>}
             </select>
-            <button type="button" aria-label="下一时段" disabled={baselineIndex < 0 || baselineIndex >= comparable.length - 1}
-              onClick={() => chooseHistory(historyDay, comparable[baselineIndex + 1]?.id)}>›</button>
+            {!compareDisabled && compareComparable.length > 1 && (
+              <>
+                <button type="button" aria-label="上一时段" disabled={baselineIndex <= 0}
+                  onClick={() => chooseCompare(compareDay, compareComparable[baselineIndex - 1]?.id)}>‹</button>
+                <select aria-label="对比时刻" value={baseline?.id || ''}
+                  onChange={event => chooseCompare(compareDay, event.target.value)}>
+                  {compareComparable.map(entry => <option key={entry.id} value={entry.id}>
+                    {entry.clock}{entry.id === nearest?.id ? ' · 最近' : ''}
+                  </option>)}
+                </select>
+                <button type="button" aria-label="下一时段" disabled={baselineIndex < 0 || baselineIndex >= compareComparable.length - 1}
+                  onClick={() => chooseCompare(compareDay, compareComparable[baselineIndex + 1]?.id)}>›</button>
+              </>
+            )}
           </div>
         </div>
       </div>
-      {!row && (
+      {viewHistoryLoading && (
         <p className="tt-notice">
-          此店铺的{dimensions.find((d) => d[0] === dimension)?.[1]}数据尚未采集。
+          正在读取 {activeViewDay} 的流量记录…
+        </p>
+      )}
+      {!viewHistoryLoading && viewHistoryError && (
+        <p role="alert" className="tt-notice">
+          {viewHistoryError}
+        </p>
+      )}
+      {!viewHistoryLoading && !viewHistoryError && !row && (
+        <p className="tt-notice">
+          {isHistoricalView
+            ? `${activeViewDay} 暂无当日流量记录。`
+            : `此店铺的${dimensionLabel}数据尚未采集。`}
         </p>
       )}
       <div className="tt-cards">
         {metrics.map(([key, label, rate], i) => {
           const delta = summary[key + 'LinkRelative'];
-          const {change, tone, arrow} = metricChange(currentSummary[key], baselineSummary[key], rate);
+          const {change, tone, arrow} = metricChange(summary[key], baselineSummary[key], rate);
           return (
             <div className={'tt-card ' + (i === 0 ? 'selected' : '')} key={key}>
               <span>{label}</span>
               <strong>{value(summary[key], rate)}</strong>
               <small>
-                {dimension === 0 ? '较前1日' : '较对比期'}{' '}
+                {activeDimension === 0 ? '较前1日' : '较对比期'}{' '}
                 <b
                   className={
                     numeric(delta)
@@ -502,12 +631,14 @@ export default function TrafficDashboard({
                     : '未采集'}
                 </b>
               </small>
-              <small className="tt-card-compare">
-                {baseline ? <>
-                  <span>对比 {baseline.day.slice(5)} {baseline.clock}：{value(baselineSummary[key], rate)}</span>
-                  <b className={tone}>{change}{arrow && ' ' + arrow}</b>
-                </> : noBaseline}
-              </small>
+              {!compareDisabled && (
+                <small className="tt-card-compare">
+                  {baseline ? <>
+                    <span>对比 {baseline.day.slice(5)} {baseline.clock}：{value(baselineSummary[key], rate)}</span>
+                    <b className={tone}>{change}{arrow && ' ' + arrow}</b>
+                  </> : noBaseline}
+                </small>
+              )}
             </div>
           );
         })}
@@ -599,7 +730,8 @@ export default function TrafficDashboard({
           {time(row._quality.latest_attempt)}
         </p>
       )}
-      <AdsDashboard mall={selected} dimension={dimension} comparisonDay={choice?.day} revision={adsRevision}
+      <AdsDashboard mall={selected} dimension={dimension} selectedDay={isHistoricalView ? activeViewDay : undefined}
+        comparisonDay={compareDisabled ? undefined : activeCompareChoice?.day} revision={adsRevision}
         busy={syncBusy || Boolean(adsCommand)} collectOnly={range => void collectNow(true, range)}
         adsError={adsCommand ? undefined : autoState?.ads_error} syncMessage={adsSyncMessage} olderExtension={olderExtension} />
       <details className="tt-audit tt-day-audit">
@@ -682,7 +814,7 @@ export default function TrafficDashboard({
         <summary>核对采集详情与原始数据</summary>
         <p>
           店铺：{selected || '未采集'} · 范围：
-          {dimensions.find((d) => d[0] === dimension)?.[1]} · 站点：
+          {dimensionLabel} · 站点：
           {data.site_label || '旧记录未提供，需与后台所选站点核对'}
         </p>
         <p>

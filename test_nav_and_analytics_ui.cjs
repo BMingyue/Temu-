@@ -211,6 +211,8 @@ async function run() {
     result.screenshots.push(name);
   };
   const getText = (text, root = page) => root.getByText(text, {exact: typeof text === 'string'});
+  const selectViewDate = page.locator('.temu-traffic > .tt-compare-bar').getByLabel('查看日期', {exact: true});
+  const selectViewTime = page.locator('.temu-traffic > .tt-compare-bar').getByLabel('查看时刻', {exact: true});
   const selectDate = page.getByLabel('对比日期', {exact: true});
   const selectTime = page.getByLabel('对比时刻', {exact: true});
   const cards = page.locator('.temu-traffic > .tt-cards .tt-card');
@@ -311,17 +313,20 @@ async function run() {
     assert.deepEqual(await nav.getByRole('button').allTextContents(), ['巡店预警', '数据分析']);
     assert.equal(await nav.locator('[aria-current="page"]').innerText(), '巡店预警');
     await nav.getByRole('button', {name: '数据分析', exact: true}).click();
-    await getText(/对比日期：2026-12-02 10:15（昨日同期）/, compareBar).waitFor();
+    await getText(/查看：2026-12-03 10:21/, compareBar).waitFor();
+    await getText(/对比 2026-12-02 10:15（昨日同期）/, compareBar).waitFor();
     for (const removed of ['并排对比', '仅看该快照', '展开双期明细表', '恢复昨日最近']) {
       assert.equal(await page.getByRole('button', {name: removed, exact: true}).count(), 0);
     }
     assert.deepEqual(historyRequests.filter(request => request.mall === mall).slice(0, 2), [{mall, day: null}, {mall, day: yesterday}]);
+    assert.equal(await selectViewDate.inputValue(), '2026-12-03');
     assert.equal(await selectDate.inputValue(), yesterday);
     assert.equal(await selectTime.inputValue(), '昨日快照');
     assert.deepEqual((await selectTime.locator('option').allTextContents()).map(label => label.trim()), ['08:00', '10:15 · 最近', '16:00']);
     assert.equal(await getText('汇总分析').isVisible(), true);
     assert.equal(await cards.count(), 7);
     assert.equal(await charts.count(), 2);
+    assert.equal(await cards.first().locator('strong').innerText(), '1,080');
     assert.deepEqual(await cards.locator('.tt-card-compare b').allTextContents(), ['+8.00% ↑', '-20.00% ↓', '+12 ↑', '-20.00% ↓', '+0.27pp ↑', '+6.00pp ↑', '-0.09pp ↓']);
     assert(await charts.last().evaluate(element => element.getBoundingClientRect().bottom <= innerHeight));
     for (const details of [status, dayAudit, page.locator('.tt-collection-audit')]) assert.equal(await details.getAttribute('open'), null);
@@ -340,7 +345,8 @@ async function run() {
     result.checks.push('深色首屏完整显示汇总和双图，精简流量日期对比条去掉四项冗余按钮，自动命中昨日同期');
 
     await getText('昨日同期 10:16：¥100.00', ads).waitFor();
-    await getText(new RegExp(`查看：${adsToday}.*对比 ${adsDay(-1)} 10:16（昨日同期）`), adsCompareBar).waitFor();
+    await getText(new RegExp(`查看：${adsToday}`), adsCompareBar).waitFor();
+    await getText(new RegExp(`对比 ${adsDay(-1)} 10:16（昨日同期）`), adsCompareBar).waitFor();
     assert.deepEqual(adsHistoryRequests[0], {mall,day:adsDay(-1)});
     assert.deepEqual(await adsCards.locator(':scope > span').allTextContents(),
       ['总花费','净总花费','净申报价销售额（全域）','净投资回报率 (ROAS)（全域）','净费比（全域）','净每笔成交花费（全域）','净子订单量（全域）']);
@@ -355,6 +361,8 @@ async function run() {
     for (const chart of await adsCharts.all()) await darkMatte(chart);
     await adsCompareBar.getByLabel('推广对比时刻', {exact: true}).selectOption('full');
     await getText('对比 昨日全天：¥110.00', ads).waitFor();
+    await adsCompareBar.getByLabel('推广对比日期', {exact: true}).selectOption('none');
+    assert.equal(await adsCards.locator('.tt-card-compare').count(), 0);
     await adsCompareBar.getByRole('group', {name: '推广快捷日期'}).getByRole('button', {name: adsDay(-1).slice(5), exact: true}).click();
     assert.match(await adsCards.nth(2).innerText(), /¥110\.00[\s\S]*对比 .*全天：¥90\.00[\s\S]*\+22\.22%/);
     await ads.getByRole('button', {name: '近7日', exact: true}).click();
@@ -365,7 +373,7 @@ async function run() {
     await button('实时（今日）').click();
     await ads.screenshot({path:path.join(evidence, 'analytics-ads-ink.png'), animations:'disabled'});
     result.screenshots.push('analytics-ads-ink.png');
-    result.checks.push('推广同款日期对比条支持单日切日、同刻/全天对比与范围快切，两张新组合图（柱+线、面积+细柱）实绘');
+    result.checks.push('推广日期选择为主、对比为次支持关闭，单日切日、同刻/全天对比与两张组合图实绘正常');
 
     await setTheme(/^青岚护眼/, 'celadon-soft');
     await ads.screenshot({path:path.join(evidence, 'analytics-ads-celadon.png'), animations:'disabled'});
@@ -397,21 +405,45 @@ async function run() {
     await selectTime.selectOption('清晨');
     assert.match(await cards.first().innerText(), /08:00：700/);
     await page.locator('.temu-traffic > .tt-summary').getByRole('button', {name: '近7日', exact: true}).click();
-    assert.equal(await selectTime.inputValue(), '近七日快照');
-    await button('实时（今日）').click();
-    assert.equal(await selectTime.inputValue(), '昨日快照');
-    const quickDates = page.getByRole('group', {name: '快捷对比日期'});
+    await getText(/查看：近7日/, compareBar).waitFor();
+    assert.equal(await cards.first().locator('strong').innerText(), '5,000');
+    assert.match(await cards.first().innerText(), /对比 12-02 10:19：4,000/);
+    const quickDates = compareBar.getByRole('group', {name: '快捷查看日期'});
     assert.equal(await quickDates.getByRole('button').count(), 4);
+    await quickDates.getByRole('button', {name: '12-02', exact: true}).click();
+    await getText(/查看：2026-12-02 16:00/, compareBar).waitFor();
+    await getText('历史日', compareBar).waitFor();
+    assert.equal(await cards.first().locator('strong').innerText(), '1,900');
+    await getText('下午趋势', charts.first()).waitFor();
+    await getText('下午渠道', charts.last()).waitFor();
+    await getText(/对比 2026-11-30 10:50/, compareBar).waitFor();
+    assert.match(await cards.first().innerText(), /对比 11-30 10:50：1,000[\s\S]*\+90\.00% ↑/);
+    await screenshot('analytics-history-day-ink.png');
+    await selectViewTime.selectOption('清晨');
+    assert.equal(await cards.first().locator('strong').innerText(), '700');
+    await getText('清晨趋势', charts.first()).waitFor();
     await quickDates.getByRole('button', {name: '11-30', exact: true}).click();
-    await getText(/2026-11-30 10:50/, compareBar).waitFor();
+    await getText(/查看：2026-11-30 10:50/, compareBar).waitFor();
+    assert.equal(await cards.first().locator('strong').innerText(), '1,000');
+    await selectViewDate.selectOption(olderDay);
+    await getText(/查看：2026-11-28 09:50/, compareBar).waitFor();
+    assert.equal(await cards.first().locator('strong').innerText(), '720');
+    await getText('旧日上午趋势', charts.first()).waitFor();
+    await getText(/暂无更早可对比日期/, compareBar).waitFor();
+    await selectDate.selectOption('none');
+    assert.equal(await cards.locator('.tt-card-compare').count(), 0);
+    await quickDates.getByRole('button', {name: '12-03', exact: true}).click();
+    await getText(/查看：2026-12-03 10:21/, compareBar).waitFor();
+    assert.equal(await cards.first().locator('strong').innerText(), '1,080');
+    await getText(/对比 2026-12-02 10:15（昨日同期）/, compareBar).waitFor();
     await selectDate.selectOption(olderDay);
-    await getText(/2026-11-28 09:50/, compareBar).waitFor();
+    await getText(/对比 2026-11-28 09:50/, compareBar).waitFor();
     await page.locator('.temu-traffic > .tt-summary').getByRole('button', {name: '近7日', exact: true}).click();
     assert((await cards.first().innerText()).includes('该日暂无此范围记录'));
     await button('实时（今日）').click();
-    await quickDates.getByRole('button', {name: '12-02', exact: true}).click();
-    await getText(/2026-12-02 10:15/, compareBar).waitFor();
-    result.checks.push('流量日期与时刻切换流畅，切范围重新匹配与缺范围提示准确');
+    await selectDate.selectOption(yesterday);
+    await getText(/对比 2026-12-02 10:15/, compareBar).waitFor();
+    result.checks.push('点击流量日期直接切换当日核心指标与双图，支持切当日时刻、次要对比自动顺延与关闭，切回今日流畅');
 
     await button('立即采集并同步').click();
     await getText('有手动同步消息', status).waitFor();
@@ -497,10 +529,16 @@ async function run() {
     result.checks.push('展开采集详情可见自动流量错误和手动同步消息，底部昨日今日折叠区保持在图表下方');
 
     await page.getByLabel('选择店铺', {exact: true}).selectOption('222');
-    await getText(/2026-11-25 10:11/, compareBar).waitFor();
-    assert.equal(await selectTime.inputValue(), '乙店快照');
+    await getText(/查看：2026-12-03 10:21/, compareBar).waitFor();
+    await getText(/对比 2026-11-25 10:11（最近有记录日）/, compareBar).waitFor();
     assert.deepEqual(historyRequests.filter(request => request.mall === '222'), [{mall: '222', day: null}]);
+    assert((await cards.first().innerText()).includes('7,000'));
     assert((await cards.first().innerText()).includes('3,000'));
+    await compareBar.getByRole('group', {name: '快捷查看日期'}).getByRole('button', {name: '11-25', exact: true}).click();
+    await getText(/查看：2026-11-25 10:11/, compareBar).waitFor();
+    assert.equal(await cards.first().locator('strong').innerText(), '3,000');
+    await compareBar.getByRole('group', {name: '快捷查看日期'}).getByRole('button', {name: '12-03', exact: true}).click();
+    assert.equal(await cards.first().locator('strong').innerText(), '7,000');
     await getText(/此范围暂无推广数据/, ads).waitFor();
     assert.equal(await adsCards.nth(2).locator('strong').innerText(), '—');
     await page.setViewportSize({width: 375, height: 850});
