@@ -360,6 +360,9 @@ async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", 
         if(String(row.mallId||"")!==mall || (row.mall_id!=null && String(row.mall_id)!==mall))throw Error("加速器商品行店铺不匹配，本批未保存");
         const id=String(row.spuId||"");
         if(!batchIds.has(id) || row.siteName!=="美国站" || returned.has(id) || !["enabled","disabled"].includes(row.status)) throw Error("加速器标志核对返回了清单外、重复、状态不明或站点不符的商品");
+        for(const field of ["fluxListed","fluxFallbackChecked"]){
+          if(Object.hasOwn(row,field)&&typeof row[field]!=="boolean")throw Error("流量页存在证据必须为布尔值，本批未保存");
+        }
         if(!["trafficAttention","flowLimitStatus","trafficAttentionSource","trafficAttentionLabel"].every(field=>Object.hasOwn(row,field)))throw Error("流量待关注查询缺少原生标记字段，本批未保存");
         if(row.trafficAttention===null){
           if(row.flowLimitStatus!==null || row.trafficAttentionSource!=="" || row.trafficAttentionLabel!=="")throw Error("未知流量待关注标记证据不一致");

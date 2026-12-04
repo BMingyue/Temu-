@@ -952,6 +952,8 @@
     const title = [product?.productName, product?.productTitle, product?.goodsName]
       .find(value => typeof value === 'string' && value.trim())?.replace(/[\u0000-\u001f\s]+/gu, ' ').trim();
     const siteJoin = productSiteJoin(product);
+    const created = parseSiteJoin(product?.productCreateTime) ||
+      parseSiteJoin(product?.createTime) || parseSiteJoin(product?.createdAt);
     observeSiteJoin?.(product,siteJoin);
     const base = {
       spuId:String(product?.productId || ""),
@@ -960,6 +962,8 @@
       imageUrl:String(product?.mainImageUrl || ""),
       ...productCategory(product),
       ...siteJoin,
+      productCreatedDate:created?.siteJoinDate || "",
+      productCreatedTime:created?.siteJoinTime || "",
       onSale:true, lifecycleStatus:"已发布到站点", saleStatusSource:"skcTopStatus:100", currency:"CNY",
     };
     if (!skus.length) return [{...base, skuId:"", skuCode:"", declaredPrice:null, skuCategory:""}];

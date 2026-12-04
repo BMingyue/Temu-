@@ -79,6 +79,23 @@ test('old attention parsers and incompatible attention coverage cannot claim com
   assert.equal(h.saved.length,0);assert.match(h.read().acceleratorError,/流量待关注/);assert.equal(h.read().acceleratorFinishedAt,undefined);
  }
 });
+test('explicit flux evidence is uploaded only when each supplied field is boolean',async()=>{
+ const base={...row('100001','disabled'),trafficAttention:null,flowLimitStatus:null,
+  trafficAttentionSource:'',trafficAttentionLabel:''};
+ for(const field of ['fluxListed','fluxFallbackChecked']){
+  for(const value of ['false',1,null]){
+   const h=harness({ids:['100001'],queryReply:{rawCount:0,total:0,rows:[{...base,[field]:value}]}});
+   await h.run();
+   assert.equal(h.saved.length,0);
+   assert.match(h.read().acceleratorError,/必须为布尔值/);
+  }
+ }
+ const h=harness({ids:['100001'],queryReply:{rawCount:0,total:0,
+  rows:[{...base,fluxListed:false,fluxFallbackChecked:true}]}});
+ await h.run();
+ assert.equal(h.saved[0].body.rows[0].fluxListed,false);
+ assert.equal(h.saved[0].body.rows[0].fluxFallbackChecked,true);
+});
 test('missing or contradictory attention fields cannot upload while explicit unknown stays unknown',async()=>{
  const unknown={...row('100001'),trafficAttention:null,flowLimitStatus:null,trafficAttentionSource:'',trafficAttentionLabel:''};
  for(const patch of [{trafficAttention:undefined},{trafficAttention:'true'},{flowLimitStatus:2},

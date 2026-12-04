@@ -22,14 +22,14 @@ LABELS={'products':'商品目录','activities':'活动价格','orders':'订单�
 SITE_JOIN_FIELDS=('siteJoinDate','siteJoinTime','siteJoinSource')
 FIELDS={
  'shop_alerts':['kind','status','count','countLowerBound','evidence','source','sourceUrl','targetUrl'],
- 'products':['spuId','skcId','skuId','skuCode','title','imageUrl','declaredPrice','skuCategory','properties','specification','lifecycleStatus','priceAdjustable','onSale','saleStatusSource','currency','categoryId','categoryName','categoryPath','categoryIds','categorySource',*SITE_JOIN_FIELDS],
+ 'products':['spuId','skcId','skuId','skuCode','title','imageUrl','declaredPrice','skuCategory','properties','specification','lifecycleStatus','priceAdjustable','onSale','saleStatusSource','currency','categoryId','categoryName','categoryPath','categoryIds','categorySource','productCreatedDate','productCreatedTime',*SITE_JOIN_FIELDS],
  'activities':['enrollId','spuId','skcId','skuId','skuCode','siteId','siteName','activityType','activityTypeName','activityName','statusKey','sessionStatus','sessionStatusTag','cancelReviewStatus','sessionStartTime','sessionEndTime','enrollTime','activityStock','remainingStock','currency','dailyPrice','activityPrice','discountRate','properties'],
  'orders':['fulfillmentMode','queryType','parentOrderSn','orderSn','skuId','temuSkuId','productSkcId','productSpuId','extCodeList','originQuantity','parentConfirmTimeStr','money','recoveredFromReturnRefund'],
  'returns':['parentAfterSalesSn','afterSalesSn','parentOrderSn','orderSn','productSkuId','temuSkuId','productSkcId','productSpuId','afterSalesType','afterSalesTypeDesc','afterSalesStatus','afterSalesStatusDesc','createdAt','completedAt','applyReturnGoodsNumber','returnGoodsNumber','rejectGoodsNumber','orderGoodsNumber','reasonCode','reasonDesc','goodsName','goodsSpec'],
  'shipping':['parent_order_sn','package_sn','tracking_no','carrier','service_name','lookup_status','online_shipping_amount_usd','source'],
  'ads':['date','response_ok','values'], 'flow':['time_dimension','data'],
  'daily':['date','captured_at','status','traffic','consultations','orders','steps','warnings','source_urls'],
- 'accelerators':['spuId','skcId','skuId','siteName','status','price','currency','priceKind','sourceUrl','evidence','trafficAttention','flowLimitStatus','trafficAttentionSource','trafficAttentionLabel',*SITE_JOIN_FIELDS],
+ 'accelerators':['spuId','skcId','skuId','siteName','status','price','currency','priceKind','sourceUrl','evidence','trafficAttention','flowLimitStatus','trafficAttentionSource','trafficAttentionLabel','fluxListed','fluxFallbackChecked',*SITE_JOIN_FIELDS],
 }
 
 def sanitize(value,depth=0):
@@ -72,6 +72,9 @@ def key_for(kind,row):
    raise ValueError('加站时间来源无效')
  if kind=='products' and 'onSale' in row and not isinstance(row['onSale'],bool):raise ValueError('在售状态必须为布尔值')
  if kind=='products':
+  created_date,created_time=row.get('productCreatedDate'),row.get('productCreatedTime')
+  if created_date not in (None,'') and parse_site_join_date(created_date) is None:raise ValueError('商品创建日期格式无效')
+  if created_time not in (None,'') and not valid_site_join_time(created_time):raise ValueError('商品创建时间格式无效')
   if 'title' in row and (not isinstance(row['title'],str) or len(row['title'])>500 or any(ord(c)<32 for c in row['title'])):
    raise ValueError('商品标题格式无效')
   for field in ('categoryId','categoryName','categorySource'):
@@ -81,6 +84,8 @@ def key_for(kind,row):
   if row.get('categoryId') and not re.fullmatch(r'\d{1,40}',row['categoryId']):raise ValueError('商品类目标识无效')
   if any(not re.fullmatch(r'\d{1,40}',value) for value in row.get('categoryIds',[])):raise ValueError('商品类目路径标识无效')
  if kind=='accelerators':
+  for field in ('fluxListed','fluxFallbackChecked'):
+   if field in row and type(row[field]) is not bool:raise ValueError('流量页存在证据必须为布尔值：'+field)
   if row.get('status') not in ('enabled','eligible','max_eligible','disabled','unknown'):raise ValueError('加速器状态无效')
   if row.get('price') is not None and (not row.get('currency') or row.get('priceKind') not in ('current','offer')):raise ValueError('加速器价格缺少币种或报价类型')
   if not str(row.get('sourceUrl','')).startswith(('https://agentseller.temu.com/','https://agentseller-us.temu.com/')):raise ValueError('加速器证据来源无效')

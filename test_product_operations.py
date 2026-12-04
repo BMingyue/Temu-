@@ -308,6 +308,94 @@ class ProductOperationsTests(unittest.TestCase):
         self.assertEqual(data["products"][0]["skuCount"], 1)
         self.assertEqual(feature_tools.catalog(self.connect, "123")["productCount"], 1)
 
+    def test_flux_absence_uses_archived_activity_and_product_creation_age_and_allows_recovery(self):
+        today = datetime.now(product_operations.BEIJING_TZ).date()
+        boundary = (today - timedelta(days=21)).isoformat()
+        recent = (today - timedelta(days=20)).isoformat()
+        activity_start = (today - timedelta(days=34)).isoformat()
+        # UTC evening falls on the following Beijing day.
+        expected_activity_date = (today - timedelta(days=33)).isoformat()
+        self.upload([
+            self.product(siteJoinDate=recent, productCreatedDate=recent, imageUrl="https://example.com/old.png"),
+            self.product("100002", "200002", "300002", productCreatedDate=recent),
+            self.product("100002", "200002", "300003", productCreatedDate=boundary),
+            self.product("100003", "200003", "300004", siteJoinDate=recent),
+            self.product("100004", "200004", "300005"),
+            self.product("100005", "200005", "300006", onSale=False),
+        ])
+        self.upload([self.activity(statusKey="cancelled", enrollTime=activity_start + "T17:00:00Z")], kind="activities")
+        self.upload([], kind="activities", meta={"enrollment_scope": "current", "session_status_filter": 10})
+        no_flow = dict(status="disabled", sourceUrl="https://agentseller-us.temu.com/main/flux-analysis",
+                       siteName="美国站", fluxListed=False, fluxFallbackChecked=True)
+        self.upload([self.boost(**no_flow) | {"spuId": str(spu)} for spu in range(100001, 100005)],
+                    kind="accelerators")
+        data = self.state()
+        self.assertEqual((data["counts"]["notOnSaleManual"], data["counts"]["notOnSalePassive"]), (1, 2))
+        old, boundary_product, manual = data["trash"]
+        self.assertEqual((old["productAgeDate"], old["productAgeSource"]), (expected_activity_date, "activity_history"))
+        self.assertEqual(old["trashType"], "platform_vanished")
+        self.assertEqual(old["images"], ["https://example.com/old.png"])
+        self.assertIn("33 天", old["vanishedReason"])
+        self.assertEqual(boundary_product["productAgeDays"], 21)
+        self.assertEqual(boundary_product["productCreatedDate"], boundary)
+        self.assertEqual(boundary_product["productAgeSource"], "product_create")
+        self.assertEqual((manual["trashType"], manual["saleStatusLabel"]), ("manual_delisted", "不在售"))
+        new, unknown_age = data["products"]
+        self.assertTrue(new["fluxNewProductPending"])
+        self.assertEqual(new["productAgeDays"], 20)
+        self.assertEqual((new["fluxStatus"], new["acceleratorSwitchStatus"]), ("new_pending", "unknown"))
+        self.assertIn("加速器：新品待出数", new["tags"])
+        self.assertEqual(unknown_age["fluxStatus"], "missing_age_unknown")
+        self.assertIsNone(unknown_age["productAgeDays"])
+        self.assertEqual(unknown_age["acceleratorStatusLabel"], "流量页未查到·待核对")
+        self.assertEqual(data["priceSummary"]["total"], 2)
+        returned = self.boost(**(no_flow | {"fluxListed": True}))
+        self.upload([returned], kind="accelerators", captured=datetime.now(timezone.utc).isoformat())
+        self.assertIn("100001", {row["spuId"] for row in self.state()["products"]})
+
+    def test_flux_absence_requires_latest_fresh_us_list_evidence(self):
+        observation = self.boost(status="disabled", siteName="美国站",
+                                 sourceUrl="https://agentseller-us.temu.com/main/flux-analysis")
+        observation.update(_captured=self.captured, freshness={"stale": False})
+        legacy = dict(observation, trafficAttention=None, flowLimitStatus=None, trafficAttentionSource="",
+                      evidence='本批同店美国站完整“流量加速中”集合已核对')
+        absent = dict(observation, fluxListed=False, fluxFallbackChecked=True)
+        present = dict(observation, fluxListed=True)
+        cases = [
+            ([], "unknown", False),
+            ([legacy], "disabled", True),
+            ([absent], "enabled", False),
+            ([absent], "disabled", True),
+            ([absent, present], "disabled", False),
+            ([absent, dict(observation, status="enabled")], "unknown", False),
+            ([dict(absent, fluxFallbackChecked=False), legacy], "disabled", False),
+            ([dict(absent, freshness={"stale": True})], "disabled", False),
+            ([dict(absent, siteName="英国站")], "disabled", False),
+            ([dict(absent, sourceUrl="https://agentseller.temu.com/main/flux-analysis")], "disabled", False),
+            ([dict(absent, trafficAttentionSource=product_operations.TRAFFIC_ATTENTION_SOURCE)], "disabled", False),
+            ([legacy, dict(present, _captured=(datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat())],
+             "disabled", False),
+        ]
+        for rows, status, expected in cases:
+            with self.subTest(rows=rows, status=status):
+                self.assertIs(product_operations._is_flux_absent(
+                    {"acceleratorStatus": status, "accelerators": rows}), expected)
+
+    def test_creation_and_flux_fields_require_valid_types(self):
+        for field, value in (("productCreatedDate", "2026-02-29"), ("productCreatedDate", 20261128),
+                             ("productCreatedTime", "not-time"), ("productCreatedTime", False)):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "商品创建"):
+                self.upload([self.product(**{field: value})])
+        self.upload([self.product(productCreatedDate="2026-11-28", productCreatedTime="2026-11-27T16:00:00Z")])
+        for field in ("fluxListed", "fluxFallbackChecked"):
+            for value in (0, 1, "false", None):
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "必须为布尔值"):
+                    self.upload([self.boost(**{field: value})], kind="accelerators")
+        self.upload([self.boost(fluxListed=True, fluxFallbackChecked=False)], kind="accelerators")
+        row = self.state()["products"][0]
+        self.assertEqual(row["productCreatedDate"], "2026-11-28")
+        self.assertIs(row["accelerators"][0]["fluxListed"], True)
+
     def test_absence_moves_spu_to_minimal_trash_and_relisting_restores_it(self):
         self.upload([self.product(), self.product("100002", "200002", "300002")])
         self.upload([self.product()])

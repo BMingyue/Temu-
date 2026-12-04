@@ -51,6 +51,16 @@ class PatrolHealthTests(unittest.TestCase):
             accelerators=[{'status': 'enabled', 'freshness': {'stale': True, 'ageMinutes': 780}}])
         self.assertEqual(patrol.health_anomalies(self.connect, '123'), [])
 
+    def test_new_product_without_flow_does_not_raise_switch_alerts(self):
+        self.product.update(activityStatus='enrolled', fluxNewProductPending=True,
+                            acceleratorStatus='unknown', accelerators=[{'status': 'disabled'}])
+        self.assertEqual(patrol.health_anomalies(self.connect, '123'), [])
+        self.product['accelerators'] = []
+        self.assertEqual(patrol.health_anomalies(self.connect, '123'), [])
+        self.product['activityFreshness'] = {'stale': True}
+        alert = patrol.health_anomalies(self.connect, '123')[0]
+        self.assertEqual(alert['reasons'], ['活动记录过期/可能误报'])
+
     def test_stale_last_known_eligible_still_flags_missing_boost(self):
         self.product.update(
             activityStatus='enrolled', acceleratorStatus='unknown',

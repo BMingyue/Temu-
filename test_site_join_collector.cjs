@@ -91,6 +91,23 @@ test('catalog and flow normalize the same explicit dates and UTC instants at the
   });
 });
 
+test('catalog writes independent native creation dates on every SKU and uses valid fallback fields', async () => {
+  const {rows} = await catalog([
+    product(1, {firstJoinSiteTime: '2026-11-30', productCreateTime: Date.parse('2026-11-27T16:00:00Z'),
+      createTime: '2026-11-29', productSkuSummaries: [{productSkuId: '300001'}, {productSkuId: '300002'}]}),
+    product(2, {productCreateTime: 'invalid', createTime: '2026-11-29 00:30:00'}),
+    product(3, {createTime: true, createdAt: '2026-11-27T15:00:00Z'}),
+    product(4, {productCreateTime: '2026-02-29'}),
+  ]).products();
+  assert.deepEqual(plain(rows.map(row => [row.productCreatedDate, row.productCreatedTime, row.siteJoinDate])), [
+    ['2026-11-28', '2026-11-27T16:00:00.000Z', '2026-11-30'],
+    ['2026-11-28', '2026-11-27T16:00:00.000Z', '2026-11-30'],
+    ['2026-11-29', '2026-11-28T16:30:00.000Z', ''],
+    ['2026-11-27', '2026-11-27T15:00:00.000Z', ''],
+    ['', '', ''],
+  ]);
+});
+
 test('catalog prioritizes US site entries, then a single explicit site entry, then explicit SKC fields', () => {
   const {extract} = catalog();
   assert.equal(extract({

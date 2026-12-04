@@ -138,7 +138,7 @@ after(async () => {
   }
 });
 
-async function openPage(t, {rejectFirstExport = false} = {}) {
+async function openPage(t, {rejectFirstExport = false, statusFixtures = {}} = {}) {
   const browser = await chromium.launch({
     executablePath: process.env.WORKBENCH_TEST_CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe',
     headless: true,
@@ -196,7 +196,8 @@ async function openPage(t, {rejectFirstExport = false} = {}) {
           : requestedMall === '333' ? bulkProducts : products;
         body = {mallId: requestedMall, products: rows, trash: [{spuId: '90001', saleStatusLabel: '不在售'}], pending: [],
           categoryConfig: {rules: [], revision: 1}, counts: {onSale: rows.length, notOnSale: 1, unknown: 0, skus: rows.length, enrolled: 1},
-          sources: {products: {captured: now}, activities: {captured: now}, accelerators: {captured: now}}};
+          sources: {products: {captured: now}, activities: {captured: now}, accelerators: {captured: now}},
+          ...statusFixtures[requestedMall]};
         break;
       }
       case '/api/price-review/state':
@@ -217,6 +218,73 @@ async function openPage(t, {rejectFirstExport = false} = {}) {
   await page.getByRole('group', {name: '加站时间筛选', exact: true}).waitFor();
   return {page, errors, writes, presetReads};
 }
+
+test('trash categories preserve filtered selection and page copying, and new products show pending flow', async t => {
+  const manual = {spuId: '90001', saleStatusLabel: '不在售', skcIds: ['89001'], captured: now};
+  const passive = Array.from({length: 52}, (_, index) => ({
+    spuId: String(93000 + index), skcIds: [String(94000 + index)], captured: now,
+    saleStatusLabel: '被动下架（平台消亡）', trashType: 'platform_vanished', trashTypeLabel: '被动下架（平台消亡）',
+    categoryName: 'T恤', minDeclaredPrice: 23, maxDeclaredPrice: 26,
+    productCreatedDate: '2026-10-01', siteJoinDate: '2026-10-03',
+    vanishedReason: '美国站流量分析近1日/近30日/实时均查无此品，判定为平台消亡',
+    ...(index === 0 ? {images: ['https://example.com/product.png']} : {}),
+  }));
+  const pending = {...products[0], fluxNewProductPending: true, accelerators: [{
+    siteName: '美国站', status: 'disabled', statusLabel: '未开启', freshness: {captured: now, stale: false},
+  }]};
+  const counts = {onSale: 1, notOnSale: 53, notOnSaleManual: 1, notOnSalePassive: 52, unknown: 0, skus: 1, enrolled: 0};
+  const {page, errors, writes} = await openPage(t, {statusFixtures: {
+    '111': {products: [pending], trash: [manual, ...passive], counts},
+    '222': {trash: [manual], counts: {...counts, notOnSale: 1, notOnSalePassive: 0}},
+  }});
+  await page.evaluate(() => {
+    window.__copied = '';
+    Object.defineProperty(navigator, 'clipboard', {configurable: true, value: {
+      writeText: async text => { window.__copied = text; },
+    }});
+  });
+  const pendingRow = page.locator('tr[data-spu-id="11101"]');
+  await pendingRow.getByRole('cell', {name: '新品待出数（刚加站，流量页尚未出数）'}).waitFor();
+  assert.doesNotMatch(await pendingRow.innerText(), /未开启/);
+  const trash = page.getByRole('button', {name: /^垃圾堆 · 不在售/});
+  await trash.click();
+  const filters = page.getByRole('group', {name: '下架分类筛选'});
+  const all = filters.getByRole('button', {name: '全部（53）', exact: true});
+  const manualFilter = filters.getByRole('button', {name: '主动下架（1）', exact: true});
+  const passiveFilter = filters.getByRole('button', {name: '被动下架 · 平台消亡（52）', exact: true});
+  assert.equal(await all.getAttribute('aria-pressed'), 'true');
+  await manualFilter.click();
+  const rows = page.locator('tr[data-spu-id]');
+  assert.deepEqual(await rows.evaluateAll(elements => elements.map(row => row.dataset.spuId)), ['90001']);
+  await rows.getByText('主动下架', {exact: true}).waitFor();
+  await passiveFilter.click();
+  assert.equal(await page.getByLabel('商品状态每页条数').inputValue(), '50');
+  assert.equal(await rows.count(), 50);
+  const first = rows.first();
+  assert.equal(await first.locator('img').getAttribute('src'), 'https://example.com/product.png');
+  const firstRowText = await first.innerText();
+  for (const text of ['类目：T恤', '申报价：¥23.00 ～ ¥26.00', '创建时间：2026-10-01', '加站时间：2026-10-03', '判定为平台消亡']) {
+    assert.ok(firstRowText.includes(text), text);
+  }
+  const tools = page.getByRole('group', {name: '商品状态批量选择'});
+  await tools.getByRole('button', {name: '全选当前筛选（52）', exact: true}).click();
+  await tools.getByText('已选 52 / 52 条', {exact: true}).waitFor();
+  await tools.getByRole('button', {name: '复制本页 SPU（50）', exact: true}).click();
+  assert.equal(await page.evaluate(() => window.__copied), passive.slice(0, 50).map(row => row.spuId).join('\n'));
+  await tools.getByRole('button', {name: '下一页', exact: true}).click();
+  await tools.getByRole('button', {name: '复制本页 SKC（2）', exact: true}).click();
+  assert.equal(await page.evaluate(() => window.__copied), '94050\n94051');
+  await page.getByRole('button', {name: '在售 1', exact: true}).click();
+  await trash.click();
+  assert.equal(await all.getAttribute('aria-pressed'), 'true');
+  await passiveFilter.click();
+  await page.getByLabel('商品状态店铺', {exact: true}).selectOption('222');
+  const newShopAll = filters.getByRole('button', {name: '全部（1）', exact: true});
+  assert.equal(await newShopAll.getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(await rows.evaluateAll(elements => elements.map(row => row.dataset.spuId)), ['90001']);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(writes, []);
+});
 
 test('date nodes group by SPU, combine with dates and existing filters, and clear together', async t => {
   const {page, errors, writes} = await openPage(t);

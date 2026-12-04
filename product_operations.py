@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 import activity_jobs
@@ -17,6 +17,9 @@ SALE_LABELS = {"on_sale": "在售", "not_on_sale": "不在售", "unknown": "在�
 COLLECTION_INTERVAL_MINUTES = 120
 # Snapshot validity is independent from the two-hour collection schedule.
 FRESHNESS_WINDOW_MINUTES = 12 * 60
+PASSIVE_DELIST_AGE_DAYS = 21
+BEIJING_TZ = timezone(timedelta(hours=8))
+PASSIVE_DELIST_LABEL = "被动下架（平台消亡）"
 BOOST_LABELS = {"enabled": "加速中", "eligible": "待开启", "max_eligible": "Max 待开启",
                 "disabled": "未开启", "unknown": "待确认"}
 BOOST_SWITCH_LABELS = {"enabled": "已开启", "disabled": "未开启", "unknown": "待确认"}
@@ -164,6 +167,8 @@ def accelerator_targets(connect, mall_id, now=None):
 
 def resolve_effective_accelerator(product):
     """Prefer the fresh aggregate, then a unanimous known observation."""
+    if product.get("fluxNewProductPending") is True:
+        return "unknown", False
     boost = product.get("acceleratorStatus")
     if boost and boost != "unknown":
         return boost, False
@@ -186,6 +191,39 @@ def accelerator_switch_status(observations):
 TRAFFIC_ATTENTION_SOURCE = "temu_native_flow_limit_v1"
 FLOW_LIMIT_LABELS = {0: "无商品流量待关注标记", 1: "商品流量预测将下滑",
                      2: "商品流量待关注", 3: "商品流量近期有下滑"}
+
+
+def _is_flux_absent(item):
+    if resolve_effective_accelerator(item)[0] == "enabled":
+        return False
+    observations = []
+    for row in item["accelerators"]:
+        if row.get("siteName") != "美国站":
+            continue
+        page = urlparse(str(row.get("sourceUrl") or ""))
+        if (page.scheme, page.netloc, page.path) == (
+                "https", "agentseller-us.temu.com", "/main/flux-analysis"):
+            stamp = _time(row.get("_captured"))
+            if stamp is None:
+                return False
+            observations.append((stamp, row))
+    if not observations:
+        return False
+    latest = max(stamp for stamp, _ in observations)
+    rows = [row for stamp, row in observations if stamp == latest]
+    if any(row["freshness"]["stale"] is True or row.get("status") == "enabled"
+           or row.get("fluxListed") is True or row.get("trafficAttentionSource") == TRAFFIC_ATTENTION_SOURCE
+           for row in rows):
+        return False
+    # Prefer explicit membership over the legacy inference within the same batch.
+    explicit = [row for row in rows if "fluxListed" in row]
+    if explicit:
+        return all(row["fluxListed"] is False and row.get("fluxFallbackChecked", True) is True
+                   for row in explicit)
+    return any(row.get("status") == "disabled" and row.get("trafficAttention") is None
+               and row.get("flowLimitStatus") is None and row.get("trafficAttentionSource") == ""
+               and '完整“流量加速中”集合已核对' in str(row.get("evidence") or "")
+               for row in rows)
 
 
 def traffic_attention_state(observations, now=None):
@@ -421,11 +459,38 @@ def _site_join_observation(row):
     return value, instant if collector.valid_site_join_time(instant) else ""
 
 
+def _activity_history_dates(rows):
+    earliest_by_sku = {}
+    for record in rows:
+        activity = json.loads(record["payload"])
+        key = tuple(str(activity.get(field) or "") for field in ("spuId", "skcId", "skuId"))
+        for field in ("enrollTime", "sessionStartTime"):
+            instant = _time(activity.get(field))
+            if instant:
+                observed = instant.astimezone(BEIJING_TZ).date()
+                if key not in earliest_by_sku or observed < earliest_by_sku[key]:
+                    earliest_by_sku[key] = observed
+    return earliest_by_sku
+
+
+def _product_age(item, created, activity_dates, today):
+    history = min((activity_dates[key] for sku in item["skus"]
+                   if (key := (item["spuId"], sku["skcId"], sku["skuId"])) in activity_dates), default=None)
+    candidates = [(observed, source) for observed, source in (
+        (collector.parse_site_join_date(item["siteJoinDate"]), "site_join"),
+        (created, "product_create"), (history, "activity_history")) if observed is not None]
+    observed, source = min(candidates, key=lambda entry: entry[0]) if candidates else (None, "")
+    return {"productCreatedDate": created.isoformat() if created else "",
+            "productAgeDate": observed.isoformat() if observed else "",
+            "productAgeSource": source, "productAgeDays": max(0, (today - observed).days) if observed else None}
+
+
 def state(connect, mall_id):
     mall = str(mall_id or "").strip()
     if not re.fullmatch(r"\d{1,40}", mall):
         raise ValueError("请选择有效店铺")
     now = datetime.now(timezone.utc)
+    today = now.astimezone(BEIJING_TZ).date()
     with connect() as db:
         category_config = product_rules.load(db, mall)
         presets = price_review.effective_presets(db, mall)
@@ -434,6 +499,10 @@ def state(connect, mall_id):
         current = [product_rules.enrich_platform_category(row, product_scope, mall)
                    for row in _rows(db, "products", mall)]
         activities = _rows(db, "activities", mall)
+        # The current activity snapshot drives enrollment status. Archived rows
+        # can independently establish the age of the exact same SKU.
+        activity_dates = _activity_history_dates(db.execute(
+            "SELECT payload FROM collector_records WHERE dataset='activities' AND mall_id=?", (mall,)))
         boosts = _rows(db, "accelerators", mall)
         flux_joins = {row["spu_id"]: (row["captured"], (row["join_date"], row["join_time"]))
                       for row in db.execute("""SELECT spu_id, join_date, join_time, captured
@@ -484,7 +553,7 @@ def state(connect, mall_id):
                 flux_joins[spu] = row["_captured"], observed
 
     grouped = {}
-    catalog_joins = {}
+    catalog_joins, created_dates = {}, {}
     for row in current:
         spu = str(row.get("spuId") or "")
         if not spu:
@@ -495,6 +564,9 @@ def state(connect, mall_id):
         sale = sale_state(row, product_scope)
         if sale == "on_sale" or (sale == "not_on_sale" and item["saleStatus"] == "unknown"):
             item["saleStatus"] = sale
+        created = collector.parse_site_join_date(row.get("productCreatedDate"))
+        if created and (spu not in created_dates or created < created_dates[spu]):
+            created_dates[spu] = created
         if sale != "on_sale":
             continue
         observed = _site_join_observation(row)
@@ -525,7 +597,7 @@ def state(connect, mall_id):
             "activities": linked, "freshness": freshness(row["_captured"], now),
         })
 
-    # A successful full on-sale snapshot is the only absence evidence.
+    # A successful full on-sale snapshot can establish catalog absence.
     if product_scope and product_scope["meta"].get("complete") is True and product_scope["meta"].get("source") == "browser_extension" and str(product_scope["meta"].get("source_mall_id") or "") == mall and product_scope["meta"].get("sale_scope", "on_sale") == "on_sale":
         for spu in known_skcs_by_spu.keys() - grouped.keys():
             grouped[spu] = {"spuId": spu, "saleStatus": "not_on_sale", "skus": [], "images": []}
@@ -546,12 +618,16 @@ def state(connect, mall_id):
             compact = {"spuId": item["spuId"], "saleStatus": sale, "saleStatusLabel": SALE_LABELS[sale],
                        "captured": product_scope["captured"] if product_scope else "",
                        "skcIds": sorted(known_skcs_by_spu.get(item["spuId"], set()))}
-            (trash if sale == "not_on_sale" else pending).append(compact)
+            if sale == "not_on_sale":
+                trash.append({**compact, "trashType": "manual_delisted", "trashTypeLabel": "主动下架"})
+            else:
+                pending.append(compact)
             continue
         item["skus"].sort(key=lambda sku: (sku["skcId"], sku["specification"], sku["skuId"]))
         item["skcIds"] = sorted({sku["skcId"] for sku in item["skus"] if sku.get("skcId")})
         spu = item["spuId"]
         item.update(_site_join_state(catalog_joins.get(spu), flux_joins[spu][1] if spu in flux_joins else None))
+        item.update(_product_age(item, created_dates.get(spu), activity_dates, today))
         item.update(product_rules.classify(item["skus"], category_config))
         item["categoryOverride"] = category_config["overrides"].get(item["spuId"], {}).get("category", "")
         if item["categoryOverride"]:
@@ -579,7 +655,36 @@ def state(connect, mall_id):
         item["acceleratorStatusLabel"] = BOOST_LABELS.get(item["acceleratorStatus"], "待确认")
         item["acceleratorSwitchStatus"] = accelerator_switch_status(item["accelerators"])
         item["acceleratorSwitchStatusLabel"] = BOOST_SWITCH_LABELS[item["acceleratorSwitchStatus"]]
+        flux_absent = _is_flux_absent(item)
+        age_days = item["productAgeDays"]
+        if flux_absent and age_days is None:
+            item.update(fluxNewProductPending=False, fluxStatus="missing_age_unknown")
+            if item["acceleratorStatus"] == "disabled":
+                item["acceleratorStatusLabel"] = item["acceleratorSwitchStatusLabel"] = "流量页未查到·待核对"
+        elif flux_absent and age_days < PASSIVE_DELIST_AGE_DAYS:
+            item.update(fluxNewProductPending=True, fluxStatus="new_pending",
+                        acceleratorStatus="unknown", acceleratorStatusLabel="新品待出数",
+                        acceleratorSwitchStatus="unknown", acceleratorSwitchStatusLabel="新品待出数")
         _evaluate_prices(item, presets, category_config["rules"])
+        if flux_absent and age_days is not None and age_days >= PASSIVE_DELIST_AGE_DAYS:
+            captures = [row["_captured"] for row in item["accelerators"]]
+            captures.extend(sku["freshness"]["captured"] for sku in item["skus"])
+            if product_scope:
+                captures.append(product_scope["captured"])
+            captured = max((value for value in captures if _time(value)), key=_time, default="")
+            trash.append({
+                **{field: item[field] for field in (
+                    "spuId", "skcIds", "categoryName", "matchedPresetName", "minDeclaredPrice",
+                    "maxDeclaredPrice", "activityNames", "siteJoinDate", "productCreatedDate",
+                    "productAgeDate", "productAgeSource", "productAgeDays")},
+                "saleStatus": "not_on_sale", "saleStatusLabel": PASSIVE_DELIST_LABEL,
+                "trashType": "platform_vanished", "trashTypeLabel": PASSIVE_DELIST_LABEL,
+                "captured": captured, "images": [image for image in item["images"]
+                                                 if re.match(r"^https://[^/\s?#]+", image)][:1],
+                "vanishedReason": (f"已上架/创建 {age_days} 天（{item['productAgeDate']}），"
+                                   "美国站流量分析近1日/近30日/实时均查无此品，判定为平台消亡"),
+            })
+            continue
         attention = traffic_attention_state(item["accelerators"], now)
         item["trafficAttentionStatus"] = attention["status"]
         item["trafficAttentionFreshness"] = attention["freshness"]
@@ -604,6 +709,7 @@ def state(connect, mall_id):
     join_conflicts = sum(p["siteJoinConflict"] for p in active)
     join_observed = sum(join_dates.values())
     price_tiers = Counter(p["priceTier"] for p in active)
+    trash_types = Counter(p["trashType"] for p in trash)
     return {
         "success": True, "mallId": mall, "generatedAt": now.isoformat(),
         "products": active, "trash": trash, "pending": pending, "categoryConfig": category_config,
@@ -617,6 +723,8 @@ def state(connect, mall_id):
         "siteJoinNodes": [{"date": value, "count": count, "isBatch": count >= 2}
                           for value, count in sorted(join_dates.items(), reverse=True)],
         "counts": {"onSale": len(active), "notOnSale": len(trash), "unknown": len(pending),
+                   "notOnSaleManual": trash_types["manual_delisted"],
+                   "notOnSalePassive": trash_types["platform_vanished"],
                    "platformCategorized": official_count, "platformCategoryMissing": official_missing,
                    "platformCategoryConflicts": official_conflicts,
                    "skus": sum(p["skuCount"] for p in active),

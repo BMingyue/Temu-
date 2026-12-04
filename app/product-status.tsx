@@ -9,6 +9,13 @@ import {useWorkbenchMode} from './workbench-mode';
 import {BatchSelectionTools,useBatchSelection} from './batch-selection';
 import CollectorProgress, {useCollectorControl, wakeCollector, mallClient} from './collector-progress';
 type Row=Record<string,any>;
+type TrashFilter='all'|'manual_delisted'|'platform_vanished';
+const trashFilters=[
+ {id:'all',label:'全部',countKey:'notOnSale'},
+ {id:'manual_delisted',label:'主动下架',countKey:'notOnSaleManual'},
+ {id:'platform_vanished',label:'被动下架 · 平台消亡',countKey:'notOnSalePassive'},
+] as const;
+const trashTypeOf=(row:Row)=>row.trashType==='platform_vanished'?'platform_vanished':'manual_delisted';
 const stamp=(value:any)=>value?new Date(value).toLocaleString('zh-CN'):'尚未采集';
 const friendlySyncText=(value:any)=>String(value||'')
  .replace(/Failed to fetch/gi,'本地连接短暂中断，待后台自动重试')
@@ -62,6 +69,7 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
  const showSync=mode==='sync';
  const [mall,setMall]=useState(preferredMall),[shops,setShops]=useState<Row[]>([]),[data,setData]=useState<Row|null>(null);
  const [query,setQuery]=useState(''),[pool,setPool]=useState('on_sale'),[category,setCategory]=useState(''),[platformCategory,setPlatformCategory]=useState(''),[activity,setActivity]=useState('all'),[boost,setBoost]=useState('all');
+ const [trashFilter,setTrashFilter]=useState<TrashFilter>('all');
  const [joinDates,setJoinDates]=useState<string[]>([]);
  const [joinStart,setJoinStart]=useState(''),[joinEnd,setJoinEnd]=useState('');
  const [showSingleDateNodes,setShowSingleDateNodes]=useState(false);
@@ -94,6 +102,7 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
  },[]);
  useEffect(()=>{
   setCategory('');setPlatformCategory('');setBatchCategory('');
+  setTrashFilter('all');
   clearJoinFilters();clearPriceFilters();setShowSingleDateNodes(false);setPriceScope(null);
  },[mall,pool,clearJoinFilters,clearPriceFilters]);
  const categories=useMemo(()=>{
@@ -114,8 +123,16 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
   if(!data||data.mallId!==mall)return [];
   const source:Row[]=pool==='on_sale'?data.products:pool==='not_on_sale'?data.trash:data.pending;
   const term=query.trim().toLowerCase();
-  return (source||[]).filter(row=>(!term||[row.spuId,row.categoryName,platformLabel(row),row.platformCategoryId,...skcIdsOf(row),...(row.skus||[]).flatMap((sku:Row)=>[sku.skuId,sku.skcId,sku.skuCode,sku.specification]),...(row.activityNames||[])].join(' ').toLowerCase().includes(term))&&(pool!=='on_sale'||(!category||(row.categoryName||'未分类')===category)&&(!platformCategory||platformLeaf(row).key===platformCategory)&&(activity==='all'||row.activityStatus===activity)&&(boost==='all'||row.acceleratorSwitchStatus===boost)));
- },[data,mall,pool,category,platformCategory,query,activity,boost]);
+  return (source||[]).filter(row=>{
+   if(pool==='not_on_sale'&&trashFilter!=='all'&&trashTypeOf(row)!==trashFilter)return false;
+   if(term&&![row.spuId,row.categoryName,platformLabel(row),row.platformCategoryId,...skcIdsOf(row),
+    ...(row.skus||[]).flatMap((sku:Row)=>[sku.skuId,sku.skcId,sku.skuCode,sku.specification]),
+    ...(row.activityNames||[])].join(' ').toLowerCase().includes(term))return false;
+   return pool!=='on_sale'||(!category||(row.categoryName||'未分类')===category)
+    &&(!platformCategory||platformLeaf(row).key===platformCategory)
+    &&(activity==='all'||row.activityStatus===activity)&&(boost==='all'||row.acceleratorSwitchStatus===boost);
+  });
+ },[data,mall,pool,trashFilter,category,platformCategory,query,activity,boost]);
  const {joinNodes,missingJoins}=useMemo(()=>{
   const counts=new Map<string,number>();
   let missingJoins=0;
@@ -167,7 +184,7 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
  },[joinCandidates,pool,low,high,invalidPriceFormat,invalidPriceOrder,selectedPriceTiers,needsAdjustment]);
  const toggleJoinDate=(date:string)=>setJoinDates(dates=>dates.includes(date)?dates.filter(value=>value!==date):[...dates,date].sort());
  const togglePriceTier=(tier:PriceTier)=>setSelectedPriceTiers(tiers=>tiers.includes(tier)?tiers.filter(value=>value!==tier):[...tiers,tier]);
- const batch=useBatchSelection(rows,JSON.stringify([mall,pool,category,platformCategory,query,activity,boost,
+ const batch=useBatchSelection(rows,JSON.stringify([mall,pool,trashFilter,category,platformCategory,query,activity,boost,
   joinDates,joinStart,joinEnd,selectedPriceTiers,needsAdjustment,minPrice,maxPrice]),row=>String(row.spuId));
  const selected=batch.selectedRows.map(row=>String(row.spuId));
  const canBatch=pool==='on_sale'&&data?.mallId===mall&&!!data?.categoryConfig;
@@ -304,6 +321,12 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
      <select aria-label="加速器状态筛选" value={boost} onChange={event=>setBoost(event.target.value)}><option value="all">全部加速器状态</option><option value="enabled">已开启</option><option value="disabled">未开启</option><option value="unknown">待确认</option></select>
     </>}
    </div>
+   {pool==='not_on_sale'&&data?.mallId===mall&&<div className="site-join-controls" role="group" aria-label="下架分类筛选">
+    {trashFilters.map(({id,label,countKey})=><button type="button" className="site-join-chip" key={id}
+     aria-pressed={trashFilter===id} onClick={()=>setTrashFilter(id)}>
+     {label}（{data.counts[countKey]??(data.trash||[]).filter((row:Row)=>id==='all'||trashTypeOf(row)===id).length}）
+    </button>)}
+   </div>}
    {pool==='on_sale'&&data?.mallId===mall&&<fieldset className="site-join-filter" aria-label="加站时间筛选">
     <legend>加站时间 · 智能时间节点（北京时间）</legend>
     <div className="site-join-controls">
@@ -362,19 +385,42 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
    </div>}
    {pool==='on_sale'&&priceScope?.mall===mall&&<PriceAdjustmentModal {...priceScope} onClose={()=>setPriceScope(null)}/>}
    {professional&&pool==='on_sale'&&selected.length>0&&<p className="panelnote">已勾选 {selected.length} 个 SPU。每次最多修改 500 个商品的本地类目，保留已维护规格。</p>}
-    {pool==='not_on_sale'&&<p className="panelnote">显示 SPU、已知 SKC 与不在售状态。未出现在最新完整在售快照中的已知商品归入此处，再次上架后自动回到在售池。</p>}
    {!data?<p>{mall?'正在读取商品状态…':'请先选择店铺。'}</p>:!rows.length?<p>当前筛选没有商品。</p>:<>
-    <div className="tablewrap"><table><thead><tr><th>选择</th><th>SPU</th><th>在售状态</th>{pool==='on_sale'?<><th>活动</th><th>流量加速器</th><th>规格与价格</th></>:<th>状态更新时间</th>}</tr></thead><tbody>
-    {batch.visibleRows.map(row=>{const skcIds=skcIdsOf(row);return <tr key={row.spuId} data-spu-id={row.spuId} data-category={row.categoryName||undefined} data-batch-selected={batch.isSelected(row)}>
+    <div className="tablewrap"><table><thead><tr><th>选择</th><th>SPU</th><th>{pool==='not_on_sale'?'下架分类':'在售状态'}</th>{pool==='on_sale'?<><th>活动</th><th>流量加速器</th><th>规格与价格</th></>:<th>状态更新时间</th>}</tr></thead><tbody>
+    {batch.visibleRows.map(row=>{
+     const skcIds=skcIdsOf(row);
+     const passiveTrash=pool==='not_on_sale'&&trashTypeOf(row)==='platform_vanished';
+     return <tr key={row.spuId} data-spu-id={row.spuId} data-category={row.categoryName||undefined} data-batch-selected={batch.isSelected(row)}>
      <td><input className="batch-row-check" type="checkbox" aria-label={`选择商品状态 SPU ${row.spuId}`} checked={batch.isSelected(row)} onChange={event=>batch.toggle(row,event.target.checked)}/></td>
-     <td>{row.images?.[0]&&<img className="feature-thumb" src={row.images[0]} alt="" loading="lazy"/>}<div>{row.spuId}</div>{skcIds.length>0&&<small className="panelnote" style={{display:'block',overflowWrap:'anywhere'}}>SKC {skcIds.join(' / ')}</small>}{pool==='on_sale'&&<><span className="tag" title={row.categorySourceLabel}>{row.categoryName||'未分类'}</span><small className="panelnote" style={{display:'block'}}>{row.categorySourceLabel}</small><small className="panelnote" style={{display:'block',maxWidth:300,overflowWrap:'anywhere'}}>{row.platformCategoryConflict?'平台类目冲突，待核对':platformLabel(row)?'平台：'+platformLabel(row):'平台类目待采集'}{row.platformCategoryId?<><br/>类目 ID {row.platformCategoryId}</>:null}</small><small className="site-join-source">加站时间：{row.siteJoinDate||'待采集'}{row.siteJoinDate&&row.siteJoinSourceLabel&&<> · {row.siteJoinSourceLabel}{row.siteJoinConflict&&'，待核对'}</>}</small><Button variant="ghost" onClick={()=>setEditingProduct(row)}>维护商品</Button></>}</td>
-     <td><span className={'tag '+(pool==='on_sale'?'green':'')}>{row.saleStatusLabel}</span>{row.freshness?.stale&&<p className="panelnote">在售快照较旧</p>}</td>
+     <td>
+      {row.images?.[0]&&<img className="feature-thumb" src={row.images[0]} alt="" loading="lazy"/>}
+      <div>{row.spuId}</div>
+      {skcIds.length>0&&<small className="panelnote" style={{display:'block',overflowWrap:'anywhere'}}>SKC {skcIds.join(' / ')}</small>}
+      {passiveTrash&&<>
+       {row.categoryName&&<small className="site-join-source">类目：{row.categoryName}</small>}
+       {row.minDeclaredPrice!=null&&row.maxDeclaredPrice!=null&&<small className="site-join-source">申报价：{declaredPriceRange(row)}</small>}
+      </>}
+      {pool==='on_sale'&&<>
+       <span className="tag" title={row.categorySourceLabel}>{row.categoryName||'未分类'}</span>
+       <small className="panelnote" style={{display:'block'}}>{row.categorySourceLabel}</small>
+       <small className="panelnote" style={{display:'block',maxWidth:300,overflowWrap:'anywhere'}}>{row.platformCategoryConflict?'平台类目冲突，待核对':platformLabel(row)?'平台：'+platformLabel(row):'平台类目待采集'}{row.platformCategoryId?<><br/>类目 ID {row.platformCategoryId}</>:null}</small>
+       <small className="site-join-source">加站时间：{row.siteJoinDate||'待采集'}{row.siteJoinDate&&row.siteJoinSourceLabel&&<> · {row.siteJoinSourceLabel}{row.siteJoinConflict&&'，待核对'}</>}</small>
+       <Button variant="ghost" onClick={()=>setEditingProduct(row)}>维护商品</Button>
+      </>}
+     </td>
+     <td><span className={'tag '+(pool==='on_sale'?'green':passiveTrash?'amber':'')}>
+      {pool==='not_on_sale'?(row.trashTypeLabel||(passiveTrash?'被动下架（平台消亡）':'主动下架')):row.saleStatusLabel}
+     </span>
+      {passiveTrash&&row.vanishedReason&&<p className="panelnote">{row.vanishedReason}</p>}
+      {row.freshness?.stale&&<p className="panelnote">在售快照较旧</p>}
+     </td>
      {pool==='on_sale'?<>
       <td><span className={'tag '+(row.activityStatus==='enrolled'?'green':'amber')}>{row.activityStatusLabel}</span>{row.activityNames.map((name:string)=><div key={name}>{name}</div>)}</td>
-      <td><span className={'tag '+(row.acceleratorSwitchStatus==='enabled'?'green':'amber')}>{row.acceleratorSwitchStatusLabel||'待确认'}</span>
+      <td>{row.fluxNewProductPending?<span className="tag amber">新品待出数（刚加站，流量页尚未出数）</span>:<>
+       <span className={'tag '+(row.acceleratorSwitchStatus==='enabled'?'green':'amber')}>{row.acceleratorSwitchStatusLabel||'待确认'}</span>
        {(row.accelerators||[]).map((entry:Row,index:number)=><p className="panelnote" key={index}>{entry.siteName} · {entry.statusLabel}{entry.freshness.stale?'（较旧）':''}<br/>{entry.status==='unknown'&&entry.evidence?<>{entry.evidence}<br/></>:null}{entry.priceKind==='offer'?'开启报价':'开启后价格'}：{money(entry.price,entry.currency)}{entry.skuId?' · SKU '+entry.skuId:''}<br/>{stamp(entry.freshness.captured)}</p>)}
        {!row.accelerators.length&&<p className="panelnote">开启后价格待采集</p>}
-      </td>
+      </>}</td>
       <td>{row.priceTierLabel&&<>
        <span className={'tag '+(row.priceTier==='below_bare'?'red':
         row.priceTier==='activity_eligible'||row.priceTier==='dual_boost_active'?'green':'amber')}
@@ -394,7 +440,12 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
         </td><td>{row.accelerators.filter((entry:Row)=>entry.skuId===sku.skuId&&entry.price!=null).length?row.accelerators.filter((entry:Row)=>entry.skuId===sku.skuId&&entry.price!=null).map((entry:Row,index:number)=><div key={index}>{entry.siteName} · {money(entry.price,entry.currency)}<br/><small>{entry.priceKind==='offer'?'开启报价':'开启后价格'}{entry.freshness.stale?' · 较旧':''}</small></div>):'待采集'}</td></tr>)}
        </tbody></table>
       </details></td>
-     </>:<td>{stamp(row.captured)}</td>}
+     </>:<td>{stamp(row.captured)}
+      {passiveTrash&&<>
+       {row.productCreatedDate&&<small className="site-join-source">创建时间：{row.productCreatedDate}</small>}
+       {row.siteJoinDate&&<small className="site-join-source">加站时间：{row.siteJoinDate}</small>}
+      </>}
+     </td>}
     </tr>})}
     </tbody></table></div>
     {batch.pageCount>1&&<div className="buttons"><Button variant="outline" aria-label="底部上一页" disabled={batch.page<=1} onClick={()=>batch.setPage(batch.page-1)}>上一页</Button><span>第 {batch.page} / {batch.pageCount} 页 · {batch.pageStart}–{batch.pageEnd} / {batch.totalVisible} 个 SPU</span><Button variant="outline" aria-label="底部下一页" disabled={batch.page>=batch.pageCount} onClick={()=>batch.setPage(batch.page+1)}>下一页</Button></div>}

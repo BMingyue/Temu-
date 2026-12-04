@@ -149,9 +149,13 @@
       active.add(productId);
     }
     if(items.length!==total)throw Error("加速器小批列表未读全：已返回 "+items.length+" / "+total+"，不能判定未开启");
+    const fluxSeen=new Set(active);
     const attention=new Map();
     const siteJoinBySpu=new Map();
     const siteJoinFields=new Map();
+    if(payload.includeSiteJoinFallback===true && payload.includeTrafficAttention!==true){
+      throw Error("流量补查需要先核对近1日流量分析列表");
+    }
     if(payload.includeTrafficAttention===true){
       // Read native rows without growing/eligibility/warning filters. Membership
       // in the separate enabled set cannot establish this independent badge.
@@ -186,6 +190,7 @@
         for(const key of ["mallId","mall_id"]){
           if(Object.hasOwn(item,key)&&id(item[key])!==mall)throw Error("流量待关注原生商品行店铺不匹配");
         }
+        fluxSeen.add(productId);
         const code=Object.hasOwn(item,"flowLimitStatus")&&Number.isInteger(item.flowLimitStatus)&&Object.hasOwn(ATTENTION_LABELS,item.flowLimitStatus)?item.flowLimitStatus:null;
         rememberFlowSiteJoinSchema(item,siteJoinFields);
         const siteJoin = readSiteJoin(item,FLOW_SITE_JOIN_KEYS,"temu_flux_list_site_join_v1");
@@ -193,48 +198,70 @@
         if(siteJoin)siteJoinBySpu.set(productId,siteJoin);
       }
       if(payload.includeSiteJoinFallback===true){
-        // timeDimension=1 (近1日) omits zero-view or brand-new today items;
-        // best-effort read firstBindSiteTime from 近30日 (5) then 实时 (0) without touching badges.
-        let missingSiteJoin=productIds.filter(pid=>!siteJoinBySpu.has(pid));
+        // Search both remaining windows for unseen products and missing join dates.
+        // A failed join-date lookup is harmless after presence has been confirmed.
+        let completedFallbacks=0;
         for(const [dim,dimLabel] of [[5,"近30日加站时间补查"],[0,"实时加站时间补查"]]){
-          if(!missingSiteJoin.length)break;
+          const missing=productIds.filter(pid=>!fluxSeen.has(pid)||!siteJoinBySpu.has(pid));
+          if(!missing.length)break;
           let fallbackResponse;
           try{
-            fallbackResponse=await postFn(ENDPOINT,{pageSize:PAGE_SIZE,pageNumber:1,timeDimension:dim,productIdList:missingSiteJoin.map(Number),siteIdList:[US_SITE]},{...headers},{label:dimLabel});
-          }catch{continue;}
+            fallbackResponse=await postFn(ENDPOINT,{pageSize:PAGE_SIZE,pageNumber:1,timeDimension:dim,productIdList:missing.map(Number),siteIdList:[US_SITE]},{...headers},{label:dimLabel});
+          }catch{
+            assertContext();
+            continue;
+          }
           assertContext();
           const fval=fallbackResponse?.result;
           if(!object(fallbackResponse)||fallbackResponse.success!==true||!object(fval)||!Array.isArray(fval.pageItems))continue;
+          if(fval.total!==fval.pageItems.length||fval.total>missing.length||
+             (Object.hasOwn(fval,"pageNumber")&&fval.pageNumber!==1)||(Object.hasOwn(fval,"pageSize")&&fval.pageSize!==PAGE_SIZE))continue;
           let scopeOk=true;
           for(const scope of [fallbackResponse,fval]){
             for(const key of ["mallId","mall_id"])if(Object.hasOwn(scope,key)&&id(scope[key])!==mall)scopeOk=false;
-            if((Object.hasOwn(scope,"siteId")&&scope.siteId!==US_SITE)||(Object.hasOwn(scope,"siteName")&&!usSiteName(scope.siteName)))scopeOk=false;
+            if((Object.hasOwn(scope,"siteId")&&scope.siteId!==US_SITE)||(Object.hasOwn(scope,"siteName")&&!usSiteName(scope.siteName))||
+               (Object.hasOwn(scope,"siteIdList")&&(!Array.isArray(scope.siteIdList)||scope.siteIdList.length!==1||scope.siteIdList[0]!==US_SITE)))scopeOk=false;
           }
           if(!scopeOk)continue;
-          const wanted=new Set(missingSiteJoin);
+          const wanted=new Set(missing),found=new Map();
           for(const item of fval.pageItems){
             if(!object(item))continue;
             const pid=id(item.productId);
-            if(!pid||!wanted.has(pid)||item.siteId!==US_SITE||!usSiteName(item.siteName))continue;
+            if(!pid||!wanted.has(pid)||found.has(pid)||item.siteId!==US_SITE||!usSiteName(item.siteName))continue;
             if(["mallId","mall_id"].some(key=>Object.hasOwn(item,key)&&id(item[key])!==mall))continue;
+            found.set(pid,item);
+          }
+          if(found.size!==fval.total)continue;
+          completedFallbacks++;
+          for(const [pid,item] of found){
+            fluxSeen.add(pid);
             rememberFlowSiteJoinSchema(item,siteJoinFields);
             const siteJoin=readSiteJoin(item,FLOW_SITE_JOIN_KEYS,"temu_flux_list_site_join_v1");
             if(siteJoin)siteJoinBySpu.set(pid,siteJoin);
           }
-          missingSiteJoin=productIds.filter(pid=>!siteJoinBySpu.has(pid));
+        }
+        if(completedFallbacks!==2 && productIds.some(pid=>!fluxSeen.has(pid))){
+          throw Error("流量分析近30日或实时补查未确认同店美国站完整结果，本批未保存");
         }
       }
     }
     const diagnostics=[];
     const rows=productIds.map(productId=>{
-      const enabled=active.has(productId),message=enabled?
-        "商品信息存在“流量加速中”标志：原生 flowGrowStatus=1":
-        "本批同店美国站完整“流量加速中”集合已核对；商品不在集合，按用户确认的标志规则判为未开启";
+      const enabled=active.has(productId);
+      const fluxListed=fluxSeen.has(productId);
+      const fluxFallbackChecked=payload.includeSiteJoinFallback===true;
+      let message="本批同店美国站完整“流量加速中”集合已核对；商品不在集合，按用户确认的标志规则判为未开启";
+      if(enabled)message="商品信息存在“流量加速中”标志：原生 flowGrowStatus=1";
+      else if(!fluxListed && payload.includeTrafficAttention===true){
+        message=fluxFallbackChecked ?
+          "本批同店美国站流量分析列表未查到此商品（近1日/近30日/实时均无记录）" :
+          "本批同店美国站近1日流量分析列表未查到此商品";
+      }
       diagnostics.push({spuId:productId,code:enabled?"badge_present":"badge_absent",message});
       const code=attention.get(productId)??null;
       const siteJoin=siteJoinBySpu.get(productId);
       return {mallId:mall,spuId:productId,skcId:"",skuId:"",siteId:US_SITE,siteName:"美国站",status:enabled?"enabled":"disabled",
-        sourceUrl:ORIGIN+PATH,evidence:message,
+        sourceUrl:ORIGIN+PATH,evidence:message,fluxListed,fluxFallbackChecked,
         ...siteJoin,
         ...(payload.includeTrafficAttention===true?{trafficAttention:code===null?null:code===2,flowLimitStatus:code,
           trafficAttentionSource:code===null?"":ATTENTION_RULE,trafficAttentionLabel:code===null?"":ATTENTION_LABELS[code]}:{})};

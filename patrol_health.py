@@ -117,10 +117,11 @@ def health_anomalies(connect, mall_id, data=None):
         strategy = product.get('strategy') or {}
         reasons = []
         if activity == 'enrolled':
-            if boost == 'unknown':
-                reasons.append('加速器状态无法确认')
-            elif boost != 'enabled':
-                reasons.append('有活动无加速器')
+            if product.get('fluxNewProductPending') is not True:
+                if boost == 'unknown':
+                    reasons.append('加速器状态无法确认')
+                elif boost != 'enabled':
+                    reasons.append('有活动无加速器')
             if product.get('activityFreshness', {}).get('stale'):
                 reasons.append('活动记录过期/可能误报')
             if strategy.get('presetMatched'):

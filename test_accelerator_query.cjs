@@ -96,6 +96,40 @@ test('offer, Max, eligibility and unrelated merchant prices do not alter the bad
  for(const row of result.rows)for(const key of ['price','currency','priceKind','supplierPrice'])assert.equal(Object.hasOwn(row,key),false);
 });
 
+test('unfiltered windows establish presence independently of the accelerator and badge',async()=>{
+ const ids=['100001','100002','100003','100004','100005'];
+ const h=harness({payload:{productIds:ids,includeTrafficAttention:true,includeSiteJoinFallback:true},
+  post:async(_url,body)=>{
+   if(body.flowGrowStatus===1)return response([activeItem(100001)]);
+   if(body.timeDimension===1)return response([activeItem(100002,{flowGrowStatus:0,firstBindSiteTime:'2026-11-03'})]);
+   if(body.timeDimension===5)return response([activeItem(100003,{flowGrowStatus:0})]);
+   return response([activeItem(100004,{flowGrowStatus:0})]);
+  }});
+ const result=await h.run();
+ assert.deepEqual(plain(h.calls.map(([,body])=>[body.timeDimension,body.productIdList])),[
+  [1,ids.map(Number)],[1,ids.map(Number)],[5,[100001,100003,100004,100005]],[0,[100001,100003,100004,100005]],
+ ]);
+ assert.deepEqual(plain(result.rows.map(row=>[row.status,row.fluxListed,row.fluxFallbackChecked,row.trafficAttention])),[
+  ['enabled',true,true,null],['disabled',true,true,null],['disabled',true,true,null],
+  ['disabled',true,true,null],['disabled',false,true,null],
+ ]);
+ assert.equal(result.rows[4].evidence,'本批同店美国站流量分析列表未查到此商品（近1日/近30日/实时均无记录）');
+ assert.equal(result.total,1);
+});
+
+test('short, failed and wrong-site fallback results cannot establish absence',async()=>{
+ for(const invalid of [response([],1),{success:false},response([],0,{siteIdList:[101]})]){
+  const h=harness({payload:{includeTrafficAttention:true,includeSiteJoinFallback:true},
+   post:async(_url,body)=>body.timeDimension===5?invalid:response([])});
+  await assert.rejects(h.run(),/近30日或实时补查/);
+ }
+ const recent=harness({payload:{includeTrafficAttention:true},post:async()=>response([])});
+ const result=await recent.run();
+ assert.equal(result.rows[0].fluxListed,false);
+ assert.equal(result.rows[0].fluxFallbackChecked,false);
+ assert.equal(result.rows[0].evidence,'本批同店美国站近1日流量分析列表未查到此商品');
+});
+
 test('wrong page, unowned markers and non-US helper routes cannot issue a request',async()=>{
  for(const options of [
   {url:'https://agentseller.temu.com/main/flux-analysis?wb_accelerator_status=owned'},
