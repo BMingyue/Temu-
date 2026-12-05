@@ -436,13 +436,14 @@ test('all three forced stages wait for a refreshing seller source before verifyi
 });
 
 const acceleratorTargets=Array.from({length:337},(_,index)=>String(1000+index));
+const ACCELERATOR_BATCH_PAUSE_MS=350;
 
 test('accelerator finishes all 17 batches after source, silent tab and USER_INFO readiness flicker',async()=>{
   const h=await harness({targetIds:acceleratorTargets});
   h.setRedirect(false);
   let refreshed=false;
   h.onSleep(ms=>{
-    if(ms!==150 || refreshed)return;
+    if(ms!==ACCELERATOR_BATCH_PAUSE_MS || refreshed)return;
     const source=h.tabs.get(1);
     source.url=OTHER_SELLER+'/goods/list';
     source.status='loading';
@@ -464,7 +465,7 @@ test('accelerator trips immediately on a real login redirect before batch three'
   const h=await harness({targetIds:acceleratorTargets});
   h.setRedirect(false);
   h.onSleep(ms=>{
-    if(ms===150 && h.calls.filter(call=>call.command==='ACCELERATORS_QUERY').length===2){
+    if(ms===ACCELERATOR_BATCH_PAUSE_MS && h.calls.filter(call=>call.command==='ACCELERATORS_QUERY').length===2){
       Object.assign(h.tabs.get(h.created[0].id),{pendingUrl:AUTH,status:'loading'});
     }
   });

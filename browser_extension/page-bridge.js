@@ -580,6 +580,7 @@
     };
     const retryDelays = requestContext.priceBatch ? [750] : [5000, 10000, 20000, 30000, 45000];
     const visitorRetryDelays = requestContext.priceBatch ? [1500] : [30000, 60000];
+    const timeoutMs = requestContext.adsAuth ? 20000 : (guarded || requestContext.priceBatch || requestContext.guardShop) ? 30000 : 0;
     let lastError = "";
     let lastTechnicalInfo = "";
     for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
@@ -588,8 +589,9 @@
       try {
         const startedAt = performance.now();
         checkShop();
-        const response = await fetch(url, {credentials: "include", ...options,
-          ...(requestContext.adsAuth ? {signal:AbortSignal.timeout(20000)} : {})});
+        const signal = timeoutMs && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+          ? AbortSignal.timeout(timeoutMs) : null;
+        const response = await fetch(url, {credentials: "include", ...options, ...(signal ? {signal} : {})});
         status = response.status;
         const text = await response.text();
         const pathname = String(url).split("?")[0];
@@ -600,6 +602,9 @@
             /\/(?:auth|login|signin|authorize)(?:[/.?#_-]|$)/i.test(response.url||""))){
           throw Object.assign(Error("Temu 账号未登录或登录已失效，请重新登录"),
             requestContext.adsAuth ? {authExpired:true} : {authExpired:true,authUrl:response.url});
+        }
+        if (requestContext.expectedOrigin && new URL(response.url).origin !== requestContext.expectedOrigin) {
+          throw Error("订单列表响应来源不是美国站，本批未保存");
         }
         checkShop();
         if(guarded && data){
@@ -1533,7 +1538,7 @@
   function orderScope(mallId, requestHeaders, marker) {
     if (marker != null) {
       const page = new URL(location.href);
-      if (mallId == null || !marker || page.origin !== "https://agentseller.temu.com" || page.pathname !== "/mmsos/orders.html" ||
+      if (mallId == null || !marker || page.origin !== "https://agentseller-us.temu.com" || page.pathname !== "/mmsos/orders.html" ||
           page.searchParams.get("wb_auto_orders") !== marker) throw Error("订单辅助页已变化，本批未保存");
     }
     if (mallId == null) return;
@@ -1554,7 +1559,8 @@
         orderScope(mallId,requestHeaders,marker);
         const requestBody = {...(capturedPayload && typeof capturedPayload === "object" ? capturedPayload : {}), fulfillmentMode, queryType, pageNumber, pageSize: 500, sortType: 1, timeZone: "UTC+8", sellerNoteLabelList: [], parentAfterSalesTag: 0, parentOrderTimeStart: seconds(startDate), parentOrderTimeEnd: seconds(endDate, true)};
         if (Object.prototype.hasOwnProperty.call(requestBody, "page")) requestBody.page = pageNumber;
-        const body = await post("/kirogi/bg/mms/recentOrderList", requestBody, requestHeaders, {guardShop:mallId != null});
+        const body = await post("/kirogi/bg/mms/recentOrderList", requestBody, requestHeaders,
+          {guardShop:mallId != null, expectedOrigin:marker != null ? location.origin : undefined});
         if (body.success !== true || !Array.isArray(body?.result?.pageItems)) throw new Error(body.errorMsg || `订单池 ${fulfillmentMode}/${queryType} 第${pageNumber}页失败`);
         const total = Number(body.result.totalItemNum || 0);
         if (mallId != null && (!Number.isSafeInteger(body.result.totalItemNum) || total < 0 ||
@@ -1590,7 +1596,8 @@
       }
     }
     orderScope(mallId,requestHeaders,marker);
-    return {success: true, rows,...(mallId != null ? {sourceMallId:String(mallId),complete:true} : {})};
+    return {success: true, rows, sourceOrigin:location.origin,
+      ...(mallId != null ? {sourceMallId:String(mallId),complete:true} : {})};
   }
   function dailyAuditWalk(value, visit, path = [], depth = 0, seen = new Set()) {
     if (value == null || depth > 12 || (typeof value === "object" && seen.has(value))) return;

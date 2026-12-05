@@ -289,10 +289,27 @@ def _window(end, length):
 
 def _complete_days(db, mall, today):
     # A run during the day can only have seen part of that day's orders.
-    return {date.fromisoformat(day) for day, captured in db.execute(
-        """SELECT order_date,captured FROM collector_order_days
-           WHERE mall_id=? AND complete=1 AND order_date<?""", (mall, today.isoformat()))
-        if (collector.order_day(captured) or "") > day}
+    complete, legacy = set(), set()
+    for day, captured, status in db.execute(
+        """SELECT order_date,captured,complete FROM collector_order_days
+           WHERE mall_id=? AND complete>=1 AND order_date<?""", (mall, today.isoformat())):
+        if (collector.order_day(captured) or "") <= day:
+            continue
+        if status >= 2:
+            complete.add(date.fromisoformat(day))
+        elif status == 1:
+            legacy.add(day)
+    if legacy:
+        for (raw_day,) in db.execute(
+            """SELECT json_extract(payload,'$.parentConfirmTimeStr') FROM collector_records
+               WHERE dataset='orders' AND mall_id=?""", (mall,)):
+            day = collector.order_day(raw_day)
+            if day in legacy:
+                complete.add(date.fromisoformat(day))
+                legacy.remove(day)
+                if not legacy:
+                    break
+    return complete
 
 
 STAGE_LABELS = {"new": "新品待破零", "no_orders": "尚未观察到出单", "cold_start": "冷启动",

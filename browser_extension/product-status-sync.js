@@ -371,7 +371,7 @@ async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", 
     for(let offset=0;offset<targets.spuIds.length;offset+=20){
       await guard();
       const productIds=targets.spuIds.slice(offset,offset+20),batchIds=new Set(productIds);
-      const result=await wbAutoCall(ownTabId,"ACCELERATORS_QUERY",{mallId:mall,marker,productIds,includeTrafficAttention:true,includeSiteJoinFallback:true,includeRealtimeFlow:true,
+      const result=await wbAutoCall(ownTabId,"ACCELERATORS_QUERY",{mallId:mall,marker,productIds,includeTrafficAttention:true,includeSiteJoinFallback:true,
         skcIdsBySpu:Object.fromEntries(productIds.map(id=>[id,targets.skcIdsBySpu[id]]))},{readyTimeout:0});
       await guard();
       if(String(result.sourceMallId||"")!==mall)throw Error("原生加速器查询店铺不匹配");
@@ -426,7 +426,7 @@ async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", 
       const enabled=[...observed.values()].filter(value=>value==="enabled").length,disabled=[...observed.values()].filter(value=>value==="disabled").length;
       await report("全部在售加速器已查询 "+observed.size+" / "+targetIds.size+"：已开启 "+enabled+"，未开启 "+disabled+"，待确认 "+(observed.size-enabled-disabled),
         {current:batches,total:Math.ceil(targetIds.size/20),unit:"批",items_collected:observed.size,items_total:targetIds.size});
-      if(offset+20<targets.spuIds.length)await new Promise(resolve=>setTimeout(resolve,150));
+      if(offset+20<targets.spuIds.length)await new Promise(resolve=>setTimeout(resolve,350));
     }
     await guard();
     const currentTargets=await readTargets();

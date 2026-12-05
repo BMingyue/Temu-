@@ -76,9 +76,18 @@ async function mock(route) {
     }
     if (path === '/api/collector/collect-now') {
       const id = 'test-' + control.commands.length;
+      const blocked = control.commands.some(c => c.mall_id === body.mall_id && c.status === 'running');
       control.commands.unshift({id, command_id: id, mall_id: mall, client_id: 'ui',
-        kind: body.task_type, task_type: body.task_type, status: 'running', created: now, progress_state: {percent: 24}});
+        kind: body.task_type, task_type: body.task_type, status: blocked ? 'queued' : 'running', created: now,
+        progress_state: {percent: blocked ? 0 : 24}});
       return json({success: true, command_id: id});
+    }
+    if (path === '/api/collector/cancel') {
+      const task = control.commands.find(c => c.id === body.command_id);
+      task.status = 'cancelled';
+      const queued = control.commands.find(c => c.mall_id === task.mall_id && c.status === 'queued');
+      if (queued) queued.status = 'running';
+      return json({command_id: task.id, status: task.status});
     }
     if (path === '/api/patrol/clear') {
       inventory.find(p => p.alertKey === body.alert_key).cleared = true;
@@ -207,6 +216,36 @@ async function run() {
       await tracking.locator('[data-task-status="finished"]').waitFor();
     }
     console.log('通过：追踪概览、生命周期、筛选与分页复制、快捷打标、阈值保存、北京时间补采和进度。');
+
+    const accelerator = {id: 'auto-accelerator', mall_id: mall, kind: 'accelerator_status', scheduled: true,
+      status: 'running', progress_state: {percent: 63, stage_key: 'accelerators', stage_label: '加速器状态',
+        stage_index: 1, stage_total: 1, current: 12, total: 19, unit: '批',
+        stages: [{key: 'accelerators', label: '加速器状态', status: 'running'}]}};
+    const otherShopTask = {...accelerator, id: 'other-shop-accelerator', mall_id: '222',
+      progress_state: {...accelerator.progress_state, percent: 91}};
+    control.commands.unshift(otherShopTask, accelerator);
+    await postClick(button(tracking, '补采近30天'), '/api/collector/collect-now');
+    const collection = tracking.getByRole('region', {name: '订单与出单价同步'});
+    const notice = collection.getByText(/当前浏览器正在后台执行.*加速器状态（63%）/);
+    await notice.waitFor();
+    assert.match(await notice.innerText(), /完成后将自动开始订单采集.*取消任务/s);
+    assert.equal(await notice.evaluate(el => getComputedStyle(el).backdropFilter), 'none');
+    const runningCard = collection.locator('[data-task-status="running"]');
+    assert.equal(await runningCard.getByRole('progressbar').getAttribute('aria-valuenow'), '63');
+    assert.match(await runningCard.innerText(), /加速器状态.*第 12\/19 批/s);
+    const queuedCard = collection.locator('[data-task-status="queued"]');
+    assert.equal(await queuedCard.getByRole('progressbar').getAttribute('aria-valuenow'), '0');
+    assert.ok(await button(collection, '补采近30天').isDisabled());
+    await screenshot('tracking-order-queue-blocker.png');
+    assert.deepEqual(await postClick(button(runningCard, '取消任务'), '/api/collector/cancel'),
+      {command_id: accelerator.id});
+    await notice.waitFor({state: 'hidden'});
+    assert.equal(await runningCard.getByRole('progressbar').getAttribute('aria-valuenow'), '0');
+    assert.equal(otherShopTask.status, 'running');
+    control.commands[0].status = 'finished';
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await collection.locator('[data-task-status="finished"]').waitFor();
+    console.log('通过：订单排队时显示同店加速器进度，取消后自动转入订单采集。');
 
     await button(row('5104'), '全程监控').click();
     await dialog.getByText('首次破零出单', {exact: true}).waitFor();

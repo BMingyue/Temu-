@@ -410,6 +410,70 @@ class ProductTrackingAndInventoryTests(unittest.TestCase):
         self.assertEqual(state["commands"][0]["start_date"], "2026-11-15")
         self.assertEqual(state["commands"][0]["end_date"], "2026-12-05")
 
+    def test_legacy_empty_week_is_refetched_without_changing_stored_markers(self):
+        today = self.now.astimezone(BEIJING).date()
+        week = sorted((today - timedelta(days=offset)).isoformat() for offset in range(7))
+        observed = self.now.isoformat()
+        with self.connect() as db:
+            db.executemany("INSERT INTO collector_order_days VALUES (?,?,?,1)",
+                           [(self.mall, day, observed) for day in week])
+        self._seed_orders([self._order_row(1, "501", week[0], 19.5)], week[0], week[0],
+                          observed=observed, batch_id="other_shop_order", mall=self.other_mall)
+
+        with patch("sync_audit.datetime") as mock_dt:
+            mock_dt.now.return_value = self.now
+            coverage = sync_audit.orders_coverage(self.connect, {
+                "mall_id": self.mall, "start_date": week[0], "end_date": week[-1],
+            })
+        self.assertEqual(coverage["fetch_dates"], week)
+        self.assertEqual(coverage["missing_dates"], week)
+        self.assertEqual(coverage["finalized_dates"], [])
+        with self.connect() as db:
+            self.assertEqual(product_tracking._complete_days(db, self.mall, today), set())
+            self.assertEqual(db.execute("SELECT count(*) FROM collector_order_days WHERE mall_id=? AND complete=1",
+                                        (self.mall,)).fetchone()[0], 7)
+
+    def test_only_verified_us_uploads_can_finalize_empty_days(self):
+        us_origin = "https://agentseller-us.temu.com"
+        global_origin = "https://agentseller.temu.com"
+        observed = self.now.isoformat()
+        cases = [
+            ("2026-11-23", {"source_origin": us_origin}, 2),
+            ("2026-11-24", {"crawl_result": {"source_origin": us_origin}}, 2),
+            ("2026-11-25", {"crawl_result": {"source_url": us_origin + "/mmsos/orders.html"}}, 2),
+            ("2026-11-26", {}, 0),
+            ("2026-11-27", {"source_origin": global_origin}, 0),
+            ("2026-11-28", {"crawl_result": {"source_url": us_origin + ".example/mmsos/orders.html"}}, 0),
+            ("2026-11-29", {"source_origin": us_origin, "complete": False}, 0),
+        ]
+        for day, metadata, _ in cases:
+            self._ingest("empty-" + day, "/api/client/orders/upload", observed, {
+                "start_date": day, "end_date": day, "rows": [], "complete": True, **metadata,
+            })
+        # An old client covering a range with real orders can still finalize the
+        # day with a row, but the adjacent empty day needs US evidence.
+        legacy_day, legacy_empty = "2026-11-30", "2026-12-01"
+        self._seed_orders([self._order_row(1, "501", legacy_day, 19.5)], legacy_day, legacy_empty,
+                          observed=observed, batch_id="legacy_rows")
+        expected_status = {day: status for day, _, status in cases}
+        expected_status.update({legacy_day: 1, legacy_empty: 1})
+        finalized = [day for day, status in expected_status.items() if status >= 2 or day == legacy_day]
+
+        with patch("sync_audit.datetime") as mock_dt:
+            mock_dt.now.return_value = self.now
+            coverage = sync_audit.orders_coverage(self.connect, {
+                "mall_id": self.mall, "start_date": cases[0][0], "end_date": legacy_empty,
+            })
+        self.assertEqual(coverage["finalized_dates"], finalized)
+        self.assertEqual(coverage["fetch_dates"], sorted(set(expected_status).difference(finalized)))
+        with self.connect() as db:
+            actual_status = dict(db.execute("SELECT order_date,complete FROM collector_order_days WHERE mall_id=?",
+                                            (self.mall,)).fetchall())
+            self.assertEqual(actual_status, expected_status)
+            today = self.now.astimezone(BEIJING).date()
+            self.assertEqual(product_tracking._complete_days(db, self.mall, today),
+                             {datetime.fromisoformat(day).date() for day in finalized})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -148,6 +148,19 @@ class ProgressTests(unittest.TestCase):
         self.bridge(finished_id=next_run['id'], status='cancelled')
         self.assertIsNone(self.bridge(**schedule)['command'])
 
+    def test_order_queue_names_running_stage_for_the_same_shop_only(self):
+        identity = {'version': '0.29.1', 'auto_state': {'enabled': True, 'policy_revision': 1}}
+        automatic = self.bridge(claim=True, scheduled_stages=['accelerators'], **identity)['command']
+        self.bridge(claim=False, progress_id=automatic['id'], progress_state={'stage_key': 'accelerators'}, **identity)
+        same_shop = control.request(self.data, {'mall_id': '100', 'task_type': 'orders'})
+        other_shop = control.request(self.data, {'mall_id': '200', 'task_type': 'orders'})
+        commands = {command['id']: command for command in self.read()['commands']}
+        self.assertEqual(same_shop['status'], 'queued')
+        self.assertEqual(same_shop['message'], '当前浏览器正在执行「加速器状态」，完成后将自动开始')
+        self.assertEqual(commands[same_shop['command_id']]['message'], same_shop['message'])
+        self.assertEqual(other_shop['message'], '已请求立即采集，等待同店插件领取')
+        self.assertEqual(commands[other_shop['command_id']]['message'], '等待登录这家店的浏览器插件领取采集任务')
+
     def test_automatic_claim_requires_due_stages_current_policy_and_v2(self):
         schedule = {'claim':True, 'scheduled_stages':['flow'], 'auto_state':{'enabled':True,'policy_revision':1}}
         for patch in ({'scheduled_stages':[]}, {'claim':False}, {'version':'0.23.0'},

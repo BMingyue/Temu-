@@ -326,10 +326,18 @@ def request(data, body):
         target = state['clients'].get(client_id, {})
         if not target.get('online') or target.get('mall_id') != mall:
             client_id = ''
+        running = next((c for c in state['commands'] if c['status'] == 'running' and c['mall_id'] == mall), None)
+        blocking_message = ''
+        if running:
+            progress = command_progress(running)
+            running_stage = progress['stage_key']
+            running_label = progress['stage_label'] or next((stage['label'] for stage in progress['stages']), '采集任务')
+            blocking_message = f'当前浏览器正在执行「{STAGE_LABELS.get(running_stage) or running_label}」，完成后将自动开始'
         command = {
             'id': uuid.uuid4().hex, 'kind': kind, 'mall_id': mall, 'target_client': client_id,
             'created': now(), 'status': 'queued', 'cancel_requested': False, 'failed_stages': [],
-            'progress_state': initial_progress(keys), 'message': '等待登录这家店的浏览器插件领取采集任务',
+            'progress_state': initial_progress(keys),
+            'message': blocking_message or '等待登录这家店的浏览器插件领取采集任务',
         }
         if body.get('stages') is not None:
             command['stages'] = keys
@@ -349,7 +357,8 @@ def request(data, body):
         state['commands'].insert(0, command)
         state['commands'] = [item for index,item in enumerate(state['commands']) if index < 30 or item['status'] in LIVE]
         write(data, state)
-        return {'command_id': command['id'], 'status': 'queued', 'message': '已请求立即采集，等待同店插件领取'}
+        return {'command_id': command['id'], 'status': 'queued',
+                'message': blocking_message or '已请求立即采集，等待同店插件领取'}
 
 
 def cancel(data, body):

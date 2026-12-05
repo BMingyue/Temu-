@@ -7,13 +7,16 @@ const vm = require('node:vm');
 const auto = readFileSync('browser_extension/workbench-auto.js','utf8');
 const engine = readFileSync('browser_extension/collector-engine.js','utf8');
 const plain = value => JSON.parse(JSON.stringify(value));
+const usOrigin = 'https://agentseller-us.temu.com';
+const globalOrigin = 'https://agentseller.temu.com';
+const ordersPath = '/mmsos/orders.html';
 const date = day => '2026-12-'+String(day).padStart(2,'0');
 const now = Date.parse('2026-12-10T17:00:00Z'); // Already December 11 in Shanghai.
 const order = number => ({parentOrderSn:'P'+number,orderSn:'O'+number,skuId:'S'+number,
   parentConfirmTimeStr:date(10)+' 08:00:00',money:null});
 
 function harness(options={}) {
-  const source = {id:1,url:'https://agentseller.temu.com/goods/list',status:'complete',windowId:3,cookieStoreId:'container-1'};
+  const source = {id:1,url:(options.sourceOrigin || globalOrigin)+'/goods/list',status:'complete',windowId:3,cookieStoreId:'container-1'};
   const tabs = new Map([[source.id, source]]);
   const storage = {'workbench.auto.v1':{enabled:true,scopes:{}}};
   const calls = [], uploaded = [], closed = [], created = [], progress = [], flushed = [];
@@ -33,14 +36,14 @@ function harness(options={}) {
       remove:async id=>{closed.push(id);tabs.delete(id);},
       sendMessage:async (id,{command,payload})=>{
         const worker=tabs.get(id),url=new URL(worker.url);
-        assert.equal(url.origin+url.pathname,'https://agentseller.temu.com/mmsos/orders.html');
+        assert.equal(url.origin+url.pathname,usOrigin+ordersPath);
         assert.equal(url.searchParams.get('wb_auto_orders'),payload.marker);
         assert.equal(payload.mallId,'123');
         calls.push([command,plain(payload)]);
         if(command==='ORDERS'){
           const rows=options.rows?.(payload)||[];
           if(options.onOrders)await options.onOrders({source,worker,cancel,run,rows});
-          return {success:true,sourceMallId:'123',complete:true,rows,...options.listResult};
+          return {success:true,sourceMallId:'123',sourceOrigin:usOrigin,complete:true,rows,...options.listResult};
         }
         assert.equal(command,'MONEY');
         if(options.onMoney)await options.onMoney({source,worker,cancel,run});
@@ -54,9 +57,16 @@ function harness(options={}) {
       static now(){return now;}
       constructor(...args){super(...(args.length?args:[now]));}
     },
-    wbSellerUrl:url=>url?.startsWith('https://agentseller.temu.com/'),
+    wbSellerUrl:url=>[globalOrigin,usOrigin].some(origin=>url?.startsWith(origin+'/')),
+    wbSellerIdentity:async()=>({success:true,current_mall_id:'123'}),
+    wbSameReadyTab:(before,after)=>before?.id===after?.id&&before?.url===after?.url&&after?.status==='complete',
     wbSellerMallCookie:async tab=>tab.mall||'123',
-    wbProductWait:async()=>{},
+    wbProductWait:async(id,expectedUrl)=>{
+      const page=new URL(expectedUrl);
+      assert.equal(page.origin+page.pathname,usOrigin+ordersPath);
+      assert.ok(page.searchParams.get('wb_auto_orders'));
+      if(options.onWorkerReady)options.onWorkerReady(tabs.get(id));
+    },
     wbProductGuard:async (id,mall,name)=>{assert.equal(id,2);assert.equal(mall,'123');assert.equal(name,'shop');},
     wbBridgeFetch:async (path,{body})=>{
       const input=JSON.parse(body);
@@ -96,6 +106,11 @@ test('only requested contiguous days run, capped at seven, and empty days get du
   assert.deepEqual(h.uploaded.map(({path,body})=>[path,body.start_date,body.end_date,body.rows.length,body.complete]),[
     ['/api/client/orders/upload',date(1),date(7),0,true],['/api/client/orders/upload',date(8),date(8),0,true],
     ['/api/client/orders/upload',date(10),date(11),0,true]]);
+  for(const {body} of h.uploaded){
+    assert.equal(body.source_origin,usOrigin);
+    assert.deepEqual(body.crawl_result,{source:'browser_extension',source_mall_id:'123',source_origin:usOrigin,
+      source_url:usOrigin+ordersPath,complete:true});
+  }
   assert.deepEqual(h.flushed,[1,2,3]);
   assert.deepEqual(h.closed,[2]);
   assert.equal(h.created[0].active,false);
@@ -131,6 +146,7 @@ test('large ranges checkpoint row chunks, fully cached prices skip MONEY',async(
   const h=harness({rows:()=>rows,cached:rows.map(row=>({...row,money:6}))});
   assert.ok((await h.tick()).finishedAt);
   assert.deepEqual(h.uploaded.map(({body})=>[body.rows.length,body.complete]),[[500,false],[1,true]]);
+  assert.deepEqual(h.uploaded.map(({body})=>body.crawl_result.complete),[false,true]);
   assert.deepEqual(h.flushed,[1,2]);
   assert.ok(!h.calls.some(([command])=>command==='MONEY'));
 });
@@ -162,12 +178,30 @@ test('mismatched source, coverage, worker, page response and cache all stop befo
   assert.equal(h.calls.length,0);
 });
 
+test('global-site tabs or list results cannot enqueue even a zero-row upload',async()=>{
+  const navigateToGlobal = worker => { worker.url=worker.url.replace(usOrigin,globalOrigin); };
+  for(const [options,commands,error] of [
+    [{onWorkerReady:navigateToGlobal},[],/静默采集页面已变化/],
+    [{onOrders:({worker})=>navigateToGlobal(worker)},['ORDERS'],/静默采集页面已变化/],
+    [{listResult:{sourceOrigin:globalOrigin}},['ORDERS'],/来源不是美国站/],
+  ]){
+    const h=harness(options);
+    const result=await h.tick();
+    assert.match(result.error,error);
+    assert.equal(result.finishedAt,undefined);
+    assert.deepEqual(h.calls.slice(1).map(([name])=>name),commands);
+    assert.deepEqual(h.uploaded,[]);
+    assert.deepEqual(h.flushed,[]);
+    assert.deepEqual(h.closed,[2]);
+  }
+});
+
 test('invalid coverage, incomplete pagination, cancelled, throttled and logged-out workers never upload',async()=>{
   for(const options of [
     {days:[date(2)]},{listResult:{complete:false}},{onOrders:({cancel})=>cancel()},
     {rows:()=>[order(1)],onMoney:({cancel})=>cancel()},
     {rows:()=>[order(1)],moneyResult:{success:false,error:'429 限流'}},
-    {listResult:{success:false,authExpired:true,error:'未登录'}},
+    {sourceOrigin:usOrigin,listResult:{success:false,authExpired:true,error:'未登录'}},
   ]){
     const h=harness(options);
     const result=await h.tick();
@@ -177,6 +211,15 @@ test('invalid coverage, incomplete pagination, cancelled, throttled and logged-o
     assert.equal(h.created.length,h.closed.length);
     if(options.listResult?.authExpired)assert.equal(result.authPaused,true);
   }
+});
+
+test('expired US worker never uploads or pauses a still-online global session',async()=>{
+  const h=harness({listResult:{success:false,authExpired:true,error:'未登录'}});
+  const result=await h.tick();
+  assert.match(result.error,/另一站点.*会话尚未同步.*当前主站在线/);
+  assert.equal(result.authPaused,false);
+  assert.deepEqual(h.uploaded,[]);
+  assert.deepEqual(h.closed,[2]);
 });
 
 test('claimed order command reports day/row counts and its terminal summary through the V2 engine',async()=>{

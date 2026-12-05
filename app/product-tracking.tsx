@@ -102,7 +102,11 @@ function OrderCollection({mall, clientId, onUpdated}: {mall: string; clientId?: 
   const shopCommands: Record<string, any>[] = (control?.commands || []).filter((c: Record<string, any>) => c.mall_id === mall);
   const orders = shopCommands.filter(c => c.kind === 'orders');
   const submittedTask = shopCommands.find(c => c.id === submitted?.command_id);
-  const task = orders.find(isCollecting) || submittedTask || (!submitted && orders[0]);
+  const task = orders.find(isCollecting) || submittedTask || (!submitted ? orders[0] : undefined);
+  const blockingTask = shopCommands.find(c => c.kind !== 'orders' && c.status === 'running');
+  const blockingProgress = blockingTask?.progress_state;
+  const blockingLabel = blockingProgress?.stage_label || blockingProgress?.stages?.[0]?.label || '采集任务';
+  const blockingPercent = Math.max(0, Math.min(100, Math.round(Number(blockingProgress?.percent ?? blockingTask?.progress ?? 0))));
   const completed = orders.find(c => ['partial', 'finished'].includes(c.status));
   const completeId = completed?.id || '';
   const lastComplete = useRef(completeId);
@@ -136,6 +140,13 @@ function OrderCollection({mall, clientId, onUpdated}: {mall: string; clientId?: 
     </div>
     {submitted && !submittedTask && <small role="status">{submitted.message || '已提交，正在读取采集进度…'}</small>}
     {submittedTask && submittedTask.kind !== 'orders' && <small role="status">本店已有其他采集任务，完成后可再次提交订单采集。</small>}
+    {task?.status === 'queued' && blockingTask && <>
+      <p className="tracking-collection-blocker" role="status">
+        当前浏览器正在{blockingTask.scheduled && '后台'}执行<strong>「{blockingLabel}（{blockingPercent}%）」</strong>。完成后将自动开始订单采集。
+        如需优先采集订单，可点下方的「取消任务」中止当前任务。
+      </p>
+      <CollectorProgress key={blockingTask.id} task={blockingTask}/>
+    </>}
     {task && <CollectorProgress key={task.id} task={task}/>}
   </section>;
 }

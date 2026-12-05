@@ -57,8 +57,7 @@ def orders_coverage(connect, body):
     with connect() as db:
         if not db.in_transaction:
             db.execute('BEGIN')
-        # Explicit complete ranges also cover days with zero orders. Rows from
-        # older collectors still provide evidence on days where orders exist.
+        # Only verified US ranges provide evidence for days with zero orders.
         markers = {day: (order_day(captured), complete) for day, captured, complete in db.execute(
             'SELECT order_date,captured,complete FROM collector_order_days '
             'WHERE mall_id=? AND order_date BETWEEN ? AND ?', (mall, days[0], days[-1]))}
@@ -77,7 +76,8 @@ def orders_coverage(connect, body):
     recent = (datetime.now(CHINA).date() - timedelta(days=1)).isoformat()
     present, finalized, refresh, missing = [], [], [], []
     for day in days:
-        captured, complete = markers.get(day, (latest.get(day), False))
+        captured, status = markers.get(day, (None, 0))
+        complete = status >= 2 or (status == 1 and day in latest)
         if day in latest or complete and captured:
             present.append(day)
         else:

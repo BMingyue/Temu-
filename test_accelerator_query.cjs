@@ -10,7 +10,7 @@ test('daily and realtime metrics reuse validated native windows and report schem
   post:async(_url,body)=>{
    if(body.flowGrowStatus===1)return response([]);
    if(body.timeDimension===1)return response([
-    activeItem(100001,{goodsExposureNum:13297,goodsClickNum:0,orderNum:'2',goodsNum:3,uv:8,cartNum:4,
+    activeItem(100001,{goodsExposureNum:13297,goodsClickNum:0,orderNum:'2',goodsNum:3,goodsVisitorsUserNum:8,cartCrtUserNum:4,
      clickImpressionRate:0.12,clickOrderRatio:0.02,orderPayImpressionRate:0.05,
      pt:'2026-02-30',date:'2026-02-28',clickSecret:{raw:'private-marker'},orderToken:'private-token'}),
     activeItem(100002,{clickCount:-1,pt:'2026-02-28'})]);

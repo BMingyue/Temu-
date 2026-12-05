@@ -1,6 +1,7 @@
 // Automatic current-shop flow collection. Uses only the durable LOCAL outbox.
 const WB_AUTO_KEY='workbench.auto.v1';
 const WB_US_SELLER_ORIGIN='https://agentseller-us.temu.com';
+const WB_ORDER_PATH='/mmsos/orders.html';
 const WB_ADS_ORIGIN='https://ads.temu.com';
 // The live background owns collection. A persisted lease cannot survive a worker restart.
 let wbAutoRunning=false;
@@ -292,7 +293,7 @@ async function wbPrepareManualSourceTab(tab,force,state){
  return tab;
 }
 async function wbAutoCall(tabId,command,payload={}, {readyTimeout=10000}={}){
- const timeout=command==='ACTIVITIES'?1020000:['PRODUCTS','ADS_REPORTS'].includes(command)?600000:
+ const timeout=command==='ACTIVITIES'?1020000:['PRODUCTS','ADS_REPORTS','ORDERS','MONEY'].includes(command)?600000:
   ['VERIFY_SELLER_SHOP','ADS_AUTH_STATUS'].includes(command)?15000:180000;
  const suppressAuthTrip=wbLiveSilentTabs.get(tabId)?.isolateAuth;
  let lastError;
@@ -593,7 +594,8 @@ async function wbOrdersTick(sourceTab,force=false,expectedMall='',onProgress=asy
        await wbSellerMallCookie(current)!==mall)throw Error('订单采集来源页面或店铺已变化，本批未保存');
     if(worker){
      const tab=await wbCheckWorker(worker,run);
-     if(new URL(tab.url).pathname!=='/mmsos/orders.html')throw Error('静默采集页面已变化，本批未保存');
+     const url=new URL(tab.url);
+     if(url.origin!==WB_US_SELLER_ORIGIN||url.pathname!==WB_ORDER_PATH)throw Error('静默采集页面已变化，本批未保存');
     }
     await run.checkCancelled?.();
    };
@@ -609,13 +611,14 @@ async function wbOrdersTick(sourceTab,force=false,expectedMall='',onProgress=asy
    const progress=message=>onProgress(message,counts());
    run.orderProgress=data=>({...counts(),items_total:Math.max(expectedRows,savedRows+(data.stage==='orders'?Number(data.rows)||0:0))});
    await progress('待采订单 '+totalDays+' 天，正在验证店铺');
-   const worker=await wbStageWorker(run,'https://agentseller.temu.com','/mmsos/orders.html','wb_auto_orders',mall,sourceTab);
+   const worker=await wbStageWorker(run,WB_US_SELLER_ORIGIN,WB_ORDER_PATH,'wb_auto_orders',mall,sourceTab);
    await wbProductGuard(worker.id,mall,storeName,{sourceOrigin:new URL(sourceTab.url).origin});
    for(const days of batches){
     const start=days[0],end=days.at(-1);
     await guard(worker);
     const result=await wbAutoCall(worker.id,'ORDERS',{mallId:mall,marker:worker.marker,startDate:start,endDate:end});
     if(result.sourceMallId!==mall)throw Error('订单列表来源店铺不一致，本批未保存');
+    if(result.sourceOrigin!==WB_US_SELLER_ORIGIN)throw Error('订单列表来源不是美国站，本批未保存');
     if(result.complete!==true||!Array.isArray(result.rows))throw Error('订单列表未返回完整分页，本批未保存');
     expectedRows=savedRows+result.rows.length;
     // An empty, complete range is durable evidence too. Only the last acknowledged chunk can seal the date range.
@@ -627,9 +630,12 @@ async function wbOrdersTick(sourceTab,force=false,expectedMall='',onProgress=asy
      await wbFillOrderPrices(rows,mall,worker,()=>guard(worker),progress);
      batchMissing+=rows.filter(row=>!wbOrderHasPrice(row)).length;
      const last=offset+chunkSize>=result.rows.length;
+     const complete=last && !batchMissing;
      await guard(worker);
      await wbEnqueue({method:'POST',path:'/api/client/orders/upload',body:{mall_id:mall,source_mall_id:mall,
-      store_name:storeName,start_date:start,end_date:end,complete:last && !batchMissing,rows}});
+      store_name:storeName,start_date:start,end_date:end,source_origin:WB_US_SELLER_ORIGIN,complete,rows,
+      crawl_result:{source:'browser_extension',source_mall_id:mall,source_origin:WB_US_SELLER_ORIGIN,
+       source_url:WB_US_SELLER_ORIGIN+WB_ORDER_PATH,complete}}});
      const sync=await wbFlush();
      if(sync.pending)throw Error('订单已缓存在扩展，待补传 '+sync.pending+' 批，请确认本地服务在线');
      savedRows+=rows.length;
@@ -915,7 +921,10 @@ async function wbScheduledCollect(tab) {
   for(const [group,collect] of [['product_status',wbProductStatusTick],['accelerator_status',wbAcceleratorStatusTick],['flow',wbAutoTick],['ads',wbAdsTick]]){
    const control=await wbControlPoll(tab,null,group);
    if(control?.scheduled){
-    if(control.stopped)return wbAutoRead();
+    // The terminal receipt has been reported and the control lock released.
+    // Claim manual work even when the scheduled stage was cancelled or was the last one due.
+    const next=await wbControlPoll(tab);
+    if(control.stopped || next?.pending || next?.handled || (await wbAutoRead()).authPaused)return wbAutoRead();
     continue;
    }
    if(control?.pending||control?.handled||wbAutoRunning||(await wbAutoRead()).authPaused)return wbAutoRead();
@@ -1183,12 +1192,16 @@ async function wbControlPoll(tab, backgroundIdentity=null, scheduleGroup=null){
     return {pending:false,skipped:true};
    }
    const message=String(error.message||error);
-   if(command&&context)await wbControlPost({...context,claim:false,finished_id:command.id,error:message,
-    auto_state:{...context.auto_state,...wbAuthStateFields(await wbAutoRead())}}).catch(()=>{});
+   if(command&&context){
+    const receipt={...context,claim:false,finished_id:command.id,error:message,
+     auto_state:{...context.auto_state,...wbAuthStateFields(await wbAutoRead())}};
+    try{await wbControlPost(receipt)}
+    catch{await chrome.storage.local.set({[WB_FINISH_RECEIPT]:receipt})}
+   }
    await wbAutoWrite({controlError:message}).catch(()=>{});
    // A lost response after a schedule claim may already represent a running
    // command. Do not start the same work locally when delivery is uncertain.
-   return {pending:scheduleAttempted,unreachable:true};
+   return {handled:!!command,pending:scheduleAttempted,unreachable:true,scheduled:command?.scheduled===true,stopped:!!command};
   }finally{
    wbControlPolling=false;
    wbControlPollInFlight=null;

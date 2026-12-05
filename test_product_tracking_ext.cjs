@@ -4,18 +4,22 @@ const {readFileSync} = require('node:fs');
 const vm = require('node:vm');
 
 const source = readFileSync(require.resolve('./browser_extension/page-bridge.js'), 'utf8');
-const sellerPage = 'https://agentseller.temu.com/mmsos/orders.html?wb_auto_orders=worker';
+const usOrigin = 'https://agentseller-us.temu.com';
+const globalOrigin = 'https://agentseller.temu.com';
+const sellerPage = usOrigin+'/mmsos/orders.html?wb_auto_orders=worker';
+const globalOrdersPage = new URL('/mmsos/orders.html?wb_auto_orders=worker',globalOrigin).href;
 const pricePath = '/bg-visage-agent-seller/product/sku/supplierPrice/batchQueryByOrder';
 const plain = value => JSON.parse(JSON.stringify(value));
 
 // Run the registered MAIN-world handlers with an in-memory seller page. All
 // network requests and sleep timers are synthetic, including detail HTML.
-function pageBridge(respond) {
+function pageBridge(respond, pageUrl = sellerPage) {
   const requests = [], messages = [];
   let listener;
   const page = {
     URL, TextEncoder, performance,
-    location:new URL(sellerPage), document:{cookie:'mallid=123'},
+    AbortSignal: {timeout: ms => ({ms})},
+    location:new URL(pageUrl), document:{cookie:'mallid=123'},
     XMLHttpRequest:class {},
     DOMParser:class {
       parseFromString(html) {
@@ -27,11 +31,12 @@ function pageBridge(respond) {
     addEventListener:(type, callback) => { if (type === 'message') listener = callback; },
     postMessage:message => messages.push(message),
     fetch:async (url, options) => {
-      const request = {url, headers:options.headers, body:options.body && JSON.parse(options.body)};
+      const request = {url, origin:new URL(url,page.location.href).origin, headers:options.headers,
+        body:options.body && JSON.parse(options.body), signal:options.signal};
       requests.push(request);
       const result = await respond(request, page);
       const status = result.status ?? 200;
-      return {ok:status >= 200 && status < 300, status, url:result.url || new URL(url,sellerPage).href,
+      return {ok:status >= 200 && status < 300, status, url:result.url || new URL(url,pageUrl).href,
         text:async () => result.html ?? JSON.stringify(result.json)};
     },
   };
@@ -97,6 +102,8 @@ test('MONEY queries batches first, matches parent and child, then reads only unr
   assert.deepEqual(result.rows.map(item=>item.money),[24.5,17.5,35,7.75]);
   assert.deepEqual([result.sourceMallId,result.missingCount,result.failedByParent],['123',0,{}]);
   assert.equal(h.requests.length,2);
+  assert.ok(h.requests.every(({origin}) => origin === usOrigin));
+  assert.equal(h.requests[0].signal?.ms,30000);
 });
 
 test('MONEY bounds parent batch size and preserves ambiguous or missing prices for retry',async () => {
@@ -159,13 +166,73 @@ test('ORDERS uses Beijing boundaries, consolidates all six pools, and preserves 
   ]}}}));
   const result = await h.run('ORDERS',dayRange);
   assert.equal(result.success,true,result.error);
+  assert.equal(result.sourceOrigin,usOrigin);
   assert.deepEqual([result.complete,result.sourceMallId,result.rows.length,result.rows[0].originQuantity],[true,'123',1,3]);
   assert.equal(h.requests.length,6);
-  for (const {body,headers} of h.requests) {
+  for (const {body,headers,signal} of h.requests) {
+    assert.equal(signal?.ms,30000);
     assert.equal(headers.mallid,'123');
     assert.equal(body.parentOrderTimeStart,Date.parse('2026-11-30T16:00:00Z')/1000);
     assert.equal(body.parentOrderTimeEnd,Date.parse('2026-12-02T15:59:59Z')/1000);
   }
+});
+
+test('silent page bridge rejects global order reads and cross-origin empty list responses',async () => {
+  const empty = {success:true,result:{totalItemNum:0,pageItems:[]}};
+  const global = pageBridge(() => ({json:empty}),globalOrdersPage);
+  const orders = await global.run('ORDERS',dayRange);
+  assert.equal(orders.success,false);
+  assert.match(orders.error,/订单辅助页已变化/);
+  const money = await global.run('MONEY',{...scope,rows:[row('P1','A')]});
+  assert.equal(money.success,false);
+  assert.match(money.error,/订单辅助页已变化/);
+  assert.equal(global.requests.length,0);
+
+  const redirected = pageBridge(({url}) => ({json:empty,url:new URL(url,globalOrigin).href}));
+  const response = await redirected.run('ORDERS',dayRange);
+  assert.equal(response.success,false);
+  assert.match(response.error,/响应来源不是美国站/);
+  assert.equal(redirected.requests.length,1);
+
+  const manual = pageBridge(() => ({json:empty}),new URL('/mmsos/orders.html',globalOrigin).href);
+  const result = await manual.run('ORDERS',{...dayRange,marker:undefined});
+  assert.equal(result.success,true,result.error);
+  assert.equal(result.sourceOrigin,globalOrigin);
+  assert.equal(manual.requests.length,6);
+});
+
+test('ordinary order reads reject captured headers from a different shop',async () => {
+  const content = readFileSync(require.resolve('./browser_extension/content.js'), 'utf8');
+  const prepare = content.slice(content.indexOf('async function prepareCapturedRequest'), content.indexOf('let wbAcceleratorPageSession'));
+  let captured = {headers:{mallid:'999'}};
+  const context = {capturedHeader:(request, name) => request?.headers?.[name],
+    chrome:{runtime:{sendMessage:async () => captured}}};
+  vm.createContext(context);
+  vm.runInContext(prepare, context);
+  const message = {command:'ORDERS', tabId:1, payload:{mallId:'123'}};
+  await assert.rejects(context.prepareCapturedRequest(message,'orders'),/原生请求与当前店铺不匹配/);
+  captured = {headers:{mallid:'123'}};
+  assert.equal(await context.prepareCapturedRequest(message,'orders'),captured);
+});
+
+test('content rejects a global silent helper before reading any captured headers',async () => {
+  const content = readFileSync(require.resolve('./browser_extension/content.js'), 'utf8');
+  const prepare = content.slice(content.indexOf('async function prepareCapturedRequest'), content.indexOf('let wbAcceleratorPageSession'));
+  let captures = 0;
+  const context = {URL, location:new URL(globalOrdersPage), document:{cookie:'mallid=123'},
+    capturedHeader:(request, name) => request?.headers?.[name],
+    chrome:{runtime:{sendMessage:async () => { captures++; return null; }}}};
+  vm.createContext(context);
+  vm.runInContext(prepare, context);
+  for(const command of ['ORDERS','MONEY']){
+    const message = {command,tabId:1,payload:scope};
+    await assert.rejects(context.prepareCapturedRequest(message,'orders'),/订单辅助页或当前店铺不匹配/);
+  }
+  assert.equal(captures,0);
+  context.location = new URL(sellerPage);
+  const captured = await context.prepareCapturedRequest({command:'ORDERS',tabId:1,payload:scope},'orders');
+  assert.deepEqual(plain(captured),{headers:{mallid:'123'},payload:null});
+  assert.equal(captures,1);
 });
 
 test('ORDERS refuses pagination gaps, missing identity, wrong credentials and mid-read cookie changes',async () => {

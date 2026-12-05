@@ -6,8 +6,8 @@ function harness(options={}){
  let state={enabled:true,scopes:{},...options.state},changed=false,queries=0,targetReads=0;
  const ids=options.ids||Array.from({length:43},(_,i)=>String(100001+i));
  const tabs=new Map([[1,{id:1,url:'https://agentseller.temu.com/goods/list',status:'complete'}]]);
- const saved=[],created=[],closed=[],calls=[],progress=[];
- const context={URL,Date,AbortSignal,crypto:require('node:crypto').webcrypto,setTimeout:fn=>fn(),
+ const saved=[],created=[],closed=[],calls=[],progress=[],batchDelays=[];
+ const context={URL,Date,AbortSignal,crypto:require('node:crypto').webcrypto,setTimeout:(fn,ms)=>{batchDelays.push(ms);fn()},
   WORKBENCH_CONFIG:{api:'http://127.0.0.1:18769'},wbBridgeFetch:async url=>{
    targetReads++;assert.match(url,/accelerator-targets\?mall_id=123$/);
    return {ok:!options.targetError,json:async()=>options.targetError?{error:'缺少完整在售快照'}:{success:true,mallId:'123',complete:true,
@@ -46,13 +46,15 @@ function harness(options={}){
  });
  context.wbCheckTabAuth=async()=>{};
  vm.createContext(context);require('./test_fixtures/collector-worker.cjs').loadWorkerFunctions(context);vm.runInContext(source+';globalThis.tick=wbAcceleratorStatusTick;',context);
- return {run:(force=true,mall='123')=>context.tick(tabs.get(1),force,mall,message=>progress.push(message)),saved,created,closed,calls,context,read:()=>state,progress};
+ return {run:(force=true,mall='123')=>context.tick(tabs.get(1),force,mall,message=>progress.push(message)),saved,created,closed,calls,context,read:()=>state,progress,batchDelays};
 }
 test('queries every on-sale SPU with a complete badge-rule result in bounded native batches',async()=>{
  const h=harness();await h.run();assert.equal(h.read().acceleratorError,'');
  assert.equal(h.created.length,1);assert.equal(h.created[0].active,false);assert.deepEqual(h.closed,[2]);
  const calls=h.calls.filter(c=>c.command==='ACCELERATORS_QUERY');
  assert.deepEqual(calls.map(c=>c.payload.productIds.length),[20,20,3]);
+ assert.deepEqual(h.batchDelays,[350,350]);
+ assert.ok(calls.every(c=>c.payload.includeSiteJoinFallback===true && !Object.hasOwn(c.payload,'includeRealtimeFlow')));
  assert.equal(new Set(calls.flatMap(c=>c.payload.productIds)).size,43);
  assert.equal(h.saved.length,1);assert.equal(h.read().acceleratorResult.targetCount,43);
  assert.equal(h.read().acceleratorResult.enabled+h.read().acceleratorResult.disabled,43);

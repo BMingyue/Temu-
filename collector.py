@@ -61,6 +61,7 @@ def valid_site_join_time(value):
 
 
 CHINA = timezone(timedelta(hours=8))
+ORDER_US_ORIGIN = 'https://agentseller-us.temu.com'
 FLOW_METRICS = ('impressionCount', 'clickCount', 'orderPayOrderNum', 'orderPayGoodsNum',
                 'clickImpressionRate', 'clickOrderRatio', 'orderPayImpressionRate')
 PRODUCT_FLOW_METRICS = (*FLOW_METRICS, 'addCartCount', 'visitorCount')
@@ -398,7 +399,13 @@ def ingest(envelope,connect):
    if day and not start.isoformat() <= day <= end.isoformat():
     raise ValueError('订单确认日期超出本次采集区间')
    if not day:complete=False
-  order_days=[(mall,(start+timedelta(days=n)).isoformat(),observed,int(complete)) for n in range((end-start).days+1)]
+  verified_us = (body.get('source_origin') == ORDER_US_ORIGIN
+                 or source_meta.get('source_origin') == ORDER_US_ORIGIN
+                 or str(source_meta.get('source_url', '')).startswith(ORDER_US_ORIGIN + '/'))
+  day_status = 0
+  if complete:
+   day_status = 2 if verified_us else int(bool(normalized))
+  order_days=[(mall,(start+timedelta(days=n)).isoformat(),observed,day_status) for n in range((end-start).days+1)]
  is_complete=complete_snapshot(kind,list(normalized.values()),source_meta)
  if kind=='activities' and source_meta.get('enrollment_scope')=='current' and not is_complete:raise ValueError('当前活动筛选或分页未确认完整，保留上次状态')
  receipt={'id':cid,'fingerprint':fingerprint,'dataset':kind,'label':LABELS[kind],'mall_id':mall,'shop':str(body.get('store_name',''))[:200], 'browser':str(body.get('collector_browser',''))[:40],'client_id':str(body.get('collector_client_id',''))[:80],'observed_at':observed,'rows':len(normalized),'source_path':envelope['path'],'start_date':body.get('start_date'),'end_date':body.get('end_date'),'coverage':'完整当前快照' if is_complete else '采集器本批结果，未确认全量','source_meta':source_meta,'source_total':body.get('total_count')}

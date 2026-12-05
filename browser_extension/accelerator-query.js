@@ -84,8 +84,8 @@
     orderPayGoodsNum:["orderPayGoodsNum","payGoodsNum","goodsNum"],
     clickImpressionRate:["clickImpressionRate"], clickOrderRatio:["clickOrderRatio"],
     orderPayImpressionRate:["orderPayImpressionRate"],
-    addCartCount:["addCartCount","addCartNum","cartCount","cartNum"],
-    visitorCount:["visitorCount","uv","goodsUv","visitors"],
+    addCartCount:["addCartCount","addCartNum","cartCount","cartNum","cartCrtUserNum"],
+    visitorCount:["visitorCount","uv","goodsUv","visitors","goodsVisitorsUserNum"],
   };
   function extractFlowMetrics(item, timeDimension) {
     if (!object(item) || ![0, 1].includes(timeDimension)) return null;
