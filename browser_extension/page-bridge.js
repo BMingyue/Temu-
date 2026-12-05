@@ -559,15 +559,27 @@
     if (Number(status) >= 500) return "Temu 服务暂时异常，请稍后重试";
     return raw && !/^\d{3}\b/.test(raw) && !/^\s*[\[{]/.test(raw) ? raw : "Temu 数据请求失败，请刷新页面后重试";
   };
+  function checkOrderAccess(status, code, message, url) {
+    if (status === 401 || code === 40001 || /invalid login state|not logged|login.*expired|未登录|登录.*(?:失效|过期)/i.test(message) ||
+        /\/(?:auth|login|signin|authorize)(?:[/.?#_-]|$)/i.test(url || "")) {
+      throw Object.assign(Error("Temu 账号未登录或登录已失效，请重新登录"), {authExpired:true});
+    }
+    if (status === 403 || code === 400020037 || /forbidden|no permission|permission denied|没有权限|无权限/i.test(message)) {
+      throw Object.assign(Error("当前 Temu 账号没有权限访问这项数据"), {orderAccessBlocked:true});
+    }
+    if (status === 429 || code === 40002 || /too many (?:visitors|requests)|rate.?limit|try again later|请求频繁|操作太快|限流/i.test(message)) {
+      throw Object.assign(Error("Temu 订单接口限流，请稍后继续任务"), {orderAccessBlocked:true});
+    }
+  }
   const jsonFetch = async (url, options = {}, requestContext = {}) => {
     const guarded = ["/visage-agent-seller/product/skc/pageQuery","/api/kiana/gamblers/marketing/enroll/list",
-      "/api/flow/analysis/overview","/api/flow/analysis/trend","/api/flow/analysis/list"].includes(url) || (url==="/kirogi/bg/mms/recentOrderList" && requestContext.label?.startsWith("每日巡检"));
+      "/api/flow/analysis/overview","/api/flow/analysis/trend","/api/flow/analysis/list"].includes(url) || requestContext.guardShop === true || (url==="/kirogi/bg/mms/recentOrderList" && requestContext.label?.startsWith("每日巡检"));
     const mall=Object.entries(options.headers || {}).find(([key])=>key.toLowerCase()==="mallid")?.[1];
     const checkShop=()=>{
       if(guarded && (!/^\d+$/.test(String(mall||"")) || currentMallId()!==String(mall)))throw Error("采集页面 Cookie 店铺不匹配，本批未保存");
     };
-    const retryDelays = [5000, 10000, 20000, 30000, 45000];
-    const visitorRetryDelays = [30000, 60000];
+    const retryDelays = requestContext.priceBatch ? [750] : [5000, 10000, 20000, 30000, 45000];
+    const visitorRetryDelays = requestContext.priceBatch ? [1500] : [30000, 60000];
     let lastError = "";
     let lastTechnicalInfo = "";
     for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
@@ -602,6 +614,7 @@
         }
         const errorCode = Number(data?.error_code ?? data?.errorCode);
         const errorMessage = String(data?.error_msg || data?.errorMsg || "");
+        if (requestContext.guardShop || requestContext.priceBatch) checkOrderAccess(status,errorCode,errorMessage,response.url);
         visitorLimited = response.status === 429 || /too many visitors/i.test(errorMessage);
         if (requestContext.adsAuth) {
           if (/invalid login state|not logged|login.*expired|登录.*(?:过期|失效)/i.test(errorMessage)) {
@@ -613,13 +626,13 @@
           if (adsForbidden || adsLimited) throw Object.assign(Error("广告平台暂时不可用"),{adsForbidden,adsLimited});
         }
         const transient = response.status === 429 || errorCode === 40002 || /network timeout|try again later|操作太快/i.test(errorMessage);
-        if (response.ok && data && !transient) return data;
+        if (response.ok && data && !transient && !visitorLimited) return data;
         lastError = friendlyTemuError({status:response.status,errorCode,errorMessage,fallback:text.slice(0,300)});
         lastTechnicalInfo = technicalRequestInfo({status:response.status,errorCode,url});
         requestContext.lastReason = lastError;
-        if (!transient || (visitorLimited ? attempt >= visitorRetryDelays.length : attempt >= retryDelays.length)) throw errorWithTechnicalInfo(lastError,lastTechnicalInfo);
+        if ((!transient && !visitorLimited) || (visitorLimited ? attempt >= visitorRetryDelays.length : attempt >= retryDelays.length)) throw errorWithTechnicalInfo(lastError,lastTechnicalInfo);
       } catch (error) {
-        if(error?.authExpired)throw error;
+        if(error?.authExpired || error?.orderAccessBlocked)throw error;
         const rawError = String(error?.message || error);
         visitorLimited ||= /429|too many visitors/i.test(rawError);
         if (requestContext.adsAuth) {
@@ -947,6 +960,71 @@
     };
     walk(product);
   }
+  const stockKeys = ["virtualStock","availableStock","warehouseStock","goodsStock","saleableStock",
+    "sellableStock","skuStock","stockQuantity","stockNum","stock","remainStock","canSaleStock"];
+  const stockContainers = ["stockInfo","skuStockInfo","warehouseStockInfo","productSkuStockList",
+    "warehouseStockList","skuWarehouseStockList"];
+  const validStock = value => Number.isSafeInteger(value) && value >= 0 && value <= 10_000_000;
+  const stockInObject = row => {
+    if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+    const values = stockKeys.filter(key => Object.hasOwn(row,key)).map(key => row[key]);
+    return values.length && values.every(value => validStock(value) && value === values[0]) ? values[0] : null;
+  };
+  function skuStock(sku) {
+    const unknown = {availableStock:null,stockSource:""};
+    if (!sku || typeof sku !== "object") return unknown;
+    if (stockKeys.some(key => Object.hasOwn(sku,key))) {
+      const direct = stockInObject(sku);
+      if (direct !== null) return {availableStock:direct,stockSource:"temu_catalog_sku_stock_v1"};
+      // An absent direct value permits checking the warehouse breakdown.
+      if (stockKeys.some(key => sku[key] != null)) return unknown;
+    }
+    const candidates = [];
+    for (const key of stockContainers) {
+      const group = sku[key];
+      if (group == null) continue;
+      if (!Array.isArray(group)) {
+        candidates.push(stockInObject(group));
+        continue;
+      }
+      if (!group.length) continue;
+      const warehouses = new Set();
+      let total = 0;
+      for (const entry of group) {
+        const quantity = stockInObject(entry);
+        const warehouse = entry?.warehouseId;
+        if (quantity === null || (group.length > 1 && (warehouse == null || !String(warehouse).trim())) ||
+            (warehouse != null && warehouses.has(String(warehouse)))) return unknown;
+        if (warehouse != null) warehouses.add(String(warehouse));
+        total += quantity;
+      }
+      candidates.push(total);
+    }
+    if (!candidates.length || !candidates.every(value => validStock(value) && value === candidates[0])) return unknown;
+    return {availableStock:candidates[0],stockSource:"temu_catalog_warehouse_stock_v1"};
+  }
+  function rememberStockSchema(product, stockFields) {
+    const visit = (node, prefix, depth) => {
+      if (!node || typeof node !== "object" || depth > 6) return;
+      if (Array.isArray(node)) {
+        for (const item of node) visit(item,prefix+"[]",depth+1);
+        return;
+      }
+      for (const [key,value] of Object.entries(node)) {
+        if (!/^[a-z][a-z_]{0,63}$/i.test(key) || /token|cookie|passw|phone|email|address|header|authorization|secret/i.test(key)) continue;
+        const path = prefix ? prefix+"."+key : key;
+        if (/stock|inventory|warehouse|qty|quantity|avail/i.test(key) && (stockFields.has(path) || stockFields.size < 100)) {
+          const field = stockFields.get(path) || {types:new Set(),observations:0,validIntegers:0};
+          field.types.add(value === null ? "null" : Array.isArray(value) ? "array" : typeof value);
+          field.observations++;
+          if (validStock(value)) field.validIntegers++;
+          stockFields.set(path,field);
+        }
+        if (key === "productSkuSummaries" || stockContainers.includes(key)) visit(value,path,depth+1);
+      }
+    };
+    visit(product,"",0);
+  }
   const compactProductRows = (pageRows, observeSiteJoin) => pageRows.flatMap((product) => {
     const skus = Array.isArray(product?.productSkuSummaries) ? product.productSkuSummaries : [];
     const title = [product?.productName, product?.productTitle, product?.goodsName]
@@ -966,13 +1044,14 @@
       productCreatedTime:created?.siteJoinTime || "",
       onSale:true, lifecycleStatus:"已发布到站点", saleStatusSource:"skcTopStatus:100", currency:"CNY",
     };
-    if (!skus.length) return [{...base, skuId:"", skuCode:"", declaredPrice:null, skuCategory:""}];
+    if (!skus.length) return [{...base, skuId:"", skuCode:"", declaredPrice:null, skuCategory:"", ...skuStock(null)}];
     return skus.map((sku) => ({
       ...base,
       skuId:String(sku?.productSkuId || ""),
       skuCode:String(sku?.extCode || ""),
       imageUrl:String(sku?.thumbUrl || base.imageUrl),
       declaredPrice:declaredPrice(sku),
+      ...skuStock(sku),
       skuCategory:skuClassificationLabel(sku?.productSkuMultiPack?.skuClassification),
       properties:sku?.properties && typeof sku.properties === "object" ? sku.properties : {},
       specification:networkSpec(sku),
@@ -982,6 +1061,7 @@
   async function products({requestHeaders = {}, capturedMallId = "", pageSize = 100} = {}) {
     const rows = [];
     const siteJoinFields = new Map();
+    const stockFields = new Map();
     const siteJoinBySkc = new Map();
     const categoryFields = new Set();
     const categoryTypes = new Map();
@@ -1061,6 +1141,7 @@
         const skc = String(product.productSkcId);
         siteJoinBySkc.set(skc, Boolean(siteJoin.siteJoinDate) || siteJoinBySkc.get(skc) === true);
         rememberSiteJoinSchema(product,siteJoinFields);
+        rememberStockSchema(product,stockFields);
       }));
       progress({stage:"products", message:`在售商品：已采集 ${collectedSkcs}${total ? ` / ${total}` : ""} 个 SKC，展开 ${rows.length} 个 SKU`, current:page, total:total ? Math.ceil(total / pageSize) : Math.max(page, 1), items_collected:collectedSkcs, items_total:total, unit:"页", rows:rows.length});
       if (!pageRows.length) {
@@ -1093,7 +1174,14 @@
         const {types,shapes} = siteJoinFields.get(name);
         return {name, types:[...types].sort(), shapes:[...shapes].sort()};
       })};
-    return {success:true, rows, pages:page, total:total || collectedSkcs, collectedSkcs, pageSize, complete,
+    const totalSkus = rows.filter(row => row.skuId).length;
+    const observedSkus = rows.filter(row => row.skuId && row.availableStock !== null).length;
+    const stockCoverage = {observedSkus, missingSkus:totalSkus-observedSkus, totalSkus};
+    const stockDiagnostics = {...stockCoverage, fields:[...stockFields.keys()].sort().map(name => {
+      const {types,observations,validIntegers} = stockFields.get(name);
+      return {name, types:[...types].sort(), observations, validIntegers};
+    })};
+    return {success:true, rows, pages:page, total:total || collectedSkcs, collectedSkcs, pageSize, complete, stockCoverage, stockDiagnostics,
       completionReason, categoryCoverage, categoryDiagnostics, categoryTaxonomies:[...categoryTaxonomies.values()],
       siteJoinCoverage, siteJoinDiagnostics, sourceMallId:String(capturedMallId || "")};
   }
@@ -1429,7 +1517,7 @@
     return {success: true, items, sourceMallId:capturedMallId};
   }
   function seconds(day, end = false) {
-    return Math.floor(new Date(`${day.replace(/-/g, "/")} ${end ? "23:59:59" : "00:00:00"}`).getTime() / 1000);
+    return Math.floor(chinaMilliseconds(day,end) / 1000);
   }
   function chinaMilliseconds(day, end = false) {
     return new Date(`${day}T${end ? "23:59:59.999" : "00:00:00.000"}+08:00`).getTime();
@@ -1442,20 +1530,48 @@
     await sleep(1800);
     return {success:true};
   }
-  async function orders({startDate, endDate, requestHeaders = {}, capturedPayload = null}) {
+  function orderScope(mallId, requestHeaders, marker) {
+    if (marker != null) {
+      const page = new URL(location.href);
+      if (mallId == null || !marker || page.origin !== "https://agentseller.temu.com" || page.pathname !== "/mmsos/orders.html" ||
+          page.searchParams.get("wb_auto_orders") !== marker) throw Error("订单辅助页已变化，本批未保存");
+    }
+    if (mallId == null) return;
+    const headers = Object.entries(requestHeaders).filter(([key]) => key.toLowerCase() === "mallid");
+    if (!/^\d{1,40}$/.test(String(mallId)) || currentMallId() !== String(mallId) ||
+        headers.some(([,value]) => String(value) !== String(mallId))) throw Error("订单采集店铺不匹配，本批未保存");
+    if (!headers.length) requestHeaders.mallid = String(mallId);
+  }
+  async function orders({startDate, endDate, requestHeaders = {}, capturedPayload = null, mallId, marker}) {
+    orderScope(mallId,requestHeaders,marker);
     const rows = [], seen = new Set();
     const tasks = [[0,2],[0,4],[0,5],[1,2],[1,4],[1,5]];
     for (const [fulfillmentMode, queryType] of tasks) {
       let pageNumber = 1, totalPages = 1;
+      let expectedTotal;
+      const poolParents = new Set();
       while (pageNumber <= totalPages) {
+        orderScope(mallId,requestHeaders,marker);
         const requestBody = {...(capturedPayload && typeof capturedPayload === "object" ? capturedPayload : {}), fulfillmentMode, queryType, pageNumber, pageSize: 500, sortType: 1, timeZone: "UTC+8", sellerNoteLabelList: [], parentAfterSalesTag: 0, parentOrderTimeStart: seconds(startDate), parentOrderTimeEnd: seconds(endDate, true)};
         if (Object.prototype.hasOwnProperty.call(requestBody, "page")) requestBody.page = pageNumber;
-        const body = await post("/kirogi/bg/mms/recentOrderList", requestBody, requestHeaders);
+        const body = await post("/kirogi/bg/mms/recentOrderList", requestBody, requestHeaders, {guardShop:mallId != null});
         if (body.success !== true || !Array.isArray(body?.result?.pageItems)) throw new Error(body.errorMsg || `订单池 ${fulfillmentMode}/${queryType} 第${pageNumber}页失败`);
         const total = Number(body.result.totalItemNum || 0);
+        if (mallId != null && (!Number.isSafeInteger(body.result.totalItemNum) || total < 0 ||
+            (expectedTotal !== undefined && total !== expectedTotal) ||
+            body.result.pageItems.length !== Math.min(500,Math.max(0,total-(pageNumber-1)*500)))) {
+          throw Error("订单分页总数缺失或返回不完整，本批未保存");
+        }
+        expectedTotal = total;
         totalPages = Math.max(1, Math.ceil(total / 500));
         for (const item of body.result.pageItems) {
           const parent = item.parentOrderMap || {};
+          if (mallId != null) {
+            const parentId = String(parent.parentOrderSn || "").trim();
+            if (!parentId || poolParents.has(parentId) || !Array.isArray(item.orderList) || !item.orderList.length ||
+                item.orderList.some(order => !order?.orderSn)) throw Error("订单分页身份缺失或重复，本批未保存");
+            poolParents.add(parentId);
+          }
           for (const order of item.orderList || []) {
             const productInfoList = Array.isArray(order.productInfoList) ? order.productInfoList : [];
             const products = productInfoList.filter((product) => String(product?.productSkuId || "").trim());
@@ -1473,7 +1589,8 @@
         await sleep(150);
       }
     }
-    return {success: true, rows};
+    orderScope(mallId,requestHeaders,marker);
+    return {success: true, rows,...(mallId != null ? {sourceMallId:String(mallId),complete:true} : {})};
   }
   function dailyAuditWalk(value, visit, path = [], depth = 0, seen = new Set()) {
     if (value == null || depth > 12 || (typeof value === "object" && seen.has(value))) return;
@@ -1688,29 +1805,35 @@
     const text = [...doc.scripts].map((item) => item.textContent || "").find((item) => item.includes("window.rawData"));
     const match = text?.match(/window\.rawData\s*=\s*({[\s\S]*?})(?=;\s*document\.dispatchEvent|;\s*$|,\s*window\.)/);
     if (!match) return null;
-    try { return JSON.parse(match[1]); } catch { return Function(`"use strict";return (${match[1]})`)(); }
+    return parseJsonValue(match[1]);
   }
-  async function querySupplierPrices(parentOrderSn, requestHeaders = {}) {
-    const body = await post(
-      "/bg-visage-agent-seller/product/sku/supplierPrice/batchQueryByOrder",
-      {parentOrderSnList:[parentOrderSn]},
-      requestHeaders,
-      {label:`父订单 ${parentOrderSn} 金额接口`}
-    );
-    if (body.success !== true) throw new Error(body.errorMsg || body.error_msg || "订单金额接口请求失败");
-    const parentResults = body?.result?.querySupplierPriceByOrderRespList || [];
-    const prices = {};
-    for (const parentResult of parentResults) {
-      for (const subOrder of parentResult?.supplierPriceWithSubOrderRespList || []) {
-        const productPrice = subOrder?.productSkuSupplierPriceRespList?.[0] || {};
-        const rawPrice = productPrice.activitySupplierPrice || productPrice.supplierPrice;
-        const price = Number(rawPrice);
-        const orderSn = String(subOrder?.orderSn || "").trim();
-        if (orderSn && Number.isFinite(price) && price > 0) prices[orderSn] = Number((price / 100).toFixed(2));
+  const validMoney = value => (typeof value === "number" || (typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value))) &&
+    Number.isFinite(Number(value)) && Number(value) > 0;
+  async function querySupplierPricesBatch(parentOrderSns, requestHeaders = {}, guardShop = false, requiredByParent = null) {
+    if (!parentOrderSns.length || parentOrderSns.length > 30) throw Error("供货价每批需 1 至 30 个父订单");
+    const body = await post("/bg-visage-agent-seller/product/sku/supplierPrice/batchQueryByOrder",
+      {parentOrderSnList:parentOrderSns},requestHeaders,{label:"批量供货价",priceBatch:true,guardShop});
+    if (body.success !== true) throw Error(friendlyTemuError({errorCode:body.errorCode ?? body.error_code,
+      errorMessage:body.errorMsg || body.error_msg,fallback:"供货价查询失败"}));
+    const prices = new Map();
+    for (const result of body.result?.querySupplierPriceByOrderRespList || []) {
+      if (result.parentOrderSn && !parentOrderSns.includes(String(result.parentOrderSn))) continue;
+      for (const order of result.supplierPriceWithSubOrderRespList || []) {
+        const id = String(order.orderSn || "");
+        if (requiredByParent && result.parentOrderSn && !requiredByParent.get(String(result.parentOrderSn))?.has(id)) continue;
+        const entries = order.productSkuSupplierPriceRespList;
+        if (!id || !Array.isArray(entries) || !entries.length) continue;
+        const amounts = entries.map(item => validMoney(item?.activitySupplierPrice) ? item.activitySupplierPrice : item?.supplierPrice);
+        if (!amounts.every(value => validMoney(value) && Number(value) === Number(amounts[0]))) continue;
+        const amount = Number((Number(amounts[0])/100).toFixed(2));
+        prices.set(id,prices.has(id) && prices.get(id) !== amount ? null : amount);
       }
     }
-    if (!Object.keys(prices).length) throw new Error("订单金额接口未返回有效供货价");
     return prices;
+  }
+  async function querySupplierPrices(parentOrderSn, requestHeaders = {}) {
+    const prices = await querySupplierPricesBatch([parentOrderSn],requestHeaders);
+    return Object.fromEntries([...prices].filter(([,amount]) => validMoney(amount)));
   }
   async function orderDetails({parentOrderSns = [], requestHeaders = {}}) {
     const parents = [...new Set((parentOrderSns || []).map((value) => String(value || "").trim()).filter(Boolean))].slice(0, 200);
@@ -1775,110 +1898,110 @@
     await Promise.all(Array.from({length:Math.min(5, parents.length || 1)}, worker));
     return {success:true, rows, failedByParent, failedParentOrderSns:Object.keys(failedByParent)};
   }
-  async function money({rows, requestHeaders = {}}) {
-    const groups = [...new Set(rows.filter((row) => row.money == null || row.money === "").map((row) => String(row.parentOrderSn || "").trim()).filter(Boolean))];
-    const requiredOrderSnsByParent = new Map(groups.map((parent)=>[
-      parent,
-      [...new Set(rows.filter((row)=>String(row.parentOrderSn||"").trim()===parent&&(row.money==null||row.money==="")).map((row)=>String(row.orderSn||"").trim()).filter(Boolean))]
-    ]));
-    const detailByParent = {};
-    const failedByParent = {};
-    let cursor = 0;
-    let processed = 0;
-    progress({stage:"money", message:`订单金额：已处理 0/${groups.length} 个待补父订单`, current:0, total:groups.length});
-    async function worker() {
-      while (cursor < groups.length) {
-        const parent = groups[cursor++];
-        let lastError = "";
-        let lastDiagnostic = null;
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          try {
-            const startedAt = performance.now();
-            const response = await fetch(`/mmsos/order-detail.html?parent_order_sn=${encodeURIComponent(parent)}`, {credentials: "include", headers: requestHeaders});
-            const text = await response.text();
-            progress({stage:"network", metric:{url:"/mmsos/order-detail.html", bytes:new TextEncoder().encode(text).length, durationMs:performance.now() - startedAt}});
-            if (!response.ok) throw new Error(friendlyTemuError({status:response.status,fallback:"订单详情请求失败"}));
-            const raw = parseRawData(text);
-            const store = raw?.store?.store;
-            const list = store?.orderDetailData?.orderList;
-            if (!Array.isArray(list)) {
-              const doc = new DOMParser().parseFromString(text, "text/html");
-              const authPage = /invalid login state|login\/authorize|sign[ -]?in|登录已失效|重新登录/i.test(`${response.url}\n${text.slice(0,12000)}`);
-              const diagnostic = {
-                attempt:attempt + 1,
-                status:response.status,
-                responseBytes:new TextEncoder().encode(text).length,
-                contentType:String(response.headers.get("content-type") || "").split(";", 1)[0],
-                finalPath:new URL(response.url, location.origin).pathname,
-                pageTitle:String(doc.title || ""),
-                hasRawDataText:text.includes("window.rawData"),
-                rawParsed:Boolean(raw),
-                rawKeys:raw ? Object.keys(raw).slice(0, 12) : [],
-                storeKeys:store ? Object.keys(store).slice(0, 20) : [],
-                detailKeys:store?.orderDetailData ? Object.keys(store.orderDetailData).slice(0, 20) : [],
-                orderListType:Array.isArray(list) ? "array" : typeof list,
-                authPage,
-                mallId:String(requestHeaders.mallid || requestHeaders.mallId || "")
-              };
-              if (authPage) {
-                const detailError = new Error("Temu 账号未登录或登录已失效，请重新登录");
-                detailError.diagnostic = diagnostic;
-                throw detailError;
-              }
-              try {
-                detailByParent[parent] = await querySupplierPrices(parent, requestHeaders);
-                lastError = "";
-                break;
-              } catch (fallbackError) {
-                diagnostic.supplierPriceFallback = String(fallbackError?.message || fallbackError);
-                const detailError = new Error("订单详情没有内嵌数据，金额接口也未返回有效供货价");
-                detailError.diagnostic = diagnostic;
-                throw detailError;
-              }
-            }
-            const prices = {};
-            for (const order of list) {
-              const orderSn = String(order.orderSn || "");
-              const price = Number(store?.orderSupplierPriceMap?.[orderSn]);
-              if (price > 0) prices[orderSn] = Number((price / 100).toFixed(2));
-            }
-            const requiredOrderSns=requiredOrderSnsByParent.get(parent)||[];
-            const missingBeforeFallback=requiredOrderSns.filter((orderSn)=>prices[orderSn]==null);
-            let fallbackFailure="";
-            if(missingBeforeFallback.length){
-              try{Object.assign(prices,await querySupplierPrices(parent,requestHeaders));}
-              catch(fallbackError){fallbackFailure=String(fallbackError?.message||fallbackError);}
-            }
-            const missingAfterFallback=requiredOrderSns.filter((orderSn)=>prices[orderSn]==null);
-            if(missingAfterFallback.length){
-              const detailError=new Error(`订单金额仍缺少 ${missingAfterFallback.length} 个子订单：${missingAfterFallback.slice(0,3).join("、")}`);
-              detailError.diagnostic={
-                attempt:attempt+1,status:response.status,responseBytes:new TextEncoder().encode(text).length,
-                contentType:String(response.headers.get("content-type")||"").split(";",1)[0],
-                finalPath:new URL(response.url,location.origin).pathname,pageTitle:"订单详情",
-                hasRawDataText:text.includes("window.rawData"),rawParsed:Boolean(raw),
-                storeKeys:store?Object.keys(store).slice(0,20):[],mallId:String(requestHeaders.mallid||requestHeaders.mallId||""),
-                requiredOrderSns,returnedOrderSns:Object.keys(prices),supplierPriceFallback:fallbackFailure
-              };
-              throw detailError;
-            }
-            detailByParent[parent] = prices; lastError = ""; break;
-          } catch (error) {
-            lastError = String(error);
-            lastDiagnostic = error?.diagnostic || {attempt:attempt + 1, reason:lastError, mallId:String(requestHeaders.mallid || requestHeaders.mallId || "")};
-            await sleep(500 * (attempt + 1));
-          }
-        }
-        if (lastError) failedByParent[parent] = {reason:lastError, attempts:3, diagnostic:lastDiagnostic};
-        processed += 1;
-        progress({stage:"money", message:`订单金额：已处理 ${processed}/${groups.length} 个待补父订单`, current:processed, total:groups.length});
-      }
+  async function money({rows, requestHeaders = {}, mallId, marker}) {
+    orderScope(mallId,requestHeaders,marker);
+    const needed = new Map();
+    for (const row of rows) {
+      if (validMoney(row.money) || !row.parentOrderSn || !row.orderSn) continue;
+      const parent = String(row.parentOrderSn);
+      if (!needed.has(parent)) needed.set(parent,new Set());
+      needed.get(parent).add(String(row.orderSn));
     }
-    await Promise.all(Array.from({length: Math.min(10, groups.length || 1)}, worker));
-    const result = rows.map((row) => ({...row, money: row.money ?? detailByParent[row.parentOrderSn]?.[row.orderSn] ?? null}));
-    const missing = result.filter((row) => row.money == null || row.money === "");
-    const missingParentOrderSns = [...new Set(missing.map((row) => String(row.parentOrderSn || "").trim()).filter(Boolean))];
-    return {success: true, rows: result, missingCount:missing.length, missingParentOrderSns, failedByParent};
+    const parents = [...needed.keys()];
+    const prices = new Map(parents.map(parent => [parent,new Map()]));
+    const failedByParent = {};
+    const stopOnError = error => error.authExpired || error.orderAccessBlocked || /店铺不匹配|店铺.*变化/.test(String(error.message || error));
+    let stopped = false;
+    // Let in-flight reads settle before returning an auth/scope failure. Never start another batch after it.
+    async function runConcurrent(jobs, read) {
+      let cursor = 0;
+      async function worker() {
+        while (!stopped && cursor < jobs.length) {
+          const job = jobs[cursor++];
+          try { await read(job); }
+          catch (error) { stopped = true; throw error; }
+        }
+      }
+      const outcomes = await Promise.allSettled(Array.from({length:Math.min(3,jobs.length)},worker));
+      const failed = outcomes.find(item => item.status === "rejected");
+      if (failed) throw failed.reason;
+    }
+    let completed = 0;
+    const report = () => progress({stage:"money",message:`供货价已核对 ${completed}/${parents.length} 个父订单`,
+      current:completed,total:parents.length,unit:"个父订单"});
+    const batches = [];
+    for (let offset = 0; offset < parents.length; offset += 30) batches.push(parents.slice(offset,offset+30));
+    report();
+    await runConcurrent(batches,async batch => {
+      orderScope(mallId,requestHeaders,marker);
+      let found;
+      try { found = await querySupplierPricesBatch(batch,requestHeaders,mallId != null,needed); }
+      catch (error) { if (stopOnError(error)) throw error; return; }
+      for (const parent of batch) {
+        for (const order of needed.get(parent)) {
+          if (validMoney(found.get(order))) prices.get(parent).set(order,found.get(order));
+        }
+        if (prices.get(parent).size === needed.get(parent).size) completed++;
+      }
+      report();
+    });
+    const unresolved = parents.filter(parent => prices.get(parent).size !== needed.get(parent).size);
+    await runConcurrent(unresolved,async parent => {
+      const missing = needed.get(parent);
+      let reason = "", attempts = 0;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        attempts = attempt;
+        orderScope(mallId,requestHeaders,marker);
+        try {
+          const startedAt = performance.now();
+          const response = await fetch(`/mmsos/order-detail.html?parent_order_sn=${encodeURIComponent(parent)}`,
+            {credentials:"include",headers:requestHeaders});
+          const html = await response.text();
+          orderScope(mallId,requestHeaders,marker);
+          progress({stage:"network",metric:{url:"/mmsos/order-detail.html",bytes:new TextEncoder().encode(html).length,
+            durationMs:performance.now()-startedAt}});
+          checkOrderAccess(response.status,NaN,"",response.url);
+          const store = parseRawData(html)?.store?.store;
+          const detail = store?.orderDetailData;
+          if (!detail) checkOrderAccess(response.status,NaN,html.slice(0,12000),response.url);
+          if (!response.ok) throw Error(friendlyTemuError({status:response.status,fallback:"订单详情请求失败"}));
+          if (mallId != null) {
+            for (const scope of [store,detail,detail?.parentOrderMap,...(Array.isArray(detail?.orderList) ? detail.orderList : [])]) {
+              if (scope && ["mallId","mall_id","sourceMallId","source_mall_id"].some(key => Object.hasOwn(scope,key) && String(scope[key]) !== String(mallId))) {
+                throw Error("订单详情店铺不匹配，本批未保存");
+              }
+            }
+          }
+          if (detail?.parentOrderMap?.parentOrderSn && String(detail.parentOrderMap.parentOrderSn) !== parent) {
+            throw Error("订单详情身份不一致");
+          }
+          for (const order of detail?.orderList || []) {
+            const id = String(order.orderSn || ""), cents = store.orderSupplierPriceMap?.[id];
+            if (missing.has(id) && !prices.get(parent).has(id) && validMoney(cents)) {
+              prices.get(parent).set(id,Number((Number(cents)/100).toFixed(2)));
+            }
+          }
+          if (prices.get(parent).size !== missing.size) throw Error("订单详情仍缺少供货价");
+          reason = "";
+          break;
+        } catch (error) {
+          if (stopOnError(error)) throw error;
+          reason = String(error.message || error);
+          if (attempt < 3 && !stopped) await sleep(500*attempt);
+        }
+        if (stopped) return;
+      }
+      if (reason) failedByParent[parent] = {reason,attempts,diagnostic:{missingCount:missing.size-prices.get(parent).size}};
+      completed++;
+      report();
+    });
+    orderScope(mallId,requestHeaders,marker);
+    const result = rows.map(row => ({...row,money:validMoney(row.money) ? row.money :
+      prices.get(String(row.parentOrderSn))?.get(String(row.orderSn)) ?? null}));
+    const missing = result.filter(row => !validMoney(row.money));
+    return {success:true,rows:result,missingCount:missing.length,
+      missingParentOrderSns:[...new Set(missing.map(row => row.parentOrderSn))],failedByParent,
+      ...(mallId != null ? {sourceMallId:String(mallId)} : {})};
   }
   async function adsSwitch({mallId}) {
     const detail = (await post("/api/v1/coconut/mall/query_mall_detail?is_back=1", {}))?.result || {};

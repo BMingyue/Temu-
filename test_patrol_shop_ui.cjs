@@ -552,6 +552,8 @@ const snapshot=mall=>{
   await ripples.first().waitFor();
   await page.mouse.click(1280,900);
   assert.equal(await ripples.count(),2);
+  await page.waitForFunction(()=>Array.from(document.querySelectorAll('[data-scenery-ripple]'))
+   .some(ripple=>Number(getComputedStyle(ripple).opacity)>.32));
   assert.equal(await boat.getAttribute('data-boat-hover'),'false');
   const branchBox=await branch.boundingBox();
   await page.mouse.move(branchBox.x+branchBox.width*.60,branchBox.y+branchBox.height*.85);
@@ -566,7 +568,6 @@ const snapshot=mall=>{
   const colors=await page.evaluate(()=>[...window.__snowColors]);
   for(const color of ['#fffdf7','#efe0a8','#cbb26e','#fff9e2','#e3c679','rgba(232,208,142,.48)'])assert(colors.includes(color),color);
   assert(!colors.some(color=>['#d97868','#b54a42','#863a40','rgba(233,147,153,.65)'].includes(color)));
-  await page.waitForFunction(()=>Number(getComputedStyle(document.querySelector('[data-scenery-ripple]')).opacity)>.32);
   await shot('patrol-zen-all-clear');
   await page.mouse.click(1310,490);
   await page.mouse.click(1340,490);

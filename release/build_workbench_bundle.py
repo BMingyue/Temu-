@@ -20,6 +20,7 @@ PRODUCTION = (
     'collector_control.py','browser_runtime.py','image_studio_bridge.py','activity_jobs.py',
     'activity_enrollment.py','price_window.py','feature_tools.py','patrol_health.py','patrol_traffic.py','colleague_browser.py',
     'windows_notifier.py','native_host.py','register_native_host.py',
+    'price_review.py','price_adjustment_sheet.py','product_tracking.py',
     'product_operations.py','product_rules.py','launcher.py','service_supervisor.py',
     'restart_workbench.py','portable_web.py','启动工作台.vbs','重启工作台.vbs','设置开机自启动.vbs',
     'workbench_version.py','workbench_processes.py','workbench-release.json','workbench-components.json','update_workbench.py','install_workbench.py','delta_update_workbench.py',

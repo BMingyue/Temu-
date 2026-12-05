@@ -10,7 +10,8 @@ import {useWorkbenchMode} from './workbench-mode';
 import {playMingyueSound} from './mingyue-sound';
 
 const toolDetails: Record<(typeof tools)[number]['id'], string> = {
-  patrol: '处理健康、流量、客服与订单预警',
+  patrol: '处理健康、流量、库存补货、客服与订单预警',
+  'product-tracking': '查看每日出单价、爆品打标、新品冷启动到爆品与下跌全程监控',
   analysis: '查看店铺流量和经营趋势',
   'product-status': '查看商品在售、活动和加速器状态',
   'product-sync': '查看商品、活动与加速器采集状态并手动触发同步',

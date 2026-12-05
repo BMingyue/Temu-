@@ -12,8 +12,9 @@ const alert=(id,kind='traffic_attention',patch={})=>({alertKey:kind+':'+id,spuId
 const coverage=(patch={})=>({total:3,observed:2,fresh:2,attention:1,clear:1,unknown:1,stale:0,...patch});
 let health=[alert(101,'health')],traffic=[alert(201,'traffic_attention',{trafficAttentionFromStale:true})],cov=coverage({fresh:0,attention:0,clear:0,unknown:3,stale:1}),gap='3 件红标状态待确认',available=false;
 let strategy=[];
+let inventoryMonitoring;
 const result={at:now,mode:'isolated headless browser; API reads and clear writes mocked; platform requests blocked',sourceSha256:crypto.createHash('sha256').update(fs.readFileSync(path.join(__dirname,'app/patrol.tsx'))).digest('hex'),checks:[],writes:[],errors:[],externalRequests:[]};
-const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,unclearedCount:health.filter(row=>!row.cleared).length},trafficAttention:{items:traffic,available,gap,unclearedCount:traffic.filter(row=>!row.cleared).length,coverage:cov},
+const snapshot=mall=>({mallId:mall,generatedAt:now,inventoryMonitoring,health:{items:health,unclearedCount:health.filter(row=>!row.cleared).length},trafficAttention:{items:traffic,available,gap,unclearedCount:traffic.filter(row=>!row.cleared).length,coverage:cov},
  strategyMonitoring:{items:strategy,unclearedCount:strategy.filter(row=>!row.cleared).length,dualBoostHealthyCount:228,
   counts:{eligible_not_enrolled:strategy.filter(row=>row.categories.includes('eligible_not_enrolled')).length,
    needs_price_adjustment:strategy.filter(row=>row.categories.includes('needs_price_adjustment')).length}},
@@ -283,7 +284,45 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
   assert.deepEqual(await visibleSpus(strategyPanel),['SPU 705']);
   result.checks.push('流量类目单独生效，兼容平台类目兜底与混合清单的未分类商品');
 
-  const filterLayoutFits=()=>page.locator('#patrol-health,#patrol-traffic,#patrol-strategy').evaluateAll(panels=>
+  const inventoryRows=Array.from({length:22},(_,index)=>{
+   const warehouse=index<21;
+   const sku={skuId:String(90100+index),skcId:String(90200+index),skuCode:'W-'+index,specification:'混合色 / L'};
+   return alert(9000+index,'inventory',{
+    skcIds:[sku.skcId],categoryLabel:warehouse?'T恤':'毛毯',stockTypes:[warehouse?'warehouse':'activity'],
+    stockThreshold:17,isHot:index===0,lowStockSkus:warehouse?[{...sku,availableStock:0}]:[],
+    lowActivityStockSkus:warehouse?[]:[{...sku,remainingStock:6,activityName:'限时活动'}],
+    reasons:[warehouse?'店铺可售库存不足':'活动剩余库存不足'],stockSummary:warehouse?'店铺已售罄':'活动剩余库存不足',
+   });
+  });
+  inventoryMonitoring={items:inventoryRows,unclearedCount:22,warehousePendingCount:21,gap:'',
+   stockCoverage:{observedSkus:22,totalSkus:22,missingSkus:0}};
+  await refresh();await dismiss();
+  const inventoryPanel=page.locator('#patrol-inventory');
+  await inventoryPanel.getByRole('heading',{name:'库存补货提醒（库存 < 17）'}).waitFor();
+  const inventoryBatch=inventoryPanel.getByRole('group',{name:'库存补货提醒批量选择'});
+  await inventoryBatch.getByLabel('库存补货提醒每页条数').selectOption('20');
+  await inventoryPanel.getByRole('button',{name:'店铺可售库存 < 17（21）'}).click();
+  await inventoryPanel.getByRole('button',{name:'T恤（21）'}).click();
+  await inventoryPanel.getByLabel('选择库存补货提醒 SPU 9000').check();
+  await inventoryBatch.getByRole('button',{name:'仅看所选',exact:true}).click();
+  await page.keyboard.press('Control+k');
+  await search.fill('90221');
+  await guide.getByRole('option',{name:/^SPU 9021/}).click();
+  const locatedInventory=inventoryPanel.locator('article[data-guide-highlight]');
+  await locatedInventory.filter({hasText:'SPU 9021'}).waitFor();
+  assert(await locatedInventory.locator('details[open]').isVisible());
+  assert.equal(await inventoryBatch.getByLabel('库存补货提醒页码筛选').inputValue(),'2');
+  await inventoryPanel.getByLabel('选择库存补货提醒 SPU 9021').check();
+  const inventoryDownloadEvent=page.waitForEvent('download');
+  await inventoryPanel.getByRole('button',{name:'导出所选 CSV',exact:true}).click();
+  const inventoryDownload=await inventoryDownloadEvent;
+  assert.equal(inventoryDownload.suggestedFilename(),'巡店库存补货提醒.csv');
+  const inventoryCsv=fs.readFileSync(await inventoryDownload.path(),'utf8').trim().split('\r\n');
+  assert.equal(inventoryCsv.length,2);
+  assert.equal(inventoryCsv[0],'"SPU","SKC","类目","爆品标记","缺货明细","状态"');
+  assert.match(inventoryCsv[1],/"9021","90221","毛毯",".*","混合色 \/ L · 货号 W-21 · SKU 90121 · 限时活动 · 活动剩 6 件","待处理"/);
+  result.checks.push('库存玉兔定位自动解除库存类型、类目及仅看所选并跳至正确页展开 SKU；导出只含选中行、货号与库存明细');
+  const filterLayoutFits=()=>page.locator('#patrol-health,#patrol-traffic,#patrol-strategy,#patrol-inventory').evaluateAll(panels=>
    panels.every(panel=>panel.scrollWidth<=panel.clientWidth&&Array.from(panel.querySelectorAll('.patrol-filters'))
     .every(group=>group.scrollWidth<=group.clientWidth)));
   assert(await filterLayoutFits(),'desktop patrol filter rows fit within their panels');
@@ -298,7 +337,7 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,health:{items:health,uncleare
    assert.deepEqual(layout,{fits:true,backdrop:'none'},preset);
    assert(await filterLayoutFits(),preset+' patrol filter rows overflow at 375px');
   }
-  result.checks.push('三面板筛选组桌面和 375px 无横向溢出，策略面板四套护眼主题均无磨砂');
+  result.checks.push('四面板筛选组桌面和 375px 无横向溢出，策略面板四套护眼主题均无磨砂');
   assert.equal(result.errors.length,0);assert.equal(result.externalRequests.length,0);assert.equal(result.writes.length,2);
   result.passed=true;
  }catch(error){result.passed=false;result.error=error.stack;await page.screenshot({path:path.join(evidence,'failure.png')}).catch(()=>{});throw error;}

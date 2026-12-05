@@ -168,6 +168,16 @@ async function run() {
     if (url.pathname === '/api/collector/state' && url.searchParams.get('dataset') === 'ads') {
       return route.fulfill({json:{records:{ads:adsRows}}});
     }
+    if (url.pathname === '/api/tracking/overview') {
+      if (shopId !== mall) return route.fulfill({json:{success:false, error:'该店出单价暂不可用'}});
+      return route.fulfill({json:{
+        mallId: mall, success: true,
+        storePriceSummary: {avgOrderPrice7d:23, avgOrderPrice30d:24, adsAvgOrderPrice7d:31, adsAvgOrderPrice30d:32},
+        storeDailyPriceSeries: [-2,-1,0].map(offset => ({
+          date:adsDay(offset), avgOrderPrice:20 + offset, adsAvgOrderPrice:30 + offset, observedOrderCount:5 + offset, orderCount:5 + offset,
+        })),
+      }});
+    }
     const replies = {
       '/api/health': {ok: true, version},
       '/api/state': {products: [], scopes: [], entries: [], rules: {}, coverage: {}, catalog: [], collections: [], traffic: [], traffic_captures: []},
@@ -310,7 +320,7 @@ async function run() {
     result.checks.push('双向跳转保留商品与采集职责，采集页展示进度、五项统计并按浏览器上报显示暂停');
 
     await blocks.getByRole('button', {name: '巡店', exact: true}).click();
-    assert.deepEqual(await nav.getByRole('button').allTextContents(), ['巡店预警', '数据分析']);
+    assert.deepEqual(await nav.getByRole('button').allTextContents(), ['巡店预警', '单品追踪', '数据分析']);
     assert.equal(await nav.locator('[aria-current="page"]').innerText(), '巡店预警');
     await nav.getByRole('button', {name: '数据分析', exact: true}).click();
     await getText(/查看：2026-12-03 10:21/, compareBar).waitFor();
@@ -539,7 +549,29 @@ async function run() {
       Boolean(chart.compareDocumentPosition(document.querySelector(auditClass)) & Node.DOCUMENT_POSITION_FOLLOWING), '.tt-day-audit'));
     result.checks.push('展开采集详情可见自动流量错误和手动同步消息，底部昨日今日折叠区保持在图表下方');
 
+    const pricePanel = page.getByRole('region', {name:'全店每日出单价',exact:true});
+    await adsCompareBar.getByLabel('推广查看日期', {exact:true}).selectOption(adsToday);
+    await adsCompareBar.getByLabel('推广对比日期', {exact:true}).selectOption(adsDay(-2));
+    const realPrice = pricePanel.locator('.tracking-price-cards > div').filter({hasText:'真实订单加权均出单价'});
+    const adsPrice = pricePanel.locator('.tracking-price-cards > div').filter({hasText:'全域净申报价均单价'});
+    assert.equal(await realPrice.locator('strong').innerText(), '¥20.00');
+    assert.equal(await adsPrice.locator('strong').innerText(), '¥30.00');
+    await realPrice.getByText('对比日 ' + adsDay(-2) + ' · ¥18.00', {exact:true}).waitFor();
+    await adsPrice.getByText('对比日 ' + adsDay(-2) + ' · ¥28.00', {exact:true}).waitFor();
+    await realPrice.getByText(/近7日 ¥23.00 · 近30日 ¥24.00/).waitFor();
+    await pricePanel.screenshot({path:path.join(evidence, 'analytics-daily-price-ink.png'), animations:'disabled'});
+    result.screenshots.push('analytics-daily-price-ink.png');
+    await pricePanel.locator('.recharts-bar-rectangle path').nth(1).click();
+    await pricePanel.getByText('查看日 ' + adsDay(-1) + ' · 北京时间', {exact:true}).waitFor();
+    assert.equal(await realPrice.locator('strong').innerText(), '¥19.00');
+    assert.equal(await adsPrice.locator('strong').innerText(), '¥29.00');
+    assert.equal(await adsCompareBar.getByLabel('推广查看日期', {exact:true}).inputValue(), adsDay(-1));
+    result.checks.push('全店双口径均价联动查看日、对比日，点击当日出单量柱同步切日');
+
     await page.getByLabel('选择店铺', {exact: true}).selectOption('222');
+    await pricePanel.getByText('该店出单价暂不可用', {exact:true}).waitFor();
+    assert.equal(await realPrice.locator('strong').innerText(), '—');
+    assert(await pricePanel.getByRole('button', {name:'去单品追踪补采订单'}).isVisible());
     await getText(/查看：2026-12-03 10:21/, compareBar).waitFor();
     await getText(/对比 2026-11-25 10:11（最近有记录日）/, compareBar).waitFor();
     assert.deepEqual(historyRequests.filter(request => request.mall === '222'), [{mall: '222', day: null}]);

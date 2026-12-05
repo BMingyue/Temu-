@@ -3,12 +3,14 @@ const wbStageDefinitions = {
   products: ['在售商品', 3, '页'], activities: ['当前活动报名', 2, '页'],
   accelerators: ['加速器状态', 4, '批'], flow: ['店铺流量', 2, '个范围'],
   ads: ['商品推广', 2, '天'],
+  orders: ['订单与出单价', 3, '天'],
   daily_audit: ['每日必做巡检', 1, '步'],
 };
 const wbCommandStages = {
   product_status: ['products','activities'], accelerator_status: ['accelerators'],
   full_sync: ['products','activities','accelerators','flow'], flow: ['flow'], daily_audit:['daily_audit'],
   ads: ['ads'], analytics: ['flow','ads'],
+  orders: ['orders'],
 };
 let wbActiveCommand = null;
 
@@ -16,7 +18,7 @@ async function wbExecuteCommand(tab, command, context, identity) {
   const allowed = wbCommandStages[command.kind];
   const keys = command.stages?.length ? command.stages : allowed;
   if (!allowed || !keys?.length || keys.some(key => !allowed.includes(key)) ||
-      String(identity.current_mall_id) !== command.mall_id) throw Error('采集指令的店铺或阶段无效');
+      !/^\d+$/.test(command.mall_id) || String(identity.current_mall_id) !== command.mall_id) throw Error('采集指令的店铺或阶段无效');
   const stages = keys.map(key => ({key, label:wbStageDefinitions[key][0], status:'pending',
     summary:'', duration_sec:0, error:''}));
   const weight = stage => wbStageDefinitions[stage.key][1];
@@ -69,8 +71,12 @@ async function wbExecuteCommand(tab, command, context, identity) {
   const active = {
     pending:false, heartbeat:() => active.pending ? queue : report('',null,true),
     progress(id, data) {
-      if (id !== workerId || !currentStage || currentStage.status !== 'running' ||
-          data?.stage !== currentStage.key || !['products','activities','ads'].includes(data.stage)) return;
+      if (id !== workerId || !currentStage || currentStage.status !== 'running') return;
+      if (currentStage.key === 'orders' && ['orders','money'].includes(data?.stage)) {
+        if(run.orderProgress)void report(data.message,run.orderProgress(data));
+        return;
+      }
+      if (data?.stage !== currentStage.key || !['products','activities','ads'].includes(data.stage)) return;
       void report(data.message,{...data, items_collected:data.items_collected ?? data.rows});
     },
   };
@@ -91,6 +97,7 @@ async function wbExecuteCommand(tab, command, context, identity) {
         run.checkCancelled();
         const tick = {products:wbProductStatusTick,activities:wbProductStatusTick,
           accelerators:wbAcceleratorStatusTick,flow:wbAutoTick,
+          ...(stage.key==='orders'?{orders:wbOrdersTick}:{}),
           ...(stage.key==='ads'?{ads:wbAdsTick}:{})}[stage.key];
         const result = tick ? await tick(tab,true,command.mall_id,report,run) :
           await wbRunDailyAudit(tab,command,context,report,run);
@@ -99,6 +106,7 @@ async function wbExecuteCommand(tab, command, context, identity) {
           ['activities','products'].includes(stage.key) ? result.productError : result.error;
         const completedAt = stage.key === 'ads' ? result.adsFinishedAt :
           stage.key === 'accelerators' ? result.acceleratorFinishedAt : result.finishedAt;
+        if(stage.key==='orders' && !completedAt && !reason && !result.scopeMismatch && !result.authPaused)throw Error('订单阶段未确认完成');
         if (result.authPaused || result.scopeMismatch || reason || (result.error && !completedAt)) {
           throw Object.assign(Error(result.authPaused ? WB_AUTH_REQUIRED : reason || result.error || '店铺校验失败'),
             {stop:result.authPaused || result.scopeMismatch});
@@ -136,7 +144,7 @@ async function wbExecuteCommand(tab, command, context, identity) {
   state.eta_sec = null;
   if (state.cancel_requested) status = 'cancelled';
   const error = stages.filter(stage => stage.error).map(stage => stage.label+'：'+stage.error).join('；');
-  const message = {cancelled:'任务已取消',finished:command.kind === 'ads' ? stages[0].summary : '已完成'+stages.map(stage => stage.label).join('、'),
+  const message = {cancelled:'任务已取消',finished:['ads','orders'].includes(command.kind) ? stages[0].summary : '已完成'+stages.map(stage => stage.label).join('、'),
     failed:error,partial:'部分完成；'+error}[status];
   await wbAutoWrite({controlError:error});
   return {status, message, error, progress_state:state, failed_stages:state.failed_stages};

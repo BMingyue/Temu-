@@ -62,14 +62,35 @@ async function api(path:string,body?:Row,signal?:AbortSignal){
  const response=await fetch(path,{cache:'no-store',signal:signal||AbortSignal.timeout(20000),...(body?{method:'POST',headers:{'Content-Type':'application/json','X-Workbench':'local'},body:JSON.stringify(body)}:{})});
  const value=await response.json() as Row;if(!response.ok)throw Error(value.error||'读取失败');return value;
 }
-export default function ProductStatus({preferredMall='',clientId='',mode='products',onOpenSync,onOpenProducts}:{
+const hasStockAlert = (product: Row) => product.hasLowStock || product.hasLowActivityStock;
+
+function ProductTrackingSummary({product}: {product: Row}) {
+ const showStage = ['cold_start', 'growing', 'hot', 'declining'].includes(product.trackingStage);
+ return <div className="product-status-tracking">
+  {product.isHot && <span className="tag amber">爆品 · {product.hotSource === 'manual' ? '手动' : '自动'}</span>}
+  {showStage && !(product.trackingStage === 'hot' && product.isHot) &&
+   <span className={'tag ' + (product.trackingStage === 'declining' ? 'red' : 'green')}>{product.trackingStageLabel}</span>}
+  {(product.isHot || showStage) && <small>
+   {product.orders7d != null && <>近7日 {product.orders7d} 单</>}
+   {product.avgOrderPrice7d != null && <> · 均出单价 {money(product.avgOrderPrice7d)}</>}
+  </small>}
+  <small>店铺最低库存 {product.minAvailableStock ?? '待采集'}</small>
+  {product.hasLowStock && <span className="tag red">店铺低库存 · {product.lowStockSkus?.length ?? '—'} 个规格</span>}
+  {product.hasLowActivityStock && <span className="tag amber">活动剩余库存 &lt; {product.stockThreshold ?? 10} · {product.lowActivityStockSkus?.length ?? '—'} 条</span>}
+ </div>;
+}
+
+export default function ProductStatus({preferredMall='',clientId='',mode='products',onOpenSync,onOpenProducts,onTrackSpu}:{
  preferredMall?:string;clientId?:string;mode?:'products'|'sync';onOpenSync?:()=>void;onOpenProducts?:()=>void;
+ onTrackSpu?:(spu: string, mall: string)=>void;
 }){
  const {professional}=useWorkbenchMode();
  const showSync=mode==='sync';
  const [mall,setMall]=useState(preferredMall),[shops,setShops]=useState<Row[]>([]),[data,setData]=useState<Row|null>(null);
  const [query,setQuery]=useState(''),[pool,setPool]=useState('on_sale'),[category,setCategory]=useState(''),[platformCategory,setPlatformCategory]=useState(''),[activity,setActivity]=useState('all'),[boost,setBoost]=useState('all');
  const [trashFilter,setTrashFilter]=useState<TrashFilter>('all');
+ const [onlyHot, setOnlyHot] = useState(false);
+ const [onlyLowStock, setOnlyLowStock] = useState(false);
  const [joinDates,setJoinDates]=useState<string[]>([]);
  const [joinStart,setJoinStart]=useState(''),[joinEnd,setJoinEnd]=useState('');
  const [showSingleDateNodes,setShowSingleDateNodes]=useState(false);
@@ -103,6 +124,8 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
  useEffect(()=>{
   setCategory('');setPlatformCategory('');setBatchCategory('');
   setTrashFilter('all');
+  setOnlyHot(false);
+  setOnlyLowStock(false);
   clearJoinFilters();clearPriceFilters();setShowSingleDateNodes(false);setPriceScope(null);
  },[mall,pool,clearJoinFilters,clearPriceFilters]);
  const categories=useMemo(()=>{
@@ -129,10 +152,11 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
     ...(row.skus||[]).flatMap((sku:Row)=>[sku.skuId,sku.skcId,sku.skuCode,sku.specification]),
     ...(row.activityNames||[])].join(' ').toLowerCase().includes(term))return false;
    return pool!=='on_sale'||(!category||(row.categoryName||'未分类')===category)
+    &&(!onlyHot||row.isHot)&&(!onlyLowStock||hasStockAlert(row))
     &&(!platformCategory||platformLeaf(row).key===platformCategory)
     &&(activity==='all'||row.activityStatus===activity)&&(boost==='all'||row.acceleratorSwitchStatus===boost);
   });
- },[data,mall,pool,trashFilter,category,platformCategory,query,activity,boost]);
+ },[data,mall,pool,trashFilter,category,platformCategory,query,activity,boost,onlyHot,onlyLowStock]);
  const {joinNodes,missingJoins}=useMemo(()=>{
   const counts=new Map<string,number>();
   let missingJoins=0;
@@ -185,7 +209,7 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
  const toggleJoinDate=(date:string)=>setJoinDates(dates=>dates.includes(date)?dates.filter(value=>value!==date):[...dates,date].sort());
  const togglePriceTier=(tier:PriceTier)=>setSelectedPriceTiers(tiers=>tiers.includes(tier)?tiers.filter(value=>value!==tier):[...tiers,tier]);
  const batch=useBatchSelection(rows,JSON.stringify([mall,pool,trashFilter,category,platformCategory,query,activity,boost,
-  joinDates,joinStart,joinEnd,selectedPriceTiers,needsAdjustment,minPrice,maxPrice]),row=>String(row.spuId));
+  joinDates,joinStart,joinEnd,selectedPriceTiers,needsAdjustment,minPrice,maxPrice,onlyHot,onlyLowStock]),row=>String(row.spuId));
  const selected=batch.selectedRows.map(row=>String(row.spuId));
  const canBatch=pool==='on_sale'&&data?.mallId===mall&&!!data?.categoryConfig;
  function openPriceAdjustment(){
@@ -321,6 +345,12 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
     {!!data?.counts.unknown&&<Button variant={pool==='unknown'?'default':'outline'} onClick={()=>setPool('unknown')}>状态待确认 {data.counts.unknown}</Button>}
     <input aria-label="搜索商品状态" style={{width:240,maxWidth:'100%'}} placeholder="搜索类目、SPU、SKC、SKU、货号或活动" value={query} onChange={event=>setQuery(event.target.value)}/>
     {pool==='on_sale'&&<>
+     <button type="button" className="site-join-chip" aria-pressed={onlyHot} onClick={()=>setOnlyHot(!onlyHot)}>
+      仅看爆品（{data?.counts.hotProducts ?? 0}）
+     </button>
+     <button type="button" className="site-join-chip" aria-pressed={onlyLowStock} onClick={()=>setOnlyLowStock(!onlyLowStock)}>
+      仅看低库存（{data?.products?.[0]?.stockThreshold != null ? '< ' + data.products[0].stockThreshold : '低于本店阈值'}） · {data?.products?.filter(hasStockAlert).length ?? 0}
+     </button>
      <select aria-label="平台类目筛选" style={{width:300,maxWidth:'100%'}} title={platformCategories.find(item=>item.key===platformCategory)?.label||'按商品所属的末级平台类目筛选，保留完整路径区分同名类目'} value={platformCategory} onChange={event=>setPlatformCategory(event.target.value)}><option value="">全部平台类目（{data?.products?.length??0}）</option>{platformCategories.map(item=><option key={item.key} value={item.key}>{item.label}（{item.count}）</option>)}</select>
      <select aria-label="商品类目筛选" style={{width:180,maxWidth:'100%'}} value={category} onChange={event=>setCategory(event.target.value)}><option value="">全部业务类目（{data?.products?.length??0}）</option>{categories.map(item=><option key={item.name} value={item.name}>{item.name}（{item.count}）</option>)}</select>
       <select aria-label="活动状态筛选" value={activity} onChange={event=>setActivity(event.target.value)}><option value="all">全部活动状态</option><option value="enrolled">有报名记录</option><option value="none">当前无生效活动</option><option value="unknown">活动待确认</option></select>
@@ -412,11 +442,13 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
        <small className="panelnote" style={{display:'block',maxWidth:300,overflowWrap:'anywhere'}}>{row.platformCategoryConflict?'平台类目冲突，待核对':platformLabel(row)?'平台：'+platformLabel(row):'平台类目待采集'}{row.platformCategoryId?<><br/>类目 ID {row.platformCategoryId}</>:null}</small>
        <small className="site-join-source">加站时间：{row.siteJoinDate||'待采集'}{row.siteJoinDate&&row.siteJoinSourceLabel&&<> · {row.siteJoinSourceLabel}{row.siteJoinConflict&&'，待核对'}</>}</small>
        <Button variant="ghost" onClick={()=>setEditingProduct(row)}>维护商品</Button>
+       <Button variant="ghost" onClick={()=>onTrackSpu?.(String(row.spuId), mall)}>全程追踪</Button>
       </>}
      </td>
      <td><span className={'tag '+(pool==='on_sale'?'green':passiveTrash?'amber':'')}>
       {pool==='not_on_sale'?(row.trashTypeLabel||(passiveTrash?'被动下架（平台消亡）':'主动下架')):row.saleStatusLabel}
      </span>
+      {pool==='on_sale' && <ProductTrackingSummary product={row}/>}
       {passiveTrash&&row.vanishedReason&&<p className="panelnote">{row.vanishedReason}</p>}
       {row.freshness?.stale&&<p className="panelnote">在售快照较旧</p>}
      </td>

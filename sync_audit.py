@@ -3,7 +3,8 @@ import json
 import re
 from datetime import date, datetime, timedelta, timezone
 
-from collector import ARCHIVE_MALL_SQL, RECEIPT_MALL_SQL, RECEIPT_DATASET_SQL
+from collector import (ARCHIVE_MALL_SQL, RECEIPT_MALL_SQL, RECEIPT_DATASET_SQL, check_mall_fields,
+                       existing_records, order_day, parse_site_join_date, positive_money)
 
 CHINA = timezone(timedelta(hours=8))
 LABELS = {
@@ -25,6 +26,101 @@ def ads_date_range(start_date, end_date):
     if end > datetime.now(CHINA).date():
         raise ValueError('不能补采未来广告日期')
     return start, end
+
+
+def orders_date_range(start_date, end_date):
+    start = parse_site_join_date(start_date)
+    end = parse_site_join_date(end_date)
+    if start is None or end is None:
+        raise ValueError('请选择有效的订单起止日期（YYYY-MM-DD）')
+    if not 0 <= (end - start).days < 90:
+        raise ValueError('订单补采区间最多包含 90 个自然日，结束日期不能早于开始日期')
+    if end > datetime.now(CHINA).date():
+        raise ValueError('不能补采未来订单日期')
+    return start, end
+
+
+def validated_mall(body):
+    if not isinstance(body, dict):
+        raise ValueError('请求须为对象')
+    mall = str(body.get('mall_id', ''))
+    if not re.fullmatch(r'[0-9]{1,40}', mall):
+        raise ValueError('店铺 ID 无效')
+    check_mall_fields(body, mall)
+    return mall
+
+
+def orders_coverage(connect, body):
+    mall = validated_mall(body)
+    start, end = orders_date_range(body.get('start_date'), body.get('end_date'))
+    days = [(start + timedelta(days=i)).isoformat() for i in range((end - start).days + 1)]
+    with connect() as db:
+        if not db.in_transaction:
+            db.execute('BEGIN')
+        # Explicit complete ranges also cover days with zero orders. Rows from
+        # older collectors still provide evidence on days where orders exist.
+        markers = {day: (order_day(captured), complete) for day, captured, complete in db.execute(
+            'SELECT order_date,captured,complete FROM collector_order_days '
+            'WHERE mall_id=? AND order_date BETWEEN ? AND ?', (mall, days[0], days[-1]))}
+        latest = {}
+        missing_money = set()
+        for raw_day, captured, money, money_type in db.execute(
+                """SELECT json_extract(payload,'$.parentConfirmTimeStr'),captured,
+                      json_extract(payload,'$.money'),json_type(payload,'$.money')
+                   FROM collector_records WHERE dataset='orders' AND mall_id=?""", (mall,)):
+            day = order_day(raw_day)
+            if day is None or not days[0] <= day <= days[-1]:
+                continue
+            latest[day] = max(latest.get(day, ''), order_day(captured) or '')
+            if money_type not in ('integer', 'real') or not positive_money(money):
+                missing_money.add(day)
+    recent = (datetime.now(CHINA).date() - timedelta(days=1)).isoformat()
+    present, finalized, refresh, missing = [], [], [], []
+    for day in days:
+        captured, complete = markers.get(day, (latest.get(day), False))
+        if day in latest or complete and captured:
+            present.append(day)
+        else:
+            missing.append(day)
+        if day >= recent:
+            refresh.append(day)
+        elif complete and captured and captured > day and day not in missing_money:
+            finalized.append(day)
+        elif day in present:
+            refresh.append(day)
+    fetch = sorted(set(days).difference(finalized))
+    return {'mall_id': mall, 'requested_dates': days, 'present_dates': present,
+            'finalized_dates': finalized, 'missing_dates': missing,
+            'missing_money_dates': sorted(missing_money), 'refresh_dates': refresh,
+            'fetch_dates': fetch, 'complete': not fetch}
+
+
+def orders_money_cache(connect, body):
+    mall = validated_mall(body)
+    orders = body.get('orders')
+    if not isinstance(orders, list) or len(orders) > 100_000:
+        raise ValueError('订单列表格式或大小无效')
+    keys = {}
+    for row in orders:
+        if not isinstance(row, dict):
+            raise ValueError('订单标识格式无效')
+        check_mall_fields(row, mall)
+        identity = {}
+        for field in ('parentOrderSn', 'orderSn', 'skuId'):
+            value = row.get(field)
+            if type(value) not in (int, str) or not 0 < len(str(value)) <= 200 or not str(value).strip():
+                raise ValueError('缺少有效订单标识：' + field)
+            identity[field] = str(value)
+        keys[json.dumps(list(identity.values()), ensure_ascii=False)] = identity
+    with connect() as db:
+        saved = existing_records(db, 'orders', mall, list(keys))
+    result = []
+    for key, identity in keys.items():
+        if key in saved:
+            price = json.loads(saved[key]['payload']).get('money')
+            if positive_money(price):
+                result.append({**identity, 'money': price})
+    return {'mall_id': mall, 'orders': result}
 
 
 def ads_coverage(connect, body):

@@ -1,6 +1,7 @@
 'use client';
 
 import {useEffect, useState} from 'react';
+import StoreDailyPrice, {useStorePrices} from './store-daily-price';
 import {
   Area,
   Bar,
@@ -162,11 +163,15 @@ function AdsTooltip({active, payload}: {active?: boolean; payload?: Array<{paylo
 }
 
 export default function AdsDashboard({mall, dimension, selectedDay, comparisonDay, revision, busy, collectOnly,
-  adsError, syncMessage, olderExtension}: {
+  adsError, syncMessage, olderExtension, onOpenTracking, onPriceDay, linkedPriceComparisonDay}: {
   mall: string; dimension: number; selectedDay?: string; comparisonDay?: string; revision: number; busy: boolean;
   collectOnly: (range?: AdsDateRange) => void; adsError?: string;
   syncMessage?: {message: string; failed?: boolean} | null; olderExtension: boolean;
+  onOpenTracking?: (mall: string) => void;
+  onPriceDay?: (day: string) => void;
+  linkedPriceComparisonDay?: string;
 }) {
+  const priceData = useStorePrices(mall, revision);
   const [records, setRecords] = useState<{mall: string; rows?: Report[]; error?: string}>();
   const [history, setHistory] = useState<{mall: string; day: string; captured: number; entries?: AdsSnapshot[]; error?: string}>();
   const today = dayFormat.format(Date.now());
@@ -198,6 +203,7 @@ export default function AdsDashboard({mall, dimension, selectedDay, comparisonDa
   const rows = records?.mall === mall ? records.rows || [] : [];
   const byDate = new Map(rows.filter(report => report.response_ok === true).map(report => [report.date, report]));
   const availableDates = [...byDate.keys()].sort().reverse();
+  const selectableDates = [...new Set([...availableDates, ...(priceData?.rows || []).map(row => row.date)])].sort().reverse();
   const selected = rows.filter(report => report.response_ok === true && report.date >= start && report.date <= end);
   const covered = selected.map(reportValues).filter(values => Object.keys(values).length > 0);
   const totals = single ? reportValues(byDate.get(start)) : aggregate(covered);
@@ -219,7 +225,7 @@ export default function AdsDashboard({mall, dimension, selectedDay, comparisonDa
           ? defaultPrevDay
           : fallbackEarlierDay;
   const compareDateOptions = [...new Set([
-    ...availableDates.filter(day => day !== start),
+    ...selectableDates.filter(day => day !== start),
     ...(baselineDay && baselineDay !== start ? [baselineDay] : []),
   ])].sort().reverse();
 
@@ -390,7 +396,7 @@ export default function AdsDashboard({mall, dimension, selectedDay, comparisonDa
   }
 
   return (
-    <section className="tt-ads" aria-labelledby="tt-ads-title">
+    <><section className="tt-ads" aria-labelledby="tt-ads-title">
       <div className="tt-summary">
         <div>
           <h3 id="tt-ads-title">商品推广 · GMV 与广告效果</h3>
@@ -431,12 +437,12 @@ export default function AdsDashboard({mall, dimension, selectedDay, comparisonDa
               <button key={day} type="button" aria-pressed={single && start === day} title={day}
                 onClick={() => selectViewDay(day)}>{day.slice(5)}</button>
             ))}
-            <select aria-label="推广查看日期" value={single ? start : ''} disabled={!availableDates.length}
+            <select aria-label="推广查看日期" value={single ? start : ''} disabled={!selectableDates.length}
               onChange={event => selectViewDay(event.target.value)}>
               {!single && <option value="">按范围查看</option>}
-              {!availableDates.length && <option value="">暂无日期</option>}
-              {single && availableDates.length > 0 && !availableDates.includes(start) && <option value={start}>{start}</option>}
-              {availableDates.map(day => <option key={day} value={day}>{day}</option>)}
+              {!selectableDates.length && <option value="">暂无日期</option>}
+              {single && selectableDates.length > 0 && !selectableDates.includes(start) && <option value={start}>{start}</option>}
+              {selectableDates.map(day => <option key={day} value={day}>{day}</option>)}
             </select>
           </div>
           {single && (
@@ -591,5 +597,11 @@ export default function AdsDashboard({mall, dimension, selectedDay, comparisonDa
         </div>
       </div>
     </section>
+      <StoreDailyPrice mall={mall} data={priceData} today={today} selectedDay={end}
+        comparisonDay={single ? activeCompareChoice?.day || (end === (selectedDay || today) && linkedPriceComparisonDay) || baselineDay : prevPeriodEnd}
+        chartStart={chartStart} chartDays={chartDates}
+        onSelectDay={day => { selectViewDay(day); onPriceDay?.(day); }}
+        onOpenTracking={onOpenTracking} />
+    </>
   );
 }

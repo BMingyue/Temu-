@@ -22,14 +22,14 @@ LABELS={'products':'商品目录','activities':'活动价格','orders':'订单�
 SITE_JOIN_FIELDS=('siteJoinDate','siteJoinTime','siteJoinSource')
 FIELDS={
  'shop_alerts':['kind','status','count','countLowerBound','evidence','source','sourceUrl','targetUrl'],
- 'products':['spuId','skcId','skuId','skuCode','title','imageUrl','declaredPrice','skuCategory','properties','specification','lifecycleStatus','priceAdjustable','onSale','saleStatusSource','currency','categoryId','categoryName','categoryPath','categoryIds','categorySource','productCreatedDate','productCreatedTime',*SITE_JOIN_FIELDS],
+ 'products':['spuId','skcId','skuId','skuCode','title','imageUrl','declaredPrice','skuCategory','properties','specification','lifecycleStatus','priceAdjustable','onSale','saleStatusSource','currency','categoryId','categoryName','categoryPath','categoryIds','categorySource','productCreatedDate','productCreatedTime','availableStock','stockSource',*SITE_JOIN_FIELDS],
  'activities':['enrollId','spuId','skcId','skuId','skuCode','siteId','siteName','activityType','activityTypeName','activityName','statusKey','sessionStatus','sessionStatusTag','cancelReviewStatus','sessionStartTime','sessionEndTime','enrollTime','activityStock','remainingStock','currency','dailyPrice','activityPrice','discountRate','properties'],
  'orders':['fulfillmentMode','queryType','parentOrderSn','orderSn','skuId','temuSkuId','productSkcId','productSpuId','extCodeList','originQuantity','parentConfirmTimeStr','money','recoveredFromReturnRefund'],
  'returns':['parentAfterSalesSn','afterSalesSn','parentOrderSn','orderSn','productSkuId','temuSkuId','productSkcId','productSpuId','afterSalesType','afterSalesTypeDesc','afterSalesStatus','afterSalesStatusDesc','createdAt','completedAt','applyReturnGoodsNumber','returnGoodsNumber','rejectGoodsNumber','orderGoodsNumber','reasonCode','reasonDesc','goodsName','goodsSpec'],
  'shipping':['parent_order_sn','package_sn','tracking_no','carrier','service_name','lookup_status','online_shipping_amount_usd','source'],
  'ads':['date','response_ok','values'], 'flow':['time_dimension','data'],
  'daily':['date','captured_at','status','traffic','consultations','orders','steps','warnings','source_urls'],
- 'accelerators':['spuId','skcId','skuId','siteName','status','price','currency','priceKind','sourceUrl','evidence','trafficAttention','flowLimitStatus','trafficAttentionSource','trafficAttentionLabel','fluxListed','fluxFallbackChecked',*SITE_JOIN_FIELDS],
+ 'accelerators':['spuId','skcId','skuId','siteName','status','price','currency','priceKind','sourceUrl','evidence','trafficAttention','flowLimitStatus','trafficAttentionSource','trafficAttentionLabel','fluxListed','fluxFallbackChecked','dailyFlow','realtimeFlow',*SITE_JOIN_FIELDS],
 }
 
 def sanitize(value,depth=0):
@@ -60,6 +60,62 @@ def valid_site_join_time(value):
  return True
 
 
+CHINA = timezone(timedelta(hours=8))
+FLOW_METRICS = ('impressionCount', 'clickCount', 'orderPayOrderNum', 'orderPayGoodsNum',
+                'clickImpressionRate', 'clickOrderRatio', 'orderPayImpressionRate')
+PRODUCT_FLOW_METRICS = (*FLOW_METRICS, 'addCartCount', 'visitorCount')
+
+
+def order_day(value):
+    """Order page timestamps without an offset use the requested UTC+8 zone."""
+    if not isinstance(value, str) or not re.match(r'^\d{4}-\d{2}-\d{2}(?:$|[ T])', value):
+        return None
+    try:
+        moment = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=CHINA)
+        return moment.astimezone(CHINA).date().isoformat()
+    except (ValueError, OverflowError):
+        return None
+
+
+def positive_money(value):
+    return type(value) in (float, int) and value > 0 and (type(value) is int or math.isfinite(value))
+
+
+def validate_product_flow(flow):
+    if not isinstance(flow, dict) or set(flow).difference(PRODUCT_FLOW_METRICS, {'statDate'}):
+        raise ValueError('单品流量指标格式无效')
+    for field in PRODUCT_FLOW_METRICS:
+        value = flow.get(field)
+        if value is not None and (type(value) not in (float, int) or value < 0 or
+                                  (type(value) is float and not math.isfinite(value))):
+            raise ValueError('单品流量指标须为有限非负数：' + field)
+    if flow.get('statDate') not in (None, '') and not parse_site_join_date(flow['statDate']):
+        raise ValueError('单品流量统计日期无效')
+
+
+def save_product_flows(db, mall, rows, observed):
+    capture_day = datetime.fromisoformat(observed).astimezone(CHINA).date()
+    observations = []
+    for row in rows:
+        for field, dimension in (('dailyFlow', 1), ('realtimeFlow', 0)):
+            flow = row.get(field)
+            if not flow or all(flow.get(metric) is None for metric in PRODUCT_FLOW_METRICS):
+                continue
+            day = flow.get('statDate') or (capture_day - timedelta(days=dimension)).isoformat()
+            observations.append((mall, str(row['spuId']), day, dimension, json.dumps(flow), observed))
+    # Closed calendar days are immutable. Realtime samples can advance
+    # within the open Beijing day. A daily report has its own dimension.
+    today = datetime.now(CHINA).date().isoformat()
+    db.executemany('''INSERT INTO product_daily_flow VALUES(?,?,?,?,?,?)
+        ON CONFLICT(mall_id,spu_id,stat_date,dimension) DO UPDATE SET
+        payload=excluded.payload,captured=excluded.captured
+        WHERE excluded.dimension=0 AND excluded.stat_date=?
+          AND excluded.captured>product_daily_flow.captured''',
+        ((*observation, today) for observation in observations))
+
+
 def key_for(kind,row):
  needed={'products':['spuId','skcId'],'activities':['enrollId','skuId'],'orders':['parentOrderSn','orderSn','skuId'],'returns':['afterSalesSn','productSkuId'],'shipping':['parent_order_sn'],'ads':['date'],'flow':['time_dimension'],'daily':['date'],'accelerators':['spuId','siteName'],'shop_alerts':['kind']}[kind]
  for key in needed:
@@ -72,6 +128,12 @@ def key_for(kind,row):
    raise ValueError('加站时间来源无效')
  if kind=='products' and 'onSale' in row and not isinstance(row['onSale'],bool):raise ValueError('在售状态必须为布尔值')
  if kind=='products':
+  stock=row.get('availableStock')
+  if stock is not None and (type(stock) is not int or not 0<=stock<=10_000_000):
+   raise ValueError('店铺可售库存须为非负整数或未知')
+  source=row.get('stockSource','')
+  if not isinstance(source,str) or len(source)>100 or any(category(c)=='Cc' for c in source):
+   raise ValueError('库存来源无效')
   created_date,created_time=row.get('productCreatedDate'),row.get('productCreatedTime')
   if created_date not in (None,'') and parse_site_join_date(created_date) is None:raise ValueError('商品创建日期格式无效')
   if created_time not in (None,'') and not valid_site_join_time(created_time):raise ValueError('商品创建时间格式无效')
@@ -84,6 +146,8 @@ def key_for(kind,row):
   if row.get('categoryId') and not re.fullmatch(r'\d{1,40}',row['categoryId']):raise ValueError('商品类目标识无效')
   if any(not re.fullmatch(r'\d{1,40}',value) for value in row.get('categoryIds',[])):raise ValueError('商品类目路径标识无效')
  if kind=='accelerators':
+  for field in ('dailyFlow','realtimeFlow'):
+   if field in row:validate_product_flow(row[field])
   for field in ('fluxListed','fluxFallbackChecked'):
    if field in row and type(row[field]) is not bool:raise ValueError('流量页存在证据必须为布尔值：'+field)
   if row.get('status') not in ('enabled','eligible','max_eligible','disabled','unknown'):raise ValueError('加速器状态无效')
@@ -188,6 +252,13 @@ def init(db):
  CREATE TABLE IF NOT EXISTS collector_snapshots(dataset TEXT,mall_id TEXT,batch_id TEXT,captured TEXT,row_count INTEGER,source_total INTEGER,payload TEXT,PRIMARY KEY(dataset,mall_id));
  CREATE TABLE IF NOT EXISTS collector_current_items(dataset TEXT,mall_id TEXT,item_key TEXT,batch_id TEXT,captured TEXT,PRIMARY KEY(dataset,mall_id,item_key));
  CREATE TABLE IF NOT EXISTS collector_flux_site_joins(mall_id TEXT,spu_id TEXT,join_date TEXT,join_time TEXT,captured TEXT,PRIMARY KEY(mall_id,spu_id));
+ CREATE TABLE IF NOT EXISTS product_daily_flow(
+   mall_id TEXT NOT NULL,spu_id TEXT NOT NULL,stat_date TEXT NOT NULL,dimension INTEGER NOT NULL,
+   payload TEXT NOT NULL,captured TEXT NOT NULL,PRIMARY KEY(mall_id,spu_id,stat_date,dimension));
+ CREATE INDEX IF NOT EXISTS idx_product_daily_flow_mall_date ON product_daily_flow(mall_id,stat_date DESC);
+ CREATE TABLE IF NOT EXISTS collector_order_days(
+   mall_id TEXT NOT NULL,order_date TEXT NOT NULL,captured TEXT NOT NULL,complete INTEGER NOT NULL,
+   PRIMARY KEY(mall_id,order_date));
  CREATE INDEX IF NOT EXISTS collector_payloads_path_obs ON collector_payloads(source_path, observed_at DESC);
  CREATE INDEX IF NOT EXISTS collector_receipts_obs ON collector_receipts(observed_at DESC);
  CREATE INDEX IF NOT EXISTS collector_snapshots_batch ON collector_snapshots(batch_id);''')
@@ -196,6 +267,8 @@ def init(db):
  db.execute(f'''CREATE INDEX IF NOT EXISTS collector_receipts_shop_dataset_obs
                 ON collector_receipts({RECEIPT_MALL_SQL}, {RECEIPT_DATASET_SQL}, observed_at DESC, id DESC)''')
  bootstrap_current_snapshots(db)
+ import product_tracking
+ product_tracking.init(db)
 
 def current_activity_scope(rows,source_meta):
  # Official enrollment filter 10 includes both scheduled (1) and active (2).
@@ -244,10 +317,13 @@ def bootstrap_current_snapshots(db):
    db.execute('INSERT OR REPLACE INTO collector_snapshots VALUES(?,?,?,?,?,?,?)',(kind,mall,archived['id'],archived['observed_at'],len(set(keys)),total,json.dumps(inferred,ensure_ascii=False)))
    existing.add(mall)
 
-def current_records(db,kind,mall=''):
+def current_records(db,kind,mall='', *, spu_id=None):
  params=[kind]
  mall_sql=''
  if mall:mall_sql=' AND records.mall_id=?';params.append(mall)
+ if spu_id is not None:
+  mall_sql+=" AND CAST(json_extract(records.payload,'$.spuId') AS TEXT)=?"
+  params.append(spu_id)
  return db.execute('''SELECT records.* FROM collector_records records
   WHERE records.dataset=?'''+mall_sql+''' AND (
    NOT EXISTS(SELECT 1 FROM collector_snapshots snapshots WHERE snapshots.dataset=records.dataset AND snapshots.mall_id=records.mall_id)
@@ -262,7 +338,7 @@ def record_attempt(connect,status,message):
 def existing_records(db, kind, mall, keys):
     # Use fewer than 999 bound parameters, including dataset and shop. Most
     # datasets only compare timestamps. Sidebar transitions also need payloads.
-    fields = 'item_key,captured,payload' if kind == 'shop_alerts' else 'item_key,captured'
+    fields = 'item_key,captured,payload' if kind in ('shop_alerts', 'orders') else 'item_key,captured'
     existing = {}
     for offset in range(0, len(keys), 500):
         chunk = keys[offset:offset + 500]
@@ -274,7 +350,7 @@ def existing_records(db, kind, mall, keys):
 
 
 def check_mall_fields(value, mall):
-    for field in ('mallId', 'mall_id', 'sourceMallId', 'source_mall_id'):
+    for field in ('mallId', 'mallid', 'mall_id', 'sourceMallId', 'source_mall_id'):
         if field in value and str(value[field]).strip() != mall:
             raise ValueError('采集来源店铺与目标店铺不一致')
 
@@ -308,6 +384,21 @@ def ingest(envelope,connect):
  source_meta=body.get('crawl_result',{}) if isinstance(body.get('crawl_result'),dict) else {}
  if kind=='shop_alerts' and str(body.get('source_mall_id') or '')!=mall:raise ValueError('店铺提醒来源店铺未确认')
  check_mall_fields(source_meta,mall)
+ order_days = []
+ if kind=='orders' and ('complete' in body or 'complete' in source_meta):
+  from sync_audit import orders_date_range
+  complete = body.get('complete', source_meta.get('complete'))
+  if type(complete) is not bool or ('complete' in source_meta and source_meta['complete'] is not complete):
+   raise ValueError('订单采集完成标记无效')
+  if str(body.get('source_mall_id') or source_meta.get('source_mall_id') or '') != mall:
+   raise ValueError('订单来源店铺未确认')
+  start,end=orders_date_range(body.get('start_date'),body.get('end_date'))
+  for row in normalized.values():
+   day=order_day(row.get('parentConfirmTimeStr'))
+   if day and not start.isoformat() <= day <= end.isoformat():
+    raise ValueError('订单确认日期超出本次采集区间')
+   if not day:complete=False
+  order_days=[(mall,(start+timedelta(days=n)).isoformat(),observed,int(complete)) for n in range((end-start).days+1)]
  is_complete=complete_snapshot(kind,list(normalized.values()),source_meta)
  if kind=='activities' and source_meta.get('enrollment_scope')=='current' and not is_complete:raise ValueError('当前活动筛选或分页未确认完整，保留上次状态')
  receipt={'id':cid,'fingerprint':fingerprint,'dataset':kind,'label':LABELS[kind],'mall_id':mall,'shop':str(body.get('store_name',''))[:200], 'browser':str(body.get('collector_browser',''))[:40],'client_id':str(body.get('collector_client_id',''))[:80],'observed_at':observed,'rows':len(normalized),'source_path':envelope['path'],'start_date':body.get('start_date'),'end_date':body.get('end_date'),'coverage':'完整当前快照' if is_complete else '采集器本批结果，未确认全量','source_meta':source_meta,'source_total':body.get('total_count')}
@@ -320,6 +411,7 @@ def ingest(envelope,connect):
   if old and old['observed_at']==observed:return {**json.loads(old['payload']),'duplicate':True}
   db.execute('INSERT OR IGNORE INTO collector_payloads VALUES(?,?,?,?)',(cid,observed,envelope['path'],json.dumps(body,ensure_ascii=False,allow_nan=False)))
   if kind=='accelerators':
+   save_product_flows(db,mall,normalized.values(),observed)
    # Missing dates in later badge reads must not erase the latest dated observation.
    db.executemany('''INSERT INTO collector_flux_site_joins VALUES(?,?,?,?,?)
       ON CONFLICT(mall_id,spu_id) DO UPDATE SET join_date=excluded.join_date,
@@ -336,6 +428,9 @@ def ingest(envelope,connect):
   for key,row in normalized.items():
    current=existing.get(key)
    if current and current['captured']>observed:stale+=1;continue
+   if kind=='orders' and current and not positive_money(row.get('money')):
+    known_price=json.loads(current['payload']).get('money')
+    if positive_money(known_price):row['money']=known_price
    if kind=='shop_alerts':
     previous=json.loads(current['payload']) if current else {}
     # A separate page without a recognized navigation cannot contradict the
@@ -351,6 +446,10 @@ def ingest(envelope,connect):
     row['episodeStartedAt']=(previous.get('episodeStartedAt') or observed) if row['status']=='attention' and previous.get('status')=='attention' and not increased else observed if row['status']=='attention' else ''
    updates.append((kind,mall,key,json.dumps(row,ensure_ascii=False),observed))
   db.executemany('INSERT OR REPLACE INTO collector_records VALUES(?,?,?,?,?)',updates)
+  db.executemany('''INSERT INTO collector_order_days VALUES(?,?,?,?)
+     ON CONFLICT(mall_id,order_date) DO UPDATE SET captured=excluded.captured,complete=excluded.complete
+     WHERE excluded.captured>collector_order_days.captured
+        OR (excluded.captured=collector_order_days.captured AND excluded.complete>collector_order_days.complete)''',order_days)
   promoted=False
   if is_complete:
    active=db.execute('SELECT captured FROM collector_snapshots WHERE dataset=? AND mall_id=?',(kind,mall)).fetchone()
@@ -371,7 +470,6 @@ def ingest(envelope,connect):
   prune_archive(db,envelope['path'],mall)
  return receipt
 
-FLOW_METRICS=('impressionCount','clickCount','orderPayOrderNum','orderPayGoodsNum','clickImpressionRate','clickOrderRatio','orderPayImpressionRate')
 def empty_flow(row):
  result=row.get('data',{}).get('result',{})
  return not any(type(result.get(k)) in (int,float) for k in FLOW_METRICS)

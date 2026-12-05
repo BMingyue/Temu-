@@ -1,11 +1,12 @@
 export type SectionId = 'patrol' | 'maintenance' | 'launch';
 export const sections = [
-  {id: 'patrol', title: '巡店', detail: '查预警 · 看数据', first: 'patrol'},
+  {id: 'patrol', title: '巡店', detail: '查预警 · 追单品 · 看数据', first: 'patrol'},
   {id: 'maintenance', title: '维护', detail: '商品状态 · 采集 · 资质', first: 'product-status'},
   {id: 'launch', title: '上新', detail: '上新工作台 · 生图画布', first: 'images'},
 ] as const;
 export const tools = [
   {id:'patrol', title:'巡店预警', section:'patrol'},
+  {id:'product-tracking', title:'单品追踪', section:'patrol'},
   {id:'analysis', title:'数据分析', section:'patrol'},
   {id:'product-status', title:'商品状态', section:'maintenance'},
   {id:'product-sync', title:'采集状态', section:'maintenance'},

@@ -14,6 +14,7 @@ import price_review
 import price_adjustment_sheet
 import feature_tools
 import product_operations
+import product_tracking
 import patrol_health
 import patrol_traffic
 import product_rules
@@ -393,6 +394,7 @@ def launch_tool(key, concurrency=None):
  return {'message':f'已打开店小秘上架 {info["version"]}，请在工具中核对脚本、图片处理和商品后开始任务' if key=='uploader' else '已打开工具窗口，请在原工具中选择参数并开始任务'}
 
 PRICE_BRIDGE_PATHS = ('/api/bridge/price-window', '/api/bridge/price-review/presets', '/api/bridge/price-review/record')
+ORDER_BRIDGE_PATHS = ('/api/bridge/orders-coverage', '/api/bridge/orders-money-cache')
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -415,7 +417,7 @@ class Handler(BaseHTTPRequestHandler):
   if self.path in PRICE_BRIDGE_PATHS and self.bridge_origin():
    self.send_header('Access-Control-Allow-Origin',self.headers['Origin'])
    self.send_header('Vary','Origin')
-  if self.path in ['/api/health','/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/gpt/bootstrap','/api/bridge/collector-control','/api/bridge/collector-accelerator-request','/api/bridge/activity-enrollment','/api/bridge/force-restart'] and self.bridge_origin():
+  if self.path in ['/api/health','/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/gpt/bootstrap','/api/bridge/collector-control','/api/bridge/collector-accelerator-request','/api/bridge/activity-enrollment','/api/bridge/force-restart',*ORDER_BRIDGE_PATHS] and self.bridge_origin():
    self.send_header('Access-Control-Allow-Origin',self.headers['Origin'])
    self.send_header('Vary','Origin')
   super().end_headers()
@@ -425,7 +427,7 @@ class Handler(BaseHTTPRequestHandler):
    self.send_header('Access-Control-Allow-Methods','POST')
    self.send_header('Access-Control-Allow-Headers','Authorization, Content-Type')
    return self.end_headers()
-  if self.path not in ['/api/health','/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/gpt/bootstrap','/api/bridge/collector-control','/api/bridge/collector-accelerator-request','/api/bridge/activity-enrollment','/api/bridge/force-restart'] or not self.bridge_origin() or self.headers.get('Host','').split(':')[0] not in ['127.0.0.1','localhost']: return self.reply({'error':'来源不受支持'},403)
+  if self.path not in ['/api/health','/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/gpt/bootstrap','/api/bridge/collector-control','/api/bridge/collector-accelerator-request','/api/bridge/activity-enrollment','/api/bridge/force-restart',*ORDER_BRIDGE_PATHS] or not self.bridge_origin() or self.headers.get('Host','').split(':')[0] not in ['127.0.0.1','localhost']: return self.reply({'error':'来源不受支持'},403)
   self.send_response(204)
   self.send_header('Access-Control-Allow-Methods','GET, POST')
   self.send_header('Access-Control-Allow-Headers','Authorization, Content-Type')
@@ -517,6 +519,16 @@ class Handler(BaseHTTPRequestHandler):
    except ValueError as e:return self.reply({'error':str(e)},400)
   if url.path=='/api/patrol/notifications':
    return self.reply(windows_notifier.status_for_mall(connect,parse_qs(url.query).get('mall_id',[''])[0]))
+  if url.path in ('/api/tracking/overview','/api/tracking/product'):
+   try:
+    params=parse_qs(url.query,keep_blank_values=True)
+    if any(len(set(values))!=1 for values in params.values()):raise ValueError('请求参数冲突')
+    query={key:values[0] for key,values in params.items()}
+    mall=sync_audit.validated_mall(query)
+    if url.path=='/api/tracking/product':
+     return self.reply(product_tracking.product_detail(connect,mall,query.get('spu_id','')))
+    return self.reply(product_tracking.overview(connect,mall))
+   except ValueError as e:return self.reply({'error':str(e)},400)
   if url.path=='/api/features/product-status':
    try:return self.reply(product_operations.state(connect,parse_qs(url.query).get('mall_id',[''])[0]))
    except ValueError as e:return self.reply({'error':str(e)},400)
@@ -548,7 +560,7 @@ class Handler(BaseHTTPRequestHandler):
   return self.reply({'error':'未知入口'},404)
  def do_POST(self):
   bootstrap=self.path in ['/api/bridge/gpt/bootstrap','/api/bridge/force-restart']
-  bridge=self.path in ['/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/collector-control','/api/bridge/collector-accelerator-request','/api/bridge/activity-enrollment']
+  bridge=self.path in ['/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/collector-control','/api/bridge/collector-accelerator-request','/api/bridge/activity-enrollment',*ORDER_BRIDGE_PATHS]
   if bootstrap:
    if not self.bridge_bootstrap_allowed(): return self.reply({'error':'仅允许本机浏览器扩展完成操作'},403)
   elif bridge or self.path in PRICE_BRIDGE_PATHS:
@@ -558,6 +570,12 @@ class Handler(BaseHTTPRequestHandler):
    size=int(self.headers.get('Content-Length','0'))
    if size>16_000_000: raise ValueError('请求过大')
    body=json.loads(self.rfile.read(size)) if size>0 else {}
+   if self.path in ('/api/tracking/mark','/api/tracking/settings'):
+    sync_audit.validated_mall(body)
+    if self.path=='/api/tracking/mark':return self.reply(product_tracking.save_mark(body,connect))
+    return self.reply(product_tracking.save_settings(body,connect))
+   if self.path=='/api/bridge/orders-coverage':return self.reply(sync_audit.orders_coverage(connect,body))
+   if self.path=='/api/bridge/orders-money-cache':return self.reply(sync_audit.orders_money_cache(connect,body))
    if self.path=='/api/features/price-adjustment-sheet':
     try:sheet=price_adjustment_sheet.export_sheet(body,connect)
     except ValueError as e:return self.reply({'error':str(e)},400)

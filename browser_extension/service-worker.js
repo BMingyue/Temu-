@@ -58,8 +58,10 @@ function capturedRequestKind(details) {
       /^\/api\/v1\/coconut\/(?:reports|ad|overview|summary|mall)\//i.test(pathname) &&
       !/^\/api\/v1\/coconut\/mall\/query_mall_detail(?:\/|$)/i.test(pathname) ? "ads" : "";
   }
+  if (/^https:\/\/agentseller(?:-us)?\.temu\.com\/kirogi\/bg\/mms\/recentOrderList(?:[?#]|$)/.test(details.url) &&
+      details.method === "POST") return "orders";
   const paths = [
-    ["recentOrderList","orders"],["queryReturnAndRefundPaList","returns"],
+    ["queryReturnAndRefundPaList","returns"],
     ["/visage-agent-seller/product/skc/pageQuery","products"],["/api/kiana/gamblers/marketing/enroll/list","activities"],
     ["/api/flow/analysis/list","flow_list"],["/api/flow/analysis/overview","flow"],["/api/flow/analysis/trend","flow_trend"],
   ];

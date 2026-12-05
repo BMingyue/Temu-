@@ -6,18 +6,18 @@ import {Button} from '@/components/ui/button';
 import {useWorkbenchMode} from './workbench-mode';
 import {useMingyueDialog} from './mingyue-rabbit';
 
-import {batchCellText,BatchSelectionTools,useBatchSelection} from './batch-selection';
+import {batchCellText,type BatchColumn,BatchSelectionTools,useBatchSelection} from './batch-selection';
 import {MingyueNumber, MingyueSkeleton, mingyueToast} from './mingyue-motion';
 import {playMingyueSound} from './mingyue-sound';
 import workbenchRelease from '../workbench-release.json';
 const STALE_MINUTES = 12 * 60;
 const NOTICE_SNOOZE_MS = 2 * 60 * 60 * 1000;
 const COLLECTOR_LOGIN_REQUIRED = 'Temu 账号已掉线，请先重新登录商家后台。';
-type PatrolDetail = 'shop' | 'health' | 'traffic';
+type PatrolDetail = 'shop' | 'health' | 'traffic' | 'inventory';
 export type PatrolGuideEntry = {
   detail: PatrolDetail; key: string; label: string; description: string; keywords: string[];
 };
-export type PatrolSummary = {mallId: string; pendingTotal: number; shopPending: number; needsReview: boolean; entries: PatrolGuideEntry[]};
+export type PatrolSummary = {mallId: string; pendingTotal: number; shopPending: number; inventoryPending: number; needsReview: boolean; entries: PatrolGuideEntry[]};
 export type PatrolGuideActions = {collect: () => Promise<string>; refresh: () => Promise<string>};
 const CORE_SOURCES = [
   ['products', '商品'],
@@ -45,6 +45,43 @@ type Alert = {
   categories?: StrategyCategory[]; strategySummary?: string;
   categoryLabel?: string; matchedPresetName?: string; categoryName?: string; platformCategoryName?: string;
 };
+
+type InventorySku = {skuId: string; skcId: string; skuCode?: string; specification?: string};
+type InventoryAlert = Alert & {
+  kind: 'inventory'; stockTypes: ('warehouse' | 'activity')[]; isHot: boolean;
+  stockThreshold: number; stockSummary: string; trackingStageLabel?: string;
+  minAvailableStock: number | null; minActivityRemainingStock: number | null;
+  lowStockSkus: (InventorySku & {availableStock: number; stockSource?: string})[];
+  lowActivityStockSkus: (InventorySku & {remainingStock: number; activityStock?: number; activityName?: string})[];
+};
+type InventoryMonitoring = {
+  items: InventoryAlert[]; unclearedCount: number; warehousePendingCount: number; gap?: string;
+  stockCoverage: {observedSkus: number; missingSkus: number; totalSkus: number};
+};
+
+function matchesInventoryType(item: InventoryAlert, type: string) {
+  if (type === 'warehouse' || type === 'activity') return item.stockTypes.includes(type);
+  return type !== 'hot' || item.isHot;
+}
+
+function inventorySkuLines(item: InventoryAlert) {
+  function identity(sku: InventorySku) {
+    return [sku.specification || '未命名规格', sku.skuCode ? '货号 ' + sku.skuCode : '', 'SKU ' + sku.skuId].filter(Boolean).join(' · ');
+  }
+  return [
+    ...item.lowStockSkus.map(sku => `${identity(sku)} · ${sku.availableStock === 0 ? '店铺已售罄 0' : '店铺剩 ' + sku.availableStock} 件`),
+    ...item.lowActivityStockSkus.map(sku => [identity(sku), sku.activityName, `活动剩 ${sku.remainingStock} 件`].filter(Boolean).join(' · ')),
+  ];
+}
+
+const inventoryColumns: BatchColumn<InventoryAlert>[] = [
+  {label:'SPU', value:item => item.spuId},
+  {label:'SKC', value:item => item.skcIds?.join('；')},
+  {label:'类目', value:item => alertCategory(item) || '未分类'},
+  {label:'爆品标记', value:item => item.isHot ? '爆品' : ''},
+  {label:'缺货明细', value:item => inventorySkuLines(item).join('；')},
+  {label:'状态', value:item => item.cleared ? '已消警' : '待处理'},
+];
 
 function alertCategory(item: Alert) {
   return (item.categoryLabel || item.matchedPresetName || item.categoryName || item.platformCategoryName || '').trim();
@@ -104,6 +141,7 @@ type State = {
   trafficAttention: {items: Alert[]; available: boolean; gap?: string; unclearedCount?: number; coverage?: TrafficCoverage};
   shopAttention?: {items: ShopAlert[]; unclearedCount: number; unknownCount: number; freshnessMinutes: number};
   strategyMonitoring?: {items: Alert[]; unclearedCount: number; counts: Record<StrategyCategory, number>; dualBoostHealthyCount: number};
+  inventoryMonitoring?: InventoryMonitoring;
   window: {active: boolean; slot: string; date: string};
   forceModal: boolean;
   warnModal?: boolean;
@@ -138,19 +176,19 @@ function PatrolFilters({label, value, options, onChange}: {
   </div>;
 }
 
-function exportStrategyCsv(items: Alert[]) {
+function exportPatrolCsv<T>(items: T[], columns: BatchColumn<T>[], filename: string) {
   const cell = (value: unknown) => {
     const text = batchCellText(value);
     const safeText = /^[\s]*[=+@-]/.test(text) ? "'" + text : text;
     return '"' + safeText.replace(/"/g, '""') + '"';
   };
-  const lines = [strategyColumns.map(column => column.label),
-    ...items.map(item => strategyColumns.map(column => column.value(item)))];
+  const lines = [columns.map(column => column.label),
+    ...items.map(item => columns.map(column => column.value(item)))];
   const url = URL.createObjectURL(new Blob(['\uFEFF' + lines.map(line => line.map(cell).join(',')).join('\r\n')],
     {type:'text/csv;charset=utf-8'}));
   const link = document.createElement('a');
   link.href = url;
-  link.download = '巡店策略与价格监控.csv';
+  link.download = filename;
   link.click();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
@@ -208,6 +246,7 @@ export default function Patrol({
   collectorBar,
   active,
   onOpen,
+  onTrackSpu,
   onPatrolSummary,
   settingsOpen,
   onCloseSettings,
@@ -222,6 +261,7 @@ export default function Patrol({
   collectorBar?: ReactNode;
   active: boolean;
   onOpen: () => void;
+  onTrackSpu: (spuId: string) => void;
   onPatrolSummary: (summary: PatrolSummary | null) => void;
   settingsOpen: boolean;
   onCloseSettings: () => void;
@@ -245,6 +285,8 @@ export default function Patrol({
   const [trafficCategory, setTrafficCategory] = useState('');
   const [strategyCategory, setStrategyCategory] = useState('');
   const [strategyProductCategory, setStrategyProductCategory] = useState('');
+  const [inventoryType, setInventoryType] = useState('');
+  const [inventoryCategory, setInventoryCategory] = useState('');
   const [status, setStatus] = useState('');
   const [dismissal, setDismissal] = useState<{key: string; at: number} | null>(null);
   const [collectionBusy, setCollectionBusy] = useState(false);
@@ -255,6 +297,7 @@ export default function Patrol({
   const healthList = useRef<HTMLElement>(null);
   const trafficList = useRef<HTMLElement>(null);
   const shopList = useRef<HTMLElement>(null);
+  const inventoryList = useRef<HTMLElement>(null);
   const shopQuietToggle = useRef<HTMLButtonElement>(null);
   const noticeDialog = useRef<HTMLDialogElement>(null);
   const settingsDialog = useMingyueDialog(settingsOpen);
@@ -300,6 +343,7 @@ export default function Patrol({
         sources: value.sources,
         shopAttention: value.shopAttention,
         strategyMonitoring: value.strategyMonitoring,
+        inventoryMonitoring: value.inventoryMonitoring,
       });
       setData(value);
       setError('');
@@ -313,6 +357,7 @@ export default function Patrol({
           + ' 健康预警待处理 ' + (value.health?.unclearedCount ?? 0) + ' 条，流量待关注待处理 '
           + (value.trafficAttention?.unclearedCount ?? value.trafficAttention?.items.filter((item) => !item.cleared).length ?? 0) + ' 条'
           + '；客服与订单提醒 ' + (value.shopAttention?.unclearedCount ?? 0) + ' 项'
+          + (value.inventoryMonitoring ? '；店铺库存待补货 ' + value.inventoryMonitoring.warehousePendingCount + ' 件商品' : '')
           + (staleBoost ? '；其中 ' + staleBoost + ' 条仍用较旧加速器快照（需在商品状态页点「更新加速器状态」）' : '')
           + ' · ' + stamp(value.generatedAt)
         );
@@ -344,6 +389,8 @@ export default function Patrol({
     setTrafficCategory('');
     setStrategyCategory('');
     setStrategyProductCategory('');
+    setInventoryType('');
+    setInventoryCategory('');
     lastFingerprint.current = '';
     const controller = new AbortController();
     const initial = setTimeout(() => { void load(controller.signal); }, 0);
@@ -393,7 +440,7 @@ export default function Patrol({
     setCollectionError('');
   }
 
-  async function collectNow(taskTypeOverride?: 'full_sync' | 'ads') {
+  async function collectNow(taskTypeOverride?: 'full_sync' | 'ads' | 'product_status') {
     if (collectorAuthPaused) {
       setCollectionError(COLLECTOR_LOGIN_REQUIRED);
       return COLLECTOR_LOGIN_REQUIRED;
@@ -434,7 +481,7 @@ export default function Patrol({
       if (scope.current !== preferredMall) return feedback;
       setCollectionFeedback(feedback);
       if (!active || needsBoth) mingyueToast({title: feedback, tone: 'jade', seal: '采'});
-      if (!needsBoth) dismissNotice();
+      if (!needsBoth && taskType !== 'product_status') dismissNotice();
       return feedback;
     } catch (reason: unknown) {
       const message = reason instanceof Error ? reason.message : '静默采集发起失败。';
@@ -454,13 +501,17 @@ export default function Patrol({
     ? [preferredMall, current.window.date, current.window.slot,
       ...current.health.items.filter((i) => !i.cleared).map((i) => i.alertKey),
       ...current.trafficAttention.items.filter((i) => !i.cleared).map((i) => i.alertKey),
+      ...(current.inventoryMonitoring?.items || []).filter(item => !item.cleared && item.stockTypes.includes('warehouse')).map(item => item.alertKey),
       ...(current.shopAttention?.items || []).filter(i => i.status === 'attention' && !i.cleared).map(i => i.alertKey)].join('|')
     : '';
   // Non-blocking warn: any uncleared alerts. Dismiss lasts until remount/refresh or alert set changes.
   const healthUncleared = current?.health.unclearedCount ?? 0;
   const trafficUncleared = current?.trafficAttention.unclearedCount ?? current?.trafficAttention.items.filter((item) => !item.cleared).length ?? 0;
   const shopUncleared = current?.shopAttention?.unclearedCount ?? 0;
-  const shouldWarn = !!current && (current.warnModal ?? current.forceModal) && healthUncleared + trafficUncleared + shopUncleared > 0;
+  const inventory = current?.inventoryMonitoring;
+  const warehousePending = inventory?.warehousePendingCount ?? 0;
+  const pendingTotal = healthUncleared + trafficUncleared + shopUncleared + warehousePending;
+  const shouldWarn = !!current && (current.warnModal ?? current.forceModal) && pendingTotal > 0;
   const showWarn = shouldWarn && handled !== signature;
 
   const healthItems = current?.health.items || [];
@@ -490,6 +541,16 @@ export default function Patrol({
   const healthBatch=useBatchSelection(filteredHealth,preferredMall+'|health|'+activeHealthReason+'|'+activeHealthCategory,item=>item.alertKey);
   const trafficBatch=useBatchSelection(filteredTraffic,preferredMall+'|traffic|'+activeTrafficCategory,item=>item.alertKey);
   const strategyBatch=useBatchSelection(filteredStrategy,preferredMall+'|strategy|'+strategyCategory+'|'+activeStrategyProductCategory,item=>item.alertKey);
+  const inventoryItems = [...(inventory?.items || [])].sort((first, second) =>
+    Number(second.isHot && !second.cleared) - Number(first.isHot && !first.cleared) || Number(second.isHot) - Number(first.isHot));
+  const threshold = inventoryItems[0]?.stockThreshold;
+  const stockLimit = threshold == null ? '低于本店阈值' : '< ' + threshold;
+  const inventoryByType = inventoryItems.filter(item => matchesInventoryType(item, inventoryType));
+  const inventoryCategoryOptions = categoryFilterOptions(inventoryByType);
+  const activeInventoryCategory = inventoryCategoryOptions.some(option => option.value === inventoryCategory) ? inventoryCategory : '';
+  const filteredInventory = activeInventoryCategory
+    ? inventoryByType.filter(item => (alertCategory(item) || '未分类') === activeInventoryCategory) : inventoryByType;
+  const inventoryBatch = useBatchSelection(filteredInventory, preferredMall + '|inventory|' + inventoryType + '|' + activeInventoryCategory, item => item.alertKey);
 
   async function updateNotifySettings(patch: Record<string, unknown>) {
     setNotifyBusy(true);
@@ -602,13 +663,14 @@ export default function Patrol({
     });
   }
 
-  const pendingText = `健康预警 ${healthUncleared} 条、流量待关注 ${trafficUncleared} 条、客服与订单提醒 ${shopUncleared} 项未处理`;
+  const pendingText = `健康预警 ${healthUncleared} 条、流量待关注 ${trafficUncleared} 条、客服与订单提醒 ${shopUncleared} 项`
+    + (warehousePending ? `、店铺库存补货 ${warehousePending} 件商品` : '') + '未处理';
   const shopItems: ShopAlert[] = current?.shopAttention?.items || [
     ['customer_service', '客服中心 / 消费者咨询'], ['cancellations', '取消订单'], ['refunds', '退货 / 退款'],
   ].map(([badgeKind, label]) => ({alertKey:badgeKind, badgeKind, label, kind:'shop_attention', spuId:'',
     status:'unknown', cleared:false, message:'尚未采集，请加载最新版助手并保持商家后台登录、页面打开'}));
   const shopUnknown = shopItems.filter(item => item.status === 'unknown').length;
-  const needsReview = shopUnknown > 0 || !trafficComplete || !!notice || !!error;
+  const needsReview = shopUnknown > 0 || !trafficComplete || !!notice || !!error || !!inventory?.gap;
 
   useEffect(() => {
     if (!current) {
@@ -618,6 +680,7 @@ export default function Patrol({
     const entries: PatrolGuideEntry[] = [];
     for (const [detail, label, items] of [
       ['health', '健康预警', current.health.items], ['traffic', '流量待关注', current.trafficAttention.items],
+      ['inventory', '库存补货提醒', current.inventoryMonitoring?.items || []],
     ] as const) {
       for (const item of items) {
         const title = item.title || spuTitles.get(item.spuId);
@@ -631,9 +694,8 @@ export default function Patrol({
         description: `客服与订单提醒 · ${item.status === 'unknown' ? '待核对' : item.cleared ? '已处理' : item.status === 'clear' ? '无红点' : '待处理'}`,
         keywords: []});
     }
-    onPatrolSummary({mallId: current.mallId, entries, needsReview, shopPending: shopUncleared,
-      pendingTotal: shopUncleared + healthUncleared + trafficUncleared});
-  }, [current, needsReview, shopUncleared, healthUncleared, trafficUncleared, onPatrolSummary, spuTitles]);
+    onPatrolSummary({mallId: current.mallId, entries, needsReview, shopPending: shopUncleared, inventoryPending: warehousePending, pendingTotal});
+  }, [current, needsReview, shopUncleared, warehousePending, pendingTotal, onPatrolSummary, spuTitles]);
 
   const shopCounts = [shopUncleared || !shopUnknown ? `待处理 ${shopUncleared}` : '', shopUnknown ? `待核对 ${shopUnknown}` : ''].filter(Boolean).join(' · ');
   const quietShopItems = shopItems.filter(item => item.status === 'clear');
@@ -644,9 +706,8 @@ export default function Patrol({
   const trafficFolded = trafficQuiet && !expanded.traffic;
   const quietLedger = healthFolded ? (trafficFolded ? 'both' : 'health') : (trafficFolded ? 'traffic' : undefined);
   const zen = healthUncleared === 0 && trafficUncleared === 0 && shopUncleared === 0 && shopUnknown === 0
-    && !strategy?.unclearedCount
+    && !strategy?.unclearedCount && !inventory?.unclearedCount && !inventory?.gap
     && !expanded.shop && !expanded.health && !expanded.traffic;
-  const pendingTotal = healthUncleared + trafficUncleared + shopUncleared;
   const zenCue = useRef({mall: preferredMall, hadPending: false});
   useEffect(() => {
     if (zenCue.current.mall !== preferredMall) zenCue.current = {mall: preferredMall, hadPending: false};
@@ -660,35 +721,39 @@ export default function Patrol({
   const trafficEmpty = trafficComplete
     ? trafficCoverage?.total ? '当前完整快照暂无流量待关注商品。' : '当前在售商品范围为空。'
     : '流量标记尚未完整确认。';
-  const detailTargets = {shop: shopList, health: healthList, traffic: trafficList};
-  const compact = {shop: quietShopItems.length > 0, health: healthQuiet, traffic: trafficQuiet};
+  const detailTargets = {shop: shopList, health: healthList, traffic: trafficList, inventory: inventoryList};
+  const compact = {shop: quietShopItems.length > 0, health: healthQuiet, traffic: trafficQuiet, inventory: false};
 
   useEffect(() => {
     if (!guideTarget || !active || !current || showNotice || located.current === guideTarget) return;
     const {detail, key} = guideTarget;
     const folded = detail === 'health' ? healthFolded : detail === 'traffic' ? trafficFolded
-      : !expanded.shop && shopItems.some(item => item.alertKey === key && item.status === 'clear');
+      : detail === 'shop' && !expanded.shop && shopItems.some(item => item.alertKey === key && item.status === 'clear');
     if (folded) {
       setExpanded(previous => ({...previous, [detail]: true}));
       return;
     }
-    const section = detail === 'shop' ? shopList : detail === 'health' ? healthList : trafficList;
+    const section = detail === 'inventory' ? inventoryList : detail === 'shop' ? shopList : detail === 'health' ? healthList : trafficList;
     if (detail !== 'shop') {
-      const [batch, items] = detail === 'health' ? [healthBatch, healthItems] : [trafficBatch, trafficItems];
+      const [batch, items] = detail === 'inventory' ? [inventoryBatch, inventoryItems]
+        : detail === 'health' ? [healthBatch, healthItems] : [trafficBatch, trafficItems];
       const index = batch.allVisibleRows.findIndex(item => item.alertKey === key);
       if (index < 0) {
         const targetItem = items.find(item => item.alertKey === key);
         if (targetItem) {
           const category = alertCategory(targetItem) || '未分类';
-          const activeCategory = detail === 'health' ? activeHealthCategory : activeTrafficCategory;
+          const activeCategory = detail === 'inventory' ? activeInventoryCategory : detail === 'health' ? activeHealthCategory : activeTrafficCategory;
           const hiddenByCategory = Boolean(activeCategory && activeCategory !== category);
           const hiddenByReason = detail === 'health' && activeHealthReason && !targetItem.reasons.includes(activeHealthReason);
+          const hiddenByStock = detail === 'inventory' && !inventoryByType.some(item => item.alertKey === key);
+          if (hiddenByStock) setInventoryType('');
           if (hiddenByReason) setHealthReason('');
           if (hiddenByCategory) {
             if (detail === 'health') setHealthCategory('');
+            else if (detail === 'inventory') setInventoryCategory('');
             else setTrafficCategory('');
           }
-          if (hiddenByReason || hiddenByCategory) return;
+          if (hiddenByReason || hiddenByCategory || hiddenByStock) return;
           if (batch.onlySelected) {
             batch.toggleView();
             return;
@@ -705,6 +770,7 @@ export default function Patrol({
     const target = row ?? section.current;
     if (!target) return;
     located.current = guideTarget;
+    if (detail === 'inventory') row?.querySelector('details')?.setAttribute('open', '');
     row?.focus({preventScroll: true});
     target.scrollIntoView({block: 'center', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'});
     window.clearTimeout(highlightTimer.current);
@@ -712,7 +778,8 @@ export default function Patrol({
     target.setAttribute('data-guide-highlight', '');
     highlightTimer.current = window.setTimeout(() => target.removeAttribute('data-guide-highlight'), 2000);
   }, [active, activeHealthCategory, activeHealthReason, activeTrafficCategory, current, expanded, guideTarget,
-    healthBatch, healthItems, healthFolded, shopItems, showNotice, trafficBatch, trafficItems, trafficFolded]);
+    healthBatch, healthItems, healthFolded, shopItems, showNotice, trafficBatch, trafficItems, trafficFolded,
+    activeInventoryCategory, inventoryBatch, inventoryItems, inventoryByType]);
 
   useEffect(() => () => window.clearTimeout(highlightTimer.current), []);
   function toggleDetail(detail: PatrolDetail) {
@@ -935,6 +1002,8 @@ export default function Patrol({
               {detail: 'health', label: '健康预警', count: healthUncleared},
               {detail: 'traffic', label: '流量待关注', count: trafficUncleared, sub: !trafficComplete ? '采集待确认' : ''},
               {detail: 'shop', label: '客服与订单提醒', count: shopUncleared, sub: shopUnknown ? `待核对 ${shopUnknown} 项` : ''},
+              ...(inventory ? [{detail: 'inventory' as const, label: '店铺库存补货', count: warehousePending,
+                sub: inventory.gap ? '可售库存待同步' : ''}] : []),
             ] as const).map(card => (
               <button type="button" className="patrol-pulse-card" key={card.detail}
                 data-pulse-tone={card.count ? card.detail === 'traffic' ? 'amber' : 'cinnabar' : 'jade'}
@@ -1043,9 +1112,63 @@ export default function Patrol({
           ? <>{batchTools(strategyBatch,filteredStrategy.length,'策略与价格监控')}
               <div className="buttons"><Button type="button" size="sm" variant="outline"
                 disabled={!strategyBatch.selectedRows.length}
-                onClick={() => exportStrategyCsv(strategyBatch.selectedRows)}>导出所选 CSV</Button></div>
+                onClick={() => exportPatrolCsv(strategyBatch.selectedRows, strategyColumns, '巡店策略与价格监控.csv')}>导出所选 CSV</Button></div>
               {alerts(strategyBatch.visibleRows,strategyBatch,'策略与价格监控')}</>
           : <p className="panelnote">{strategyItems.length ? '当前筛选暂无商品。' : '当前快照暂无策略待办。'}</p>}
+      </section>}
+      {inventory && <section className="panel patrol-list patrol-inventory" id="patrol-inventory" ref={inventoryList} aria-labelledby="patrol-inventory-title">
+        <div className="sectionhead">
+          <h2 id="patrol-inventory-title">库存补货提醒（库存 {stockLimit}）</h2>
+          <span className="panelnote">待处理 {inventory.unclearedCount} 件商品 · 可售库存已覆盖 {inventory.stockCoverage.observedSkus} / {inventory.stockCoverage.totalSkus} 个 SKU</span>
+        </div>
+        {inventory.gap && <div className="patrol-inventory-gap">
+          <div><p>{inventory.gap}</p><small>活动剩余库存{stockLimit}的商品已检出 {inventoryItems.filter(item => item.stockTypes.includes('activity')).length} 件。</small></div>
+          <Button variant="outline" size="sm" disabled={collectionBusy} onClick={() => void collectNow('product_status')}>更新在售商品</Button>
+          {collectionError && <span role="alert">{collectionError}</span>}
+        </div>}
+        <PatrolFilters label="库存补货提醒类型筛选" value={inventoryType} onChange={setInventoryType}
+          options={[['', '全部'], ['warehouse', '店铺可售库存 ' + stockLimit], ['activity', '活动剩余库存 ' + stockLimit], ['hot', '仅看爆品缺货']].map(([value, label]) => ({
+            value, label, count: inventoryItems.filter(item => matchesInventoryType(item, value)).length,
+          }))}/>
+        {inventoryCategoryOptions.length > 0 && <PatrolFilters label="库存补货提醒类目筛选" value={activeInventoryCategory}
+          options={inventoryCategoryOptions} onChange={setInventoryCategory}/>}
+        {filteredInventory.length > 0 ? <>
+          <BatchSelectionTools selection={inventoryBatch} total={filteredInventory.length} label="库存补货提醒"
+            copyFields={[{label:'SPU',value:item => item.spuId},{label:'SKC',value:item => item.skcIds || []}]} columns={inventoryColumns}/>
+          <div className="buttons"><Button variant="outline" size="sm" disabled={!inventoryBatch.selectedRows.length}
+            onClick={() => exportPatrolCsv(inventoryBatch.selectedRows, inventoryColumns, '巡店库存补货提醒.csv')}>导出所选 CSV</Button></div>
+          {inventoryBatch.visibleRows.map(item => {
+            const image = item.imageUrl || item.images?.[0];
+            return <article key={item.alertKey} className="patrol-alert-item patrol-inventory-item" tabIndex={-1}
+              data-guide-key={item.alertKey} data-hot={item.isHot && !item.cleared ? 'true' : undefined}>
+              <div className="patrol-alert-thumb">{image
+                ? <img src={image} alt={'SPU ' + item.spuId} width={74} height={74} loading="lazy" referrerPolicy="no-referrer"/>
+                : <span className="panelnote">无图</span>}</div>
+              <div>
+                <div className="patrol-inventory-identity">
+                  <strong>SPU {item.spuId}</strong>
+                  {item.isHot && <span className="tag inventory-hot">爆品缺货</span>}
+                  {item.cleared && <span className="tag green">已消警</span>}
+                  <label className="batch-row-check"><input type="checkbox" aria-label={'选择库存补货提醒 SPU ' + item.spuId}
+                    checked={inventoryBatch.isSelected(item)} onChange={e => inventoryBatch.toggle(item, e.target.checked)}/>选择</label>
+                </div>
+                <p className="panelnote">类目：{alertCategory(item) || '未分类'}{item.skcIds?.length ? ' · SKC ' + item.skcIds.join(' / ') : ''}</p>
+                <details className="patrol-inventory-skus">
+                  <summary>{item.stockSummary || '缺货规格'} · 查看缺货明细</summary>
+                  <ul>{inventorySkuLines(item).map((line, index) => <li key={index}>{line}</li>)}</ul>
+                </details>
+                <div className="buttons">
+                  <Button variant="outline" size="sm" onClick={() => onTrackSpu(item.spuId)}>查看全程追踪</Button>
+                  {!item.cleared && <>
+                    <input className="patrol-alert-note" aria-label={'库存消警备注 ' + item.spuId} placeholder="处理备注（选填）"
+                      value={notes[item.alertKey] || ''} onChange={event => setNotes({...notes, [item.alertKey]: event.target.value})}/>
+                    <Button size="sm" disabled={busy || refreshing} onClick={() => clear(item)}>确认已处理并消警</Button>
+                  </>}
+                </div>
+              </div>
+            </article>;
+          })}
+        </> : <p className="panelnote">{inventoryItems.length ? '当前筛选暂无商品。' : '已采集的规格中暂无低库存提醒。'}</p>}
       </section>}
       {professional && (collectorBar || current) && <section className="panel patrol-footer-panel" aria-label="采集与通知设置">
         <h2>采集与通知设置</h2>

@@ -4,6 +4,42 @@ const baseUrl='https://agentseller-us.temu.com/main/flux-analysis?wb_accelerator
 const activeItem=(productId,patch={})=>({productId:String(productId),siteId:100,siteName:'美国',flowGrowStatus:1,...patch});
 const response=(items,total=items.length,patch={})=>({success:true,result:{pageItems:items,total,...patch}});
 const plain=value=>JSON.parse(JSON.stringify(value));
+
+test('daily and realtime metrics reuse validated native windows and report schema without values',async()=>{
+ const h=harness({payload:{includeTrafficAttention:true,includeSiteJoinFallback:true},
+  post:async(_url,body)=>{
+   if(body.flowGrowStatus===1)return response([]);
+   if(body.timeDimension===1)return response([
+    activeItem(100001,{goodsExposureNum:13297,goodsClickNum:0,orderNum:'2',goodsNum:3,uv:8,cartNum:4,
+     clickImpressionRate:0.12,clickOrderRatio:0.02,orderPayImpressionRate:0.05,
+     pt:'2026-02-30',date:'2026-02-28',clickSecret:{raw:'private-marker'},orderToken:'private-token'}),
+    activeItem(100002,{clickCount:-1,pt:'2026-02-28'})]);
+   if(body.timeDimension===5)return response([activeItem(100002,{orderNum:222})]);
+   return response([activeItem(100001,{clicks:0,date:'2026-02-30',visitors:false,impressions:null})]);
+  }});
+ const {rows,flowMetricDiagnostics:diag}=await h.run();
+ assert.deepEqual(h.calls.map(([,body])=>body.timeDimension),[1,1,5,0]);
+ assert.deepEqual(plain(rows[0].dailyFlow),{impressionCount:13297,clickCount:0,orderPayOrderNum:2,
+  orderPayGoodsNum:3,clickImpressionRate:0.12,clickOrderRatio:0.02,orderPayImpressionRate:0.05,
+  addCartCount:4,visitorCount:8,statDate:'2026-02-28'});
+ assert.equal(rows[0].realtimeFlow.clickCount,0);
+ assert.equal(rows[0].realtimeFlow.visitorCount,null);
+ assert.equal(rows[0].realtimeFlow.statDate,'');
+ assert.equal(rows[1].dailyFlow,undefined);
+ assert.equal(rows[1].realtimeFlow,undefined);
+ assert.deepEqual([diag.totalSpus,diag.dailyObservedSpus,diag.realtimeObservedSpus],[2,1,1]);
+ assert.deepEqual(plain(diag.fields.find(field=>field.name==='goodsExposureNum').types),['number']);
+ assert.doesNotMatch(JSON.stringify(diag),/private-|13297|2026-02|orderToken/);
+});
+
+test('metric parser preserves unknowns, zeros and platform rates',()=>{
+ const {extractFlowMetrics}=harness().context.window.TemuAcceleratorQuery;
+ for(const value of [null,true,[],{},'',Infinity,NaN,-1,'12%','0x3']){
+  assert.equal(extractFlowMetrics({clickCount:value},1),null);
+ }
+ assert.equal(extractFlowMetrics({orderNum:8},5),null);
+ assert.equal(extractFlowMetrics({clickCount:null,clicks:0},0).clickCount,0);
+});
 function harness(options={}){
  const calls=[],context={URL,location:new URL(options.url||baseUrl),window:{}};
  vm.createContext(context);vm.runInContext(source,context);

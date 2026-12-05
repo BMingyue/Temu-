@@ -28,7 +28,7 @@ async function wbWithKeepAlive(fn){
  finally{if(timer!=null&&typeof clearInterval==='function')clearInterval(timer);}
 }
 const WB_SILENT_TABS_KEY='workbench.silentTabs.v1';
-const WB_SILENT_PARAMS=['wb_product_status','wb_auto_flow','wb_auto_ads','wb_accelerator_status','wb_daily_audit','wb_schedule'];
+const WB_SILENT_PARAMS=['wb_product_status','wb_auto_flow','wb_auto_ads','wb_auto_orders','wb_accelerator_status','wb_daily_audit','wb_schedule'];
 const wbLiveSilentTabs=new Map();
 let wbSilentTabQueue=Promise.resolve();
 let wbSilentCleanupNeeded=false;
@@ -502,6 +502,158 @@ async function wbAutoTick(tab,force=false,expectedMall="",onProgress=async()=>{}
   finally{wbAutoRunning=false}
  }
  return wbAutoRead();
+ });
+}
+
+function wbOrderRange(command, today) {
+ const dayMs=86400000;
+ const explicit=command && ('start_date' in command || 'end_date' in command);
+ const end=explicit ? command.end_date : today;
+ const start=explicit ? command.start_date : new Date(Date.parse(today)-6*dayMs).toISOString().slice(0,10);
+ const valid=day=>typeof day==='string' && /^\d{4}-\d{2}-\d{2}$/.test(day) &&
+  Number.isFinite(Date.parse(day)) && new Date(day).toISOString().slice(0,10)===day;
+ if(!valid(start)||!valid(end)||end<start||end>today||(Date.parse(end)-Date.parse(start))/dayMs>=90){
+  throw Error('订单补采区间须为有效的过去或今日日期，最多包含 90 个自然日');
+ }
+ return {start_date:start,end_date:end};
+}
+
+async function wbOrderBridge(path,mall,body){
+ const response=await wbBridgeFetch('/api/bridge/'+path,{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({mall_id:mall,source_mall_id:mall,...body}),signal:AbortSignal.timeout(30000)});
+ if(!response.ok)throw Error('本地订单查询失败（'+path+'，HTTP '+response.status+'）');
+ const result=await response.json();
+ if(result?.mall_id!==mall)throw Error('本地订单响应店铺不一致，本批未保存');
+ return result;
+}
+
+function wbOrderBatches(dates,range){
+ if(!Array.isArray(dates))throw Error('本地订单覆盖响应缺少待采日期');
+ const batches=[];
+ for(const day of [...new Set(dates)].sort()){
+  if(typeof day!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(day)||day<range.start_date||day>range.end_date||
+     !Number.isFinite(Date.parse(day))||new Date(day).toISOString().slice(0,10)!==day)throw Error('订单覆盖响应日期超出有效区间');
+  const last=batches.at(-1);
+  if(last && last.length<7 && Date.parse(day)-Date.parse(last.at(-1))===86400000)last.push(day);
+  else batches.push([day]);
+ }
+ return batches;
+}
+
+const wbOrderIdentity=({parentOrderSn,orderSn,skuId})=>({parentOrderSn,orderSn,skuId});
+const wbOrderRowKey=row=>JSON.stringify(Object.values(wbOrderIdentity(row)));
+const wbOrderHasPrice=row=>typeof row.money==='number' && Number.isFinite(row.money) && row.money>0;
+
+async function wbFillOrderPrices(rows,mall,worker,guard,progress){
+ const needed=rows.filter(row=>!wbOrderHasPrice(row));
+ if(!needed.length)return;
+ const cache=await wbOrderBridge('orders-money-cache',mall,{orders:needed.map(wbOrderIdentity)});
+ if(!Array.isArray(cache.orders))throw Error('本地供货价缓存响应无效');
+ const prices=new Map(cache.orders.filter(wbOrderHasPrice).map(row=>[wbOrderRowKey(row),row.money]));
+ for(const row of needed)row.money=prices.get(wbOrderRowKey(row))??null;
+ const missing=needed.filter(row=>row.money===null);
+ if(!missing.length)return;
+ await progress('复用 '+(needed.length-missing.length)+' 行已入库供货价，正在核对 '+missing.length+' 行');
+ await guard();
+ const result=await wbAutoCall(worker.id,'MONEY',{mallId:mall,marker:worker.marker,rows:missing});
+ if(result.sourceMallId!==mall)throw Error('供货价来源店铺不一致，本批未保存');
+ if(!Array.isArray(result.rows)||result.rows.length!==missing.length)throw Error('供货价响应行数不完整');
+ const found=new Map(result.rows.map(row=>[wbOrderRowKey(row),row]));
+ for(const row of missing){
+  const match=found.get(wbOrderRowKey(row));
+  if(!match)throw Error('供货价响应订单标识不一致，本批未保存');
+  row.money=wbOrderHasPrice(match)?match.money:null;
+ }
+}
+
+async function wbOrdersTick(sourceTab,force=false,expectedMall='',onProgress=async()=>{},stageContext){
+ const run=stageContext||{};
+ await globalThis.wbTrafficReady?.catch?.(()=>{});
+ if(wbAutoRunning||globalThis.wbTrafficActive)return {error:'已有采集任务正在执行'};
+ wbAutoRunning=true;
+ return wbWithKeepAlive(async()=>{
+  let mall='',suppressAuthTrip=false;
+  try{
+   if(!sourceTab?.id||!wbSellerUrl(sourceTab.url))throw Error(WB_SELLER_NOT_READY);
+   const identity=run.identity||await wbCollectionIdentity(sourceTab,force);
+   mall=String(identity?.current_mall_id||'');
+   if(!/^\d{1,40}$/.test(mall)||expectedMall && mall!==expectedMall)throw Error('订单任务与当前店铺不一致');
+   const storeName=identity.shops?.find(shop=>String(shop.mall_id)===mall)?.name||identity.store_name||'';
+   const guard=async worker=>{
+    await run.checkCancelled?.();
+    await wbRequireAuthAvailable();
+    const state=await wbAutoRead();
+    if((!force||run.scheduled)&&!state.enabled)throw Error('自动更新已暂停');
+    const manual=(await chrome.storage.local.get('temuCollectorState.v2'))['temuCollectorState.v2'];
+    if(wbManualTaskBusy(manual))throw Error('手动采集正在运行，请稍后重试');
+    const current=await chrome.tabs.get(sourceTab.id);
+    await wbCheckTabAuth(current);
+    if(!wbSellerUrl(current.url)||current.pendingUrl && current.pendingUrl!==current.url||
+       current.windowId!==sourceTab.windowId||current.cookieStoreId!==sourceTab.cookieStoreId||
+       await wbSellerMallCookie(current)!==mall)throw Error('订单采集来源页面或店铺已变化，本批未保存');
+    if(worker){
+     const tab=await wbCheckWorker(worker,run);
+     if(new URL(tab.url).pathname!=='/mmsos/orders.html')throw Error('静默采集页面已变化，本批未保存');
+    }
+    await run.checkCancelled?.();
+   };
+   await guard();
+   const range=wbOrderRange(run.command,wbAutoDay());
+   const coverage=await wbOrderBridge('orders-coverage',mall,range);
+   const batches=wbOrderBatches(coverage.fetch_dates,range);
+   await guard();
+   if(!batches.length)return {finishedAt:Date.now(),message:'所选区间订单已完整，无需重复补采'};
+   const totalDays=batches.reduce((total,batch)=>total+batch.length,0);
+   let savedDays=0,savedRows=0,missingPrices=0,expectedRows=0;
+   const counts=()=>({current:savedDays,total:totalDays,unit:'天',items_collected:savedRows,items_total:expectedRows});
+   const progress=message=>onProgress(message,counts());
+   run.orderProgress=data=>({...counts(),items_total:Math.max(expectedRows,savedRows+(data.stage==='orders'?Number(data.rows)||0:0))});
+   await progress('待采订单 '+totalDays+' 天，正在验证店铺');
+   const worker=await wbStageWorker(run,'https://agentseller.temu.com','/mmsos/orders.html','wb_auto_orders',mall,sourceTab);
+   await wbProductGuard(worker.id,mall,storeName,{sourceOrigin:new URL(sourceTab.url).origin});
+   for(const days of batches){
+    const start=days[0],end=days.at(-1);
+    await guard(worker);
+    const result=await wbAutoCall(worker.id,'ORDERS',{mallId:mall,marker:worker.marker,startDate:start,endDate:end});
+    if(result.sourceMallId!==mall)throw Error('订单列表来源店铺不一致，本批未保存');
+    if(result.complete!==true||!Array.isArray(result.rows))throw Error('订单列表未返回完整分页，本批未保存');
+    expectedRows=savedRows+result.rows.length;
+    // An empty, complete range is durable evidence too. Only the last acknowledged chunk can seal the date range.
+    const chunkSize=500;
+    let batchMissing=0;
+    for(let offset=0;offset<Math.max(1,result.rows.length);offset+=chunkSize){
+     const rows=result.rows.slice(offset,offset+chunkSize);
+     await guard(worker);
+     await wbFillOrderPrices(rows,mall,worker,()=>guard(worker),progress);
+     batchMissing+=rows.filter(row=>!wbOrderHasPrice(row)).length;
+     const last=offset+chunkSize>=result.rows.length;
+     await guard(worker);
+     await wbEnqueue({method:'POST',path:'/api/client/orders/upload',body:{mall_id:mall,source_mall_id:mall,
+      store_name:storeName,start_date:start,end_date:end,complete:last && !batchMissing,rows}});
+     const sync=await wbFlush();
+     if(sync.pending)throw Error('订单已缓存在扩展，待补传 '+sync.pending+' 批，请确认本地服务在线');
+     savedRows+=rows.length;
+     if(last)savedDays+=days.length;
+     await progress('已保存 '+savedDays+'/'+totalDays+' 天订单，共 '+savedRows+' 行');
+    }
+    missingPrices+=batchMissing;
+   }
+   await run.checkCancelled?.();
+   const message='订单已同步 '+savedDays+' 天，共 '+savedRows+' 行';
+   if(missingPrices)throw Error(message+'，其中 '+missingPrices+' 行供货价缺失，需补采');
+   return {finishedAt:Date.now(),message};
+  }catch(error){
+   let message=String(error.message||error);
+   if(error.crossOriginAuth){
+    message=await wbResolveCrossOriginAuth(error,sourceTab,mall);
+    suppressAuthTrip=Boolean(message);
+   }else await wbPauseOnAuthError(error,sourceTab?.url);
+   return {error:message||WB_AUTH_REQUIRED,scopeMismatch:wbScopeMismatch(message),authPaused:(await wbAutoRead()).authPaused===true};
+  }finally{
+   delete run.orderProgress;
+   if(run.worker)run.worker.suppressAuthTrip=suppressAuthTrip;
+   try{await wbReleaseStageWorker(run);}finally{wbAutoRunning=false;}
+  }
  });
 }
 

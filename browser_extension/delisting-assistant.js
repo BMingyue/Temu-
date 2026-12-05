@@ -3,7 +3,7 @@
 
   if (!/^https:\/\/agentseller(?:-us)?\.temu\.com$/.test(location.origin)) return;
   const params = new URLSearchParams(location.search);
-  if (['wb_traffic_worker', 'wb_accelerator_status', 'wb_auto_flow'].some(key => params.has(key))) return;
+  if (['wb_traffic_worker', 'wb_accelerator_status', 'wb_auto_flow', 'wb_auto_orders'].some(key => params.has(key))) return;
   const workerMode = params.has('wb_delist_worker') || params.has('wb_delist_run');
   const ROOT_ID = workerMode ? '__batch_delisting_assistant_worker__' : '__batch_delisting_assistant_root__';
   const STORAGE_KEY = '__batch_delisting_assistant_v1__';
@@ -91,7 +91,7 @@
     </style>
     <section class="bda-panel bda-hidden" aria-label="商品批量下架助手">
       <header class="bda-head">
-        <div><span class="bda-title">商品批量下架助手</span><span class="bda-version">工作台版 0.28.11</span></div>
+        <div><span class="bda-title">商品批量下架助手</span><span class="bda-version">工作台版 0.29.0</span></div>
         <button class="bda-icon-btn" data-act="hide" title="收起" type="button">−</button>
       </header>
       <div class="bda-body">

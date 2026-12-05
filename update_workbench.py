@@ -20,6 +20,7 @@ ROOT_FILES = {
     'backend.py','merchant.py','collector.py','operations.py','sync_audit.py',
     'collector_control.py','browser_runtime.py','image_studio_bridge.py','activity_jobs.py',
     'activity_enrollment.py','price_window.py','feature_tools.py','patrol_health.py','patrol_traffic.py','colleague_browser.py',
+    'price_review.py','price_adjustment_sheet.py','product_tracking.py',
     'product_operations.py','product_rules.py','launcher.py','service_supervisor.py',
     'restart_workbench.py','portable_web.py','启动工作台.vbs',
     'workbench_version.py','workbench_processes.py','workbench-release.json',

@@ -1,0 +1,197 @@
+const assert = require('node:assert/strict');
+const {randomUUID} = require('node:crypto');
+const {readFileSync} = require('node:fs');
+const {test} = require('node:test');
+const vm = require('node:vm');
+
+const auto = readFileSync('browser_extension/workbench-auto.js','utf8');
+const engine = readFileSync('browser_extension/collector-engine.js','utf8');
+const plain = value => JSON.parse(JSON.stringify(value));
+const date = day => '2026-12-'+String(day).padStart(2,'0');
+const now = Date.parse('2026-12-10T17:00:00Z'); // Already December 11 in Shanghai.
+const order = number => ({parentOrderSn:'P'+number,orderSn:'O'+number,skuId:'S'+number,
+  parentConfirmTimeStr:date(10)+' 08:00:00',money:null});
+
+function harness(options={}) {
+  const source = {id:1,url:'https://agentseller.temu.com/goods/list',status:'complete',windowId:3,cookieStoreId:'container-1'};
+  const tabs = new Map([[source.id, source]]);
+  const storage = {'workbench.auto.v1':{enabled:true,scopes:{}}};
+  const calls = [], uploaded = [], closed = [], created = [], progress = [], flushed = [];
+  let run, cancelled = false;
+  const cancel = () => { cancelled=true; };
+  const chrome = {
+    runtime:{onMessage:{addListener(){}}},
+    storage:{local:{get:async key=>({[key]:storage[key]}),set:async patch=>Object.assign(storage,patch)}},
+    tabs:{
+      get:async id=>{if(!tabs.has(id))throw Error('No tab with id: '+id);return tabs.get(id);},
+      create:async input=>{
+        const tab={...input,id:2,status:'complete'};
+        created.push(tab); tabs.set(2,tab); return tab;
+      },
+      update:async (id,change)=>Object.assign(tabs.get(id),change),
+      query:async ()=>[...tabs.values()],
+      remove:async id=>{closed.push(id);tabs.delete(id);},
+      sendMessage:async (id,{command,payload})=>{
+        const worker=tabs.get(id),url=new URL(worker.url);
+        assert.equal(url.origin+url.pathname,'https://agentseller.temu.com/mmsos/orders.html');
+        assert.equal(url.searchParams.get('wb_auto_orders'),payload.marker);
+        assert.equal(payload.mallId,'123');
+        calls.push([command,plain(payload)]);
+        if(command==='ORDERS'){
+          const rows=options.rows?.(payload)||[];
+          if(options.onOrders)await options.onOrders({source,worker,cancel,run,rows});
+          return {success:true,sourceMallId:'123',complete:true,rows,...options.listResult};
+        }
+        assert.equal(command,'MONEY');
+        if(options.onMoney)await options.onMoney({source,worker,cancel,run});
+        return {success:true,sourceMallId:'123',rows:payload.rows.map(row=>({...row,money:4})),...options.moneyResult};
+      },
+    },
+  };
+  const context = vm.createContext({
+    chrome, URL, Intl, AbortSignal, crypto:{randomUUID}, setTimeout, clearTimeout, setInterval, clearInterval,
+    Date:class extends Date{
+      static now(){return now;}
+      constructor(...args){super(...(args.length?args:[now]));}
+    },
+    wbSellerUrl:url=>url?.startsWith('https://agentseller.temu.com/'),
+    wbSellerMallCookie:async tab=>tab.mall||'123',
+    wbProductWait:async()=>{},
+    wbProductGuard:async (id,mall,name)=>{assert.equal(id,2);assert.equal(mall,'123');assert.equal(name,'shop');},
+    wbBridgeFetch:async (path,{body})=>{
+      const input=JSON.parse(body);
+      calls.push([path,input]);
+      assert.equal(input.mall_id,'123');
+      assert.equal(input.source_mall_id,'123');
+      const result=path.endsWith('coverage')?
+        {fetch_dates:options.days??[date(10)],...options.coverage}:
+        {orders:options.cached||[],...options.cache};
+      return {ok:true,json:async()=>({mall_id:'123',...result})};
+    },
+    wbEnqueue:async message=>{uploaded.push(plain(message));return true;},
+    wbFlush:async()=>{flushed.push(uploaded.length);return {pending:options.pending||0};},
+  });
+  vm.runInContext(engine+'\n'+auto,context);
+  const identity = {current_mall_id:'123',store_name:'shop'};
+  const tick = (command={},mall='123')=>{
+    run={identity,command,checkCancelled(){if(cancelled)throw Error('用户已取消采集');}};
+    return context.wbOrdersTick(source,true,mall,(message,counts)=>progress.push({message,...plain(counts)}),run);
+  };
+  return {context,source,identity,tick,calls,uploaded,closed,created,flushed,progress,storage};
+}
+
+test('default coverage uses seven Beijing dates and an empty result opens no seller tab',async()=>{
+  const h=harness({days:[]});
+  const result=await h.tick();
+  assert.equal(result.finishedAt,now);
+  assert.deepEqual(h.calls,[['/api/bridge/orders-coverage',{mall_id:'123',source_mall_id:'123',start_date:date(5),end_date:date(11)}]]);
+  assert.equal(h.created.length,0);
+});
+
+test('only requested contiguous days run, capped at seven, and empty days get durable receipts',async()=>{
+  const days=[1,2,3,4,5,6,7,8,10,11].map(date);
+  const h=harness({days:days.reverse()});
+  const result=await h.tick({start_date:date(1),end_date:date(11)});
+  assert.equal(result.finishedAt,now);
+  assert.deepEqual(h.uploaded.map(({path,body})=>[path,body.start_date,body.end_date,body.rows.length,body.complete]),[
+    ['/api/client/orders/upload',date(1),date(7),0,true],['/api/client/orders/upload',date(8),date(8),0,true],
+    ['/api/client/orders/upload',date(10),date(11),0,true]]);
+  assert.deepEqual(h.flushed,[1,2,3]);
+  assert.deepEqual(h.closed,[2]);
+  assert.equal(h.created[0].active,false);
+  assert.equal(h.created[0].cookieStoreId,h.source.cookieStoreId);
+  assert.equal(h.created[0].muted,true);
+  assert.equal(h.progress.at(-1).current,10);
+  assert.equal(h.progress.at(-1).unit,'天');
+});
+
+test('90 inclusive days accepted, malformed, future, reversed, partial and overlong ranges fail before coverage',async()=>{
+  const h=harness({days:[]});
+  assert.ok((await h.tick({start_date:'2026-09-13',end_date:date(11)})).finishedAt);
+  for(const [start,end] of [['2026-09-12',date(11)],['2026-11-31',date(11)],[date(10),date(9)],[date(11),date(12)],[date(1),undefined]]){
+    assert.match((await h.tick({start_date:start,end_date:end})).error,/90/);
+  }
+  assert.equal(h.calls.length,1);
+});
+
+test('price cache uses exact triples, MONEY sees only misses, and reordered results match their original rows',async()=>{
+  const rows=[order(1),order(2),order(3)];
+  const h=harness({rows:()=>structuredClone(rows),cached:[{...order(1),money:9},{...order(2),skuId:'wrong',money:99}],
+    moneyResult:{rows:[{...order(3),money:3},{...order(2),money:2}]}});
+  assert.ok((await h.tick()).finishedAt);
+  assert.deepEqual(h.calls.map(([name])=>name),['/api/bridge/orders-coverage','ORDERS','/api/bridge/orders-money-cache','MONEY']);
+  assert.deepEqual(h.calls[2][1].orders,rows.map(({parentOrderSn,orderSn,skuId})=>({parentOrderSn,orderSn,skuId})));
+  assert.deepEqual(h.calls[3][1].rows.map(row=>row.orderSn),['O2','O3']);
+  assert.deepEqual(h.uploaded[0].body.rows.map(row=>row.money),[9,2,3]);
+  assert.deepEqual(h.progress.at(-1),{message:'已保存 1/1 天订单，共 3 行',current:1,total:1,unit:'天',items_collected:3,items_total:3});
+});
+
+test('large ranges checkpoint row chunks, fully cached prices skip MONEY',async()=>{
+  const rows=Array.from({length:501},(_,index)=>order(index));
+  const h=harness({rows:()=>rows,cached:rows.map(row=>({...row,money:6}))});
+  assert.ok((await h.tick()).finishedAt);
+  assert.deepEqual(h.uploaded.map(({body})=>[body.rows.length,body.complete]),[[500,false],[1,true]]);
+  assert.deepEqual(h.flushed,[1,2]);
+  assert.ok(!h.calls.some(([command])=>command==='MONEY'));
+});
+
+test('unresolved prices survive for retry, and a pending outbox never reports confirmed completion',async()=>{
+  const h=harness({rows:()=>[order(1)],moneyResult:{rows:[order(1)]}});
+  assert.match((await h.tick()).error,/1 行供货价缺失/);
+  assert.equal(h.uploaded[0].body.complete,false);
+  assert.equal(h.uploaded[0].body.rows[0].money,null);
+  const offline=harness({pending:1});
+  assert.match((await offline.tick()).error,/待补传/);
+  assert.deepEqual(offline.closed,[2]);
+});
+
+test('mismatched source, coverage, worker, page response and cache all stop before any upload',async()=>{
+  for(const options of [
+    {coverage:{mall_id:'999'}},{onOrders:({source})=>{source.mall='999';}},
+    {onOrders:({worker})=>{worker.mall='999';}},{listResult:{sourceMallId:'999'}},
+    {rows:()=>[order(1)],cache:{mall_id:'999'}},{rows:()=>[order(1)],moneyResult:{sourceMallId:'999'}},
+  ]){
+    const h=harness(options);
+    const result=await h.tick();
+    assert.equal(result.scopeMismatch,true,result.error);
+    assert.equal(h.uploaded.length,0);
+    assert.equal(h.created.length,h.closed.length);
+  }
+  const h=harness();
+  assert.equal((await h.tick({},'999')).scopeMismatch,true);
+  assert.equal(h.calls.length,0);
+});
+
+test('invalid coverage, incomplete pagination, cancelled, throttled and logged-out workers never upload',async()=>{
+  for(const options of [
+    {days:[date(2)]},{listResult:{complete:false}},{onOrders:({cancel})=>cancel()},
+    {rows:()=>[order(1)],onMoney:({cancel})=>cancel()},
+    {rows:()=>[order(1)],moneyResult:{success:false,error:'429 限流'}},
+    {listResult:{success:false,authExpired:true,error:'未登录'}},
+  ]){
+    const h=harness(options);
+    const result=await h.tick();
+    assert.ok(result.error);
+    assert.equal(result.finishedAt,undefined);
+    assert.equal(h.uploaded.length,0);
+    assert.equal(h.created.length,h.closed.length);
+    if(options.listResult?.authExpired)assert.equal(result.authPaused,true);
+  }
+});
+
+test('claimed order command reports day/row counts and its terminal summary through the V2 engine',async()=>{
+  const h=harness({rows:()=>[order(1)],onOrders:({rows})=>{
+    h.context.publish({stage:'orders',message:'正在读取订单',current:1,total:2,rows:rows.length});
+  }});
+  const posts=[];
+  Object.assign(h.context,{wbProductStatusTick(){},wbAcceleratorStatusTick(){},
+    wbControlPost:async body=>{posts.push(plain(body));return {};},
+  });
+  vm.runInContext('globalThis.publish=event=>wbActiveCommand.progress(2,event)',h.context);
+  const final=await h.context.wbExecuteCommand(h.source,{id:'cmd',kind:'orders',mall_id:'123'}, {},h.identity);
+  assert.equal(final.status,'finished');
+  assert.match(final.message,/订单已同步 1 天，共 1 行/);
+  assert.deepEqual([final.progress_state.current,final.progress_state.total,final.progress_state.items_collected],[1,1,1]);
+  assert.ok(posts.every(post=>post.progress_state.unit==='天'));
+  assert.deepEqual(h.closed,[2]);
+});

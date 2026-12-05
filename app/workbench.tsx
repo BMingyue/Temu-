@@ -27,6 +27,7 @@ import PriceReview from './price-review';
 import Delisting from './delisting';
 import FeatureCenter from './feature-center';
 import ProductStatus from './product-status';
+import ProductTracking from './product-tracking';
 import TrafficAccelerator from './traffic-accelerator';
 import SilentCollectorBar from './silent-collector-bar';
 import MingyueSnowfall, {type SnowDensity} from './mingyue-snowfall';
@@ -177,6 +178,8 @@ function WorkbenchContent() {
   const [guideOpen, setGuideOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [guideTarget, setGuideTarget] = useState<{mallId: string; entry: PatrolGuideEntry} | null>(null);
+  const [trackingFocus, setTrackingFocus] = useState<{mall: string; spu: string} | null>(null);
+  const consumeTrackingFocus = useCallback(() => setTrackingFocus(null), []);
   const patrolGuide = useRef<PatrolGuideActions>(null);
   const sectionNavRef = useRef<HTMLElement>(null);
   const toolNavRef = useRef<HTMLElement>(null);
@@ -327,12 +330,21 @@ function WorkbenchContent() {
   );
   function chooseShop(shop: SelectedShop | null) {
     setSelectedShop(shop);
+    setTrackingFocus(null);
     setGuideTarget(null);
     setMessage('');
     setShopSwitcherOpen(false);
     const label = shop?.kind === 'all' ? '全部店铺汇总'
       : shop?.store_name || homeClient?.store_name || homeClient?.mall_id || '本浏览器店铺';
     mingyueToast({title: '已切换店铺', description: label, tone: 'celadon', seal: '店'});
+  }
+  function openTracking(mall: string, spu = '') {
+    if (mall && mall !== scopeMall) {
+      setSelectedShop({kind: 'stored', mall_id: mall, store_name: shopNames.get(mall) || mall});
+      setGuideTarget(null);
+    }
+    setTrackingFocus(spu ? {mall, spu} : null);
+    setTab('product-tracking');
   }
   function openShopSwitcher() {
     const anchor = shopSwitcherButton.current?.getBoundingClientRect();
@@ -758,7 +770,7 @@ function WorkbenchContent() {
     key={scopeKey} mallId={scopeMall} storeName={storeName} clientId={scopeClientId}
   /> : null;
   const showInlineCollector = professional && !settingsOpen &&
-    !['patrol', 'product-status', 'product-sync', 'analysis'].includes(tab);
+    !['patrol', 'product-tracking', 'product-status', 'product-sync', 'analysis'].includes(tab);
   return (
     <>
       <div className="mingyue-eyecare-lift" aria-hidden="true" />
@@ -980,6 +992,7 @@ function WorkbenchContent() {
             collectorAuthPaused={authPaused}
             collectorBar={collectorBar}
             active={tab === 'patrol'}
+            onTrackSpu={spu => openTracking(scopeMall, spu)}
             onOpen={() => setTab('patrol')}
             onPatrolSummary={setPatrolSummary}
             settingsOpen={settingsOpen}
@@ -989,8 +1002,12 @@ function WorkbenchContent() {
             spuTitles={spuTitles}
           />
           <div key={isStudioPage ? tab : tab + scopeKey} className="view-stage">
+        {tab === 'product-tracking' && <ProductTracking mall={scopeMall} clientId={scopeClientId}
+          focusSpu={trackingFocus?.mall === scopeMall ? trackingFocus.spu : undefined}
+          onFocusConsumed={consumeTrackingFocus} />}
         {tab === 'analysis' && (
           <TrafficDashboard
+            onOpenTracking={mall => openTracking(mall)}
             open={setTab}
             preferredMall={scopeMall}
             preferredStore={storeName}
@@ -1007,6 +1024,7 @@ function WorkbenchContent() {
         ) : <TrafficAccelerator preferredMall={scopeMall} preferredStore={storeName} />)}
         {(tab === 'product-status' || tab === 'product-sync') && (
           <ProductStatus
+            onTrackSpu={(spu, mall) => openTracking(mall, spu)}
             mode={tab === 'product-sync' ? 'sync' : 'products'}
             preferredMall={scopeMall}
             clientId={scopeClientId}

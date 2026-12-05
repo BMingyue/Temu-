@@ -38,7 +38,7 @@
   }
 
   function normalUrl(url) {
-    return url && ![WORKER, RUN, 'wb_traffic_worker', 'wb_accelerator_status', 'wb_auto_flow'].some(key => url.searchParams.has(key));
+    return url && ![WORKER, RUN, 'wb_traffic_worker', 'wb_accelerator_status', 'wb_auto_flow', 'wb_auto_orders'].some(key => url.searchParams.has(key));
   }
 
   function workerUrl(run, index) {

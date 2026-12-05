@@ -108,11 +108,13 @@ export default function TrafficDashboard({
   preferredMall = '',
   preferredStore = '',
   preferredClient = '',
+  onOpenTracking,
 }: {
   open: (tab: string) => void;
   preferredMall?: string;
   preferredStore?: string;
   preferredClient?: string;
+  onOpenTracking?: (mall: string) => void;
 }) {
   const {professional} = useWorkbenchMode();
   const [viewChoice, setViewChoice] = useState<{mall: string; day: string; id?: string} | null>(null);
@@ -738,6 +740,8 @@ export default function TrafficDashboard({
       )}
       <AdsDashboard mall={selected} dimension={dimension} selectedDay={isHistoricalView ? activeViewDay : undefined}
         comparisonDay={compareDisabled ? undefined : activeCompareChoice?.day} revision={adsRevision}
+        linkedPriceComparisonDay={compareDisabled ? 'none' : activeCompareChoice?.day || (isHistoricalView ? compareDay : undefined)} onOpenTracking={onOpenTracking}
+        onPriceDay={day => { if (day === liveDay || dates.includes(day)) chooseViewDay(day); }}
         busy={syncBusy || Boolean(adsCommand)} collectOnly={range => void collectNow(true, range)}
         adsError={adsCommand ? undefined : autoState?.ads_error} syncMessage={adsSyncMessage} olderExtension={olderExtension} />
       <details className="tt-audit tt-day-audit">

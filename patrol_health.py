@@ -203,6 +203,57 @@ def strategy_monitoring(connect, mall_id, data=None):
             'counts': counts, 'dualBoostHealthyCount': len(healthy_spus)}
 
 
+def inventory_alerts(connect, mall_id, data=None):
+    mall = _mall(mall_id)
+    data = product_operations.state(connect, mall) if data is None else data
+    if data.get('mallId', mall) != mall:
+        raise ValueError('库存数据与当前店铺不一致')
+    with connect() as db:
+        cleared = {row[0] for row in db.execute(
+            "SELECT alert_key FROM patrol_alert_clears WHERE mall_id=? AND kind='inventory'", (mall,))}
+    items = []
+    on_sale = [product for product in data['products'] if product.get('saleStatus') == 'on_sale']
+    for product in on_sale:
+        warehouse = product.get('lowStockSkus') or []
+        activity = product.get('lowActivityStockSkus') or []
+        if not warehouse and not activity:
+            continue
+        threshold = product['stockThreshold']
+        types, reasons, buckets = [], [], []
+        for kind, rows, field, label in (
+                ('warehouse', warehouse, 'availableStock', '店铺可售库存'),
+                ('activity', activity, 'remainingStock', '活动剩余库存')):
+            buckets.append(sorted((row['skcId'], row['skuId'], int(row[field] > 0)) for row in rows))
+            if rows:
+                types.append(kind)
+                reasons.append(f'{label}不足 {threshold} 件（{len(rows)} 个规格）')
+        identity = [product['spuId'], threshold, *buckets]
+        key = 'inventory:' + hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+        images = [url for url in product.get('images', []) if isinstance(url, str) and url.startswith('https://')]
+        items.append({
+            'spuId': product['spuId'], 'skcIds': _product_skc_ids(product), **_product_category_fields(product),
+            'kind': 'inventory', 'alertKey': key, 'cleared': key in cleared, 'stockTypes': types,
+            'lowStockSkus': warehouse, 'lowActivityStockSkus': activity,
+            'minAvailableStock': product.get('minAvailableStock'),
+            'minActivityRemainingStock': min((s['activeRemainingStock'] for s in product.get('skus', [])
+                                              if s.get('activeRemainingStock') is not None),
+                                             default=min((r['remainingStock'] for r in activity), default=None)),
+            'stockThreshold': threshold, 'stockSummary': '；'.join(reasons), 'reasons': reasons,
+            'isHot': bool(product.get('isHot')), 'trackingStageLabel': product.get('trackingStageLabel', ''),
+            'imageUrl': images[0] if images else '', 'images': images[:3]})
+    def minimum(value):
+        return float('inf') if value is None else value
+    items.sort(key=lambda item: (not item['isHot'], item['minAvailableStock'] != 0,
+                                 minimum(item['minAvailableStock']), minimum(item['minActivityRemainingStock']),
+                                 item['spuId']))
+    coverage = data.get('stockCoverage') or {'observedSkus': 0, 'missingSkus': 0, 'totalSkus': 0}
+    return {'items': items, 'stockCoverage': coverage,
+            'unclearedCount': sum(not item['cleared'] for item in items),
+            'warehousePendingCount': sum(not item['cleared'] and 'warehouse' in item['stockTypes'] for item in items),
+            'gap': '尚未采集到店铺可售库存（请重载 0.29.0 扩展并同步在售商品）；当前已先监控活动剩余库存'
+            if on_sale and not coverage['observedSkus'] else ''}
+
+
 def traffic_attention(connect, mall_id, data=None):
     mall = _mall(mall_id)
     data = data if data is not None else product_operations.state(connect, mall)
@@ -347,14 +398,17 @@ def snapshot(connect, mall_id, now=None):
     traffic = traffic_attention(connect, mall, data=ops)
     shop = shop_attention(connect, mall, now)
     strategy = strategy_monitoring(connect, mall, data=ops)
+    inventory = inventory_alerts(connect, mall, data=ops)
     window = windows_for(now)
     pending = sum(not item['cleared'] for item in health)
     pending += traffic['unclearedCount']
     pending += shop['unclearedCount']
+    pending += inventory['warehousePendingCount']
     return {'success': True, 'mallId': mall, 'generatedAt': ops.get('generatedAt') or window['now'],
             'sources': sources,
             'health': {'items': health, 'unclearedCount': sum(not i['cleared'] for i in health)},
             'trafficAttention': traffic, 'shopAttention':shop, 'strategyMonitoring': strategy, 'window': window,
+            'inventoryMonitoring': inventory, 'pending': pending,
             # warnModal: any uncleared alerts (dismissible UI). forceModal kept as alias for older clients.
             'warnModal': pending > 0, 'forceModal': pending > 0}
 
@@ -374,6 +428,8 @@ def clear_alert(body, connect, now=None):
         items = traffic_attention(connect, mall)['items']
     elif kind == 'strategy':
         items = strategy_monitoring(connect, mall)['items']
+    elif kind == 'inventory':
+        items = inventory_alerts(connect, mall)['items']
     elif kind == 'shop_attention':
         items = [item for item in shop_attention(connect, mall, now=now)['items'] if item['status'] == 'attention']
     else:

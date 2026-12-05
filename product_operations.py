@@ -12,6 +12,7 @@ import activity_jobs
 import collector
 import price_review
 import product_rules
+import product_tracking
 
 SALE_LABELS = {"on_sale": "在售", "not_on_sale": "不在售", "unknown": "在售状态待确认"}
 COLLECTION_INTERVAL_MINUTES = 120
@@ -96,9 +97,9 @@ def activity_state(row, now=None):
     return "unknown"
 
 
-def _rows(db, kind, mall):
+def _rows(db, kind, mall, spu_id=None):
     return [{**json.loads(row["payload"]), "_captured": row["captured"]}
-            for row in collector.current_records(db, kind, mall)]
+            for row in collector.current_records(db, kind, mall, spu_id=spu_id)]
 
 
 def accelerator_targets(connect, mall_id, now=None):
@@ -485,31 +486,66 @@ def _product_age(item, created, activity_dates, today):
             "productAgeSource": source, "productAgeDays": max(0, (today - observed).days) if observed else None}
 
 
-def state(connect, mall_id, now=None):
+def _remaining_stock(activity):
+    if activity["status"] != "active":
+        return None
+    value = activity.get("remainingStock")
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,8}", value):
+        value = int(value)
+    return value if type(value) is int and 0 <= value <= 10_000_000 else None
+
+
+def _stock_summary(skus, threshold):
+    observed = []
+    warehouse, activity = [], []
+    for sku in skus:
+        identity = {key: sku[key] for key in ("skcId", "skuId", "skuCode", "specification")}
+        available = sku["availableStock"]
+        if available is not None:
+            observed.append(available)
+            if available < threshold:
+                warehouse.append({**identity, "availableStock": available, "stockSource": sku["stockSource"]})
+        remaining = sku["activeRemainingStock"]
+        if remaining is not None and remaining < threshold:
+            activity.append({**identity, "remainingStock": remaining})
+    warehouse.sort(key=lambda row: (row["availableStock"], row["skuId"]))
+    activity.sort(key=lambda row: (row["remainingStock"], row["skuId"]))
+    return {"minAvailableStock": min(observed, default=None),
+            "totalAvailableStock": sum(observed) if observed and len(observed) == len(skus) else None,
+            "stockObservedSkuCount": len(observed), "stockMissingSkuCount": len(skus) - len(observed),
+            "lowStockSkus": warehouse, "lowActivityStockSkus": activity,
+            "hasLowStock": bool(warehouse), "hasLowActivityStock": bool(activity), "stockThreshold": threshold}
+
+
+def state(connect, mall_id, now=None, *, include_tracking=True, spu_id=None):
     mall = str(mall_id or "").strip()
     if not re.fullmatch(r"\d{1,40}", mall):
         raise ValueError("请选择有效店铺")
     now = now or datetime.now(timezone.utc)
     today = now.astimezone(BEIJING_TZ).date()
     with connect() as db:
+        threshold = product_tracking.get_settings(db, mall)["low_stock_threshold"]
         category_config = product_rules.load(db, mall)
         presets = price_review.effective_presets(db, mall)
         product_scope = snapshot_scope(db, "products", mall)
         activity_scope = snapshot_scope(db, "activities", mall)
         current = [product_rules.enrich_platform_category(row, product_scope, mall)
-                   for row in _rows(db, "products", mall)]
+                   for row in _rows(db, "products", mall, spu_id)]
         activities = _rows(db, "activities", mall)
         # The current activity snapshot drives enrollment status. Archived rows
         # can independently establish the age of the exact same SKU.
-        activity_dates = _activity_history_dates(db.execute(
-            "SELECT payload FROM collector_records WHERE dataset='activities' AND mall_id=?", (mall,)))
-        boosts = _rows(db, "accelerators", mall)
+        history_query = "SELECT payload FROM collector_records WHERE dataset=? AND mall_id=?"
+        history_params = [mall]
+        if spu_id is not None:
+            history_query += " AND CAST(json_extract(payload,'$.spuId') AS TEXT)=?"
+            history_params.append(spu_id)
+        activity_dates = _activity_history_dates(db.execute(history_query, ["activities", *history_params]))
+        boosts = _rows(db, "accelerators", mall, spu_id)
         flux_joins = {row["spu_id"]: (row["captured"], (row["join_date"], row["join_time"]))
                       for row in db.execute("""SELECT spu_id, join_date, join_time, captured
                           FROM collector_flux_site_joins WHERE mall_id=?""", (mall,))}
         known_skcs_by_spu: dict[str, set[str]] = {}
-        historical = (json.loads(row["payload"]) for row in db.execute(
-            "SELECT payload FROM collector_records WHERE dataset='products' AND mall_id=?", (mall,)))
+        historical = (json.loads(row["payload"]) for row in db.execute(history_query, ["products", *history_params]))
         for source in (historical, current):
             for row in source:
                 spu = str(row.get("spuId") or "").strip()
@@ -585,8 +621,13 @@ def state(connect, mall_id, now=None):
         observed_specification = specification
         if maintained_specification:
             specification, spec_source = maintained_specification, "local_maintenance"
+        available = row.get("availableStock")
+        if type(available) is not int or not 0 <= available <= 10_000_000:
+            available = None
         item["skus"].append({
             "skuId": key[2], "skcId": key[1], "skuCode": row.get("skuCode") or "",
+            "availableStock": available, "stockSource": (row.get("stockSource") or "") if available is not None else "",
+            "activeRemainingStock": min((stock for a in linked if (stock := _remaining_stock(a)) is not None), default=None),
             **{field: row.get(field, [] if field in {"categoryPath", "categoryIds"} else "")
                for field in ("categoryId", "categoryName", "categoryPath", "categoryIds", "categorySource")},
             "categoryPathSource": row.get("categoryPathSource", ""),
@@ -697,6 +738,7 @@ def state(connect, mall_id, now=None):
             item["tags"].append("商品流量待关注")
         item["freshness"] = freshness(product_scope["captured"] if product_scope else max((s["freshness"]["captured"] for s in item["skus"]), default=""), now)
         item["skuCount"] = len(item["skus"])
+        item.update(_stock_summary(item["skus"], threshold))
         active.append(item)
     active.sort(key=lambda item: item["spuId"])
     trash.sort(key=lambda item: item["spuId"])
@@ -712,9 +754,17 @@ def state(connect, mall_id, now=None):
     trash_types = Counter(p["trashType"] for p in trash)
     expected_accelerators = sum(p.get("fluxNewProductPending") is not True for p in active)
     fresh_accelerators = sum(p["acceleratorStatus"] != "unknown" for p in active)
+    if include_tracking and active:
+        with connect() as db:
+            badges = product_tracking.lightweight_badges(db, mall, active, now)
+        for item in active:
+            item.update(badges[item["spuId"]])
+    observed_skus = sum(p["stockObservedSkuCount"] for p in active)
+    missing_skus = sum(p["stockMissingSkuCount"] for p in active)
     return {
         "success": True, "mallId": mall, "generatedAt": now.isoformat(),
         "products": active, "trash": trash, "pending": pending, "categoryConfig": category_config,
+        "stockCoverage": {"observedSkus": observed_skus, "missingSkus": missing_skus, "totalSkus": observed_skus + missing_skus},
         "priceSummary": {**{tier: price_tiers[tier] for tier in PRICE_TIER_LABELS},
                          "needsPriceAdjustment": sum(p["needsPriceAdjustment"] for p in active),
                          "priceAdjustSkuCount": sum(p["priceAdjustSkuCount"] for p in active), "total": len(active)},
@@ -725,6 +775,9 @@ def state(connect, mall_id, now=None):
         "siteJoinNodes": [{"date": value, "count": count, "isBatch": count >= 2}
                           for value, count in sorted(join_dates.items(), reverse=True)],
         "counts": {"onSale": len(active), "notOnSale": len(trash), "unknown": len(pending),
+                   "lowStock": sum(p["hasLowStock"] for p in active),
+                   "lowActivityStock": sum(p["hasLowActivityStock"] for p in active),
+                   "hotProducts": sum(bool(p.get("isHot")) for p in active),
                    "notOnSaleManual": trash_types["manual_delisted"],
                    "notOnSalePassive": trash_types["platform_vanished"],
                    "platformCategorized": official_count, "platformCategoryMissing": official_missing,

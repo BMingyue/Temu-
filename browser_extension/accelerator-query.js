@@ -77,6 +77,50 @@
     }
   }
   const FLOW_SITE_JOIN_KEYS = [...SITE_JOIN_KEYS, "firstBindSiteTimeStr", "firstSiteTime", "firstSiteDate", "firstJoinTime", "firstAddTime"];
+  const METRIC_KEYS = {
+    impressionCount:["impressionCount","exposureCount","goodsExposureNum","impressions"],
+    clickCount:["clickCount","goodsClickNum","clicks"],
+    orderPayOrderNum:["orderPayOrderNum","payOrderNum","orderNum"],
+    orderPayGoodsNum:["orderPayGoodsNum","payGoodsNum","goodsNum"],
+    clickImpressionRate:["clickImpressionRate"], clickOrderRatio:["clickOrderRatio"],
+    orderPayImpressionRate:["orderPayImpressionRate"],
+    addCartCount:["addCartCount","addCartNum","cartCount","cartNum"],
+    visitorCount:["visitorCount","uv","goodsUv","visitors"],
+  };
+  function extractFlowMetrics(item, timeDimension) {
+    if (!object(item) || ![0, 1].includes(timeDimension)) return null;
+    const metrics = {};
+    let observed = false;
+    for (const [metric, aliases] of Object.entries(METRIC_KEYS)) {
+      metrics[metric] = null;
+      for (const alias of aliases) {
+        if (!Object.hasOwn(item, alias)) continue;
+        const raw = item[alias];
+        const value = typeof raw === "string" && /^\d+(?:\.\d+)?$/.test(raw.trim()) ? Number(raw) : raw;
+        if (Number.isFinite(value) && value >= 0) {
+          metrics[metric] = value;
+          observed = true;
+          break;
+        }
+      }
+    }
+    if (!observed) return null;
+    metrics.statDate = [item.pt, item.statDate, item.date].find(value => typeof value === "string" &&
+      /^\d{4}-\d{2}-\d{2}$/.test(value) && parseSiteJoin(value)?.siteJoinDate === value) || "";
+    return metrics;
+  }
+  function rememberMetricSchema(item, fields) {
+    for (const [name, value] of Object.entries(item)) {
+      if (!/^[a-z][a-z_]{0,63}$/i.test(name) ||
+          /phone|email|name|address|token|passw|cookie|authorization|header|secret/i.test(name) ||
+          !/impression|exposure|click|order|pay|cart|uv|visitor|rate|ratio|^pt$|date/i.test(name)) continue;
+      if (!fields.has(name)) {
+        if (fields.size >= 80) continue;
+        fields.set(name, new Set());
+      }
+      fields.get(name).add(value === null ? "null" : Array.isArray(value) ? "array" : typeof value);
+    }
+  }
   async function readBatch(payload={},postFn){
     if(!object(payload)||typeof postFn!=="function")throw Error("加速器查询缺少有效参数或原生请求器");
     const mall=id(payload.mallId),capturedMall=id(payload.capturedMallId),marker=payload.marker;
@@ -134,6 +178,13 @@
       }
     }
     const active=new Set();
+    const dailyFlows = new Map(), realtimeFlows = new Map(), metricFields = new Map();
+    function collectMetrics(productId, item, dimension) {
+      if (dimension !== 0 && dimension !== 1) return;
+      rememberMetricSchema(item, metricFields);
+      const metrics = extractFlowMetrics(item, dimension);
+      if (metrics) (dimension === 1 ? dailyFlows : realtimeFlows).set(productId, metrics);
+    }
     for(const item of items){
       if(!object(item))throw Error("加速器原生商品行结构无效");
       const productId=id(item.productId);
@@ -147,6 +198,7 @@
         throw Error("加速中筛选未生效：返回行不是原始数字 flowGrowStatus=1，不能判定未开启");
       }
       active.add(productId);
+      collectMetrics(productId, item, 1);
     }
     if(items.length!==total)throw Error("加速器小批列表未读全：已返回 "+items.length+" / "+total+"，不能判定未开启");
     const fluxSeen=new Set(active);
@@ -191,6 +243,7 @@
           if(Object.hasOwn(item,key)&&id(item[key])!==mall)throw Error("流量待关注原生商品行店铺不匹配");
         }
         fluxSeen.add(productId);
+        collectMetrics(productId, item, 1);
         const code=Object.hasOwn(item,"flowLimitStatus")&&Number.isInteger(item.flowLimitStatus)&&Object.hasOwn(ATTENTION_LABELS,item.flowLimitStatus)?item.flowLimitStatus:null;
         rememberFlowSiteJoinSchema(item,siteJoinFields);
         const siteJoin = readSiteJoin(item,FLOW_SITE_JOIN_KEYS,"temu_flux_list_site_join_v1");
@@ -202,13 +255,15 @@
         // A failed join-date lookup is harmless after presence has been confirmed.
         let completedFallbacks=0;
         for(const [dim,dimLabel] of [[5,"近30日加站时间补查"],[0,"实时加站时间补查"]]){
-          const missing=productIds.filter(pid=>!fluxSeen.has(pid)||!siteJoinBySpu.has(pid));
-          if(!missing.length)break;
+          const missing=dim===0 && payload.includeRealtimeFlow===true ? productIds :
+            productIds.filter(pid=>!fluxSeen.has(pid)||!siteJoinBySpu.has(pid));
+          if(!missing.length)continue;
           let fallbackResponse;
           try{
             fallbackResponse=await postFn(ENDPOINT,{pageSize:PAGE_SIZE,pageNumber:1,timeDimension:dim,productIdList:missing.map(Number),siteIdList:[US_SITE]},{...headers},{label:dimLabel});
-          }catch{
+          }catch(error){
             assertContext();
+            if (error?.authExpired || /未登录|登录.*失效|限流|访问人数过多|店铺不匹配/.test(String(error?.message || error))) throw error;
             continue;
           }
           assertContext();
@@ -235,6 +290,7 @@
           completedFallbacks++;
           for(const [pid,item] of found){
             fluxSeen.add(pid);
+            collectMetrics(pid, item, dim);
             rememberFlowSiteJoinSchema(item,siteJoinFields);
             const siteJoin=readSiteJoin(item,FLOW_SITE_JOIN_KEYS,"temu_flux_list_site_join_v1");
             if(siteJoin)siteJoinBySpu.set(pid,siteJoin);
@@ -263,6 +319,8 @@
       return {mallId:mall,spuId:productId,skcId:"",skuId:"",siteId:US_SITE,siteName:"美国站",status:enabled?"enabled":"disabled",
         sourceUrl:ORIGIN+PATH,evidence:message,fluxListed,fluxFallbackChecked,
         ...siteJoin,
+        ...(dailyFlows.has(productId) ? {dailyFlow:dailyFlows.get(productId)} : {}),
+        ...(realtimeFlows.has(productId) ? {realtimeFlow:realtimeFlows.get(productId)} : {}),
         ...(payload.includeTrafficAttention===true?{trafficAttention:code===null?null:code===2,flowLimitStatus:code,
           trafficAttentionSource:code===null?"":ATTENTION_RULE,trafficAttentionLabel:code===null?"":ATTENTION_LABELS[code]}:{})};
     });
@@ -275,12 +333,14 @@
       }),
     } : null;
     return {success:true,sourceMallId:mall,stateRule:STATE_RULE,rows,missingIds:[],unknownIds:[],
+      flowMetricDiagnostics:{totalSpus:rows.length, dailyObservedSpus:dailyFlows.size, realtimeObservedSpus:realtimeFlows.size,
+        fields:[...metricFields.keys()].sort().map(name=>({name, types:[...metricFields.get(name)].sort()}))},
       rawCount:items.length,total,pages:1,complete:true,detailRequests:0,diagnostics,
       ...(payload.includeTrafficAttention===true?{trafficAttentionRule:ATTENTION_RULE,trafficAttentionRows:attention.size,
         trafficAttentionKnown:rows.filter(row=>typeof row.trafficAttention==="boolean").length,
         siteJoinDiagnostics}: {})};
   }
-  const api={readBatch};
+  const api={readBatch, extractFlowMetrics};
   if(typeof module!=="undefined"&&module.exports)module.exports=api;
   else window.TemuAcceleratorQuery=api;
 })();

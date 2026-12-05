@@ -11,7 +11,7 @@ const wbProductHelper = tab => {
   if (globalThis.wbOwnsSilentTab?.(tab?.id) || globalThis.wbWriteWorkerTab(tab)) return true;
   try {
     const url=new URL(tab?.url || "");
-    return ["wb_product_status","wb_auto_flow","wb_auto_ads","wb_accelerator_status","wb_daily_audit","wb_schedule"].some(key=>url.searchParams.has(key));
+    return ["wb_product_status","wb_auto_flow","wb_auto_ads","wb_auto_orders","wb_accelerator_status","wb_daily_audit","wb_schedule"].some(key=>url.searchParams.has(key));
   } catch { return false; }
 };
 async function wbProductGuard(tabId, mall, name, {sourceOrigin} = {}) {
@@ -212,6 +212,8 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
           ...(dataset === "products" ? {sale_scope:"on_sale",collected_skc_count:result.collectedSkcs,
             category_coverage:result.categoryCoverage || null,
             category_diagnostics:result.categoryDiagnostics || null,
+            stock_coverage:result.stockCoverage || null,
+            stock_diagnostics:result.stockDiagnostics || null,
             site_join_coverage:result.siteJoinCoverage || null,
             site_join_diagnostics:result.siteJoinDiagnostics || null,
             category_taxonomies:Array.isArray(result.categoryTaxonomies) ? result.categoryTaxonomies : []} : {
@@ -273,6 +275,21 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
 
 // For every on-sale target, read membership in a complete bounded US growing set.
 // User-confirmed rule: the growing badge means enabled; its absence means disabled.
+function wbFlowMetricDiagnostics(batches) {
+  const fields = new Map();
+  const summary = {totalSpus:0,dailyObservedSpus:0,realtimeObservedSpus:0};
+  for (const batch of batches) {
+    const diagnostics = batch.flowMetricDiagnostics;
+    if (!diagnostics) continue;
+    for (const key of Object.keys(summary)) summary[key] += diagnostics[key] || 0;
+    for (const {name,types} of diagnostics.fields || []) {
+      const observed = fields.get(name) || new Set();
+      for (const type of types) observed.add(type);
+      fields.set(name,observed);
+    }
+  }
+  return {...summary,fields:[...fields.keys()].sort().map(name => ({name,types:[...fields.get(name)].sort()}))};
+}
 async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", onProgress=async()=>{}, stageContext) {
   const context=stageContext || {};
   const initial=await wbAutoRead();
@@ -354,7 +371,7 @@ async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", 
     for(let offset=0;offset<targets.spuIds.length;offset+=20){
       await guard();
       const productIds=targets.spuIds.slice(offset,offset+20),batchIds=new Set(productIds);
-      const result=await wbAutoCall(ownTabId,"ACCELERATORS_QUERY",{mallId:mall,marker,productIds,includeTrafficAttention:true,includeSiteJoinFallback:true,
+      const result=await wbAutoCall(ownTabId,"ACCELERATORS_QUERY",{mallId:mall,marker,productIds,includeTrafficAttention:true,includeSiteJoinFallback:true,includeRealtimeFlow:true,
         skcIdsBySpu:Object.fromEntries(productIds.map(id=>[id,targets.skcIdsBySpu[id]]))},{readyTimeout:0});
       await guard();
       if(String(result.sourceMallId||"")!==mall)throw Error("原生加速器查询店铺不匹配");
@@ -399,6 +416,7 @@ async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", 
           traffic_attention_rows:pending.reduce((n,b)=>n+b.trafficAttentionRows,0),
           traffic_attention_known:pending.reduce((n,b)=>n+b.trafficAttentionKnown,0),
           site_join_diagnostics:pending.find(b=>b.siteJoinDiagnostics)?.siteJoinDiagnostics||null,
+          flow_metric_diagnostics:wbFlowMetricDiagnostics(pending),
           source_url:"https://agentseller-us.temu.com/main/flux-analysis"}
       }});
       const sync=await wbFlush();

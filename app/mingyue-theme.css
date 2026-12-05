@@ -8,6 +8,10 @@
    - data-mingyue-preset="moon-ivory" (明亮素月清辉)
    ===================================================================== */
 
+@import './product-tracking.css';
+@import './tracking-charts.css';
+@import './patrol-inventory.css';
+
 :root {
   --ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
   --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
@@ -2873,6 +2877,14 @@ textarea,
 }
 .site-join-chip:focus-visible { box-shadow: 0 0 0 4px var(--moon-gold); }
 .site-join-source { display: block; margin-block: 0.25rem; color: var(--ink-secondary); }
+.product-status-tracking {
+  display: grid;
+  justify-items: start;
+  gap: 0.3rem;
+  margin-block-start: 0.4rem;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
 
 .price-adjustment-dialog {
   position: fixed;

@@ -298,6 +298,22 @@ async function prepareCapturedRequest(message, kind, refresh=false) {
     const observed=capturedHeader(captured,"mallid");
     if(expected && observed && observed!==expected)throw Error("原生请求与当前店铺不匹配，本批未保存");
   };
+  if (kind === "orders" && message.payload?.marker) {
+    const current = new URL(location.href);
+    const cookieMall = (document.cookie || "").match(/(?:^|;\s*)mallid=([^;]+)/)?.[1];
+    if (current.origin !== "https://agentseller.temu.com" || current.pathname !== "/mmsos/orders.html" ||
+        current.searchParams.get("wb_auto_orders") !== message.payload.marker || !/^\d+$/.test(expected) || cookieMall !== expected) {
+      throw Error("订单辅助页或当前店铺不匹配，本批未保存");
+    }
+    const captured = await chrome.runtime.sendMessage({type:"GET_CAPTURED_HEADERS",tabId:message.tabId,kind});
+    rejectOtherShop(captured);
+    if (capturedHeader(captured,"mallid") === expected && captured.requestMethod === "POST" &&
+        captured.requestPath === current.origin+"/kirogi/bg/mms/recentOrderList") {
+      // The V2 window covers every order. Reuse authentication, never filters from the native form.
+      return {headers:captured.headers,payload:null};
+    }
+    return {headers:{mallid:expected},payload:null};
+  }
   if (kind === "accelerators") {
     const expectedMallId=String(message.payload?.mallId||"");
     const marker=new URL(location.href).searchParams.get("wb_accelerator_status");
@@ -479,7 +495,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     acceleratorPageCommand(message).then(sendResponse).catch(error=>sendResponse({success:false,error:String(error.message||error)}));
     return true;
   }
-  const kind = ({ACCELERATORS_QUERY:"accelerators",FLOW:"flow",ORDERS:"orders",ORDER_AUDIT:"orders",PRECISE_SHIPPING:"orders",RETURNS:"returns",ADS_REPORTS:"ads",PRODUCTS:"products",ACTIVITIES:"activities"})[message.command];
+  const kind = message.command === "MONEY" && message.payload?.marker ? "orders" :
+    ({ACCELERATORS_QUERY:"accelerators",FLOW:"flow",ORDERS:"orders",ORDER_AUDIT:"orders",PRECISE_SHIPPING:"orders",RETURNS:"returns",ADS_REPORTS:"ads",PRODUCTS:"products",ACTIVITIES:"activities"})[message.command];
   const id = crypto.randomUUID();
   let direct=false,retried=false;
   const dispatch=async refresh=>{

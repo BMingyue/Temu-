@@ -2,7 +2,7 @@
 import json,re,uuid,threading,os,tempfile,math,sqlite3,time
 from datetime import datetime,timezone
 from pathlib import Path
-from sync_audit import ads_date_range
+from sync_audit import ads_date_range, orders_date_range, validated_mall
 LOCK=threading.RLock()
 def now():return datetime.now(timezone.utc).isoformat()
 def version_at_least(value,minimum):
@@ -78,14 +78,17 @@ def _load(path):
 STAGE_LABELS = {
     'products': '在售商品', 'activities': '当前活动报名', 'accelerators': '加速器状态',
     'flow': '店铺流量', 'ads': '商品推广', 'daily_audit': '每日必做巡检',
+    'orders': '订单与出单价',
 }
 TASK_STAGES = {
     'product_status': ['products', 'activities'], 'accelerator_status': ['accelerators'],
     'full_sync': ['products', 'activities', 'accelerators', 'flow'],
+    'orders': ['orders'],
     'flow': ['flow'], 'ads': ['ads'], 'analytics': ['flow', 'ads'], 'daily_audit': ['daily_audit'],
 }
 MIN_VERSION = {'product_status': (0,19,2), 'accelerator_status': (0,20,10),
-               'full_sync': (0,21,0), 'daily_audit': (0,18,3), 'ads': (0,28,7), 'analytics': (0,28,7)}
+               'full_sync': (0,21,0), 'daily_audit': (0,18,3), 'ads': (0,28,7), 'analytics': (0,28,7),
+               'orders': (0,29,0)}
 LIVE = {'queued', 'running'}
 TERMINAL = {'finished', 'partial', 'cancelled', 'failed'}
 
@@ -315,6 +318,8 @@ def request(data, body):
             raise ValueError('请选择有效店铺后再采集')
         if kind not in TASK_STAGES:
             raise ValueError('不支持的采集任务')
+        if kind == 'orders':
+            validated_mall(body)
         keys = requested_stages(kind, body.get('stages'))
         if client_id and not re.fullmatch('[A-Za-z0-9_-]{8,80}', client_id):
             raise ValueError('浏览器标识无效')
@@ -328,8 +333,9 @@ def request(data, body):
         }
         if body.get('stages') is not None:
             command['stages'] = keys
-        if kind == 'ads' and ('start_date' in body or 'end_date' in body):
-            start, end = ads_date_range(body.get('start_date'), body.get('end_date'))
+        if kind in ('ads', 'orders') and ('start_date' in body or 'end_date' in body):
+            validate = orders_date_range if kind == 'orders' else ads_date_range
+            start, end = validate(body.get('start_date'), body.get('end_date'))
             command.update(start_date=start.isoformat(), end_date=end.isoformat())
         if client_id and not compatible(command, target.get('version')):
             minimum = command_minimum(command)
