@@ -96,14 +96,22 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,inventoryMonitoring,health:{i
   trafficPanel=section('商品流量待关注 · 待处理 0');
   assert.equal(await trafficPanel.getByRole('article').count(),0);
   await trafficPanel.getByRole('button',{name:'展开查看',exact:true}).click();
-  await trafficPanel.getByText('已消警',{exact:true}).waitFor();
+  assert.equal(await trafficPanel.getByRole('article').count(),0);
+  assert.equal(await trafficPanel.getByText('已消警',{exact:true}).count(),0);
+  await trafficPanel.getByText('当前无待处理商品。',{exact:true}).waitFor();
   await trafficPanel.getByRole('button',{name:'收起查看',exact:true}).click();
   assert.equal(await trafficPanel.getByRole('article').count(),0);
   assert.deepEqual(result.writes,[{path:'/api/patrol/clear',body:{mall_id:'111',alert_key:'traffic_attention:201',spu_id:'201',kind:'traffic_attention',note:'已核对流量红标'}}]);
   assert((await page.getByRole('status').filter({hasText:'已重新读取本地库'}).innerText()).includes('清单有变化'));
   assert.equal(await page.getByRole('alertdialog').count(),0);
-  result.checks.push('流量清警发送正确kind/store/key，固定时间戳下清警变化仍计入刷新指纹且提醒消失，已消警账目可展开');
+  // Secondary re-alert for the same SPU must reappear cleanly
+  traffic=[alert(201,'traffic_attention',{cleared:false})];await refresh();await dismiss();
+  await page.getByRole('heading',{name:'商品流量待关注 · 待处理 1',exact:true}).waitFor();
+  trafficPanel=section('商品流量待关注 · 待处理 1');
+  assert.equal(await trafficPanel.getByRole('article').count(),1);
+  result.checks.push('流量清警直接从列表移除不显示，且出现二次预警时会重新展示并提醒');
   traffic=[];cov=coverage({observed:0,fresh:0,attention:0,clear:0,unknown:3});gap='3 件红标状态待确认';available=false;await refresh();
+  trafficPanel=section('商品流量待关注 · 待处理 0');
   await page.getByRole('status').filter({hasText:'3 件红标状态待确认'}).waitFor();
   await trafficPanel.getByText('流量标记尚未完整确认。',{exact:true}).filter({visible:true}).waitFor();
   assert.equal(await page.getByText('当前完整快照暂无流量待关注商品。',{exact:true}).count(),0);
@@ -184,10 +192,12 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,inventoryMonitoring,health:{i
   assert.match(csv,/"520","可报活动未报名；待调价对齐"/);
   assert.doesNotMatch(csv,/"500",/);
   await strategyPanel.getByRole('button',{name:'确认已处理并消警',exact:true}).click();
-  await strategyPanel.getByText('已消警',{exact:true}).waitFor();
+  await strategyPanel.getByText('双扶持正常在跑 228 件 · 可报活动未报名 0 件 · 待调价对齐 20 件',{exact:true}).waitFor();
+  assert.equal(await strategyPanel.locator('article').count(),0);
+  assert.equal(await strategyPanel.getByText('已消警',{exact:true}).count(),0);
   assert.deepEqual(result.writes.at(-1).body,{mall_id:'111',kind:'strategy',alert_key:'strategy:520',spu_id:'520',note:''});
   assert.equal(await page.getByRole('alertdialog').count(),0);
-  result.checks.push('策略待办不触发弹窗，同款合并展示，分类分页复制 SPU/SKC、导出与消警可用');
+  result.checks.push('策略待办不触发弹窗，同款合并展示，分类分页复制 SPU/SKC、导出与消警后立即移除');
 
   health=[alert(601,'health',{skcIds:['60001'],strategySummary:'申报 ¥26.00 · 活动价 ¥22.10 · T恤（利润期）'}),
    alert(602,'health',{skcIds:['60002'],reasons:['无活动却有加速器']})];

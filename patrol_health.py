@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import sqlite3
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -111,12 +112,35 @@ def _product_alert_details(product, boost, from_stale):
         'strategySummary': strategy.get('summary', '')}
 
 
+def _prune_resolved_clears(connect, mall, kind, active_keys_by_spu, resolved_spus):
+    """Delete cleared keys that are confirmed resolved or superseded so recurrence re-alerts."""
+    if not active_keys_by_spu and not resolved_spus:
+        return
+    try:
+        with connect() as db:
+            rows = list(db.execute(
+                'SELECT alert_key, spu_id FROM patrol_alert_clears WHERE mall_id=? AND kind=?',
+                (mall, kind)))
+            stale_keys = [
+                key for key, spu in rows
+                if (spu in active_keys_by_spu and key not in active_keys_by_spu[spu])
+                or (spu in resolved_spus and spu not in active_keys_by_spu)
+            ]
+            if stale_keys:
+                db.executemany(
+                    'DELETE FROM patrol_alert_clears WHERE mall_id=? AND kind=? AND alert_key=?',
+                    [(mall, kind, key) for key in stale_keys])
+    except sqlite3.OperationalError:
+        # Read-only DB connections (e.g. diagnostics) skip pruning safely.
+        pass
+
+
 def health_anomalies(connect, mall_id, data=None):
     mall = _mall(mall_id)
     data = data if data is not None else product_operations.state(connect, mall)
-    with connect() as db:
-        cleared = {row[0] for row in db.execute('SELECT alert_key FROM patrol_alert_clears WHERE mall_id=?', (mall,))}
-    items = []
+    raw_items = []
+    active_keys_by_spu = {}
+    resolved_spus = {p['spuId'] for p in (data.get('trash') or []) if p.get('spuId')}
     for product in data['products']:
         if product.get('saleStatus') != 'on_sale':
             continue
@@ -150,23 +174,29 @@ def health_anomalies(connect, mall_id, data=None):
         elif activity == 'none' and boost == 'enabled':
             reasons.append('无活动却有加速器')
         if not reasons:
+            if (activity in {'none', 'enrolled'}
+                    and not product.get('activityFreshness', {}).get('stale')
+                    and boost in {'enabled', 'disabled'} and not from_stale):
+                resolved_spus.add(product['spuId'])
             continue
         identity = [product['spuId'], activity, boost, from_stale, reasons]
         key = 'health:' + hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
-        items.append(_product_alert_details(product, boost, from_stale) | {
-            'alertKey': key, 'kind': 'health', 'reasons': reasons, 'adsStatus': 'not_available',
-            'cleared': key in cleared})
-    return items
+        active_keys_by_spu.setdefault(product['spuId'], set()).add(key)
+        raw_items.append((key, _product_alert_details(product, boost, from_stale) | {
+            'alertKey': key, 'kind': 'health', 'reasons': reasons, 'adsStatus': 'not_available'}))
+    _prune_resolved_clears(connect, mall, 'health', active_keys_by_spu, resolved_spus)
+    with connect() as db:
+        cleared = {row[0] for row in db.execute(
+            "SELECT alert_key FROM patrol_alert_clears WHERE mall_id=? AND kind='health'", (mall,))}
+    return [item | {'cleared': key in cleared} for key, item in raw_items]
 
 
 def strategy_monitoring(connect, mall_id, data=None):
     mall = _mall(mall_id)
     data = data if data is not None else product_operations.state(connect, mall)
-    with connect() as db:
-        cleared = {row[0] for row in db.execute(
-            "SELECT alert_key FROM patrol_alert_clears WHERE mall_id=? AND kind='strategy'", (mall,))}
     by_spu = {}
     healthy_spus = set()
+    resolved_spus = {p['spuId'] for p in (data.get('trash') or []) if p.get('spuId')}
     for product in data['products']:
         strategy = product.get('strategy') or {}
         if product.get('saleStatus') != 'on_sale' or not strategy.get('presetMatched'):
@@ -187,18 +217,28 @@ def strategy_monitoring(connect, mall_id, data=None):
                 # Keep the original preset value in the existing alert identity.
                 by_spu[spu] = (details, product.get('matchedPresetName'))
             by_spu[spu][0]['categories'].update(categories)
+        elif (activity in {'none', 'enrolled'}
+              and not product.get('activityFreshness', {}).get('stale')
+              and boost in {'enabled', 'disabled'} and not from_stale):
+            resolved_spus.add(spu)
 
-    items = []
+    raw_items = []
+    active_keys_by_spu = {}
     counts = dict.fromkeys(STRATEGY_REASON_LABELS, 0)
     for spu, (item, original_preset_name) in by_spu.items():
         categories = [key for key in STRATEGY_REASON_LABELS if key in item['categories']]
         identity = [spu, categories, item['minDeclaredPrice'], item['maxDeclaredPrice'], original_preset_name]
         key = 'strategy:' + hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
-        items.append(item | {'alertKey': key, 'kind': 'strategy', 'categories': categories,
-                            'reasons': [STRATEGY_REASON_LABELS[category] for category in categories],
-                            'cleared': key in cleared})
+        active_keys_by_spu.setdefault(spu, set()).add(key)
+        raw_items.append((key, item | {'alertKey': key, 'kind': 'strategy', 'categories': categories,
+                                       'reasons': [STRATEGY_REASON_LABELS[category] for category in categories]}))
         for category in categories:
             counts[category] += 1
+    _prune_resolved_clears(connect, mall, 'strategy', active_keys_by_spu, resolved_spus)
+    with connect() as db:
+        cleared = {row[0] for row in db.execute(
+            "SELECT alert_key FROM patrol_alert_clears WHERE mall_id=? AND kind='strategy'", (mall,))}
+    items = [item | {'cleared': key in cleared} for key, item in raw_items]
     return {'items': items, 'unclearedCount': sum(not item['cleared'] for item in items),
             'counts': counts, 'dualBoostHealthyCount': len(healthy_spus)}
 
@@ -208,15 +248,18 @@ def inventory_alerts(connect, mall_id, data=None):
     data = product_operations.state(connect, mall) if data is None else data
     if data.get('mallId', mall) != mall:
         raise ValueError('库存数据与当前店铺不一致')
-    with connect() as db:
-        cleared = {row[0] for row in db.execute(
-            "SELECT alert_key FROM patrol_alert_clears WHERE mall_id=? AND kind='inventory'", (mall,))}
-    items = []
+    raw_items = []
+    active_keys_by_spu = {}
+    resolved_spus = {p['spuId'] for p in (data.get('trash') or []) if p.get('spuId')}
     on_sale = [product for product in data['products'] if product.get('saleStatus') == 'on_sale']
     for product in on_sale:
         warehouse = product.get('lowStockSkus') or []
         activity = product.get('lowActivityStockSkus') or []
         if not warehouse and not activity:
+            has_observed_stock = (product.get('minAvailableStock') is not None
+                                  or any(sku.get('availableStock') is not None for sku in (product.get('skus') or [])))
+            if has_observed_stock and not product.get('activityFreshness', {}).get('stale'):
+                resolved_spus.add(product['spuId'])
             continue
         threshold = product['stockThreshold']
         types, reasons, buckets = [], [], []
@@ -229,10 +272,11 @@ def inventory_alerts(connect, mall_id, data=None):
                 reasons.append(f'{label}不足 {threshold} 件（{len(rows)} 个规格）')
         identity = [product['spuId'], threshold, *buckets]
         key = 'inventory:' + hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+        active_keys_by_spu.setdefault(product['spuId'], set()).add(key)
         images = [url for url in product.get('images', []) if isinstance(url, str) and url.startswith('https://')]
-        items.append({
+        raw_items.append((key, {
             'spuId': product['spuId'], 'skcIds': _product_skc_ids(product), **_product_category_fields(product),
-            'kind': 'inventory', 'alertKey': key, 'cleared': key in cleared, 'stockTypes': types,
+            'kind': 'inventory', 'alertKey': key, 'stockTypes': types,
             'lowStockSkus': warehouse, 'lowActivityStockSkus': activity,
             'minAvailableStock': product.get('minAvailableStock'),
             'minActivityRemainingStock': min((s['activeRemainingStock'] for s in product.get('skus', [])
@@ -240,7 +284,12 @@ def inventory_alerts(connect, mall_id, data=None):
                                              default=min((r['remainingStock'] for r in activity), default=None)),
             'stockThreshold': threshold, 'stockSummary': '；'.join(reasons), 'reasons': reasons,
             'isHot': bool(product.get('isHot')), 'trackingStageLabel': product.get('trackingStageLabel', ''),
-            'imageUrl': images[0] if images else '', 'images': images[:3]})
+            'imageUrl': images[0] if images else '', 'images': images[:3]}))
+    _prune_resolved_clears(connect, mall, 'inventory', active_keys_by_spu, resolved_spus)
+    with connect() as db:
+        cleared = {row[0] for row in db.execute(
+            "SELECT alert_key FROM patrol_alert_clears WHERE mall_id=? AND kind='inventory'", (mall,))}
+    items = [item | {'cleared': key in cleared} for key, item in raw_items]
     def minimum(value):
         return float('inf') if value is None else value
     items.sort(key=lambda item: (not item['isHot'], item['minAvailableStock'] != 0,
@@ -258,10 +307,9 @@ def traffic_attention(connect, mall_id, data=None):
     mall = _mall(mall_id)
     data = data if data is not None else product_operations.state(connect, mall)
     products = [p for p in data['products'] if p.get('saleStatus') == 'on_sale']
-    with connect() as db:
-        cleared = {row[0] for row in db.execute(
-            'SELECT alert_key FROM patrol_alert_clears WHERE mall_id=? AND kind=?', (mall, 'traffic_attention'))}
-    items = []
+    raw_items = []
+    active_keys_by_spu = {}
+    resolved_spus = {p['spuId'] for p in (data.get('trash') or []) if p.get('spuId')}
     known = sum(p.get('trafficAttentionStatus') in {'attention', 'clear'}
                 and p.get('trafficAttentionFreshness', {}).get('stale') is False for p in products)
     attention_count = 0
@@ -271,17 +319,20 @@ def traffic_attention(connect, mall_id, data=None):
     for product in products:
         status, traffic_from_stale = resolve_traffic_attention(product)
         if status != 'attention':
+            if status == 'clear' and not traffic_from_stale:
+                resolved_spus.add(product['spuId'])
             continue
         attention_count += not traffic_from_stale
         key = 'traffic_attention:' + hashlib.sha256(json.dumps(
             [product['spuId'], 'temu_native_flow_limit_v1', 2], ensure_ascii=False).encode()).hexdigest()
+        active_keys_by_spu.setdefault(product['spuId'], set()).add(key)
         images = [url for url in (product.get('images') or []) if isinstance(url, str) and url.startswith('https://')]
         boost, from_stale = product_operations.resolve_effective_accelerator(product)
-        items.append({k: product.get(k) for k in ('spuId', 'tags', 'activityStatus', 'acceleratorStatus', 'saleStatus')}
+        raw_items.append((key, {k: product.get(k) for k in ('spuId', 'tags', 'activityStatus', 'acceleratorStatus', 'saleStatus')}
                      | _product_category_fields(product) | {
             'alertKey': key, 'kind': 'traffic_attention', 'reasons': ['商品流量待关注'],
             'skcIds': _product_skc_ids(product),
-            'cleared': key in cleared, 'imageUrl': images[0] if images else '', 'images': images[:3],
+            'imageUrl': images[0] if images else '', 'images': images[:3],
             'activityNames': product.get('activityNames') or [], 'acceleratorResolved': boost,
             'acceleratorFromStale': from_stale,
             'acceleratorStatusLabel': product_operations.BOOST_LABELS.get(boost, '待确认'),
@@ -290,7 +341,12 @@ def traffic_attention(connect, mall_id, data=None):
             'trafficAttentionFreshness': product.get('trafficAttentionFreshness'),
             'trafficAttentionFromStale': traffic_from_stale,
             'trafficAttentionSource': product_operations.TRAFFIC_ATTENTION_SOURCE,
-            'flowLimitStatus': 2})
+            'flowLimitStatus': 2}))
+    _prune_resolved_clears(connect, mall, 'traffic_attention', active_keys_by_spu, resolved_spus)
+    with connect() as db:
+        cleared = {row[0] for row in db.execute(
+            'SELECT alert_key FROM patrol_alert_clears WHERE mall_id=? AND kind=?', (mall, 'traffic_attention'))}
+    items = [item | {'cleared': key in cleared} for key, item in raw_items]
     unknown = len(products) - known
     gap = (f'还有 {unknown} 件在售商品的官方流量标记待确认，请更新加速器状态以补采'
            if unknown else '')

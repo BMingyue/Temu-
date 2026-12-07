@@ -321,6 +321,74 @@ class PatrolHealthTests(unittest.TestCase):
         self.assertFalse(value['trafficAttention']['available'])
         self.assertEqual(value['trafficAttention']['items'], [])
 
+    def test_resolved_alerts_prune_clears_and_realert_on_recurrence_without_stale_false_alarms(self):
+        # 1. Health alert: clear -> temporary stale/unknown does NOT prune -> fresh healthy prunes -> recurrence re-alerts!
+        self.product.update(activityStatus='none', acceleratorStatus='enabled', activityFreshness={'stale': False})
+        item = patrol.health_anomalies(self.connect, '123')[0]
+        patrol.clear_alert({'mall_id': '123', 'kind': 'health', 'alert_key': item['alertKey'], 'spu_id': '1'}, self.connect)
+        self.assertTrue(patrol.health_anomalies(self.connect, '123')[0]['cleared'])
+        # Temporary unknown accelerator must NOT prune the clear record
+        self.product['acceleratorStatus'] = 'unknown'
+        self.assertEqual(patrol.health_anomalies(self.connect, '123'), [])
+        self.product['acceleratorStatus'] = 'enabled'
+        self.assertTrue(patrol.health_anomalies(self.connect, '123')[0]['cleared'])
+        # Fresh healthy state prunes the clear record
+        self.product['acceleratorStatus'] = 'disabled'
+        self.assertEqual(patrol.health_anomalies(self.connect, '123'), [])
+        # Recurrence with the exact same anomaly re-alerts!
+        self.product['acceleratorStatus'] = 'enabled'
+        recurred = patrol.health_anomalies(self.connect, '123')[0]
+        self.assertEqual(recurred['alertKey'], item['alertKey'])
+        self.assertFalse(recurred['cleared'])
+
+        # 2. Traffic attention: clear -> stale/unknown preserves clear -> fresh clear prunes -> recurrence re-alerts!
+        self.product.update(trafficAttentionStatus='attention', trafficAttentionFreshness={'stale': False})
+        t_item = patrol.traffic_attention(self.connect, '123')['items'][0]
+        patrol.clear_alert({'mall_id': '123', 'kind': 'traffic_attention', 'alert_key': t_item['alertKey'], 'spu_id': '1'}, self.connect)
+        self.assertTrue(patrol.traffic_attention(self.connect, '123')['items'][0]['cleared'])
+        self.product.update(trafficAttentionStatus='unknown', trafficAttentionFreshness={'stale': True})
+        self.assertEqual(patrol.traffic_attention(self.connect, '123')['items'], [])
+        self.product.update(trafficAttentionStatus='attention', trafficAttentionFreshness={'stale': False})
+        self.assertTrue(patrol.traffic_attention(self.connect, '123')['items'][0]['cleared'])
+        self.product.update(trafficAttentionStatus='clear', trafficAttentionFreshness={'stale': False})
+        self.assertEqual(patrol.traffic_attention(self.connect, '123')['items'], [])
+        self.product.update(trafficAttentionStatus='attention', trafficAttentionFreshness={'stale': False})
+        self.assertFalse(patrol.traffic_attention(self.connect, '123')['items'][0]['cleared'])
+
+        # 3. Strategy monitoring: clear -> enrolls (fresh resolved) -> leaves activity -> re-alerts!
+        self.product.update(trafficAttentionStatus='clear', trafficAttentionFreshness={'stale': False},
+                            activityStatus='none', acceleratorStatus='disabled',
+                            matchedPresetName='毛毯', minDeclaredPrice=80, maxDeclaredPrice=100,
+                            strategy={'presetMatched': True, 'eligibleForActivity': True})
+        s_item = patrol.strategy_monitoring(self.connect, '123')['items'][0]
+        patrol.clear_alert({'mall_id': '123', 'kind': 'strategy', 'alert_key': s_item['alertKey'], 'spu_id': '1'}, self.connect)
+        self.assertTrue(patrol.strategy_monitoring(self.connect, '123')['items'][0]['cleared'])
+        self.product['activityStatus'] = 'enrolled'
+        self.assertEqual(patrol.strategy_monitoring(self.connect, '123')['items'], [])
+        self.product['activityStatus'] = 'none'
+        self.assertFalse(patrol.strategy_monitoring(self.connect, '123')['items'][0]['cleared'])
+
+        # 4. Inventory alert: clear -> missing stock does NOT prune -> replenished (>=10) prunes -> drops <10 again re-alerts!
+        low_sku = {'skuId': '91', 'skcId': '81', 'availableStock': 5}
+        self.product.update(stockThreshold=10, minAvailableStock=5,
+                            skus=[low_sku], lowStockSkus=[low_sku], lowActivityStockSkus=[])
+        i_item = patrol.inventory_alerts(self.connect, '123')['items'][0]
+        patrol.clear_alert({'mall_id': '123', 'kind': 'inventory', 'alert_key': i_item['alertKey'], 'spu_id': '1'}, self.connect)
+        self.assertTrue(patrol.inventory_alerts(self.connect, '123')['items'][0]['cleared'])
+        # Unobserved stock snapshot must not prune
+        self.product.update(minAvailableStock=None, skus=[{'skuId': '91', 'skcId': '81', 'availableStock': None}], lowStockSkus=[])
+        self.assertEqual(patrol.inventory_alerts(self.connect, '123')['items'], [])
+        self.product.update(minAvailableStock=5, skus=[low_sku], lowStockSkus=[low_sku])
+        self.assertTrue(patrol.inventory_alerts(self.connect, '123')['items'][0]['cleared'])
+        # Replenished to 50 -> prunes clear
+        full_sku = {'skuId': '91', 'skcId': '81', 'availableStock': 50}
+        self.product.update(minAvailableStock=50, skus=[full_sku], lowStockSkus=[])
+        self.assertEqual(patrol.inventory_alerts(self.connect, '123')['items'], [])
+        # Drops back to 6 -> re-alerts!
+        low_again = {'skuId': '91', 'skcId': '81', 'availableStock': 6}
+        self.product.update(minAvailableStock=6, skus=[low_again], lowStockSkus=[low_again])
+        self.assertFalse(patrol.inventory_alerts(self.connect, '123')['items'][0]['cleared'])
+
 
 if __name__ == '__main__':
     unittest.main()

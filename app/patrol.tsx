@@ -514,7 +514,7 @@ export default function Patrol({
   const shouldWarn = !!current && (current.warnModal ?? current.forceModal) && pendingTotal > 0;
   const showWarn = shouldWarn && handled !== signature;
 
-  const healthItems = current?.health.items || [];
+  const healthItems = (current?.health.items || []).filter(item => !item.cleared);
   const reasonCounts = new Map<string, number>();
   healthItems.forEach(item => item.reasons.forEach(reason => reasonCounts.set(reason, (reasonCounts.get(reason) || 0) + 1)));
   const activeHealthReason = reasonCounts.size > 1 && reasonCounts.has(healthReason) ? healthReason : '';
@@ -523,13 +523,17 @@ export default function Patrol({
   const activeHealthCategory = healthCategoryOptions.some(option => option.value === healthCategory) ? healthCategory : '';
   const filteredHealth = activeHealthCategory
     ? reasonFilteredHealth.filter(item => (alertCategory(item) || '未分类') === activeHealthCategory) : reasonFilteredHealth;
-  const trafficItems = current?.trafficAttention.items || [];
+  const trafficItems = (current?.trafficAttention.items || []).filter(item => !item.cleared);
   const trafficCategoryOptions = categoryFilterOptions(trafficItems);
   const activeTrafficCategory = trafficCategoryOptions.some(option => option.value === trafficCategory) ? trafficCategory : '';
   const filteredTraffic = activeTrafficCategory
     ? trafficItems.filter(item => (alertCategory(item) || '未分类') === activeTrafficCategory) : trafficItems;
   const strategy = current?.strategyMonitoring;
-  const strategyItems = strategy?.items || [];
+  const strategyItems = (strategy?.items || []).filter(item => !item.cleared);
+  const strategyCounts: Record<StrategyCategory, number> = {
+    eligible_not_enrolled: strategyItems.filter(item => item.categories?.includes('eligible_not_enrolled')).length,
+    needs_price_adjustment: strategyItems.filter(item => item.categories?.includes('needs_price_adjustment')).length,
+  };
   const reasonFilteredStrategy = strategyCategory
     ? strategyItems.filter(item => item.categories?.some(category => category === strategyCategory)) : strategyItems;
   const strategyCategoryOptions = categoryFilterOptions(reasonFilteredStrategy);
@@ -541,9 +545,9 @@ export default function Patrol({
   const healthBatch=useBatchSelection(filteredHealth,preferredMall+'|health|'+activeHealthReason+'|'+activeHealthCategory,item=>item.alertKey);
   const trafficBatch=useBatchSelection(filteredTraffic,preferredMall+'|traffic|'+activeTrafficCategory,item=>item.alertKey);
   const strategyBatch=useBatchSelection(filteredStrategy,preferredMall+'|strategy|'+strategyCategory+'|'+activeStrategyProductCategory,item=>item.alertKey);
-  const inventoryItems = [...(inventory?.items || [])].sort((first, second) =>
-    Number(second.isHot && !second.cleared) - Number(first.isHot && !first.cleared) || Number(second.isHot) - Number(first.isHot));
-  const threshold = inventoryItems[0]?.stockThreshold;
+  const inventoryItems = (inventory?.items || []).filter(item => !item.cleared).sort((first, second) =>
+    Number(second.isHot) - Number(first.isHot));
+  const threshold = inventory?.items?.[0]?.stockThreshold;
   const stockLimit = threshold == null ? '低于本店阈值' : '< ' + threshold;
   const inventoryByType = inventoryItems.filter(item => matchesInventoryType(item, inventoryType));
   const inventoryCategoryOptions = categoryFilterOptions(inventoryByType);
@@ -683,9 +687,10 @@ export default function Patrol({
       ['inventory', '库存补货提醒', current.inventoryMonitoring?.items || []],
     ] as const) {
       for (const item of items) {
+        if (item.cleared) continue;
         const title = item.title || spuTitles.get(item.spuId);
         entries.push({detail, key: item.alertKey, label: `SPU ${item.spuId}${title ? ` · ${title}` : ''}`,
-          description: `${label} · ${item.cleared ? '已消警' : item.reasons.join(' · ') || '待处理'}`,
+          description: `${label} · ${item.reasons.join(' · ') || '待处理'}`,
           keywords: [...item.reasons, ...(item.tags || []), ...(item.activityNames || []), ...(item.skcIds || [])]});
       }
     }
@@ -1072,7 +1077,7 @@ export default function Patrol({
           </div>
         </section>
         <section className="panel patrol-list" id="patrol-traffic" ref={trafficList}>
-          {ledgerHeading('traffic', '商品流量待关注', trafficUncleared, trafficItems.length ? '当前无待处理商品' : trafficEmpty)}
+          {ledgerHeading('traffic', '商品流量待关注', trafficUncleared, (current?.trafficAttention.items.length || 0) ? '当前无待处理商品' : trafficEmpty)}
           <div id="patrol-traffic-details" hidden={trafficFolded}>
             {trafficCategoryOptions.length > 0 && <PatrolFilters label="流量待关注类目筛选" value={activeTrafficCategory}
               onChange={setTrafficCategory} options={trafficCategoryOptions}/>}
@@ -1081,7 +1086,7 @@ export default function Patrol({
                   {batchTools(trafficBatch,filteredTraffic.length,'流量待关注')}
                   {alerts(trafficBatch.visibleRows,trafficBatch,'流量待关注')}
                 </>
-              : <p className="panelnote">{trafficItems.length ? '当前筛选暂无商品。' : trafficEmpty}</p>}
+              : <p className="panelnote">{trafficItems.length ? '当前筛选暂无商品。' : (current?.trafficAttention.items.length ? '当前无待处理商品。' : trafficEmpty)}</p>}
           </div>
         </section>
         {zen && <div className="patrol-zen-space">
@@ -1101,11 +1106,11 @@ export default function Patrol({
       {strategy && <section className="panel patrol-list patrol-strategy" id="patrol-strategy" aria-labelledby="patrol-strategy-title">
         <div className="sectionhead">
           <h2 id="patrol-strategy-title">策略与价格监控</h2>
-          <p className="panelnote">双扶持正常在跑 {strategy.dualBoostHealthyCount} 件 · 可报活动未报名 {strategy.counts.eligible_not_enrolled} 件 · 待调价对齐 {strategy.counts.needs_price_adjustment} 件</p>
+          <p className="panelnote">双扶持正常在跑 {strategy.dualBoostHealthyCount} 件 · 可报活动未报名 {strategyCounts.eligible_not_enrolled} 件 · 待调价对齐 {strategyCounts.needs_price_adjustment} 件</p>
         </div>
         <PatrolFilters label="策略与价格监控筛选" value={strategyCategory} onChange={setStrategyCategory}
           options={[{value:'',label:'全部',count:strategyItems.length},
-            ...strategyCategories.map(category => ({value:category,label:strategyLabels[category],count:strategy.counts[category]}))]}/>
+            ...strategyCategories.map(category => ({value:category,label:strategyLabels[category],count:strategyCounts[category]}))]}/>
         {strategyCategoryOptions.length > 0 && <PatrolFilters label="策略与价格监控类目筛选" value={activeStrategyProductCategory}
           onChange={setStrategyProductCategory} options={strategyCategoryOptions}/>}
         {filteredStrategy.length > 0
@@ -1114,7 +1119,7 @@ export default function Patrol({
                 disabled={!strategyBatch.selectedRows.length}
                 onClick={() => exportPatrolCsv(strategyBatch.selectedRows, strategyColumns, '巡店策略与价格监控.csv')}>导出所选 CSV</Button></div>
               {alerts(strategyBatch.visibleRows,strategyBatch,'策略与价格监控')}</>
-          : <p className="panelnote">{strategyItems.length ? '当前筛选暂无商品。' : '当前快照暂无策略待办。'}</p>}
+          : <p className="panelnote">{strategyItems.length ? '当前筛选暂无商品。' : (strategy.items.length ? '当前无待处理策略事项。' : '当前快照暂无策略待办。')}</p>}
       </section>}
       {inventory && <section className="panel patrol-list patrol-inventory" id="patrol-inventory" ref={inventoryList} aria-labelledby="patrol-inventory-title">
         <div className="sectionhead">
@@ -1168,7 +1173,7 @@ export default function Patrol({
               </div>
             </article>;
           })}
-        </> : <p className="panelnote">{inventoryItems.length ? '当前筛选暂无商品。' : '已采集的规格中暂无低库存提醒。'}</p>}
+        </> : <p className="panelnote">{inventoryItems.length ? '当前筛选暂无商品。' : (inventory.items.length ? '当前无待处理低库存提醒。' : '已采集的规格中暂无低库存提醒。')}</p>}
       </section>}
       {professional && (collectorBar || current) && <section className="panel patrol-footer-panel" aria-label="采集与通知设置">
         <h2>采集与通知设置</h2>

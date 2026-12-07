@@ -407,12 +407,15 @@ async function run() {
     await hotStock.getByLabel('库存消警备注 5103').fill('已安排补货');
     assert.deepEqual(await postClick(button(hotStock, '确认已处理并消警'), '/api/patrol/clear'),
       {mall_id: mall, spu_id: '5103', alert_key: 'inventory:5103', kind: 'inventory', note: '已安排补货'});
-    await hotStock.getByText('已消警', {exact: true}).waitFor();
-    await button(hotStock, '查看全程追踪').click();
+    await hotStock.waitFor({state: 'detached'});
+    assert.equal(await stock.getByText('已消警', {exact: true}).count(), 0);
+    assert.equal(await stock.locator('article').count(), 1);
+    const remainingStock = stock.locator('[data-guide-key="inventory:5102"]');
+    await button(remainingStock, '查看全程追踪').click();
     await dialog.getByText('首次破零出单', {exact: true}).waitFor();
-    assert.deepEqual(detailsRead.at(-1), [mall, '5103']);
+    assert.deepEqual(detailsRead.at(-1), [mall, '5102']);
     await page.keyboard.press('Escape');
-    console.log('通过：库存覆盖提示、爆品置顶、联动筛选、玉兔定位、SKU 明细、批量复制、CSV、消警和追踪跳转。');
+    console.log('通过：库存覆盖提示、爆品置顶、联动筛选、玉兔定位、SKU 明细、批量复制、CSV、消警移除和追踪跳转。');
 
     await button(nav, '数据分析').click();
     const prices = page.getByRole('region', {name: '全店每日出单价'});
