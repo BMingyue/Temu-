@@ -321,6 +321,24 @@ class PatrolHealthTests(unittest.TestCase):
         self.assertFalse(value['trafficAttention']['available'])
         self.assertEqual(value['trafficAttention']['items'], [])
 
+    def test_rejected_stock_does_not_reduce_activity_minimum_or_resolve_unobserved_inventory(self):
+        active = {'skuId': '91', 'skcId': '81', 'availableStock': None, 'activeRemainingStock': 5}
+        rejected = {'skuId': '92', 'skcId': '81', 'availableStock': 0, 'activeRemainingStock': 0,
+                    'sitePriceReviewStatus': 3}
+        low_activity = [{**active, 'remainingStock': 5}]
+        self.product.update(stockThreshold=10, minAvailableStock=None, skus=[active, rejected],
+                            lowStockSkus=[], lowActivityStockSkus=low_activity)
+        item, = patrol.inventory_alerts(self.connect, '123')['items']
+        self.assertEqual(item['minActivityRemainingStock'], 5)
+        patrol.clear_alert({'mall_id': '123', 'kind': 'inventory', 'alert_key': item['alertKey'], 'spu_id': '1'},
+                           self.connect)
+        self.product.update(lowActivityStockSkus=[])
+        self.assertEqual(patrol.inventory_alerts(self.connect, '123')['items'], [])
+        self.product.update(lowActivityStockSkus=low_activity)
+        repeated, = patrol.inventory_alerts(self.connect, '123')['items']
+        self.assertEqual(repeated['alertKey'], item['alertKey'])
+        self.assertTrue(repeated['cleared'])
+
     def test_resolved_alerts_prune_clears_and_realert_on_recurrence_without_stale_false_alarms(self):
         # 1. Health alert: clear -> temporary stale/unknown does NOT prune -> fresh healthy prunes -> recurrence re-alerts!
         self.product.update(activityStatus='none', acceleratorStatus='enabled', activityFreshness={'stale': False})

@@ -1901,6 +1901,23 @@ tbody tr:hover {
   box-shadow: inset 2px 0 var(--celadon);
 }
 
+tr.sku-unjoined,
+.tracking-sku-list li.sku-unjoined {
+  background: var(--moon-sheet-soft);
+  color: var(--ink-muted);
+}
+
+tr.sku-unjoined > td,
+.tracking-sku-list li.sku-unjoined > span {
+  color: var(--ink-muted) !important;
+}
+
+.sku-unjoined-label.tag {
+  color: var(--ink-muted) !important;
+  background: var(--moon-porcelain) !important;
+  border: 1px solid var(--border-strong);
+}
+
 .field > span {
   color: var(--ink-secondary) !important;
 }

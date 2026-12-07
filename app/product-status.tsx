@@ -3,19 +3,20 @@ import {useCallback,useEffect,useMemo,useState} from 'react';
 import {AlertCircle,CheckCircle2,Clock3,Zap} from 'lucide-react';
 import {Button} from '@/components/ui/button';
 import ProductRuleEditor,{ProductMaintenance} from './product-rule-editor';
-import PriceAdjustmentModal,{priceTierLabels,type PriceAdjustmentProduct,type PriceTier} from './price-adjustment-modal';
+import PriceAdjustmentModal,{isUnjoinedPriceVariant,priceTierLabels,type PriceAdjustmentProduct,type PriceTier} from './price-adjustment-modal';
 import {useWorkbenchMode} from './workbench-mode';
 
 import {BatchSelectionTools,useBatchSelection} from './batch-selection';
 import CollectorProgress, {useCollectorControl, wakeCollector, mallClient} from './collector-progress';
 type Row=Record<string,any>;
-type TrashFilter='all'|'manual_delisted'|'platform_vanished';
 const trashFilters=[
  {id:'all',label:'全部',countKey:'notOnSale'},
  {id:'manual_delisted',label:'主动下架',countKey:'notOnSaleManual'},
  {id:'platform_vanished',label:'被动下架 · 平台消亡',countKey:'notOnSalePassive'},
+ {id:'review_rejected',label:'未加站 · 核价未通过',countKey:'reviewRejected'},
 ] as const;
-const trashTypeOf=(row:Row)=>row.trashType==='platform_vanished'?'platform_vanished':'manual_delisted';
+type TrashFilter=typeof trashFilters[number]['id'];
+const trashTypeOf=(row:Row)=>row.trashType==='platform_vanished'||row.trashType==='review_rejected'?row.trashType:'manual_delisted';
 const stamp=(value:any)=>value?new Date(value).toLocaleString('zh-CN'):'尚未采集';
 const friendlySyncText=(value:any)=>String(value||'')
  .replace(/Failed to fetch/gi,'本地连接短暂中断，待后台自动重试')
@@ -426,6 +427,7 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
     {batch.visibleRows.map(row=>{
      const skcIds=skcIdsOf(row);
      const passiveTrash=pool==='not_on_sale'&&trashTypeOf(row)==='platform_vanished';
+     const rejectedTrash=pool==='not_on_sale'&&trashTypeOf(row)==='review_rejected';
      return <tr key={row.spuId} data-spu-id={row.spuId} data-category={row.categoryName||undefined} data-batch-selected={batch.isSelected(row)}>
      <td><input className="batch-row-check" type="checkbox" aria-label={`选择商品状态 SPU ${row.spuId}`} checked={batch.isSelected(row)} onChange={event=>batch.toggle(row,event.target.checked)}/></td>
      <td>
@@ -445,11 +447,12 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
        <Button variant="ghost" onClick={()=>onTrackSpu?.(String(row.spuId), mall)}>全程追踪</Button>
       </>}
      </td>
-     <td><span className={'tag '+(pool==='on_sale'?'green':passiveTrash?'amber':'')}>
-      {pool==='not_on_sale'?(row.trashTypeLabel||(passiveTrash?'被动下架（平台消亡）':'主动下架')):row.saleStatusLabel}
+     <td><span className={'tag '+(pool==='on_sale'?'green':passiveTrash?'amber':rejectedTrash?'sku-unjoined-label':'')}>
+      {pool==='not_on_sale'?(row.trashTypeLabel||(rejectedTrash?'未加站（核价未通过）':passiveTrash?'被动下架（平台消亡）':'主动下架')):row.saleStatusLabel}
      </span>
       {pool==='on_sale' && <ProductTrackingSummary product={row}/>}
       {passiveTrash&&row.vanishedReason&&<p className="panelnote">{row.vanishedReason}</p>}
+      {rejectedTrash&&row.unjoinedReason&&<p className="panelnote">{row.unjoinedReason}</p>}
       {row.freshness?.stale&&<p className="panelnote">在售快照较旧</p>}
      </td>
      {pool==='on_sale'?<>
@@ -466,16 +469,27 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
        <small className="site-join-source">申报价：{declaredPriceRange(row)}{row.needsPriceAdjustment&&' · 待降价对齐'}</small>
        {row.priceTier==='below_bare'&&<small className="red">整款跳过，待人工处理</small>}
       </>}
-      <details><summary>{row.skuCount} 个规格 · 展开</summary>
+      <details><summary>{row.unjoinedSkuCount>0
+       ? `${row.activeSkuCount} 个在售规格（另 ${row.unjoinedSkuCount} 个未加站）· 展开`
+       : `${row.skuCount} 个规格 · 展开`}</summary>
        {row.matchedPresetName&&<p className="panelnote">价格预设：{row.matchedPresetName}</p>}
        {row.priceTierReason&&<p className="panelnote">{row.priceTierReason}</p>}
        <table><thead><tr><th>规格 / SKU</th><th>申报价</th><th>整款档位 / 标准价</th><th>报名活动与活动价</th><th>开启后价格 / 报价</th></tr></thead><tbody>
-        {row.skus.map((sku:Row,skuIndex:number)=><tr key={sku.skcId+'|'+sku.skuId+'|'+skuIndex}><td>{sku.specification||'规格待采集'}{sku.specificationSource==='local_maintenance'&&<small> · 本地维护</small>}{sku.specificationSource==='price_review_record'&&<small> · 核价记录补齐</small>}<br/><small>SKC {sku.skcId}<br/>SKU {sku.skuId||'待确认'}{sku.skuCode?<><br/>{sku.skuCode}</>:null}</small></td><td>{money(sku.declaredPrice,sku.currency)}</td><td>
-         {row.priceTierLabel&&<div className={row.priceTier==='below_bare'?'red':undefined}>{row.priceTierLabel}</div>}
-         <small>标准活动价：{sku.activityPrice==null?'—':money(sku.activityPrice)}<br/>标准裸跑价：{sku.barePrice==null?'—':money(sku.barePrice)}</small>
+        {row.skus.map((sku:Row,skuIndex:number)=>{
+         const unjoined=isUnjoinedPriceVariant(sku);
+         return <tr key={sku.skcId+'|'+sku.skuId+'|'+skuIndex} className={unjoined?'sku-unjoined':undefined}>
+         <td>{sku.specification||'规格待采集'}{sku.specificationSource==='local_maintenance'&&<small> · 本地维护</small>}{sku.specificationSource==='price_review_record'&&<small> · 核价记录补齐</small>}<br/>
+          {unjoined&&<><span className="tag sku-unjoined-label">{sku.skuSiteReviewLabel||'核价未通过 · 未加站'}</span><br/></>}
+          <small>SKC {sku.skcId}<br/>SKU {sku.skuId||'待确认'}{sku.skuCode?<><br/>{sku.skuCode}</>:null}</small>
+         </td><td>{money(sku.declaredPrice,sku.currency)}</td><td>
+         {unjoined?<small>未加站，不计入调价与预警</small>:<>
+          {row.priceTierLabel&&<div className={row.priceTier==='below_bare'?'red':undefined}>{row.priceTierLabel}</div>}
+          <small>标准活动价：{sku.activityPrice==null?'—':money(sku.activityPrice)}<br/>标准裸跑价：{sku.barePrice==null?'—':money(sku.barePrice)}</small>
+         </>}
         </td><td>
-         {sku.activities.length?sku.activities.map((item:Row,index:number)=><div key={index}>{item.activityName||item.activityTypeName||item.enrollId} · {item.siteName||'站点待确认'}<br/>{item.statusLabel} · {money(item.activityPrice,item.currency||'CNY')}<br/><small>{stamp(item.freshness.captured)}{item.freshness.stale?' · 较旧':''}</small></div>):'未读到当前报名记录'}
-        </td><td>{row.accelerators.filter((entry:Row)=>entry.skuId===sku.skuId&&entry.price!=null).length?row.accelerators.filter((entry:Row)=>entry.skuId===sku.skuId&&entry.price!=null).map((entry:Row,index:number)=><div key={index}>{entry.siteName} · {money(entry.price,entry.currency)}<br/><small>{entry.priceKind==='offer'?'开启报价':'开启后价格'}{entry.freshness.stale?' · 较旧':''}</small></div>):'待采集'}</td></tr>)}
+         {unjoined?'—':sku.activities.length?sku.activities.map((item:Row,index:number)=><div key={index}>{item.activityName||item.activityTypeName||item.enrollId} · {item.siteName||'站点待确认'}<br/>{item.statusLabel} · {money(item.activityPrice,item.currency||'CNY')}<br/><small>{stamp(item.freshness.captured)}{item.freshness.stale?' · 较旧':''}</small></div>):'未读到当前报名记录'}
+        </td><td>{unjoined?'—':row.accelerators.filter((entry:Row)=>entry.skuId===sku.skuId&&entry.price!=null).length?row.accelerators.filter((entry:Row)=>entry.skuId===sku.skuId&&entry.price!=null).map((entry:Row,index:number)=><div key={index}>{entry.siteName} · {money(entry.price,entry.currency)}<br/><small>{entry.priceKind==='offer'?'开启报价':'开启后价格'}{entry.freshness.stale?' · 较旧':''}</small></div>):'待采集'}</td></tr>
+        })}
        </tbody></table>
       </details></td>
      </>:<td>{stamp(row.captured)}

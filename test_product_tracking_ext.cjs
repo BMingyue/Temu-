@@ -86,6 +86,50 @@ test('catalog counts only observed SKU stock, preserves zero, and emits field sh
     {name:'productSkuSummaries[].availableStock',types:['number','string'],observations:5,validIntegers:2});
 });
 
+test('catalog projects US SKU review states and prices with count-only diagnostics', async () => {
+  const source = 'temu_sku_site_price_review_v1';
+  const rows = [
+    {sitePriceReviewStatusList:[{siteId:101,status:3},{siteId:'100',status:2}],
+      siteSupplierPrices:[{siteId:101,supplierPrice:98765},{siteId:100,supplierPrice:2537}]},
+    {sitePriceReviewStatusList:[{siteId:100,status:3},{siteId:101,status:2}],
+      siteSupplierPrices:[{siteId:100,supplierPrice:null},{siteId:101,supplierPrice:11028}]},
+    {sitePriceReviewStatusList:[{siteId:100,status:4}]},
+    {sitePriceReviewStatusList:[{status:0}]},
+    {sitePriceReviewStatusList:[{siteId:null,status:1}], supplierPrice:2200,
+      siteSupplierPrices:[{siteId:100,supplierPrice:9900}]},
+    {sitePriceReviewStatusList:[{siteId:101,status:3}]},
+    {sitePriceReviewStatusList:[{status:2},{siteId:101,status:3}]},
+    {sitePriceReviewStatusList:[{siteId:100,status:'3'}]},
+    {sitePriceReviewStatusList:[{siteId:100,status:2.5}]},
+    {sitePriceReviewStatusList:[{siteId:100,status:Number.MAX_SAFE_INTEGER + 1}]},
+    {},
+  ].map((data,index) => ({productSkuId:String(83000+index), extCode:'private-spec',
+    token:'private-secret', properties:{尺寸:'private-size'}, ...data}));
+  const catalog = [
+    {productId:'81001',productSkcId:'82001',productName:'private-title',productSkuSummaries:rows.slice(0,5)},
+    {productId:'81002',productSkcId:'82002',productSkuSummaries:rows.slice(5)},
+    {productId:'81003',productSkcId:'82003',productSkuSummaries:[]},
+  ];
+  const h = pageBridge(({body}) => ({json:{success:true,result:{total:catalog.length,list:[catalog[body.page-1]]}}}));
+  const result = await h.run('PRODUCTS',{requestHeaders:{mallid:'123'},capturedMallId:'123',pageSize:1});
+  assert.equal(result.success,true,result.error);
+  assert.equal(result.pages,3);
+  const missing = [null,'',null,''];
+  assert.deepEqual(result.rows.map(row => [
+    row.sitePriceReviewStatus,row.skuSiteReviewState,row.skuSiteJoined,row.skuSiteReviewSource,
+  ]), [
+    [2,'approved',true,source], [3,'rejected',false,source],
+    [4,'other',null,source], [0,'other',null,source], [1,'other',null,source],
+    missing, missing, missing, missing, missing, missing, missing,
+  ]);
+  assert.deepEqual([result.rows[0].declaredPrice,result.rows[1].declaredPrice,result.rows[4].declaredPrice],
+    [25.37,110.28,22]);
+  assert.deepEqual(result.skuStatusDiagnostics,{
+    totalSkus:11,approvedSkus:1,rejectedSkus:1,otherSkus:3,missingSkus:6,mixedSkcs:1,observedCodes:[0,1,2,3,4],
+  });
+  assert.doesNotMatch(JSON.stringify(result.skuStatusDiagnostics),/8100|8200|8300|98765|25\.37|110\.28|private-/);
+});
+
 test('MONEY queries batches first, matches parent and child, then reads only unresolved parents',async () => {
   const h = pageBridge(({url,body}) => {
     if (url === pricePath) {

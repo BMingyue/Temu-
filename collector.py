@@ -20,9 +20,10 @@ PATHS={
 }
 LABELS={'products':'商品目录','activities':'活动价格','orders':'订单明细','returns':'退货退款','shipping':'精准物流费用','ads':'广告日报','flow':'店铺流量','daily':'每日必做巡检','accelerators':'商品加速器状态','shop_alerts':'店铺菜单提醒'}
 SITE_JOIN_FIELDS=('siteJoinDate','siteJoinTime','siteJoinSource')
+SKU_SITE_REVIEW_FIELDS=('sitePriceReviewStatus','skuSiteReviewState','skuSiteJoined','skuSiteReviewSource')
 FIELDS={
  'shop_alerts':['kind','status','count','countLowerBound','evidence','source','sourceUrl','targetUrl'],
- 'products':['spuId','skcId','skuId','skuCode','title','imageUrl','declaredPrice','skuCategory','properties','specification','lifecycleStatus','priceAdjustable','onSale','saleStatusSource','currency','categoryId','categoryName','categoryPath','categoryIds','categorySource','productCreatedDate','productCreatedTime','availableStock','stockSource',*SITE_JOIN_FIELDS],
+ 'products':['spuId','skcId','skuId','skuCode','title','imageUrl','declaredPrice','skuCategory','properties','specification','lifecycleStatus','priceAdjustable','onSale','saleStatusSource','currency','categoryId','categoryName','categoryPath','categoryIds','categorySource','productCreatedDate','productCreatedTime','availableStock','stockSource',*SITE_JOIN_FIELDS,*SKU_SITE_REVIEW_FIELDS],
  'activities':['enrollId','spuId','skcId','skuId','skuCode','siteId','siteName','activityType','activityTypeName','activityName','statusKey','sessionStatus','sessionStatusTag','cancelReviewStatus','sessionStartTime','sessionEndTime','enrollTime','activityStock','remainingStock','currency','dailyPrice','activityPrice','discountRate','properties'],
  'orders':['fulfillmentMode','queryType','parentOrderSn','orderSn','skuId','temuSkuId','productSkcId','productSpuId','extCodeList','originQuantity','parentConfirmTimeStr','money','recoveredFromReturnRefund'],
  'returns':['parentAfterSalesSn','afterSalesSn','parentOrderSn','orderSn','productSkuId','temuSkuId','productSkcId','productSpuId','afterSalesType','afterSalesTypeDesc','afterSalesStatus','afterSalesStatusDesc','createdAt','completedAt','applyReturnGoodsNumber','returnGoodsNumber','rejectGoodsNumber','orderGoodsNumber','reasonCode','reasonDesc','goodsName','goodsSpec'],

@@ -591,7 +591,8 @@ def product_detail(connect, mall, spu, now=None):
                          "maxOrderPrice": stats.maximum if priced else None,
                          "pricedOrderCount": stats.priced_rows if stats else counts})
     skus = [{k: sku.get(k) for k in ("skuId", "skcId", "skuCode", "specification", "declaredPrice",
-                                     "availableStock", "stockSource", "activeRemainingStock")}
+                                     "availableStock", "stockSource", "activeRemainingStock",
+                                     "skuSiteJoined", "skuSiteReviewState", "skuSiteReviewLabel")}
             for sku in product.get("skus") or []]
     return {"success": True, "mallId": mall, "spuId": spu, "generatedAt": now.isoformat(), "settings": settings,
             "product": {**_identity(product), **badge, "skus": skus,

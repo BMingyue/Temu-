@@ -214,6 +214,7 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
             category_diagnostics:result.categoryDiagnostics || null,
             stock_coverage:result.stockCoverage || null,
             stock_diagnostics:result.stockDiagnostics || null,
+            sku_status_diagnostics:result.skuStatusDiagnostics || null,
             site_join_coverage:result.siteJoinCoverage || null,
             site_join_diagnostics:result.siteJoinDiagnostics || null,
             category_taxonomies:Array.isArray(result.categoryTaxonomies) ? result.categoryTaxonomies : []} : {

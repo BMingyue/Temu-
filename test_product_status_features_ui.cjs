@@ -632,6 +632,89 @@ test('smart export only lowers SKU and SKC prices, and omits entire below-bare p
   assert.deepEqual(errors, []);
 });
 
+test('unjoined SKUs are labeled, filtered into trash when all fail, and excluded before every price mode', async t => {
+  const mixed = tierProduct(44121, '2026-11-28', 'activity_eligible', 61021,
+    [[71021, '60×80in', 120, 107, 80]], {activeSkuCount: 1, unjoinedSkuCount: 3, skuCount: 4});
+  mixed.skus.push(
+    {...variant('71021', '61021', '未加站重复规格', 80), skuSiteJoined: false},
+    {...variant('79998', '61021', '未加站高价款', 345), skuSiteReviewState: 'rejected'},
+    {...variant('bad-unjoined', '61999', '未加站待核对款', null), smartAction: 'skip_unjoined'},
+  );
+  const rejected = {
+    spuId: '99001', skcIds: ['98001'], captured: now, trashType: 'review_rejected',
+    saleStatusLabel: '未加站（核价未通过）', trashTypeLabel: '未加站（核价未通过）',
+    unjoinedReason: '全部 2 个规格美国站核价未通过，未加站上架',
+  };
+  const {page, writes, errors} = await openPage(t, {statusFixtures: {
+    '444': {products: [mixed], trash: [rejected, {spuId: '99002', captured: now}], counts: {
+      onSale: 1, notOnSale: 2, reviewRejected: 1, notOnSaleManual: 1, notOnSalePassive: 0, unknown: 0,
+    }},
+  }});
+  await page.getByLabel('商品状态店铺', {exact: true}).selectOption('444');
+  const productRow = page.locator('tr[data-spu-id="44121"]');
+  await productRow.getByText('1 个在售规格（另 3 个未加站）· 展开', {exact: true}).click();
+  const unjoined = productRow.locator('tr.sku-unjoined');
+  assert.equal(await unjoined.count(), 3);
+  assert.equal(await unjoined.getByText('核价未通过 · 未加站', {exact: true}).count(), 3);
+  assert.equal(await unjoined.getByText('未加站，不计入调价与预警', {exact: true}).count(), 3);
+  assert.equal(await productRow.locator('tr:not(.sku-unjoined) > td').getByText('可报活动', {exact: true}).count(), 1);
+
+  await page.getByRole('button', {name: '垃圾堆 · 不在售 2', exact: true}).click();
+  const filters = page.getByRole('group', {name: '下架分类筛选'});
+  await filters.getByRole('button', {name: '未加站 · 核价未通过（1）', exact: true}).click();
+  const trash = page.locator('tr[data-spu-id]');
+  assert.deepEqual(await trash.evaluateAll(rows => rows.map(row => row.dataset.spuId)), ['99001']);
+  await trash.getByText('未加站（核价未通过）', {exact: true}).waitFor();
+  await trash.getByText(rejected.unjoinedReason, {exact: true}).waitFor();
+  await filters.getByRole('button', {name: '主动下架（1）', exact: true}).click();
+  assert.deepEqual(await trash.evaluateAll(rows => rows.map(row => row.dataset.spuId)), ['99002']);
+
+  await page.getByRole('button', {name: '在售 1', exact: true}).click();
+  await page.getByRole('button', {name: '智能生成调价表格（当前筛选 1 个 SPU）', exact: true}).click();
+  const dialog = page.getByRole('dialog', {name: '智能生成调价表格', exact: true});
+  const preview = dialog.getByLabel('调价明细表');
+  const exportButton = dialog.getByRole('button', {name: '导出 Temu 调价表格（.xlsx）', exact: true});
+  const smart = dialog.getByRole('radio', {name: '按整款档位智能调价', exact: true});
+  const summary = dialog.getByText('已自动跳过 3 个未加站（核价未通过）规格', {exact: true});
+  async function assertPreview(id) {
+    await summary.waitFor();
+    await preview.getByRole('cell', {name: id, exact: true}).waitFor();
+    assert.equal(await preview.locator('tbody tr').count(), 1);
+    assert.doesNotMatch(await dialog.innerText(), /待核对|价格冲突|缺少有效数字|原申报价缺失或不一致/);
+  }
+  async function exportOnly(type, id, price) {
+    const download = page.waitForEvent('download');
+    await exportButton.click();
+    assert.match((await download).suggestedFilename(), /^\d{12}\.xlsx$/);
+    assert.equal(writes.at(-1).body.product_type, type);
+    assert.deepEqual(writes.at(-1).body.rows, [{id, site: '美国站', daily_price: price}]);
+  }
+
+  await dialog.getByRole('radio', {name: /^非服饰商品/}).check();
+  await smart.check();
+  await assertPreview('71021');
+  await exportOnly('non_apparel', '71021', '107.00');
+  await dialog.getByRole('radio', {name: '按规格分填', exact: true}).check();
+  await assertPreview('71021');
+  await dialog.getByRole('radio', {name: '按原申报价批量调价', exact: true}).check();
+  await dialog.getByLabel('调整金额（如 -5 或 +3）').fill('-5');
+  await dialog.getByRole('button', {name: '按原申报价计算填入', exact: true}).click();
+  await assertPreview('71021');
+  await exportOnly('non_apparel', '71021', '115.00');
+
+  await dialog.getByRole('radio', {name: /^服饰商品/}).check();
+  await smart.check();
+  await assertPreview('61021');
+  await exportOnly('apparel', '61021', '107.00');
+  await dialog.getByRole('radio', {name: '统一一口价', exact: true}).check();
+  await dialog.getByLabel('统一日常申报价').fill('105');
+  await dialog.getByRole('button', {name: '应用到全部行', exact: true}).click();
+  await assertPreview('61021');
+  await exportOnly('apparel', '61021', '105.00');
+  assert.equal(writes.length, 4);
+  assert.deepEqual(errors, []);
+});
+
 test('smart export batches only the rows that still need a decrease', async t => {
   const {page, errors, writes} = await openPage(t);
   await page.getByLabel('商品状态店铺', {exact: true}).selectOption('333');

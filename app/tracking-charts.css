@@ -224,7 +224,7 @@
   font-family: ui-monospace, Consolas, monospace;
 }
 .tracking-table-scroll thead { background-color: var(--moon-table-head); }
-.tracking-chart-frame { min-width: 0; font-size: 12px; }
+.tracking-chart-frame { min-width: 0; max-width: 100%; overflow-x: clip; font-size: 12px; }
 .tracking-chart-frame .recharts-legend-item-text { color: var(--ink-secondary) !important; }
 .tracking-chart-frame .recharts-cartesian-axis-tick-value { fill: var(--ink-secondary); }
 .tracking-chart-tooltip, .tracking-chart-frame .recharts-tooltip-wrapper .recharts-default-tooltip {

@@ -253,11 +253,12 @@ def inventory_alerts(connect, mall_id, data=None):
     resolved_spus = {p['spuId'] for p in (data.get('trash') or []) if p.get('spuId')}
     on_sale = [product for product in data['products'] if product.get('saleStatus') == 'on_sale']
     for product in on_sale:
+        active_skus = [sku for sku in (product.get('skus') or []) if not product_operations.is_unjoined_sku(sku)]
         warehouse = product.get('lowStockSkus') or []
         activity = product.get('lowActivityStockSkus') or []
         if not warehouse and not activity:
             has_observed_stock = (product.get('minAvailableStock') is not None
-                                  or any(sku.get('availableStock') is not None for sku in (product.get('skus') or [])))
+                                  or any(sku.get('availableStock') is not None for sku in active_skus))
             if has_observed_stock and not product.get('activityFreshness', {}).get('stale'):
                 resolved_spus.add(product['spuId'])
             continue
@@ -279,7 +280,7 @@ def inventory_alerts(connect, mall_id, data=None):
             'kind': 'inventory', 'alertKey': key, 'stockTypes': types,
             'lowStockSkus': warehouse, 'lowActivityStockSkus': activity,
             'minAvailableStock': product.get('minAvailableStock'),
-            'minActivityRemainingStock': min((s['activeRemainingStock'] for s in product.get('skus', [])
+            'minActivityRemainingStock': min((s['activeRemainingStock'] for s in active_skus
                                               if s.get('activeRemainingStock') is not None),
                                              default=min((r['remainingStock'] for r in activity), default=None)),
             'stockThreshold': threshold, 'stockSummary': '；'.join(reasons), 'reasons': reasons,

@@ -28,6 +28,9 @@ export interface TrackingSku {
   availableStock: number | null;
   stockSource: string | null;
   activeRemainingStock: number | null;
+  skuSiteJoined?: boolean | null;
+  skuSiteReviewState?: 'approved' | 'rejected' | 'other' | '';
+  skuSiteReviewLabel?: string;
 }
 
 export interface TrackingProduct {

@@ -244,11 +244,15 @@ function DetailDialog({mall, spuId, onClose, onSaved}: DetailProps) {
         </section>}
         <MonitorChart days={days} />
         <section className="tracking-detail-section"><h3>SKU 库存明细</h3>
-          {product.skus?.length ? <ul className="tracking-sku-list">{product.skus.map(sku => <li key={sku.skcId + '/' + sku.skuId}>
-            <strong>{sku.specification || sku.skuId}</strong><span>SKU {sku.skuId}{sku.skuCode && ' · ' + sku.skuCode}</span>
-            <span className={sku.availableStock != null && sku.availableStock < threshold ? 'tracking-stock-low' : undefined}>店铺可售 {sku.availableStock ?? '—'}</span>
-            <span className={sku.activeRemainingStock != null && sku.activeRemainingStock < threshold ? 'tracking-stock-low' : undefined}>活动剩余 {sku.activeRemainingStock ?? '—'}</span>
-          </li>)}</ul> : <p>尚无 SKU 库存记录。</p>}
+          {product.skus?.length ? <ul className="tracking-sku-list">{product.skus.map(sku => {
+            const unjoined = sku.skuSiteJoined === false;
+            return <li key={sku.skcId + '/' + sku.skuId} className={unjoined ? 'sku-unjoined' : undefined}>
+              <strong>{sku.specification || sku.skuId}</strong><span>SKU {sku.skuId}{sku.skuCode && ' · ' + sku.skuCode}</span>
+              {unjoined && <span className="tag sku-unjoined-label">{sku.skuSiteReviewLabel || '核价未通过 · 未加站'}</span>}
+              <span className={!unjoined && sku.availableStock != null && sku.availableStock < threshold ? 'tracking-stock-low' : undefined}>店铺可售 {sku.availableStock ?? '—'}</span>
+              <span className={!unjoined && sku.activeRemainingStock != null && sku.activeRemainingStock < threshold ? 'tracking-stock-low' : undefined}>活动剩余 {sku.activeRemainingStock ?? '—'}</span>
+            </li>;
+          })}</ul> : <p>尚无 SKU 库存记录。</p>}
         </section>
         <DailyRecords days={days} />
       </>}

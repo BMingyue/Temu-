@@ -17,8 +17,9 @@ export const priceTierLabels = {
 export type PriceTier = keyof typeof priceTierLabels;
 type Variant = {
   skuId?: unknown; skcId?: unknown; specification?: string; declaredPrice?: unknown; currency?: string;
-  priceTier?: PriceTier; activityPrice?: number | null; barePrice?: number | null;
+  priceTier?: PriceTier | 'unjoined_review_rejected'; activityPrice?: number | null; barePrice?: number | null;
   smartTargetPrice?: number | null; smartAction?: string; smartReason?: string;
+  skuSiteJoined?: boolean | null; skuSiteReviewState?: string;
 };
 export type PriceAdjustmentProduct = {
   spuId: string; skus: Variant[]; priceTier?: PriceTier; priceTierLabel?: string;
@@ -104,9 +105,14 @@ function matchRule(spec: string, rules: Record<string, PriceRule>) {
 function prepareRows(products: PriceAdjustmentProduct[], productType: ProductType) {
   const rows = new Map<string, PriceRow>();
   const invalid: string[] = [];
+  let skippedUnjoined = 0;
   for (const product of products) {
     const variants: Variant[] = product.skus.length ? product.skus : [{}];
     for (const [index, variant] of variants.entries()) {
+      if (isUnjoinedPriceVariant(variant)) {
+        skippedUnjoined++;
+        continue;
+      }
       const raw = productType === 'apparel' ? variant.skcId : variant.skuId;
       const id = typeof raw === 'string' || Number.isSafeInteger(raw) ? String(raw).trim() : '';
       const spec = specification(variant.specification);
@@ -125,7 +131,12 @@ function prepareRows(products: PriceAdjustmentProduct[], productType: ProductTyp
       rows.set(id, row);
     }
   }
-  return {rows: [...rows.values()], invalid};
+  return {rows: [...rows.values()], invalid, skippedUnjoined};
+}
+
+export function isUnjoinedPriceVariant(variant: Variant) {
+  return variant.skuSiteJoined === false || variant.skuSiteReviewState === 'rejected' ||
+    variant.smartAction === 'skip_unjoined';
 }
 
 function smartRows(rows: PriceRow[], productType: ProductType) {
@@ -299,7 +310,7 @@ function PriceDetails({productType, products, presetState}: {
   productType: ProductType; products: PriceAdjustmentProduct[];
   presetState: {items: Preset[]; active: string; error: string} | null;
 }) {
-  const {rows: preparedRows, invalid} = useMemo(() => prepareRows(products, productType), [products, productType]);
+  const {rows: preparedRows, invalid, skippedUnjoined} = useMemo(() => prepareRows(products, productType), [products, productType]);
   const rows = useMemo(() => preparedRows.filter(row => !isDualBoostRow(row)), [preparedRows]);
   const groups = useMemo(() => {
     const result = new Map<string, {label: string; rows: PriceRow[]}>();
@@ -517,6 +528,7 @@ function PriceDetails({productType, products, presetState}: {
     <section className="price-adjustment-step" aria-label="导出明细预览">
       <h3>第 3 步 · 核对导出明细</h3>
       <p>站点固定填写「美国站」。第 4 列「调整后活动申报价（若未参加活动可不填）」保持留空。</p>
+      {skippedUnjoined > 0 && <p className="panelnote" role="status">已自动跳过 {skippedUnjoined} 个未加站（核价未通过）规格</p>}
       {invalid.length > 0 && <details>
         <summary>{invalid.length} 条明细缺少有效数字 {TYPE_LABELS[productType]}，已剔除</summary>
         <ul>{invalid.map((item, index) => <li key={index}>{item}</li>)}</ul>

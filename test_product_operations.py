@@ -7,8 +7,10 @@ from datetime import datetime, timezone, timedelta
 
 import activity_jobs
 import collector
+import patrol_health
 import product_operations
 import product_rules
+import product_tracking
 import price_review
 import feature_tools
 
@@ -98,6 +100,116 @@ class ProductOperationsTests(unittest.TestCase):
             "activity_eligible": 1, "mixed_to_bare": 1, "bare_only": 2, "below_bare": 1, "unmatched": 0,
             "missing_price": 1, "dual_boost_active": 0, "needsPriceAdjustment": 3, "priceAdjustSkuCount": 5, "total": 6,
         })
+
+    def test_mixed_site_review_uses_only_joined_skus_for_price_activity_stock_and_patrol(self):
+        self.price_preset("地垫", {
+            spec: {"floor": str(price), "activity_price": str(price + 10)}
+            for spec, price in [("60×40cm", 18), ("80×50cm", 23), ("90×60cm", 29)]
+        })
+        source = "temu_sku_site_price_review_v1"
+        joined = [self.product(sku=str(300001 + index), specification=spec, declaredPrice=price,
+                               availableStock=stock, sitePriceReviewStatus=2, skuSiteReviewState="approved",
+                               skuSiteJoined=True, skuSiteReviewSource=source)
+                  for index, (spec, price, stock) in enumerate(
+                      [("60×40cm", 18, 20), ("80×50cm", 23, 30), ("90×60cm", 29, 40)])]
+        rejected = self.product(sku="300004", specification="100×80cm", declaredPrice=110, availableStock=0,
+                                sitePriceReviewStatus=3, skuSiteReviewState="rejected", skuSiteJoined=False,
+                                skuSiteReviewSource=source)
+        diagnostics = {"totalSkus": 4, "approvedSkus": 3, "rejectedSkus": 1, "otherSkus": 0,
+                       "missingSkus": 0, "mixedSkcs": 1, "observedCodes": [2, 3]}
+        receipt = self.upload(joined + [rejected], meta={"sku_status_diagnostics": diagnostics})
+        self.assertEqual(receipt["source_meta"]["sku_status_diagnostics"], diagnostics)
+        saved = [json.loads(record["payload"]) for record in collector.current_records(self.db, "products", "123")]
+        self.assertEqual({sku["skuSiteReviewSource"] for sku in saved}, {source})
+        self.upload([self.activity(skuId="300004", activityPrice=1, remainingStock=0)], kind="activities")
+        result = self.state()
+        self.assertEqual(result["trash"], [])
+        row, = result["products"]
+        self.assertEqual((row["skuCount"], row["activeSkuCount"], row["unjoinedSkuCount"]), (4, 3, 1))
+        self.assertEqual((row["priceTier"], row["priceTargetTier"], row["needsPriceAdjustment"],
+                          row["priceAdjustSkuCount"], row["minDeclaredPrice"], row["maxDeclaredPrice"]),
+                         ("bare_only", "bare", False, 0, 18, 29))
+        self.assertEqual((row["activityStatus"], row["activityNames"]), ("none", []))
+        self.assertIsNone(row["strategy"]["minActivityPrice"])
+        self.assertEqual((row["minAvailableStock"], row["totalAvailableStock"]), (20, 90))
+        self.assertEqual(result["stockCoverage"], {"totalSkus": 3, "observedSkus": 3, "missingSkus": 0})
+        self.assertFalse(row["hasLowStock"])
+        self.assertFalse(row["hasLowActivityStock"])
+        excluded = next(sku for sku in row["skus"] if sku["skuId"] == "300004")
+        self.assertEqual((excluded["priceTier"], excluded["smartAction"]), ("unjoined_review_rejected", "skip_unjoined"))
+        self.assertTrue(all(excluded[key] is None for key in
+                            ("activityPrice", "barePrice", "enrolledActivityPriceCents", "smartTargetPrice")))
+        self.assertEqual(excluded["availableStock"], 0)
+        self.assertIn("不计入整款档位与调价", excluded["smartReason"])
+        detail = product_tracking.product_detail(self.connect, "123", row["spuId"])["product"]
+        detail_skus = {sku["skuId"]: sku for sku in detail["skus"]}
+        self.assertEqual(detail_skus["300001"]["skuSiteReviewLabel"], "已加站")
+        self.assertEqual({key: detail_skus["300004"][key] for key in
+                          ("skuSiteJoined", "skuSiteReviewState", "skuSiteReviewLabel")},
+                         {"skuSiteJoined": False, "skuSiteReviewState": "rejected",
+                          "skuSiteReviewLabel": "核价未通过 · 未加站"})
+        patrol_health.init(self.db)
+        self.assertEqual(patrol_health.health_anomalies(self.connect, "123", result), [])
+        self.assertEqual(patrol_health.strategy_monitoring(self.connect, "123", result)["items"], [])
+        self.assertEqual(patrol_health.inventory_alerts(self.connect, "123", result)["items"], [])
+
+    def test_all_rejected_skus_make_review_trash_and_reapproval_can_restore_the_spu(self):
+        rows = [
+            self.product(sitePriceReviewStatus=3, categoryName="毛毯", categoryId="25",
+                         imageUrl="https://:", productCreatedDate="2026-11-01", siteJoinDate="2026-11-03"),
+            self.product(skc="200002", sku="300002", skuSiteReviewState="rejected",
+                         imageUrl="https://example.com/blanket.jpg"),
+            self.product(skc="200002", sku="300003", skuSiteJoined=False,
+                         imageUrl="https://example.com/second.jpg"),
+        ]
+        self.upload(rows)
+        result = self.state()
+        self.assertEqual(result["products"], [])
+        self.assertEqual(result["priceSummary"]["total"], 0)
+        self.assertEqual(result["stockCoverage"]["totalSkus"], 0)
+        self.assertEqual({key: result["counts"][key] for key in
+                          ("onSale", "notOnSale", "notOnSaleManual", "notOnSalePassive", "unknown", "reviewRejected")},
+                         {"onSale": 0, "notOnSale": 1, "notOnSaleManual": 0, "notOnSalePassive": 0,
+                          "unknown": 0, "reviewRejected": 1})
+        self.assertEqual(result["trash"], [{
+            "spuId": "100001", "skcIds": ["200001", "200002"], "categoryName": "毛毯",
+            "saleStatus": "not_on_sale", "saleStatusLabel": "未加站（核价未通过）",
+            "trashType": "review_rejected", "trashTypeLabel": "未加站（核价未通过）",
+            "productCreatedDate": "2026-11-01", "siteJoinDate": "2026-11-03", "unjoinedSkuCount": 3,
+            "unjoinedReason": "全部 3 个规格美国站核价未通过，未加站上架",
+            "captured": self.captured, "images": ["https://example.com/blanket.jpg"],
+        }])
+        detail = product_tracking.product_detail(self.connect, "123", "100001")["product"]
+        self.assertEqual([sku["skuSiteJoined"] for sku in detail["skus"]], [False, False, False])
+        patrol_health.init(self.db)
+        self.assertEqual(patrol_health.health_anomalies(self.connect, "123", result), [])
+        for monitor in (patrol_health.strategy_monitoring, patrol_health.inventory_alerts, patrol_health.traffic_attention):
+            self.assertEqual(monitor(self.connect, "123", result)["items"], [])
+        rows[0].update(sitePriceReviewStatus=2, skuSiteReviewState="approved", skuSiteJoined=True)
+        self.upload(rows)
+        restored = self.state()
+        self.assertEqual(restored["trash"], [])
+        self.assertEqual(restored["products"][0]["activeSkuCount"], 1)
+
+    def test_legacy_missing_and_unrecognized_review_fields_keep_existing_sale_behavior(self):
+        self.price_preset("地垫", {"60×40cm": {"floor": "18", "activity_price": "30"}})
+        variants = [
+            {},
+            {"sitePriceReviewStatus": 4, "skuSiteReviewState": "other", "skuSiteJoined": None},
+            {"sitePriceReviewStatus": "3", "skuSiteReviewState": ["rejected"], "skuSiteJoined": 0},
+            {"sitePriceReviewStatus": -1, "skuSiteReviewState": "unknown", "skuSiteJoined": "false"},
+            {"sitePriceReviewStatus": True},
+        ]
+        self.upload([self.product(sku=str(300001 + index), specification="60×40cm", declaredPrice=18,
+                                  availableStock=4, **review) for index, review in enumerate(variants)])
+        result = self.state()
+        row, = result["products"]
+        self.assertEqual((row["priceTier"], row["activeSkuCount"], row["unjoinedSkuCount"]), ("bare_only", 5, 0))
+        self.assertFalse(row["needsPriceAdjustment"])
+        self.assertEqual(len(row["lowStockSkus"]), 5)
+        self.assertEqual([(sku["sitePriceReviewStatus"], sku["skuSiteReviewState"], sku["skuSiteJoined"],
+                           sku["skuSiteReviewLabel"]) for sku in row["skus"]],
+                         [(None, "", None, ""), (4, "other", None, ""), *[(None, "", None, "")] * 3])
 
     def test_dual_boost_uses_lowest_current_cny_activity_and_protects_the_whole_spu(self):
         self.price_preset("T恤", {"全部规格": {"floor": "18", "activity_price": "30"}}, category="T恤")

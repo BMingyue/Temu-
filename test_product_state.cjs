@@ -91,7 +91,8 @@ function harness(options={}) {
       if(options.switchOnResult)switched=true;
       return {success:true,sourceMallId:options.wrongHeader?'999':'123',
         complete:!options.partial,total:1,collectedSkcs:1,enrollmentCount:1,pageSize:100,pages:1,
-        ...(command==='PRODUCTS' ? {categoryCoverage:options.categoryCoverage,categoryDiagnostics:options.categoryDiagnostics,categoryTaxonomies:options.categoryTaxonomies} : {}),
+        ...(command==='PRODUCTS' ? {categoryCoverage:options.categoryCoverage,categoryDiagnostics:options.categoryDiagnostics,
+          categoryTaxonomies:options.categoryTaxonomies,skuStatusDiagnostics:options.skuStatusDiagnostics} : {}),
         rows:command==='PRODUCTS'?[{spuId:'100001',skcId:'200001',skuId:'300001',onSale:true}]:[{enrollId:'400001',spuId:'100001',skcId:'200001',skuId:'300001'}],
         ...(command==='ACTIVITIES'?options.activityResult:{})};
     },
@@ -182,10 +183,20 @@ test('product sync persists independent taxonomy evidence and exposes category c
   assert.equal(meta.complete,true);assert.match(h.read().message,/平台类目 1\/1 个 SKU/);
   assert.doesNotMatch(h.read().message,/类目待补采/);
 });
+test('product sync includes only the catalog SKU review diagnostics in the upload metadata', async () => {
+  const skuStatusDiagnostics = {totalSkus:1,approvedSkus:0,rejectedSkus:1,otherSkus:0,
+    missingSkus:0,mixedSkcs:0,observedCodes:[3]};
+  const h = harness({skuStatusDiagnostics});
+  await h.context.runTick(h.sourceTab,true,'123');
+  const [products, activities] = h.saved;
+  assert.deepEqual(JSON.parse(JSON.stringify(products.body.crawl_result.sku_status_diagnostics)),skuStatusDiagnostics);
+  assert.equal(Object.hasOwn(activities.body.crawl_result,'sku_status_diagnostics'),false);
+});
 test('zero category coverage does not invalidate the catalog but is explicit in synchronization results',async()=>{
   const h=harness({categoryCoverage:{skuCount:1,classifiedSkus:0,missingSkus:1,conflictSkus:0}});
   await h.context.runTick(h.sourceTab,true,'123');
   assert.equal(h.saved.length,2);assert.equal(h.saved[0].body.crawl_result.complete,true);
+  assert.equal(h.saved[0].body.crawl_result.sku_status_diagnostics,null);
   assert.ok(h.read().productFinishedAt);assert.match(h.read().message,/平台类目 0\/1 个 SKU（类目待补采）/);
 });
 test('changed shop prevents upload and cleans up own tab',async()=>{

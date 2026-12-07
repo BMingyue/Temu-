@@ -21,6 +21,8 @@ FRESHNESS_WINDOW_MINUTES = 12 * 60
 PASSIVE_DELIST_AGE_DAYS = 21
 BEIJING_TZ = timezone(timedelta(hours=8))
 PASSIVE_DELIST_LABEL = "被动下架（平台消亡）"
+REVIEW_REJECTED_LABEL = "未加站（核价未通过）"
+UNJOINED_SKU_LABEL = "核价未通过 · 未加站"
 BOOST_LABELS = {"enabled": "加速中", "eligible": "待开启", "max_eligible": "Max 待开启",
                 "disabled": "未开启", "unknown": "待确认"}
 BOOST_SWITCH_LABELS = {"enabled": "已开启", "disabled": "未开启", "unknown": "待确认"}
@@ -363,13 +365,34 @@ def _evaluate_strategy(item, preset, declared, lines, enrolled_prices, rules_val
     }
 
 
-def _evaluate_prices(item, presets, category_rules):
-    skus = item["skus"]
+def is_unjoined_sku(sku):
+    return (sku.get("skuSiteJoined") is False or sku.get("skuSiteReviewState") == "rejected"
+            or sku.get("sitePriceReviewStatus") == 3)
+
+
+def _sku_site_review(row):
+    status = row.get("sitePriceReviewStatus")
+    state = row.get("skuSiteReviewState")
+    joined = row.get("skuSiteJoined")
+    review = {
+        "sitePriceReviewStatus": status if type(status) is int and status >= 0 else None,
+        "skuSiteReviewState": state if state in ("approved", "rejected", "other") else "",
+        "skuSiteJoined": joined if type(joined) is bool else None,
+    }
+    if is_unjoined_sku(review):
+        review["skuSiteJoined"] = False
+    joined = review["skuSiteJoined"]
+    review["skuSiteReviewLabel"] = UNJOINED_SKU_LABEL if joined is False else "已加站" if joined is True else ""
+    return review
+
+
+def _evaluate_prices(item, active_skus, presets, category_rules):
     declared = [price_review.parse_cents(sku["declaredPrice"]) if sku["currency"] == "CNY" else None
-                for sku in skus]
+                for sku in active_skus]
     observed = [price for price in declared if price is not None]
-    preset, rules, match_reason = price_review.match_product_preset(item, presets, category_rules)
-    lines = [(None, None)] * len(skus)
+    price_product = {**item, "skus": active_skus}
+    preset, rules, match_reason = price_review.match_product_preset(price_product, presets, category_rules)
+    lines = [(None, None)] * len(active_skus)
     invalid_rule = ""
     if preset:
         for index, rule in enumerate(rules):
@@ -378,13 +401,13 @@ def _evaluate_prices(item, presets, category_rules):
             except ValueError as error:
                 invalid_rule = str(error)
 
-    enrolled_prices = [_enrolled_activity_price(sku) for sku in skus]
-    strategy = _evaluate_strategy(item, preset, declared, lines, enrolled_prices, bool(preset and not invalid_rule))
+    enrolled_prices = [_enrolled_activity_price(sku) for sku in active_skus]
+    strategy = _evaluate_strategy(price_product, preset, declared, lines, enrolled_prices, bool(preset and not invalid_rule))
     target_tier = "skip"
     if strategy["dualBoostHealthy"]:
         tier, action, reason = ("dual_boost_active", "skip_dual_boost",
                                 "已报活动并开启加速器（双扶持运行中），跳过裸跑调价")
-    elif len(observed) != len(skus):
+    elif len(observed) != len(active_skus):
         tier, action, reason = "missing_price", "skip_missing_price", "整款含未采集或无有效人民币申报价的规格，待更新商品采集"
     elif not preset or invalid_rule:
         tier, action, reason = "unmatched", "skip_unmatched", invalid_rule or match_reason
@@ -407,7 +430,7 @@ def _evaluate_prices(item, presets, category_rules):
             reason = f"所有规格均达到{strategy['matchedActivityTier']}申报价，跳过裸跑调价"
 
     adjust_count = 0
-    for sku, price, (bare, activity), enrolled_price in zip(skus, declared, lines, enrolled_prices):
+    for sku, price, (bare, activity), enrolled_price in zip(active_skus, declared, lines, enrolled_prices):
         target = None
         sku_action, sku_reason = action, reason
         if target_tier != "skip":
@@ -474,8 +497,8 @@ def _activity_history_dates(rows):
     return earliest_by_sku
 
 
-def _product_age(item, created, activity_dates, today):
-    history = min((activity_dates[key] for sku in item["skus"]
+def _product_age(item, active_skus, created, activity_dates, today):
+    history = min((activity_dates[key] for sku in active_skus
                    if (key := (item["spuId"], sku["skcId"], sku["skuId"])) in activity_dates), default=None)
     candidates = [(observed, source) for observed, source in (
         (collector.parse_site_join_date(item["siteJoinDate"]), "site_join"),
@@ -515,6 +538,19 @@ def _stock_summary(skus, threshold):
             "stockObservedSkuCount": len(observed), "stockMissingSkuCount": len(skus) - len(observed),
             "lowStockSkus": warehouse, "lowActivityStockSkus": activity,
             "hasLowStock": bool(warehouse), "hasLowActivityStock": bool(activity), "stockThreshold": threshold}
+
+
+def _first_https_image(images):
+    for image in images:
+        if re.search(r"[\s\\]", image):
+            continue
+        try:
+            parsed = urlparse(image)
+            if parsed.scheme == "https" and parsed.hostname and (parsed.port is None or parsed.port > 0):
+                return [image]
+        except ValueError:
+            continue
+    return []
 
 
 def state(connect, mall_id, now=None, *, include_tracking=True, spu_id=None):
@@ -626,6 +662,7 @@ def state(connect, mall_id, now=None, *, include_tracking=True, spu_id=None):
             available = None
         item["skus"].append({
             "skuId": key[2], "skcId": key[1], "skuCode": row.get("skuCode") or "",
+            **_sku_site_review(row),
             "availableStock": available, "stockSource": (row.get("stockSource") or "") if available is not None else "",
             "activeRemainingStock": min((stock for a in linked if (stock := _remaining_stock(a)) is not None), default=None),
             **{field: row.get(field, [] if field in {"categoryPath", "categoryIds"} else "")
@@ -667,13 +704,40 @@ def state(connect, mall_id, now=None, *, include_tracking=True, spu_id=None):
         item["skus"].sort(key=lambda sku: (sku["skcId"], sku["specification"], sku["skuId"]))
         item["skcIds"] = sorted({sku["skcId"] for sku in item["skus"] if sku.get("skcId")})
         spu = item["spuId"]
+        item["skuCount"] = len(item["skus"])
+        active_skus = []
+        for sku in item["skus"]:
+            if is_unjoined_sku(sku):
+                sku.update(priceTier="unjoined_review_rejected", activityPrice=None, barePrice=None,
+                           enrolledActivityPriceCents=None, smartAction="skip_unjoined", smartTargetPrice=None,
+                           smartReason="美国站核价未通过 · 未加站，不计入整款档位与调价")
+            else:
+                active_skus.append(sku)
+        item["activeSkuCount"] = len(active_skus)
+        item["unjoinedSkuCount"] = item["skuCount"] - len(active_skus)
+        captured = product_scope["captured"] if product_scope else max(
+            (sku["freshness"]["captured"] for sku in item["skus"]), default="")
         item.update(_site_join_state(catalog_joins.get(spu), flux_joins[spu][1] if spu in flux_joins else None))
-        item.update(_product_age(item, created_dates.get(spu), activity_dates, today))
-        item.update(product_rules.classify(item["skus"], category_config))
+        item.update(_product_age(item, active_skus, created_dates.get(spu), activity_dates, today))
+        item.update(product_rules.classify(active_skus or item["skus"], category_config))
         item["categoryOverride"] = category_config["overrides"].get(item["spuId"], {}).get("category", "")
         if item["categoryOverride"]:
             item.update(categoryName=item["categoryOverride"], categorySource="local_maintenance", categorySourceLabel="手动归类")
-        linked = [a for sku in item["skus"] for a in sku["activities"]]
+        if item["skus"] and not active_skus:
+            rejected = {
+                **{field: item[field] for field in ("spuId", "skcIds", "categoryName", "productCreatedDate",
+                                                    "siteJoinDate", "unjoinedSkuCount")},
+                "saleStatus": "not_on_sale", "saleStatusLabel": REVIEW_REJECTED_LABEL,
+                "trashType": "review_rejected", "trashTypeLabel": REVIEW_REJECTED_LABEL,
+                "unjoinedReason": f"全部 {item['unjoinedSkuCount']} 个规格美国站核价未通过，未加站上架",
+                "captured": captured, "images": _first_https_image(item["images"]),
+            }
+            if spu_id is not None:
+                # A single-product tracking request also needs the rejected variants for inspection.
+                rejected["skus"] = item["skus"]
+            trash.append(rejected)
+            continue
+        linked = [a for sku in active_skus for a in sku["activities"]]
         current_activities = [a for a in linked if a["status"] in CURRENT_ACTIVITY_STATES]
         item["activityNames"] = sorted({a.get("activityName") or a.get("activityTypeName") or a["enrollId"] for a in current_activities})
         item["activityFreshness"] = freshness(activity_scope["captured"] if activity_scope else "", now)
@@ -706,7 +770,7 @@ def state(connect, mall_id, now=None, *, include_tracking=True, spu_id=None):
             item.update(fluxNewProductPending=True, fluxStatus="new_pending",
                         acceleratorStatus="unknown", acceleratorStatusLabel="新品待出数",
                         acceleratorSwitchStatus="unknown", acceleratorSwitchStatusLabel="新品待出数")
-        _evaluate_prices(item, presets, category_config["rules"])
+        _evaluate_prices(item, active_skus, presets, category_config["rules"])
         if flux_absent and age_days is not None and age_days >= PASSIVE_DELIST_AGE_DAYS:
             captures = [row["_captured"] for row in item["accelerators"]]
             captures.extend(sku["freshness"]["captured"] for sku in item["skus"])
@@ -736,9 +800,8 @@ def state(connect, mall_id, now=None, *, include_tracking=True, spu_id=None):
         item["tags"] = [item["saleStatusLabel"], item["activityStatusLabel"], "加速器：" + item["acceleratorStatusLabel"]]
         if attention["status"] == "attention":
             item["tags"].append("商品流量待关注")
-        item["freshness"] = freshness(product_scope["captured"] if product_scope else max((s["freshness"]["captured"] for s in item["skus"]), default=""), now)
-        item["skuCount"] = len(item["skus"])
-        item.update(_stock_summary(item["skus"], threshold))
+        item["freshness"] = freshness(captured, now)
+        item.update(_stock_summary(active_skus, threshold))
         active.append(item)
     active.sort(key=lambda item: item["spuId"])
     trash.sort(key=lambda item: item["spuId"])
@@ -780,6 +843,7 @@ def state(connect, mall_id, now=None, *, include_tracking=True, spu_id=None):
                    "hotProducts": sum(bool(p.get("isHot")) for p in active),
                    "notOnSaleManual": trash_types["manual_delisted"],
                    "notOnSalePassive": trash_types["platform_vanished"],
+                   "reviewRejected": trash_types["review_rejected"],
                    "platformCategorized": official_count, "platformCategoryMissing": official_missing,
                    "platformCategoryConflicts": official_conflicts,
                    "skus": sum(p["skuCount"] for p in active),

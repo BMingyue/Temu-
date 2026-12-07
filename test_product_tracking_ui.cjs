@@ -153,7 +153,12 @@ async function mock(route) {
   if (path === '/api/tracking/product') {
     const spu = url.searchParams.get('spu_id');
     detailsRead.push([shop, spu]);
-    const product = products.find(p => p.spuId === spu);
+    const product = {...products.find(p => p.spuId === spu)};
+    if (spu === '5103') {
+      product.skus = [...product.skus, {...sku, skuId: '7002', specification: '测试未加站规格',
+        availableStock: 0, activeRemainingStock: 0, skuSiteJoined: false, skuSiteReviewState: 'rejected',
+        skuSiteReviewLabel: '核价未通过 · 未加站'}];
+    }
     return json({success: true, mallId: shop, spuId: spu, settings, product,
       milestones: milestoneOverride ?? milestones,
       declineClues: product.decline.warning ? [{kind: 'exposure', label: '近3日曝光下降'}] : [],
@@ -248,7 +253,37 @@ async function run() {
       assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1), '监控详情超宽');
       assert.equal(await chronicle.evaluate(el => getComputedStyle(el).flexDirection), direction);
       await fullyOpaque(dialog);
-      await fullyOpaque(dialog.locator('.tracking-milestone-plaque, .tracking-milestone-seal, .tracking-mark-editor fieldset, .tracking-table-scroll, .tracking-sku-list'));
+      await fullyOpaque(dialog.locator('.tracking-milestone-plaque, .tracking-milestone-seal, .tracking-mark-editor fieldset, .tracking-table-scroll, .tracking-sku-list, .sku-unjoined'));
+      const unjoined = dialog.locator('.tracking-sku-list .sku-unjoined');
+      const label = unjoined.getByText('核价未通过 · 未加站', {exact: true});
+      await label.waitFor();
+      assert.equal(await unjoined.locator('.tracking-stock-low').count(), 0);
+      assert.equal(await dialog.locator('.tracking-sku-list li:not(.sku-unjoined) .tracking-stock-low').count(), 2);
+      const contrast = await label.evaluate(element => {
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 1;
+        const context = canvas.getContext('2d');
+        const luminance = color => {
+          context.clearRect(0, 0, 1, 1);
+          context.fillStyle = color;
+          context.fillRect(0, 0, 1, 1);
+          const [r, g, b] = Array.from(context.getImageData(0, 0, 1, 1).data.slice(0, 3), channel => {
+            const srgb = channel / 255;
+            return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+          });
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        };
+        const style = getComputedStyle(element);
+        const colors = [
+          [style.color, style.backgroundColor],
+          [style.color, getComputedStyle(element.parentElement).backgroundColor],
+        ];
+        return colors.map(([text, background]) => {
+          const [dark, light] = [luminance(text), luminance(background)].sort((left, right) => left - right);
+          return (light + 0.05) / (dark + 0.05);
+        });
+      });
+      assert.ok(contrast.every(ratio => ratio >= 4.5), '未加站库存行和标签对比度不足 ' + contrast);
       assert.deepEqual(await matte(), []);
     };
     const postClick = async (locator, path) => {
@@ -538,6 +573,10 @@ async function run() {
       await screenshot('detail-' + preset + '.png');
       if (preset === 'celadon-soft') {
         await page.setViewportSize({width: 720, height: 850});
+        await page.waitForFunction(() => {
+          const d = document.querySelector('.tracking-detail-dialog');
+          return Boolean(d && d.scrollWidth <= d.clientWidth + 1);
+        }, {timeout: 3000});
         await assertDetailSurfaces('row');
         assert.ok(await chronicle.evaluate(el => {
           el.scrollLeft = el.scrollWidth;

@@ -756,12 +756,29 @@
   };
   const skuClassificationLabel = (value) => ({1:"单品",2:"混装",3:"组合装"})[Number(value)] || (value == null ? "" : String(value));
   const declaredPrice = (sku) => {
-    const sitePrice = (Array.isArray(sku?.siteSupplierPrices) ? sku.siteSupplierPrices : []).find((item) => item?.supplierPrice != null)?.supplierPrice;
+    const prices = Array.isArray(sku?.siteSupplierPrices) ? sku.siteSupplierPrices : [];
+    const sitePrice = (prices.find(item => String(item?.siteId) === "100" && item?.supplierPrice != null) ??
+      prices.find(item => item?.supplierPrice != null))?.supplierPrice;
     const cents = sku?.supplierPrice ?? sitePrice;
     if (cents == null || cents === '') return null;
     const amount = Number(cents);
     return Number.isFinite(amount) ? amount / 100 : null;
   };
+  function skuSiteReviewStatus(sku) {
+    const list = Array.isArray(sku?.sitePriceReviewStatusList) ? sku.sitePriceReviewStatusList : [];
+    const entry = list.find(item => String(item?.siteId) === "100") ??
+      (list.length === 1 && list[0]?.siteId == null ? list[0] : null);
+    const status = entry?.status;
+    if (!Number.isSafeInteger(status)) {
+      return {sitePriceReviewStatus:null, skuSiteReviewState:"", skuSiteJoined:null, skuSiteReviewSource:""};
+    }
+    return {
+      sitePriceReviewStatus:status,
+      skuSiteReviewState:status === 2 ? "approved" : status === 3 ? "rejected" : "other",
+      skuSiteJoined:status === 2 ? true : status === 3 ? false : null,
+      skuSiteReviewSource:"temu_sku_site_price_review_v1",
+    };
+  }
   // Product taxonomy belongs to the product row. Never derive it from the
   // selected filter, SKU pack classification (单品/混装), title or dimensions.
   const productCategory = (product) => {
@@ -1049,7 +1066,7 @@
       productCreatedTime:created?.siteJoinTime || "",
       onSale:true, lifecycleStatus:"已发布到站点", saleStatusSource:"skcTopStatus:100", currency:"CNY",
     };
-    if (!skus.length) return [{...base, skuId:"", skuCode:"", declaredPrice:null, skuCategory:"", ...skuStock(null)}];
+    if (!skus.length) return [{...base, skuId:"", skuCode:"", declaredPrice:null, skuCategory:"", ...skuStock(null), ...skuSiteReviewStatus(null)}];
     return skus.map((sku) => ({
       ...base,
       skuId:String(sku?.productSkuId || ""),
@@ -1057,12 +1074,32 @@
       imageUrl:String(sku?.thumbUrl || base.imageUrl),
       declaredPrice:declaredPrice(sku),
       ...skuStock(sku),
+      ...skuSiteReviewStatus(sku),
       skuCategory:skuClassificationLabel(sku?.productSkuMultiPack?.skuClassification),
       properties:sku?.properties && typeof sku.properties === "object" ? sku.properties : {},
       specification:networkSpec(sku),
       priceAdjustable:typeof sku?.priceAdjustable === "boolean" ? sku.priceAdjustable : null,
     }));
   });
+  function summarizeSkuSiteReview(skus) {
+    const counts = {approved:0, rejected:0, other:0, "":0};
+    const observedCodes = new Set();
+    const statesBySkc = new Map();
+    for (const sku of skus) {
+      const state = sku.skuSiteReviewState;
+      counts[state]++;
+      if (sku.sitePriceReviewStatus !== null) observedCodes.add(sku.sitePriceReviewStatus);
+      const states = statesBySkc.get(sku.skcId) || new Set();
+      states.add(state);
+      statesBySkc.set(sku.skcId, states);
+    }
+    return {
+      totalSkus:skus.length, approvedSkus:counts.approved, rejectedSkus:counts.rejected,
+      otherSkus:counts.other, missingSkus:counts[""],
+      mixedSkcs:[...statesBySkc.values()].filter(states => states.has("approved") && states.has("rejected")).length,
+      observedCodes:[...observedCodes].sort((left,right) => left - right),
+    };
+  }
   async function products({requestHeaders = {}, capturedMallId = "", pageSize = 100} = {}) {
     const rows = [];
     const siteJoinFields = new Map();
@@ -1179,8 +1216,9 @@
         const {types,shapes} = siteJoinFields.get(name);
         return {name, types:[...types].sort(), shapes:[...shapes].sort()};
       })};
-    const totalSkus = rows.filter(row => row.skuId).length;
-    const observedSkus = rows.filter(row => row.skuId && row.availableStock !== null).length;
+    const skus = rows.filter(row => row.skuId);
+    const totalSkus = skus.length;
+    const observedSkus = skus.filter(row => row.availableStock !== null).length;
     const stockCoverage = {observedSkus, missingSkus:totalSkus-observedSkus, totalSkus};
     const stockDiagnostics = {...stockCoverage, fields:[...stockFields.keys()].sort().map(name => {
       const {types,observations,validIntegers} = stockFields.get(name);
@@ -1188,7 +1226,8 @@
     })};
     return {success:true, rows, pages:page, total:total || collectedSkcs, collectedSkcs, pageSize, complete, stockCoverage, stockDiagnostics,
       completionReason, categoryCoverage, categoryDiagnostics, categoryTaxonomies:[...categoryTaxonomies.values()],
-      siteJoinCoverage, siteJoinDiagnostics, sourceMallId:String(capturedMallId || "")};
+      siteJoinCoverage, siteJoinDiagnostics, skuStatusDiagnostics:summarizeSkuSiteReview(skus),
+      sourceMallId:String(capturedMallId || "")};
   }
   const centsPrice = (value) => {
     if (value == null || value === "") return null;
