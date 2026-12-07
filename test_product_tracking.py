@@ -320,6 +320,14 @@ class ProductTrackingAndInventoryTests(unittest.TestCase):
         self.assertAlmostEqual(by_spu["404"]["decline"]["dropPct"], 83.33, places=2)
         self.assertTrue(ov["declineWindowCoverage"]["ready"])
         self.assertEqual(len(by_spu["403"]["sparkline"]), 14)
+        one_day = product_tracking.overview(self.connect, self.mall, now=self.now,
+                                            start_date="2026-12-05", end_date="2026-12-05")
+        self.assertEqual(one_day["dateRange"]["totalOrders"], 0)
+        for field in ("storePriceSummary", "storeDailyPriceSeries", "declineWindowCoverage", "stageCounts"):
+            self.assertEqual(one_day[field], ov[field])
+        for product in one_day["products"]:
+            for field in ("isHot", "autoHot", "trackingStage", "decline", "sparkline"):
+                self.assertEqual(product[field], by_spu[product["spuId"]][field])
 
         # Dual-source store price summary
         summary = ov["storePriceSummary"]
@@ -353,6 +361,62 @@ class ProductTrackingAndInventoryTests(unittest.TestCase):
         with self.connect() as db:
             self.assertEqual(product_tracking.get_settings(db, self.mall)["low_stock_threshold"], 15)
             self.assertEqual(product_tracking.get_settings(db, self.other_mall)["low_stock_threshold"], 10)
+
+    def test_overview_date_ranges_and_exact_gmv(self):
+        # 18:00 UTC has already rolled over to December 5 in Beijing.
+        now = datetime(2026, 12, 4, 18, tzinfo=timezone.utc)
+        self._seed_orders([
+            self._order_row(1, "401", "2026-11-28", 20.0),
+            self._order_row(2, "401", "2026-11-29", 10.115, qty=2),
+            self._order_row(3, "401", "2026-12-04", 13.214),
+            self._order_row(4, "401", "2026-12-04", None, qty=3),
+            self._order_row(5, "402", "2026-12-04", 0.004),
+            self._order_row(6, "402", "2026-12-05", 50.0),
+            self._order_row(7, "403", "2026-12-05", None, qty=2),
+        ], "2026-11-28", "2026-12-05")
+        product_tracking.save_mark({"mall_id": self.mall, "spu_id": "400", "pinned": True}, self.connect)
+
+        default = product_tracking.overview(self.connect, self.mall, now=now)
+        self.assertEqual(default["dateRange"], {
+            "startDate": "2026-11-29", "endDate": "2026-12-05", "days": 7, "isDefault": True,
+            "availableStartDate": "2026-11-28", "availableEndDate": "2026-12-05",
+            "totalOrders": 6, "totalUnits": 10, "totalGmv": 83.45,
+        })
+        self.assertEqual(product_tracking.overview(self.connect, self.mall, now, "", ""), default)
+        self.assertEqual([p["spuId"] for p in default["products"]], ["401", "402", "403", "400"])
+
+        custom = product_tracking.overview(self.connect, self.mall, now, "2026-11-29", "2026-12-04")
+        self.assertEqual(custom["dateRange"], {
+            "startDate": "2026-11-29", "endDate": "2026-12-04", "days": 6, "isDefault": False,
+            "availableStartDate": "2026-11-28", "availableEndDate": "2026-12-05",
+            "totalOrders": 4, "totalUnits": 7, "totalGmv": 33.45,
+        })
+        by_spu = {p["spuId"]: p for p in custom["products"]}
+        fields = ("rangeOrders", "rangeUnits", "rangeGmv", "rangePricedOrders", "rangeAvgOrderPrice", "gmv7d", "totalGmv")
+        self.assertEqual(tuple(by_spu["401"][field] for field in fields), (3, 6, 33.44, 2, 11.15, 33.44, 53.44))
+        # A store total must not add rounded per-product GMV, even for a single day.
+        single_day = product_tracking.overview(self.connect, self.mall, now, "2026-12-04", "2026-12-04")
+        self.assertEqual(single_day["dateRange"]["totalGmv"], 13.22)
+        exact = product_tracking.overview(self.connect, self.mall, now, "2026-12-05", "2026-12-05")
+        unpriced = next(p for p in exact["products"] if p["spuId"] == "403")
+        self.assertEqual(tuple(unpriced[field] for field in fields[:5]), (1, 2, 0.0, 0, None))
+        self.assertEqual([p["spuId"] for p in exact["products"]], ["402", "403", "400", "401"])
+
+    def test_overview_rejects_invalid_date_ranges(self):
+        for start, end, message in (
+            (None, "2026-12-05", "同时提供"),
+            ("2026-12-05", "", "同时提供"),
+            ("2026-12-5", "2026-12-05", "YYYY-MM-DD"),
+            ("20261205", "2026-12-05", "YYYY-MM-DD"),
+            ("2026-11-01", "2026-11-31", "有效的日历日期"),
+            ("2026-12-06", "2026-12-05", "不能晚于"),
+            ("2025-12-04", "2026-12-05", "366 天"),
+        ):
+            with self.subTest(start=start, end=end):
+                with self.assertRaisesRegex(ValueError, message):
+                    product_tracking.overview(self.connect, self.mall, self.now, start, end)
+        limit = product_tracking.overview(self.connect, self.mall, self.now, "2025-12-05", "2026-12-05")
+        self.assertEqual(limit["dateRange"]["days"], 366)
 
     def test_orders_coverage_money_cache_and_collector_control(self):
         # Seed Nov 28 (complete, priced) and Nov 29 (complete, missing money)

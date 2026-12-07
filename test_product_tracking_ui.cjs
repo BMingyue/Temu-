@@ -25,12 +25,21 @@ const products = Array.from({length: 22}, (_, i) => {
     lowStockSkus: hasLowStock ? [sku] : [], lowActivityStockSkus: hasLowActivityStock ? [{...sku, skcId, remainingStock: 6, activityName: '冬日场'}] : [],
     isNew: i < 2, isHot: i === 2, autoHot: i === 2, hotSource: i === 2 ? 'auto' : '',
     trackingStage: stage, trackingStageLabel: stageLabels[stage],
-    mark: {tag_mode: 'auto', custom_label: '', note: '', pinned: false, updated_at: ''},
+    mark: {tag_mode: 'auto', custom_label: '', note: '', pinned: i === 0, updated_at: ''},
     decline: {complete: true, recentAvg: 2, baselineAvg: 8, dropPct: 75, warning: i === 3},
     todayOrders: i, yesterdayOrders: i, orders7d: i * 2, units7d: i * 3, totalOrders: i * 4, totalUnits: i * 5,
     peakDayOrders: i + 1, peakOrderDate: day(-1), latestOrderPrice: i ? 38.5 : null, avgOrderPrice7d: i ? 36 : null,
     sparkline: Array.from({length: 14}, (_, n) => ({date: day(n - 13), orders: n % 3, units: n, avgPrice: 38, impressions: 51}))};
 });
+const sales = {
+  '5102': [{offset: -1, orders: 1, units: 1, gmv: 0, pricedOrders: 0}],
+  '5103': [{offset: 0, orders: 10, units: 12, gmv: 36, pricedOrders: 10},
+    {offset: -1, orders: 2, units: 2, gmv: 8, pricedOrders: 2},
+    {offset: -20, orders: 20, units: 20, gmv: 80, pricedOrders: 20}],
+  '5104': [{offset: 0, orders: 4, units: 4, gmv: 80, pricedOrders: 4},
+    {offset: -1, orders: 6, units: 6, gmv: 150, pricedOrders: 6},
+    {offset: -27, orders: 2, units: 2, gmv: 50, pricedOrders: 2}],
+};
 const inventory = [products[1], products[2]].map(p => ({
   ...p, kind: 'inventory', alertKey: 'inventory:' + p.spuId, categoryLabel: p.categoryName,
   cleared: false, stockTypes: p.hasLowStock ? ['warehouse', 'activity'] : ['activity'],
@@ -41,11 +50,39 @@ const daily = [-2, -1, 0].map((offset, i) => ({date: day(offset), orderCount: 4,
 const storePriceSummary = {todayAvgOrderPrice: 38.5, yesterdayAvgOrderPrice: 37.5, changeAmount: 1, changePct: 2.67,
   avgOrderPrice7d: 36, avgOrderPrice30d: 35, adsTodayAvgOrderPrice: 42.25, adsYesterdayAvgOrderPrice: 41.25,
   adsChangeAmount: 1, adsChangePct: 2.42, adsAvgOrderPrice7d: 40, adsAvgOrderPrice30d: 39,
-  latestDate: day(0), orderStartDate: day(-2), orderEndDate: day(0), orderRecordCount: 12, pricedOrderCount: 12};
+  latestDate: day(0), orderStartDate: day(-27), orderEndDate: day(0), orderRecordCount: 47, pricedOrderCount: 46};
 const shops = [{mall_id: mall, name: '测试甲店'}, {mall_id: '222', name: '测试乙店'}];
 const control = {clients: {ui: {client_id: 'ui', mall_id: mall, store_name: shops[0].name, at: now, version: '0.29.0'}}, commands: []};
 const detailsRead = [], errors = [], external = [];
+const overviewRead = [];
+let releaseOverview;
+const yesterdayResponse = new Promise(resolve => { releaseOverview = resolve; });
 const stageOriginal = products.map(p => p.trackingStage);
+
+function rangeOverview(url, shop) {
+  const search = url.searchParams;
+  const startDate = search.get('start_date') ?? day(-6);
+  const endDate = search.get('end_date') ?? day(0);
+  const shopProducts = shop === '222' ? products.filter(p => p.trackingStage !== 'declining') : products;
+  const ranged = shopProducts.map(p => {
+    const selected = (sales[p.spuId] || []).filter(sale => day(sale.offset) >= startDate && day(sale.offset) <= endDate);
+    const sum = key => selected.reduce((total, sale) => total + sale[key], 0);
+    const rangePricedOrders = sum('pricedOrders');
+    const rangeGmv = sum('gmv');
+    return {...p, rangeOrders: sum('orders'), rangeUnits: sum('units'), rangeGmv, rangePricedOrders,
+      rangeAvgOrderPrice: rangePricedOrders ? rangeGmv / sum('units') : null};
+  });
+  const total = key => ranged.reduce((sum, p) => sum + p[key], 0);
+  const availableStartDate = shop === '222' ? day(-20) : storePriceSummary.orderStartDate;
+  const availableEndDate = storePriceSummary.orderEndDate;
+  return {success: true, mallId: shop, generatedAt: now, settings, products: ranged,
+    stageCounts: {new: 1, cold_start: 1, hot: 1, declining: shop === '222' ? 0 : 1, growing: 18},
+    declineWindowCoverage: {verifiedDays: shop === '222' ? 4 : 10, requiredDays: 10, ready: shop !== '222'},
+    storeDailyPriceSeries: daily, storePriceSummary: {...storePriceSummary, orderStartDate: availableStartDate},
+    dateRange: {startDate, endDate, availableStartDate, availableEndDate,
+      days: (Date.parse(endDate) - Date.parse(startDate)) / 86400000 + 1, isDefault: !search.has('start_date'),
+      totalOrders: total('rangeOrders'), totalUnits: total('rangeUnits'), totalGmv: total('rangeGmv')}};
+}
 
 async function mock(route) {
   const req = route.request();
@@ -96,10 +133,13 @@ async function mock(route) {
     errors.push('意外写入 ' + path);
     return json({success: false});
   }
-  if (path === '/api/tracking/overview') return json({success: true, mallId: shop, generatedAt: now, settings,
-    products: shop === '222' ? products.filter(p => p.trackingStage !== 'declining') : products,
-    stageCounts: {new: 1, cold_start: 1, hot: 1, declining: shop === '222' ? 0 : 1, growing: 18},
-    declineWindowCoverage: {verifiedDays: shop === '222' ? 4 : 10, requiredDays: 10, ready: shop !== '222'}, storePriceSummary, storeDailyPriceSeries: daily});
+  if (path === '/api/tracking/overview') {
+    overviewRead.push(url);
+    if (url.searchParams.get('start_date') === day(-1) && url.searchParams.get('end_date') === day(-1)) {
+      await yesterdayResponse;
+    }
+    return json(rangeOverview(url, shop));
+  }
   if (path === '/api/tracking/product') {
     const spu = url.searchParams.get('spu_id');
     detailsRead.push([shop, spu]);
@@ -174,6 +214,80 @@ async function run() {
     assert.deepEqual(await nav.getByRole('button').allTextContents(), ['巡店预警', '单品追踪', '数据分析']);
     await button(nav, '单品追踪').click();
     await row('5103').waitFor();
+    const dates = tracking.getByRole('region', {name: '时间筛选'});
+    const sort = tracking.getByRole('group', {name: '排序方式'});
+    const start = dates.getByLabel('追踪开始日期');
+    const end = dates.getByLabel('追踪结束日期');
+    const firstSpu = () => tracking.locator('.tracking-row').first().getAttribute('data-spu');
+    const frameTracking = () => dates.evaluate(el => window.scrollBy(0, el.getBoundingClientRect().top - 110));
+    const checkRange = (from, to, days, orders, gmv) => dates.getByText(
+      '统计区间 ' + from + ' 至 ' + to + '（' + days + ' 天） · 合计 ' + orders + ' 单 · 销售额 ¥' + gmv,
+      {exact: true}).waitFor();
+    const changeRange = async (change, from, to) => {
+      const [request] = await Promise.all([page.waitForRequest(req => {
+        const url = new URL(req.url());
+        return url.pathname === '/api/tracking/overview' && url.searchParams.get('mall_id') === mall
+          && url.searchParams.get('start_date') === from && url.searchParams.get('end_date') === to;
+      }), change()]);
+      assert.equal(request.method(), 'GET');
+    };
+    await checkRange(day(-6), day(0), 7, 23, '274.00');
+    assert.equal(overviewRead[0].searchParams.has('start_date'), false);
+    assert.equal(await button(sort, '按出单量').getAttribute('aria-pressed'), 'true');
+    assert.equal(await firstSpu(), '5103');
+    assert.match(await row('5103').locator('.tracking-row-data').innerText(), /区间出单 12 单 · 14 件[\s\S]*区间销售额 \(GMV\) ¥44\.00/);
+    assert.match(await row('5101').innerText(), /已置顶[\s\S]*区间出单 0 单/);
+    await button(sort, '按销售额 GMV').click();
+    assert.equal(await firstSpu(), '5104');
+    assert.match(await button(sort, '按销售额 GMV').evaluate(el => getComputedStyle(el).backgroundImage), /^linear-gradient/);
+    await frameTracking();
+    await screenshot('tracking-default-gmv-celadon.png');
+    await button(sort, '按出单量').click();
+    console.log('通过：默认单量排序、销售额一键排序、0 单置顶不干预排序。');
+
+    await changeRange(() => button(dates, '昨日').click(), day(-1), day(-1));
+    await dates.getByText('正在按所选时间统计…').waitFor();
+    assert.equal(await firstSpu(), '5103');
+    await checkRange(day(-6), day(0), 7, 23, '274.00');
+    releaseOverview();
+    await checkRange(day(-1), day(-1), 1, 9, '158.00');
+    assert.equal(await firstSpu(), '5104');
+    assert.match(await row('5104').locator('.tracking-row-data').innerText(), /区间出单 6 单[\s\S]*¥150\.00[\s\S]*区间均价 ¥25\.00/);
+    assert.match(await row('5102').locator('.tracking-row-data').innerText(), /待补价[\s\S]*最新均价/);
+
+    await changeRange(() => button(dates, '近30天').click(), day(-29), day(0));
+    await checkRange(day(-29), day(0), 30, 45, '404.00');
+    await dates.getByText(/本地已采订单范围.*补采近30\/60\/90天/).waitFor();
+    assert.match(await button(dates, '近30天').evaluate(el => getComputedStyle(el).backgroundImage), /^linear-gradient/);
+    await screenshot('tracking-30days-celadon.png');
+    await changeRange(() => start.fill(day(-21)), day(-21), day(0));
+    await checkRange(day(-21), day(0), 22, 43, '354.00');
+    await changeRange(() => end.fill(day(-20)), day(-21), day(-20));
+    await checkRange(day(-21), day(-20), 2, 20, '80.00');
+    assert.equal(await firstSpu(), '5103');
+    assert.match(await row('5103').locator('.tracking-row-data').innerText(), /区间出单 20 单[\s\S]*¥80\.00/);
+
+    const requestCount = overviewRead.length;
+    await start.fill(day(-19));
+    await dates.getByText('开始日期不能晚于结束日期', {exact: true}).waitFor();
+    await checkRange(day(-21), day(-20), 2, 20, '80.00');
+    assert.equal(overviewRead.length, requestCount);
+    await screenshot('tracking-reversed-date-celadon.png');
+    await changeRange(() => button(dates, '全部已采').click(), day(-27), day(0));
+    await checkRange(day(-27), day(0), 28, 45, '404.00');
+    assert.equal(overviewRead.length, requestCount + 1);
+
+    const switcher = page.getByRole('dialog', {name: '切换本机店铺'});
+    await button(page, /^切换本机店铺/).click();
+    await button(switcher, /测试乙店/).click();
+    await checkRange(day(-6), day(0), 7, 13, '44.00');
+    assert.equal(await button(dates, '近7天').getAttribute('aria-pressed'), 'true');
+    assert.equal(overviewRead.at(-1).searchParams.get('mall_id'), '222');
+    assert.equal(overviewRead.at(-1).searchParams.has('start_date'), false);
+    await button(page, '回本店').click();
+    await checkRange(day(-6), day(0), 7, 23, '274.00');
+    console.log('通过：快捷、自定义和全部已采区间，反向日期不发请求，统计中保留旧列表，切店恢复近7天。');
+
     assert.match(await tracking.locator('.tracking-price').innerText(), /真实订单均出单价[\s\S]*38.50[\s\S]*全域申报价均单价[\s\S]*42.25/);
     for (const [spu, stage] of [['5101', '新品待破零'], ['5102', '冷启动'], ['5103', '爆品'], ['5104', '下跌预警']]) {
       assert.ok((await row(spu).innerText()).includes(stage));
@@ -326,18 +440,25 @@ async function run() {
     assert.deepEqual(detailsRead.at(-1), ['222', '5103']);
     await page.keyboard.press('Escape');
     await tracking.getByText(/完整订单已覆盖 4\/10 天/).waitFor();
+    assert.equal(await dates.getByRole('button', {name: '近7天', exact: true}).getAttribute('aria-pressed'), 'true');
+    assert.equal(overviewRead.filter(url => url.searchParams.get('mall_id') === '222').at(-1).searchParams.has('start_date'), false);
     console.log('通过：商品状态库存并集、爆品交集、跨店跳转和详情。');
 
-    for (const [preset, label] of [['parchment-warm', '古卷护眼'], ['moon-ivory', '素月清辉'], ['ink-night', '松烟夜月']]) {
-      await page.keyboard.press('Control+k');
-      await guide.getByRole('option', {name: new RegExp('^' + label)}).click();
-      await page.locator('html[data-mingyue-preset="' + preset + '"]').waitFor();
-      if (preset === 'ink-night') {
-        await page.evaluate(() => window.scrollTo(0, 0));
-        await screenshot('tracking-ink-night.png');
-        await page.setViewportSize({width: 375, height: 850});
-        await page.waitForFunction(() => document.documentElement.scrollWidth <= innerWidth + 1);
+    for (const [preset, label] of [['celadon-soft', null], ['parchment-warm', '古卷护眼'], ['moon-ivory', '素月清辉'], ['ink-night', '松烟夜月']]) {
+      await page.setViewportSize({width: 1460, height: 960});
+      if (label) {
+        await page.keyboard.press('Control+k');
+        await guide.getByRole('option', {name: new RegExp('^' + label)}).click();
       }
+      await page.locator('html[data-mingyue-preset="' + preset + '"]').waitFor();
+      assert.deepEqual(await matte(), []);
+      await frameTracking();
+      await screenshot('tracking-' + preset + '.png');
+      await page.setViewportSize({width: 375, height: 850});
+      await page.waitForFunction(() => document.documentElement.scrollWidth <= innerWidth + 1);
+      assert.ok(await dates.evaluate(el => el.scrollWidth <= el.clientWidth + 1), preset + ' 时间筛选 375px 超宽');
+      await dates.evaluate(el => el.scrollIntoView({block: 'start'}));
+      await screenshot('tracking-mobile-' + preset + '.png');
       await button(row('5103'), '全程监控').click();
       await dialog.getByText('首次破零出单', {exact: true}).waitFor();
       assert.deepEqual(await matte(), []);

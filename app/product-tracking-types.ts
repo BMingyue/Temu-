@@ -71,8 +71,15 @@ export interface TrackingProduct {
   orders3d: number;
   orders7d: number;
   units7d: number;
+  gmv7d?: number;
   totalOrders: number;
   totalUnits: number;
+  totalGmv?: number;
+  rangeOrders?: number;
+  rangeUnits?: number;
+  rangeGmv?: number;
+  rangePricedOrders?: number;
+  rangeAvgOrderPrice?: Price;
   peakDayOrders: number;
   peakOrderDate: string | null;
   firstOrderDate: string | null;
@@ -130,5 +137,16 @@ export interface TrackingOverview {
   declineWindowCoverage: {verifiedDays: number; requiredDays: number; ready: boolean};
   storePriceSummary: StorePriceSummary;
   storeDailyPriceSeries: StorePriceDay[];
+  dateRange?: {
+    startDate: string;
+    endDate: string;
+    days: number;
+    isDefault: boolean;
+    availableStartDate: string | null;
+    availableEndDate: string | null;
+    totalOrders: number;
+    totalUnits: number;
+    totalGmv: number;
+  };
   products: TrackingProduct[];
 }

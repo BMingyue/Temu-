@@ -15,8 +15,13 @@ const stages: Record<TrackingStage, string> = {
   new: '新品待破零', no_orders: '尚未观察到出单', cold_start: '冷启动', growing: '爬坡', hot: '爆品', declining: '下跌预警',
 };
 const sortOptions = {
-  priority: '置顶与爆品优先', orders7d: '近7日出单', todayOrders: '今日出单', drop: '跌幅最大', age: '最新上架', price: '近7日均出单价',
+  orders: '按出单量', gmv: '按销售额 GMV', age: '最新上架', drop: '跌幅最大',
 } as const;
+const datePresets = {today: '今日', yesterday: '昨日', week: '近7天', fortnight: '近14天', month: '近30天', all: '全部已采'} as const;
+type DatePreset = keyof typeof datePresets;
+type TrackingDates = {startDate: string; endDate: string};
+const dayMs = 86_400_000;
+const beijingDate = (offset: number, now: number) => new Date(now + 8 * 3600_000 + offset * dayMs).toISOString().slice(0, 10);
 const sourceLabels: Record<string, string> = {site_join: '加站日', product_create: '创建日', activity_history: '最早活动日'};
 const categoryOf = (p: TrackingProduct) => p.matchedPresetName || p.categoryName || p.platformCategoryName || '未分类';
 const rowKey = (p: TrackingProduct) => p.spuId;
@@ -24,6 +29,9 @@ const copyFields = [{label: 'SPU', value: rowKey}, {label: 'SKC', value: (p: Tra
 const columns = [...copyFields, {label: '类目', value: categoryOf}, {label: '生命周期', value: (p: TrackingProduct) => p.trackingStageLabel}];
 const money = (value: number | null | undefined) => value == null ? '—' : '¥' + value.toFixed(2);
 const reason = (e: unknown) => e instanceof Error ? e.message : '请求失败，请重试';
+const rangeOrders = (p: TrackingProduct): number => p.rangeOrders ?? p.orders7d ?? 0;
+const rangeUnits = (p: TrackingProduct): number => p.rangeUnits ?? p.units7d ?? rangeOrders(p);
+const rangeGmv = (p: TrackingProduct): number => p.rangeGmv ?? p.gmv7d ?? 0;
 
 async function post<T>(path: string, payload: object): Promise<T> {
   const response = await fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Workbench': 'local'}, body: JSON.stringify(payload)});
@@ -117,12 +125,11 @@ function OrderCollection({mall, clientId, onUpdated}: {mall: string; clientId?: 
 
   async function collect(days: number) {
     setSubmitting(true);
-    const beijingDay = Date.now() + 8 * 3600_000;
-    const dayString = (offset: number) => new Date(beijingDay - offset * 86_400_000).toISOString().slice(0, 10);
+    const now = Date.now();
     try {
       const result = await post<NonNullable<typeof submitted>>('/api/collector/collect-now', {
         mall_id: mall, ...(clientId ? {client_id: clientId} : {}), task_type: 'orders',
-        start_date: dayString(days - 1), end_date: dayString(0),
+        start_date: beijingDate(1 - days, now), end_date: beijingDate(0, now),
       });
       setSubmitted(result);
       wakeCollector();
@@ -151,6 +158,74 @@ function OrderCollection({mall, clientId, onUpdated}: {mall: string; clientId?: 
   </section>;
 }
 
+function recentDates(days: number, endOffset = 0): TrackingDates {
+  const now = Date.now();
+  return {startDate: beijingDate(endOffset - days + 1, now), endDate: beijingDate(endOffset, now)};
+}
+
+function dateRangeError({startDate, endDate}: TrackingDates) {
+  if (!startDate || !endDate) return '请选择开始日期和结束日期。';
+  if (startDate > endDate) return '开始日期不能晚于结束日期';
+  if (Date.parse(endDate) - Date.parse(startDate) >= 366 * dayMs) return '统计区间最多为 366 天。';
+  return '';
+}
+
+function TrackingDateFilter({overview, pending, onDates}: {
+  overview: TrackingOverview; pending: boolean; onDates: (dates: TrackingDates) => void;
+}) {
+  const [draft, setDraft] = useState<{dates: TrackingDates; preset?: DatePreset} | null>(null);
+  const range = overview.dateRange;
+  const dates = draft?.dates ?? range ?? recentDates(7);
+  const preset = draft ? draft.preset : !range || range.isDefault ? 'week' : undefined;
+  const invalid = draft ? dateRangeError(dates) : '';
+  const {orderStartDate, orderEndDate} = overview.storePriceSummary;
+  const availableStart = range?.availableStartDate ?? orderStartDate;
+  const availableEnd = range?.availableEndDate ?? orderEndDate;
+
+  function selectDates(nextDates: TrackingDates, nextPreset?: DatePreset) {
+    setDraft({dates: nextDates, preset: nextPreset});
+    if (!dateRangeError(nextDates)) onDates(nextDates);
+  }
+
+  function selectPreset(key: DatePreset) {
+    if (key === 'all') {
+      if (orderStartDate && orderEndDate) selectDates({startDate: orderStartDate, endDate: orderEndDate}, key);
+      return;
+    }
+    const days = {today: 1, yesterday: 1, week: 7, fortnight: 14, month: 30};
+    selectDates(recentDates(days[key], key === 'yesterday' ? -1 : 0), key);
+  }
+
+  return <section className="tracking-date-filter" aria-label="时间筛选">
+    <div className="tracking-date-presets" role="group" aria-label="快捷统计区间">
+      {(Object.keys(datePresets) as DatePreset[]).map(key => <Button key={key} size="sm"
+        variant={preset === key ? 'default' : 'outline'} aria-pressed={preset === key}
+        disabled={key === 'all' && (!orderStartDate || !orderEndDate)} onClick={() => selectPreset(key)}>{datePresets[key]}</Button>)}
+    </div>
+    <div className="tracking-date-inputs">
+      <label>开始日期<input type="date" aria-label="追踪开始日期" aria-invalid={Boolean(invalid)}
+        aria-describedby={invalid ? 'tracking-date-error' : undefined} value={dates.startDate}
+        onChange={e => selectDates({startDate: e.target.value, endDate: dates.endDate})}/></label>
+      <span>至</span>
+      <label>结束日期<input type="date" aria-label="追踪结束日期" aria-invalid={Boolean(invalid)}
+        aria-describedby={invalid ? 'tracking-date-error' : undefined} value={dates.endDate}
+        onChange={e => selectDates({startDate: dates.startDate, endDate: e.target.value})}/></label>
+    </div>
+    <div className="tracking-date-summary" role="status">
+      {invalid && <small id="tracking-date-error" className="tracking-date-error">{invalid}</small>}
+      {pending && <small>正在按所选时间统计…</small>}
+      {range && <p>统计区间 <strong>{range.startDate}</strong> 至 <strong>{range.endDate}</strong><span>（{range.days} 天）</span>
+        <span> · 合计 <strong>{range.totalOrders}</strong> 单</span>
+        <span> · 销售额 <strong>{money(range.totalGmv)}</strong></span>
+      </p>}
+      {(!availableStart || !availableEnd || dates.startDate && dates.startDate < availableStart) && <small>
+        {availableStart && availableEnd ? '本地已采订单范围 ' + availableStart + ' 至 ' + availableEnd + '。' : '本地暂无已采订单。'}
+        可点击上方「补采近30/60/90天」补齐历史订单。
+      </small>}
+    </div>
+  </section>;
+}
+
 function Sparkline({product}: {product: TrackingProduct}) {
   const values = (product.sparkline || []).map(point => point.orders);
   const max = Math.max(1, ...values);
@@ -169,6 +244,9 @@ interface RowProps {
 }
 function ProductRow({product: p, selected, toggle, onMark, open, threshold}: RowProps) {
   const [saving, setSaving] = useState(false);
+  const orders = rangeOrders(p);
+  const units = rangeUnits(p);
+  const average = p.rangeAvgOrderPrice === undefined ? p.avgOrderPrice7d ?? null : p.rangeAvgOrderPrice;
   async function change(patch: MarkPatch, message: string) {
     setSaving(true);
     try { await onMark(patch, message); } finally { setSaving(false); }
@@ -194,8 +272,10 @@ function ProductRow({product: p, selected, toggle, onMark, open, threshold}: Row
       {p.mark.custom_label && <span className="track-badge">{p.mark.custom_label}</span>}
     </div>
     <div className="tracking-row-data">
-      <div><span>最新日均出单价 <b>{money(p.latestOrderPrice)}</b></span><small>近7日加权均价 {money(p.avgOrderPrice7d)}</small></div>
-      <div><span>今日 <b>{p.todayOrders}</b> · 昨日 {p.yesterdayOrders}</span><small>近7日 {p.orders7d} 单 · 峰值 {p.peakDayOrders} 单</small></div>
+      <div><span>区间出单 <b>{orders} 单</b>{units !== orders && ' · ' + units + ' 件'}</span>
+        <small>今日 {p.todayOrders} · 昨日 {p.yesterdayOrders} · 峰值 {p.peakDayOrders} 单</small></div>
+      <div><span>区间销售额 (GMV) <b>{orders > 0 && p.rangePricedOrders === 0 ? '待补价' : money(rangeGmv(p))}</b></span>
+        <small>{average == null ? '最新均价 ' + money(p.latestOrderPrice) : '区间均价 ' + money(average)}</small></div>
       <div><Sparkline product={p}/><small>近14天出单趋势</small></div>
       <div><span>最低可售库存 {p.minAvailableStock ?? '—'}</span>
         {(p.hasLowStock || p.hasLowActivityStock) && <small className="track-stock-low">{[p.hasLowStock && '店铺', p.hasLowActivityStock && '活动'].filter(Boolean).join(' / ')}库存 &lt; {p.stockThreshold ?? threshold}</small>}
@@ -214,15 +294,16 @@ function ProductRow({product: p, selected, toggle, onMark, open, threshold}: Row
   </article>;
 }
 
-function TrackingList({overview, open, onMark}: {
+function TrackingList({overview, pending, onDates, open, onMark}: {
   overview: TrackingOverview; open: (spu: string) => void;
+  pending: boolean; onDates: (dates: TrackingDates) => void;
   onMark: (spu: string, patch: MarkPatch, message: string) => Promise<void>;
 }) {
   const [view, setView] = useState<keyof typeof views>('all');
   const [stage, setStage] = useState('');
   const [category, setCategory] = useState('');
   const [lowOnly, setLowOnly] = useState(false);
-  const [sort, setSort] = useState<keyof typeof sortOptions>('priority');
+  const [sort, setSort] = useState<keyof typeof sortOptions>('orders');
   const [search, setSearch] = useState('');
   const categories = useMemo(() => [...new Set(overview.products.map(categoryOf))].sort((a, b) => a.localeCompare(b, 'zh')), [overview.products]);
   const rows = useMemo(() => {
@@ -236,29 +317,33 @@ function TrackingList({overview, open, onMark}: {
     }).sort((a, b) => {
       let difference = 0;
       switch (sort) {
-        case 'priority': difference = Number(b.mark.pinned) - Number(a.mark.pinned) || Number(b.isHot) - Number(a.isHot) || b.orders7d - a.orders7d; break;
-        case 'orders7d':
-        case 'todayOrders': difference = b[sort] - a[sort]; break;
+        case 'orders': difference = rangeOrders(b) - rangeOrders(a) || rangeGmv(b) - rangeGmv(a) || rangeUnits(b) - rangeUnits(a); break;
+        case 'gmv': difference = rangeGmv(b) - rangeGmv(a) || rangeOrders(b) - rangeOrders(a) || rangeUnits(b) - rangeUnits(a); break;
         case 'drop': difference = (b.decline.dropPct ?? -Infinity) - (a.decline.dropPct ?? -Infinity); break;
         case 'age': difference = (a.productAgeDays ?? Infinity) - (b.productAgeDays ?? Infinity); break;
-        case 'price': difference = (b.avgOrderPrice7d ?? -Infinity) - (a.avgOrderPrice7d ?? -Infinity); break;
       }
       return difference || a.spuId.localeCompare(b.spuId);
     });
   }, [overview.products, view, stage, category, lowOnly, sort, search]);
-  const selection = useBatchSelection(rows, JSON.stringify([overview.mallId, view, stage, category, lowOnly, sort, search]), rowKey);
+  const selection = useBatchSelection(rows, JSON.stringify([
+    overview.mallId, overview.dateRange?.startDate, overview.dateRange?.endDate, view, stage, category, lowOnly, sort, search,
+  ]), rowKey);
   return <section className="tracking-list" aria-label="单品追踪列表">
     <div className="tracking-views" role="group" aria-label="追踪视图">
       {(Object.keys(views) as (keyof typeof views)[]).map(key => <Button key={key} size="sm" variant={view === key ? 'default' : 'outline'}
         aria-pressed={view === key} onClick={() => setView(key)}>{views[key]}</Button>)}
+    </div>
+    <TrackingDateFilter overview={overview} pending={pending} onDates={onDates}/>
+    <div className="tracking-sort" role="group" aria-label="排序方式">
+      <span>排序方式</span>
+      {(Object.keys(sortOptions) as (keyof typeof sortOptions)[]).map(key => <Button key={key} size="sm"
+        variant={sort === key ? 'default' : 'outline'} aria-pressed={sort === key} onClick={() => setSort(key)}>{sortOptions[key]}</Button>)}
     </div>
     <div className="tracking-filters">
       <label>生命周期<select value={stage} onChange={e => setStage(e.target.value)}><option value="">全部阶段</option>
         {Object.entries(stages).map(([key, label]) => <option value={key} key={key}>{label}</option>)}</select></label>
       <label>类目<select value={category} onChange={e => setCategory(e.target.value)}><option value="">全部类目</option>
         {categories.map(label => <option key={label}>{label}</option>)}</select></label>
-      <label>排序<select value={sort} onChange={e => setSort(e.target.value as keyof typeof sortOptions)}>
-        {Object.entries(sortOptions).map(([key, label]) => <option value={key} key={key}>{label}</option>)}</select></label>
       <label className="tracking-search">搜索<input type="search" value={search} onChange={e => setSearch(e.target.value)} placeholder="SPU / SKC / 标题 / 备注"/></label>
       <Button size="sm" variant={lowOnly ? 'default' : 'outline'} aria-pressed={lowOnly} onClick={() => setLowOnly(!lowOnly)}>仅看低库存（&lt; {overview.settings.low_stock_threshold}）</Button>
     </div>
@@ -277,11 +362,17 @@ interface TrackingProps {
   onFocusConsumed?: () => void;
 }
 
-export default function ProductTracking({mall, clientId, focusSpu, onFocusConsumed}: TrackingProps) {
+export default function ProductTracking(props: TrackingProps) {
+  return <ShopTracking key={props.mall} {...props}/>;
+}
+
+function ShopTracking({mall, clientId, focusSpu, onFocusConsumed}: TrackingProps) {
   const [overview, setOverview] = useState<TrackingOverview | null>(null);
   const [error, setError] = useState('');
+  const [pending, setPending] = useState(false);
   const [spu, setSpu] = useState('');
   const active = useRef<AbortController | null>(null);
+  const requestedDates = useRef<TrackingDates | null>(null);
   const mounted = useRef(false);
   const reload = useCallback(async () => {
     if (!mall || !mounted.current) return;
@@ -289,13 +380,20 @@ export default function ProductTracking({mall, clientId, focusSpu, onFocusConsum
     const controller = new AbortController();
     active.current = controller;
     setError('');
+    const query = new URLSearchParams({mall_id: mall});
+    if (requestedDates.current) {
+      query.set('start_date', requestedDates.current.startDate);
+      query.set('end_date', requestedDates.current.endDate);
+    }
     try {
-      const response = await fetch('/api/tracking/overview?mall_id=' + encodeURIComponent(mall), {cache: 'no-store', signal: controller.signal});
+      const response = await fetch('/api/tracking/overview?' + query, {cache: 'no-store', signal: controller.signal});
       const data = await response.json() as TrackingOverview & {error?: string};
       if (!response.ok || !data.success || data.mallId !== mall || !Array.isArray(data.products)) throw Error(data.error || '追踪数据暂不可用');
       if (!controller.signal.aborted) setOverview(data);
     } catch (e) {
       if (!controller.signal.aborted) setError(reason(e));
+    } finally {
+      if (!controller.signal.aborted) setPending(false);
     }
   }, [mall]);
   useEffect(() => {
@@ -309,6 +407,11 @@ export default function ProductTracking({mall, clientId, focusSpu, onFocusConsum
       onFocusConsumed?.();
     }
   }, [focusSpu, mall, onFocusConsumed]);
+  function selectDates(dates: TrackingDates) {
+    requestedDates.current = dates;
+    setPending(true);
+    void reload();
+  }
   async function mark(id: string, patch: MarkPatch, message: string) {
     try {
       await post('/api/tracking/mark', {mall_id: mall, spu_id: id, ...patch});
@@ -328,7 +431,7 @@ export default function ProductTracking({mall, clientId, focusSpu, onFocusConsum
       <OrderCollection mall={mall} clientId={clientId} onUpdated={reload}/>
       {overview?.mallId === mall && <>
         <RuleSettings mall={mall} settings={overview.settings} onSaved={reload}/>
-        <TrackingList overview={overview} open={setSpu} onMark={mark}/>
+        <TrackingList overview={overview} pending={pending} onDates={selectDates} open={setSpu} onMark={mark}/>
       </>}
       {spu && <ProductTrackingDetail key={spu} mall={mall} spuId={spu} onClose={() => setSpu('')} onSaved={reload}/>}
     </>}

@@ -15,6 +15,7 @@ import product_operations
 
 BEIJING = timezone(timedelta(hours=8))
 DAY = timedelta(days=1)
+MAX_RANGE_DAYS = 366
 RECENT_ORDER_DAYS = 90
 SETTING_RANGES = {
     "new_product_days": (30, 7, 180),
@@ -393,16 +394,19 @@ def _badge(product, sales, complete, today, settings, mark):
     else:
         stage = "new" if is_new else "no_orders"
     priced_days = [day for day in sorted(sales, reverse=True) if sales[day].priced_rows]
+    week_sales = [sales[day] for day in _window(today, 7) if day in sales]
     peak_day = max(sorted(sales), key=lambda d: sales[d].rows) if sales else None
     return {"isHot": is_hot, "autoHot": hot, "hotSource": hot_source, "isNew": is_new,
             "trackingStage": stage, "trackingStageLabel": STAGE_LABELS[stage],
             "mark": mark, "decline": decline,
             "todayOrders": _count(sales, today), "yesterdayOrders": _count(sales, today - DAY),
             "orders3d": sum(_count(sales, d) for d in _window(today, 3)),
-            "orders7d": sum(_count(sales, d) for d in _window(today, 7)),
-            "units7d": sum(sales[d].units for d in _window(today, 7) if d in sales),
+            "orders7d": sum(row.rows for row in week_sales),
+            "units7d": sum(row.units for row in week_sales),
+            "gmv7d": _money(sum((row.amount for row in week_sales), Decimal(0))),
             "totalOrders": sum(row.rows for row in sales.values()),
             "totalUnits": sum(row.units for row in sales.values()),
+            "totalGmv": _money(sum((row.amount for row in sales.values()), Decimal(0))),
             "peakDayOrders": sales[peak_day].rows if peak_day else 0,
             "peakOrderDate": peak_day.isoformat() if peak_day else None,
             "latestOrderPrice": sales[priced_days[0]].average() if priced_days else None,
@@ -452,10 +456,33 @@ def _sparkline(sales, flow, today, length=14):
     return points
 
 
-def overview(connect, mall, now=None):
+def _overview_range(today, start_date, end_date):
+    if start_date in (None, "") and end_date in (None, ""):
+        return today - 6 * DAY, today, True
+    if start_date in (None, "") or end_date in (None, ""):
+        raise ValueError("请同时提供开始日期和结束日期")
+
+    days = []
+    for label, value in (("开始日期", start_date), ("结束日期", end_date)):
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            raise ValueError(f"{label}格式须为 YYYY-MM-DD")
+        try:
+            days.append(date.fromisoformat(value))
+        except ValueError:
+            raise ValueError(f"{label}不是有效的日历日期") from None
+    start, end = days
+    if start > end:
+        raise ValueError("开始日期不能晚于结束日期")
+    if (end - start).days + 1 > MAX_RANGE_DAYS:
+        raise ValueError(f"统计区间最多为 {MAX_RANGE_DAYS} 天")
+    return start, end, False
+
+
+def overview(connect, mall, now=None, start_date=None, end_date=None):
     mall = _identifier(mall, "店铺")
     now = now or datetime.now(timezone.utc)
     today = now.astimezone(BEIJING).date()
+    range_start, range_end, is_default = _overview_range(today, start_date, end_date)
     with connect() as db:
         if not db.in_transaction:
             db.execute("BEGIN")
@@ -472,16 +499,34 @@ def overview(connect, mall, now=None):
         spu_sales = sales.get(spu, {})
         spu_flow = flow_by_spu.get(spu, {})
         badge = _badge(product, spu_sales, complete, today, settings, marks.get(spu, EMPTY_MARK))
+        selected = [row for day, row in spu_sales.items() if range_start <= day <= range_end]
+        range_sales = Sales(
+            rows=sum(row.rows for row in selected),
+            units=sum(row.units for row in selected),
+            priced_rows=sum(row.priced_rows for row in selected),
+            priced_units=sum(row.priced_units for row in selected),
+            amount=sum((row.amount for row in selected), Decimal(0)),
+        )
         products.append({**_identity(product), **badge,
+                         "rangeOrders": range_sales.rows, "rangeUnits": range_sales.units,
+                         "rangeGmv": _money(range_sales.amount), "rangePricedOrders": range_sales.priced_rows,
+                         "rangeAvgOrderPrice": range_sales.average(),
                          "sparkline": _sparkline(spu_sales, spu_flow, today)})
-    products.sort(key=lambda p: (not p["mark"]["pinned"], not p["isHot"], -p["orders7d"], p["spuId"]))
+    products.sort(key=lambda p: (-p["rangeOrders"], -p["rangeGmv"], -p["rangeUnits"], p["spuId"]))
+    total_range_amount = sum((row.amount for day, row in store.items() if range_start <= day <= range_end),
+                             Decimal(0))
+    date_range = {"startDate": range_start.isoformat(), "endDate": range_end.isoformat(),
+                  "days": (range_end - range_start).days + 1, "isDefault": is_default,
+                  "availableStartDate": summary["orderStartDate"], "availableEndDate": summary["orderEndDate"],
+                  "totalOrders": sum(p["rangeOrders"] for p in products),
+                  "totalUnits": sum(p["rangeUnits"] for p in products), "totalGmv": _money(total_range_amount)}
     recent_window = list(_window(today - DAY, 10))
     verified_recent_days = sum(day in complete for day in recent_window)
     return {"success": True, "mallId": mall, "generatedAt": now.isoformat(), "settings": settings,
             "products": products, "stageCounts": dict(Counter(p["trackingStage"] for p in products)),
             "declineWindowCoverage": {"verifiedDays": verified_recent_days, "requiredDays": 10,
                                       "ready": verified_recent_days == 10},
-            "storeDailyPriceSeries": series, "storePriceSummary": summary}
+            "storeDailyPriceSeries": series, "storePriceSummary": summary, "dateRange": date_range}
 
 
 def _milestones(product, sales, flow, settings):

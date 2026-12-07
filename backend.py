@@ -527,7 +527,8 @@ class Handler(BaseHTTPRequestHandler):
     mall=sync_audit.validated_mall(query)
     if url.path=='/api/tracking/product':
      return self.reply(product_tracking.product_detail(connect,mall,query.get('spu_id','')))
-    return self.reply(product_tracking.overview(connect,mall))
+    return self.reply(product_tracking.overview(connect,mall,start_date=query.get('start_date'),
+                                                end_date=query.get('end_date')))
    except ValueError as e:return self.reply({'error':str(e)},400)
   if url.path=='/api/features/product-status':
    try:return self.reply(product_operations.state(connect,parse_qs(url.query).get('mall_id',[''])[0]))

@@ -523,7 +523,7 @@ function batchProduct(index, fields = {}) {
     rows:[{spec:'60.21*39.86cm', id:String(730000000000 + index * 10)}], ...fields};
 }
 
-async function withBatchPage(products, callback, bridge) {
+async function withBatchPage(products, callback, bridge, {splitList, nestedDialog, clock} = {}) {
   const {chromium} = require(playwrightPath);
   const browser = await chromium.launch({executablePath:executable,headless:true});
   try {
@@ -531,6 +531,7 @@ async function withBatchPage(products, callback, bridge) {
     const messages = [];
     const pageErrors = [];
     page.on('pageerror', error => pageErrors.push(error.message));
+    if (clock) await page.clock.install();
     await page.route('**/*', route => route.request().url() === batchUrl ? route.fulfill({
       contentType:'text/html', body:`<meta charset="utf-8"><style>
         [hidden]{display:none!important}
@@ -538,7 +539,12 @@ async function withBatchPage(products, callback, bridge) {
         #drawer td{padding:4px} #drawer input,#drawer textarea{width:85px}
         #popups{position:fixed;top:42px;left:660px;z-index:20;background:white}
         #notice{position:fixed;left:520px;top:5px;background:white}
-      </style><table id="list"><thead><tr><th>商品信息</th><th>SKC属性</th><th>SKU属性集</th><th>操作</th></tr></thead><tbody></tbody></table>
+        .split-list{display:flex;align-items:flex-start}
+        .split-list table{border-collapse:collapse}
+        .split-list td,.split-list th{padding:0}
+        .split-list tr:not(.measure){height:68px}
+        .split-list .measure{height:0}
+      </style><div id="product-list"><table id="list"><thead><tr><th>商品信息</th><th>SKC属性</th><th>SKU属性集</th><th>操作</th></tr></thead><tbody></tbody></table></div>
       <div id="loading" class="beast-loading-spinning" hidden>加载中</div>
       <div id="unrelated"><span>另一个已有提示</span><button id="unrelated-confirm">确认</button><button>取消</button></div>
       <section id="drawer" hidden><header><h2>查看并确认申报价格</h2><button data-testid="beast-core-icon-close" aria-label="关闭">×</button></header>
@@ -552,29 +558,52 @@ async function withBatchPage(products, callback, bridge) {
         {ok:true, mall_id:'111', price_presets:[preset], active_preset:preset.name} : {ok:true});
     });
     await page.goto(batchUrl);
-    await page.evaluate(({products,native}) => {
+    await page.evaluate(({products,native,splitList,nestedDialog}) => {
       window.chrome.runtime = {sendMessage:window.batchBridge};
       const list = document.querySelector('#list tbody');
+      const listContainer = document.querySelector('#product-list');
       const drawer = document.querySelector('#drawer');
       const content = document.querySelector('#drawer-content');
       const submit = document.querySelector('#submit');
       const loading = document.querySelector('#loading');
       const popups = document.querySelector('#popups');
       const notice = document.querySelector('#notice');
+      if (nestedDialog) {
+        drawer.classList.add('DRW_outerWrapper');
+        const body = document.createElement('div');
+        body.setAttribute('role','dialog');
+        body.append(content, submit.parentElement);
+        drawer.append(body);
+        drawer.querySelector('[aria-label="关闭"]').hidden = true;
+      } else drawer.setAttribute('role','dialog');
+      let fixedRows;
+      if (splitList) {
+        listContainer.classList.add('split-list');
+        document.querySelector('#list th:last-child').remove();
+        listContainer.insertAdjacentHTML('beforeend','<table id="fixed-operations"><thead><tr><th>操作</th></tr></thead><tbody></tbody></table>');
+        fixedRows = listContainer.querySelector('#fixed-operations tbody');
+      }
       const timeline = window.batchTimeline = [];
+      const openCounts = new Map();
       let current;
       const stamp = (event, extra) => timeline.push({event, skc:current?.skc, ...extra});
+      const triggerCell = item => `<td><button data-open="${item.skc}">查看并确认申报价格</button></td>`;
       function renderList() {
-        list.innerHTML = products.map(item => `<tr><td><div data-product-title="${item.title}">${item.title}</div>
+        const mainProducts = splitList === 'keyed' ? [...products].reverse() : products;
+        const mainRows = mainProducts.map(item => `<tr ${splitList === 'keyed' ? `data-row-key="${item.skc}"` : ''}><td><div data-product-title="${item.title}">${item.title}</div>
           ${item.category ? `<div title="${item.categoryPath || ''}"><span>${item.category}</span></div>` : ''}
-          <div>SPU: ${item.spu}</div>${item.extraInfo || ''}</td>
-          <td>${item.skc}</td><td>${item.rows.map(row => `<div><span>${row.id}</span><span>${row.spec}</span><span>货号: ${row.skuCode || '-'}</span></div>`).join('')}</td>
-          <td><button data-open="${item.skc}">查看并确认申报价格</button></td></tr>`).join('');
+          <div>${item.hideListIdentity ? '' : `SPU: ${item.spu}`}</div>${item.extraInfo || ''}</td>
+          <td>${item.hideListIdentity ? '' : item.listSkcHtml || item.skc}</td><td>${item.rows.map(row => `<div><span>${row.id}</span><span>${row.spec}</span><span>货号: ${row.skuCode || '-'}</span></div>`).join('')}</td>
+          ${splitList ? '' : triggerCell(item)}</tr>`).join('');
+        // Keep slot heights equal while including rows that must not count toward the index.
+        list.innerHTML = splitList === 'aligned' ? '<tr class="measure"><td></td></tr><tr><th>主表</th></tr>' + mainRows : mainRows;
+        if (fixedRows) fixedRows.innerHTML = (splitList === 'aligned' ? '<tr><th>操作列表</th></tr>' : '') +
+          products.map(item => `<tr ${splitList === 'keyed' ? `data-key="${item.skc}"` : ''}>${triggerCell(item)}</tr>`).join('');
       }
       function renderDrawer() {
         const labels = ['SKU属性集','站点','改价次数','原申报价格','调整后申报价格','操作','新申报价格',
           current.extraLabel || '同类商品信息参考'];
-        content.innerHTML = `<p>SKC: ${current.skc}</p><table><thead><tr>${labels.map(label => '<th>' + label + '</th>').join('')}</tr></thead>
+        content.innerHTML = `${current.drawerSkcHtml ?? `<p>SKC: ${current.skc}</p>`}<table><thead><tr>${labels.map(label => '<th>' + label + '</th>').join('')}</tr></thead>
           <tbody>${current.rows.map(row => `<tr><td>${row.spec}</td><td>${row.site || '美国站'}</td>
             <td>${row.adjustCount ?? '2'}</td><td>${row.original ?? '75.00'}</td><td>${row.platform ?? '49.00'}</td>
             <td>${native}</td><td><input data-price disabled></td><td>${row.extra || ''}</td></tr>`).join('')}</tbody></table>`;
@@ -591,12 +620,17 @@ async function withBatchPage(products, callback, bridge) {
         notice.hidden = true;
         if (submitted) {
           if (!current.noToast) error('已提交');
-          loading.hidden = false;
-          setTimeout(() => {
-            renderList();
-            loading.hidden = true;
-            stamp('refresh-done');
-          }, 480);
+          const refresh = () => {
+            loading.hidden = false;
+            stamp('refresh-start');
+            setTimeout(() => {
+              renderList();
+              loading.hidden = true;
+              stamp('refresh-done');
+            }, 480);
+          };
+          if (current.refreshDelay) setTimeout(refresh, current.refreshDelay);
+          else refresh();
         }
       }
       function popup(label, onConfirm, onCancel, className = 'beast-popover') {
@@ -626,13 +660,21 @@ async function withBatchPage(products, callback, bridge) {
         popups.append(box);
       }
       renderList();
-      list.onclick = event => {
+      listContainer.onclick = event => {
         const trigger = event.target.closest('[data-open]');
         if (!trigger) return;
         current = products.find(item => item.skc === trigger.dataset.open);
         stamp('opened', {loading:!loading.hidden});
+        const count = (openCounts.get(current.skc) || 0) + 1;
+        openCounts.set(current.skc,count);
         popups.replaceChildren();
         notice.hidden = true;
+        if (count <= (current.dropClicks || 0)) {
+          loading.hidden = false;
+          renderList();
+          setTimeout(() => { loading.hidden = true; }, 350);
+          return;
+        }
         const open = () => {
           if (current.openNotice) {
             openingNotice(current.openNotice);
@@ -640,11 +682,12 @@ async function withBatchPage(products, callback, bridge) {
           }
           drawer.hidden = false;
           if (current.loadDelay) {
-            content.innerHTML = '<div aria-busy="true">加载中</div>';
+            content.innerHTML = (current.drawerSkcHtml || '') + '<div aria-busy="true">加载中</div>';
             setTimeout(renderDrawer, current.loadDelay);
           } else renderDrawer();
         };
-        if (current.openDelay) setTimeout(open, current.openDelay);
+        if (current.holdOpen) window.finishBatchOpen = open;
+        else if (current.openDelay) setTimeout(open, current.openDelay);
         else open();
       };
       function cancelDrawer() {
@@ -680,7 +723,10 @@ async function withBatchPage(products, callback, bridge) {
           else settle();
         };
         switch (current.submitMode) {
-          case 'direct': close(true); break;
+          case 'direct':
+            if (current.submitDelay) setTimeout(() => close(true),current.submitDelay);
+            else close(true);
+            break;
           case 'limit': error('请求过于频繁，请稍后重试'); break;
           case 'error-close': error('提交失败：参数错误'); drawer.hidden = true; break;
           case 'ambiguous':
@@ -691,7 +737,7 @@ async function withBatchPage(products, callback, bridge) {
             popup(`确认提交${current.rows.length}项 · 共1个站点 · 美国站：${current.rows.length}项`, confirm);
         }
       };
-    }, {products, native});
+    }, {products, native, splitList, nestedDialog});
     await page.addScriptTag({content:source});
     await page.locator('#wbPriceReviewFab .pr-fab').click();
     try {
@@ -1147,6 +1193,8 @@ test('browser auto pauses on multiple new confirmations and the copied diagnosti
         Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:data => {window.copiedDiagnostic = data;}}});
       });
       await page.locator(batchButton('start')).click();
+      await page.waitForFunction(() => window.batchTimeline.some(event => event.event === 'submit-click'));
+      await page.clock.fastForward(12500);
       await waitBatchText(page,/提交结果未确认/);
       assert.equal(await page.locator(batchButton('pause')).textContent(),'继续');
       assert.deepEqual((await readTimeline()).filter(item => /confirm|opened/.test(item.event)).map(item => item.event),['opened']);
@@ -1162,7 +1210,7 @@ test('browser auto pauses on multiple new confirmations and the copied diagnosti
         assert.deepEqual(popup.buttons.map(button => button.text),['确认','取消']);
       }
       await page.locator(batchButton('stop')).click();
-    });
+    }, undefined, {clock:true});
   });
 
 test('browser auto records per-product errors, cancels the owned popup, and pauses on rate limiting',
@@ -1281,3 +1329,158 @@ test('browser synthetic clicks cannot start a batch or capture a standalone subm
       assert.equal(records().length,0);
     });
   });
+
+test('browser accepts a complete numeric title with two or three visible SKC fragments', batchBrowser, async () => {
+  const products = [
+    batchProduct(32, {skc:'488007216738', hideListIdentity:true, submitMode:'direct',
+      drawerSkcHtml:'<p title="488007216738">SKC: 4880072167<br>38...</p>'}),
+    batchProduct(33, {skc:'488007216739', hideListIdentity:true, submitMode:'direct',
+      drawerSkcHtml:'<p title="488007216739">SKC: 4880<br>072167<br>39...</p>'}),
+  ];
+  await withBatchPage(products, async ({page,records}) => {
+    await page.locator(batchButton('start')).click();
+    await finishBatch(page);
+    assert.deepEqual(records().map(record => record.body.skc_id),products.map(item => item.skc));
+  });
+});
+
+test('browser recovers a multi-line drawer prefix from a folded background SKC cell', batchBrowser, async () => {
+  const item = batchProduct(34, {skc:'488007216738', listSkcHtml:'SKC: 4880<br>0721<br>6738',
+    drawerSkcHtml:'<p>SKC: 4880<br>0721<br>67...</p>'});
+  await withBatchPage([item], async ({page}) => {
+    await page.locator('[data-open]').evaluate(button => button.click());
+    const product = page.locator('#wbPriceReview [data-product]');
+    await product.getByText(`${item.title} · SPU ${item.spu} · SKC ${item.skc}`,{exact:true}).waitFor();
+  });
+});
+
+for (const splitList of ['keyed','aligned']) {
+  test(`browser resolves ${splitList} Beast fixed-column entry identity before a drawer exists`, batchBrowser, async () => {
+    const blocked = batchProduct(35, {openNotice:{prompt:'请至少选择 1 个申报价格状态为【待卖家确认】的商品',className:'MDL_wrap'}});
+    const next = batchProduct(36, {submitMode:'direct'});
+    await withBatchPage([blocked,next], async ({page,records,readTimeline}) => {
+      await page.locator(batchButton('start')).click();
+      await finishBatch(page);
+      const manual = await page.locator(batchButton('manual')).innerText();
+      assert.match(manual,new RegExp(`SKC ${blocked.skc} · ${blocked.title}`));
+      assert.doesNotMatch(manual,/商品编号待核对/);
+      assert.deepEqual(records().map(record => [record.body.skc_id,record.body.spu_id]),[[next.skc,next.spu]]);
+      assert.deepEqual((await readTimeline()).filter(event => event.event === 'opened').map(event => event.skc),
+        [blocked.skc,next.skc]);
+    }, undefined, {splitList});
+  });
+}
+
+test('browser refuses to assign a split entry when aligned sibling tables disagree on SKC', batchBrowser, async () => {
+  const blocked = batchProduct(37, {openNotice:{prompt:'请至少选择 1 个申报价格状态为【待卖家确认】的商品',className:'MDL_wrap',staysOpen:true}});
+  await withBatchPage([blocked], async ({page,records}) => {
+    await page.evaluate(() => {
+      const conflicting = document.querySelector('#list').cloneNode(true);
+      conflicting.removeAttribute('id');
+      conflicting.querySelector('tr:last-child td:nth-child(2)').textContent = '488007216739';
+      document.querySelector('#product-list').append(conflicting);
+    });
+    await page.locator(batchButton('start')).click();
+    await page.locator(batchButton('manual')).getByText('商品编号待核对',{exact:true}).waitFor();
+    assert.equal(records().length,0);
+    await page.locator(batchButton('stop')).click();
+  }, undefined, {splitList:'aligned'});
+});
+
+test('browser retries the same detached SKC once, tolerates a slow drawer, and waits for late list loading', batchBrowser, async () => {
+  const slow = batchProduct(38, {dropClicks:1, openDelay:1100, loadDelay:1250, submitMode:'direct', refreshDelay:850});
+  const next = batchProduct(39, {submitMode:'direct'});
+  await withBatchPage([slow,next], async ({page,records,readTimeline}) => {
+    await page.locator(batchButton('start')).click();
+    await finishBatch(page);
+    const timeline = await readTimeline();
+    assert.deepEqual(timeline.filter(event => event.event === 'opened').map(event => [event.skc,event.loading]),
+      [[slow.skc,false],[slow.skc,false],[next.skc,false]]);
+    assert.ok(timeline.findIndex(event => event.event === 'refresh-done' && event.skc === slow.skc) <
+      timeline.findIndex(event => event.event === 'opened' && event.skc === next.skc));
+    assert.deepEqual(records().map(record => record.body.skc_id),[slow.skc,next.skc]);
+  }, undefined, {splitList:'keyed'});
+});
+
+test('browser rescans without recording a failure after both attempts to open one SKC are dropped', batchBrowser, async () => {
+  const dropped = batchProduct(40, {dropClicks:2});
+  const next = batchProduct(41, {submitMode:'direct'});
+  await withBatchPage([dropped,next], async ({page,records,readTimeline}) => {
+    await page.locator(batchButton('start')).click();
+    await finishBatch(page);
+    assert.deepEqual((await readTimeline()).filter(event => event.event === 'opened').map(event => event.skc),
+      [dropped.skc,dropped.skc,next.skc]);
+    assert.deepEqual(records().map(record => record.body.skc_id),[next.skc]);
+    assert.match(await page.locator(batchButton('summary')).innerText(),/已提交 1 · 待人工跳过 0 · 失败 0/);
+  });
+});
+
+test('browser closes the nested drawer dialog with its own Cancel and submits the next product', batchBrowser, async () => {
+  const skipped = batchProduct(42, {rows:[{id:'730000000420',spec:'无法匹配的规格'}]});
+  const next = batchProduct(43, {submitMode:'direct'});
+  await withBatchPage([skipped,next], async ({page,records,readTimeline}) => {
+    await page.locator(batchButton('start')).click();
+    await finishBatch(page);
+    assert.deepEqual((await readTimeline()).filter(event => event.skc === skipped.skc).map(event => event.event),
+      ['opened','cancel-click','closed-cancel']);
+    assert.deepEqual(records().map(record => record.body.skc_id),[next.skc]);
+  }, undefined, {nestedDialog:true});
+});
+
+test('browser shows a read-only preset preview after the batch pauses with an open drawer', batchBrowser, async () => {
+  const item = batchProduct(44);
+  let rejected = false;
+  await withBatchPage([item], async ({page,records,messages,readTimeline}) => {
+    await page.locator(batchButton('start')).click();
+    await waitBatchText(page,/测试预设读取失败/);
+    const panel = page.locator('#wbPriceReview');
+    await panel.locator('ol').getByText(/重新调整报价 ¥70\.34/).waitFor();
+    assert.equal(await page.locator(batchButton('pause')).textContent(),'继续');
+    assert.doesNotMatch(await panel.locator('select').textContent(),/暂无可用预设/);
+    for (const control of ['[data-fill]','[data-sync]','select']) assert.equal(await panel.locator(control).isDisabled(),true);
+    assert.equal(messages.filter(message => message.skc_id === item.skc && message.mall_id === '111').length,2);
+    assert.deepEqual((await readTimeline()).map(event => event.event),['opened']);
+    assert.equal(records().length,0);
+  }, message => {
+    if (!rejected && message.skc_id === item.skc) {
+      rejected = true;
+      return {ok:false,error:'测试预设读取失败'};
+    }
+  });
+});
+
+test('browser distinguishes missing, loading, unidentified and malformed drawers at the opening deadline', batchBrowser, async t => {
+  const cases = [
+    [{holdOpen:true},'等待核价抽屉打开超时'],
+    [{loadDelay:60000,hideListIdentity:true,drawerSkcHtml:'<p data-product-title="Polar Bears">SPU: 44153794872 · SKC: 488007216738</p>'},'核价抽屉加载超时','SKC 488007216738 · Polar Bears'],
+    [{hideListIdentity:true,drawerSkcHtml:'<p>SKC: 4880<br>0721<br>67...</p>'},'未识别到核价抽屉的完整 SKC'],
+    [{hideListIdentity:true,drawerSkcHtml:'<p data-product-title="Polar Bears">SPU: 44153794872 · SKC: 488007216738</p>',extraLabel:'原申报价格(CNY)'},
+      '尚未识别核价表头，请等待弹窗加载或复制结构诊断','SKC 488007216738 · Polar Bears'],
+  ];
+  for (const [fields,reason,identity] of cases) await t.test(reason, async () => {
+    await withBatchPage([batchProduct(45,fields)], async ({page,records}) => {
+      await page.locator(batchButton('start')).click();
+      await page.waitForFunction(() => window.batchTimeline.some(event => event.event === 'opened'));
+      await page.clock.fastForward(15100);
+      const manual = page.locator(batchButton('manual'));
+      await manual.getByText(reason,{exact:true}).waitFor({timeout:3500});
+      if (identity) assert.match(await manual.innerText(),new RegExp(identity));
+      assert.equal(records().length,0);
+    }, undefined, {clock:true});
+  });
+});
+
+test('browser takes a final drawer reading at the deadline and accepts a submission response after eight seconds', batchBrowser, async () => {
+  const item = batchProduct(46,{holdOpen:true,submitMode:'direct',submitDelay:9000});
+  await withBatchPage([item], async ({page,records}) => {
+    await page.locator(batchButton('start')).click();
+    await page.waitForFunction(() => window.finishBatchOpen);
+    await page.clock.runFor(14800);
+    await page.evaluate(() => window.finishBatchOpen());
+    await page.clock.fastForward(300);
+    await page.waitForFunction(() => window.batchTimeline.some(event => event.event === 'submit-click'));
+    await page.clock.fastForward(9100);
+    await finishBatch(page);
+    assert.deepEqual(records().map(record => record.body.skc_id),[item.skc]);
+  }, undefined, {clock:true});
+});
