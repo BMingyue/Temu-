@@ -47,6 +47,15 @@ const inventory = [products[1], products[2]].map(p => ({
 }));
 const daily = [-2, -1, 0].map((offset, i) => ({date: day(offset), orderCount: 4, unitCount: 5, totalAmount: 150,
   observedOrderCount: 4, unpricedOrderCount: 0, avgOrderPrice: 36.5 + i, adsOrderCount: 4, adsAvgOrderPrice: 40.25 + i}));
+const milestones = [
+  {date: day(-38), kind: 'created', label: '商品创建'},
+  {date: day(-32), kind: 'site_join', label: '商品加站'},
+  {date: day(-32), kind: 'first_flow', label: '首次观察到流量'},
+  {date: day(-10), kind: 'first_order', label: '首次破零出单'},
+  {date: day(-8), kind: 'units_10', label: '累计出单破 10 件'},
+  {date: day(-3), kind: 'first_hot', label: '首次达爆品阈值'},
+  {date: day(-1), kind: 'peak_orders', label: '单日出单峰值 12 笔'},
+];
 const storePriceSummary = {todayAvgOrderPrice: 38.5, yesterdayAvgOrderPrice: 37.5, changeAmount: 1, changePct: 2.67,
   avgOrderPrice7d: 36, avgOrderPrice30d: 35, adsTodayAvgOrderPrice: 42.25, adsYesterdayAvgOrderPrice: 41.25,
   adsChangeAmount: 1, adsChangePct: 2.42, adsAvgOrderPrice7d: 40, adsAvgOrderPrice30d: 39,
@@ -56,6 +65,7 @@ const control = {clients: {ui: {client_id: 'ui', mall_id: mall, store_name: shop
 const detailsRead = [], errors = [], external = [];
 const overviewRead = [];
 let releaseOverview;
+let milestoneOverride;
 const yesterdayResponse = new Promise(resolve => { releaseOverview = resolve; });
 const stageOriginal = products.map(p => p.trackingStage);
 
@@ -145,7 +155,7 @@ async function mock(route) {
     detailsRead.push([shop, spu]);
     const product = products.find(p => p.spuId === spu);
     return json({success: true, mallId: shop, spuId: spu, settings, product,
-      milestones: [{date: day(-2), kind: 'first_order', label: '首次破零出单'}],
+      milestones: milestoneOverride ?? milestones,
       declineClues: product.decline.warning ? [{kind: 'exposure', label: '近3日曝光下降'}] : [],
       timeline: daily.map(row => ({...row, ordersComplete: true, orderAmount: 150, minOrderPrice: 29, maxOrderPrice: 45,
         pricedOrderCount: 4, flowDimension: 1, flow: {impressionCount: 50, clickCount: 8, clickImpressionRate: 0.16, clickOrderRatio: 0.5}}))});
@@ -204,7 +214,43 @@ async function run() {
       await page.screenshot({path: join(evidence, name), animations: 'disabled'});
     };
     const matte = () => page.evaluate(() => [...document.querySelectorAll('*')].filter(el =>
-      getComputedStyle(el).backdropFilter !== 'none').map(el => el.className));
+      [null, '::before', '::after'].some(pseudo => getComputedStyle(el, pseudo).backdropFilter !== 'none') ||
+      (el instanceof HTMLDialogElement && getComputedStyle(el, '::backdrop').backdropFilter !== 'none'))
+      .map(el => el.className));
+    const surfaceAlpha = locator => locator.evaluateAll(elements => {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 1;
+      const context = canvas.getContext('2d');
+      return elements.map(element => {
+        context.clearRect(0, 0, 1, 1);
+        context.fillStyle = getComputedStyle(element).backgroundColor;
+        context.fillRect(0, 0, 1, 1);
+        return context.getImageData(0, 0, 1, 1).data[3];
+      });
+    });
+    const fullyOpaque = async locator => {
+      const alphas = await surfaceAlpha(locator);
+      assert.ok(alphas.length && alphas.every(alpha => alpha === 255), JSON.stringify(alphas));
+    };
+    const chronicle = dialog.getByRole('list', {name: '全生命周期里程碑'});
+    const assertChronicle = async () => {
+      await dialog.getByText('共 7 个成长节点 · 历时 37 天', {exact: true}).waitFor();
+      assert.deepEqual(await chronicle.locator('li').evaluateAll(nodes => nodes.map(node => [
+        node.dataset.milestoneKind, node.dataset.milestoneTone, node.querySelector('.tracking-milestone-seal').textContent,
+        node.querySelector('time').dateTime, node.querySelector('strong').textContent,
+      ])), milestones.map((event, index) => [
+        event.kind, ['ink', 'celadon', 'celadon', 'jade', 'gold', 'cinnabar', 'peak'][index],
+        ['创', '站', '流', '破', '拾', '爆', '峰'][index], event.date, event.label,
+      ]));
+      assert.deepEqual(await chronicle.locator('.tracking-milestone-gap').allTextContents(), ['+6天', '同日', '+22天', '+2天', '+5天', '+2天']);
+    };
+    const assertDetailSurfaces = async direction => {
+      assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1), '监控详情超宽');
+      assert.equal(await chronicle.evaluate(el => getComputedStyle(el).flexDirection), direction);
+      await fullyOpaque(dialog);
+      await fullyOpaque(dialog.locator('.tracking-milestone-plaque, .tracking-milestone-seal, .tracking-mark-editor fieldset, .tracking-table-scroll, .tracking-sku-list'));
+      assert.deepEqual(await matte(), []);
+    };
     const postClick = async (locator, path) => {
       const [req] = await Promise.all([page.waitForRequest(req => req.method() === 'POST' && new URL(req.url()).pathname === path), locator.click()]);
       assert.equal(req.headers()['x-workbench'], 'local');
@@ -363,6 +409,7 @@ async function run() {
 
     await button(row('5104'), '全程监控').click();
     await dialog.getByText('首次破零出单', {exact: true}).waitFor();
+    await assertChronicle();
     await screenshot('detail-celadon.png');
     assert.equal(await dialog.getByText('近3日曝光下降', {exact: true}).count(), 1);
     await dialog.locator('.recharts-line-curve').first().waitFor({state: 'attached'});
@@ -379,6 +426,28 @@ async function run() {
     await page.keyboard.press('Escape');
     await dialog.waitFor({state: 'hidden'});
     console.log('通过：详情里程碑、跌因线索、双轴图与漏斗、逐日明细、备注和 Esc。');
+
+    const sampleEvents = [
+      {date: day(0), kind: 'unrecognized', label: '手工记录'},
+      {date: day(0), kind: 'units_50', label: '累计出单破 50 件'},
+      {date: day(0), kind: 'units_100', label: '累计出单破 100 件'},
+    ];
+    for (const events of [sampleEvents.slice(0, 1), sampleEvents, []]) {
+      milestoneOverride = events;
+      await button(row('5104'), '全程监控').click();
+      if (events.length) {
+        await dialog.getByText(`共 ${events.length} 个成长节点`, {exact: true}).waitFor();
+        assert.deepEqual(await chronicle.locator('.tracking-milestone-seal').allTextContents(), ['记', '伍', '百'].slice(0, events.length));
+        assert.deepEqual(await chronicle.locator('.tracking-milestone-gap').allTextContents(), Array(events.length - 1).fill('同日'));
+      } else {
+        await dialog.getByText('暂无里程碑记录。', {exact: true}).waitFor();
+        assert.equal(await chronicle.count(), 0);
+      }
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({state: 'hidden'});
+    }
+    milestoneOverride = undefined;
+    console.log('通过：单节点、全部同日、空里程碑及未知阶段印记。');
 
     await button(nav, '巡店预警').click();
     const stock = page.locator('#patrol-inventory');
@@ -455,25 +524,46 @@ async function run() {
       }
       await page.locator('html[data-mingyue-preset="' + preset + '"]').waitFor();
       assert.deepEqual(await matte(), []);
-      await frameTracking();
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), preset + ' 桌面超宽');
+      await fullyOpaque(page.locator('.sidebar'));
+      await fullyOpaque(dates);
+      await fullyOpaque(tracking.locator('.tracking-rules'));
+      assert.deepEqual(await surfaceAlpha(tracking.locator('.tracking-list, .tracking-metrics')), [0, 0]);
+      await tracking.locator('.tracking-metrics').evaluate(el => el.scrollIntoView({block: 'start'}));
+      await page.mouse.move(15, 15);
       await screenshot('tracking-' + preset + '.png');
+      await button(row('5103'), '全程监控').click();
+      await assertChronicle();
+      await assertDetailSurfaces('row');
+      await screenshot('detail-' + preset + '.png');
+      if (preset === 'celadon-soft') {
+        await page.setViewportSize({width: 720, height: 850});
+        await assertDetailSurfaces('row');
+        assert.ok(await chronicle.evaluate(el => {
+          el.scrollLeft = el.scrollWidth;
+          const lastSeal = el.lastElementChild.querySelector('.tracking-milestone-seal');
+          return el.scrollLeft > 0 && lastSeal.getBoundingClientRect().right <= el.getBoundingClientRect().right;
+        }), '桌面编年轴无法滚动到末节点');
+      }
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({state: 'hidden'});
       await page.setViewportSize({width: 375, height: 850});
       await page.waitForFunction(() => document.documentElement.scrollWidth <= innerWidth + 1);
       assert.ok(await dates.evaluate(el => el.scrollWidth <= el.clientWidth + 1), preset + ' 时间筛选 375px 超宽');
       await dates.evaluate(el => el.scrollIntoView({block: 'start'}));
       await screenshot('tracking-mobile-' + preset + '.png');
       await button(row('5103'), '全程监控').click();
-      await dialog.getByText('首次破零出单', {exact: true}).waitFor();
-      assert.deepEqual(await matte(), []);
+      await assertChronicle();
+      await assertDetailSurfaces('column');
       if (preset === 'ink-night') {
-        assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1), '监控详情 375px 超宽');
         await screenshot('detail-mobile-ink-night.png');
       }
       await page.keyboard.press('Escape');
+      await dialog.waitFor({state: 'hidden'});
     }
     assert.deepEqual(errors, []);
     assert.deepEqual(external, []);
-    console.log('通过：四主题均无毛玻璃，页面和控制台零错误、外部请求为零。');
+    console.log('通过：四主题桌面及 375px 编年轴、实底与透明长卷、全页去毛玻璃、零页面错误和零外部请求。');
   } finally {
     await browser.close();
   }

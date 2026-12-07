@@ -251,7 +251,7 @@ function ProductRow({product: p, selected, toggle, onMark, open, threshold}: Row
     setSaving(true);
     try { await onMark(patch, message); } finally { setSaving(false); }
   }
-  return <article className="tracking-row" data-spu={p.spuId} aria-label={'单品 ' + p.spuId}>
+  return <article className="tracking-row" data-spu={p.spuId} data-hot={p.isHot || undefined} aria-label={'单品 ' + p.spuId}>
     <div className="tracking-identity">
       <input type="checkbox" aria-label={'选择 SPU ' + p.spuId} checked={selected} onChange={e => toggle(e.target.checked)}/>
       {p.images?.[0] && <img src={p.images[0]} alt="" loading="lazy" width="56" height="56"/>}
@@ -262,11 +262,11 @@ function ProductRow({product: p, selected, toggle, onMark, open, threshold}: Row
       </div>
     </div>
     <div className="tracking-signals">
-      <span className="track-badge" data-tone={p.trackingStage === 'declining' ? 'red' : p.trackingStage === 'hot' ? 'gold' : 'jade'}>
+      <span className="track-badge" data-tone={p.trackingStage === 'declining' || p.trackingStage === 'hot' ? 'red' : 'jade'}>
         {p.trackingStageLabel}{p.trackingStage === 'hot' && (p.hotSource === 'manual' ? ' · 手动' : ' · 自动')}
       </span>
-      {p.isHot && p.trackingStage !== 'hot' && <span className="track-badge" data-tone="gold">爆品 · {p.hotSource === 'manual' ? '手动' : '自动'}</span>}
-      {p.mark.tag_mode === 'watch' && <span className="track-badge">重点盯盘</span>}
+      {p.isHot && p.trackingStage !== 'hot' && <span className="track-badge" data-tone="red">爆品 · {p.hotSource === 'manual' ? '手动' : '自动'}</span>}
+      {p.mark.tag_mode === 'watch' && <span className="track-badge" data-tone="gold">重点盯盘</span>}
       {p.mark.tag_mode === 'exclude_hot' && <span className="track-badge">已排除爆品</span>}
       {p.mark.pinned && <span className="track-badge">已置顶</span>}
       {p.mark.custom_label && <span className="track-badge">{p.mark.custom_label}</span>}

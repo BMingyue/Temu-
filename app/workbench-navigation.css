@@ -97,10 +97,12 @@
   flex-direction: column;
   align-items: flex-start;
   padding: 18px;
-  border-radius: 14px;
-  background: rgba(255, 255, 255, 0.9);
-  border: 1px solid #dfe7f6;
+  border-radius: 6px;
+  background: var(--moon-paper-grain) var(--moon-porcelain);
+  border: 1px solid var(--moon-hairline);
+  border-inline-start: 2.5px solid var(--celadon);
 }
+.onboarding-grid > div:nth-child(even) { border-inline-start-color: var(--moon-gold); }
 
 .onboarding-grid b {
   color: var(--indigo);

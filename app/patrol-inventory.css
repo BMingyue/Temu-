@@ -18,7 +18,7 @@
   margin-block: 12px;
   padding: 10px 14px;
   border-inline-start: 3px solid var(--moon-gold);
-  background: var(--moon-sheet-soft);
+  background: var(--moon-paper-grain) var(--moon-porcelain);
   color: var(--ink-deep);
 }
 .patrol-inventory-gap p { margin: 0; }
@@ -48,7 +48,7 @@
   padding: 3px 8px;
   border: 1px solid var(--moon-hairline);
   border-radius: 4px;
-  background: var(--moon-sheet-soft);
+  background: var(--moon-paper-grain) var(--moon-porcelain-soft);
   color: var(--ink-deep);
   font-size: 13px;
 }

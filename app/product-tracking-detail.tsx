@@ -1,6 +1,6 @@
 'use client';
 
-import {useEffect, useRef, useState, type FormEvent} from 'react';
+import {useEffect, useRef, useState, type CSSProperties, type FormEvent} from 'react';
 import {Bar, CartesianGrid, ComposedChart, Legend, Line, ResponsiveContainer, Tooltip, XAxis, YAxis} from 'recharts';
 import {MingyueSkeleton, mingyueToast} from './mingyue-motion';
 import {useMingyueDialog} from './mingyue-rabbit';
@@ -12,9 +12,10 @@ type TimelineDay = {
   orderAmount: Metric; avgOrderPrice: Metric; minOrderPrice: Metric; maxOrderPrice: Metric; pricedOrderCount: Metric;
   flow: {impressionCount?: Metric; clickCount?: Metric; clickImpressionRate?: Metric; clickOrderRatio?: Metric} | null;
 };
+type Milestone = {date: string; kind: string; label: string};
 type ProductDetail = {
   success: boolean; mallId: string; product: TrackingProduct & {skus: TrackingSku[]};
-  timeline: TimelineDay[]; milestones: {date: string; kind: string; label: string}[];
+  timeline: TimelineDay[]; milestones: Milestone[];
   declineClues: {kind: string; label: string; recentAvg?: Metric; baselineAvg?: Metric}[];
 };
 type DetailProps = {mall: string; spuId: string; onClose: () => void; onSaved: () => void};
@@ -23,15 +24,69 @@ type ApiResult = {success?: boolean; error?: string; message?: string};
 const money = (value?: Metric) => value == null ? '—' : '¥' + value.toFixed(2);
 const percent = (value?: Metric) => value == null ? '—' : (value * 100).toFixed(2) + '%';
 const dayMs = 86400000;
+const calendarTime = (date: string) => Date.parse(date + 'T00:00:00Z');
+const milestoneSeals = new Map([
+  ['created', {tone: 'ink', seal: '创'}],
+  ['site_join', {tone: 'celadon', seal: '站'}],
+  ['first_flow', {tone: 'celadon', seal: '流'}],
+  ['first_order', {tone: 'jade', seal: '破'}],
+  ['units_10', {tone: 'gold', seal: '拾'}],
+  ['units_50', {tone: 'gold', seal: '伍'}],
+  ['units_100', {tone: 'gold', seal: '百'}],
+  ['first_hot', {tone: 'cinnabar', seal: '爆'}],
+  ['peak_orders', {tone: 'peak', seal: '峰'}],
+]);
+
+function milestoneAxisColor(position: number) {
+  const beforeGold = position <= 0.65;
+  const start = beforeGold ? '--celadon' : '--moon-gold';
+  const end = beforeGold ? '--moon-gold' : '--cinnabar';
+  const blend = beforeGold ? position / 0.65 : (position - 0.65) / 0.35;
+  return `color-mix(in srgb, var(${end}) ${Math.min(100, blend * 100)}%, var(${start}))`;
+}
+
+function MilestoneChronicle({milestones}: {milestones: Milestone[]}) {
+  const events = [...milestones].sort((a, b) => a.date.localeCompare(b.date));
+  const last = events.length - 1;
+  const span = last > 0 ? (calendarTime(events[last].date) - calendarTime(events[0].date)) / dayMs : 0;
+  return <section className="tracking-detail-section tracking-chronicle">
+    <div className="tracking-detail-heading tracking-chronicle-heading">
+      <h3 id="tracking-chronicle-title">全生命周期里程碑</h3>
+      {events.length > 0 && <p className="tracking-milestone-summary">
+        共 {events.length} 个成长节点{span > 0 && ` · 历时 ${span} 天`}
+      </p>}
+    </div>
+    {events.length > 0 ? <ol className="tracking-milestones" tabIndex={0} role="list" aria-labelledby="tracking-chronicle-title">
+      {events.map((event, index) => {
+        const {tone, seal} = milestoneSeals.get(event.kind) ?? {tone: 'celadon', seal: '记'};
+        const next = events[index + 1];
+        const gap = next ? (calendarTime(next.date) - calendarTime(event.date)) / dayMs : NaN;
+        const segments = Math.max(last, 1);
+        const axis = {
+          '--milestone-axis-start': milestoneAxisColor(index / segments),
+          '--milestone-axis-end': milestoneAxisColor(Math.min(index + 1, last) / segments),
+        } as CSSProperties;
+        return <li key={event.kind + event.date} data-milestone-tone={tone} data-milestone-kind={event.kind} style={axis}>
+          <span className="tracking-milestone-seal" aria-hidden="true">{seal}</span>
+          <div className="tracking-milestone-plaque">
+            <time dateTime={event.date}>{event.date}</time>
+            <strong>{event.label}</strong>
+          </div>
+          {Number.isFinite(gap) && <span className="tracking-milestone-gap">{gap ? `+${gap}天` : '同日'}</span>}
+        </li>;
+      })}
+    </ol> : <p>暂无里程碑记录。</p>}
+  </section>;
+}
 
 function MonitorChart({days}: {days: TimelineDay[]}) {
   const [funnel, setFunnel] = useState(false);
   // Keep unobserved intervals blank on the time axis, even when no record exists between two dates.
   const points = days.flatMap((day, index) => {
-    const time = Date.parse(day.date + 'T00:00:00Z');
+    const time = calendarTime(day.date);
     const row = {...day, time};
     const next = days[index + 1];
-    if (next && Date.parse(next.date + 'T00:00:00Z') - time > dayMs) {
+    if (next && calendarTime(next.date) - time > dayMs) {
       return [row, {time: time + dayMs}];
     }
     return [row];
@@ -164,7 +219,10 @@ function DetailDialog({mall, spuId, onClose, onSaved}: DetailProps) {
   return <dialog ref={dialog} aria-labelledby="tracking-detail-title" className="tracking-detail-dialog"
     onClose={onClose} onClick={e => { if (e.target === e.currentTarget) close(); }}>
     <div className="tracking-detail-sheet">
-      <div className="tracking-detail-heading"><div><h2 id="tracking-detail-title">单品全程监控</h2><span>SPU {spuId}</span></div>
+      <div className="tracking-detail-heading"><div className="tracking-detail-title">
+        <span className="tracking-detail-seal" aria-hidden="true">追</span>
+        <div><h2 id="tracking-detail-title">单品全程监控</h2><span>SPU {spuId}</span></div>
+      </div>
         <button type="button" autoFocus onClick={close}>关闭</button>
       </div>
       {error && <p role="alert">{error} <button type="button" onClick={() => setRevision(n => n + 1)}>重新读取</button></p>}
@@ -176,12 +234,9 @@ function DetailDialog({mall, spuId, onClose, onSaved}: DetailProps) {
             {product.isHot && ' · ' + (product.hotSource === 'manual' ? '手动爆品' : '自动爆品')} · {product.saleStatusLabel || '销售状态待确认'}</p>
           <p>SKC {product.skcIds?.join('、') || '—'} · 累计出单 {product.totalOrders ?? '—'} 笔 / {product.totalUnits ?? '—'} 件</p>
         </section>
+        <MilestoneChronicle milestones={detail.milestones ?? []} />
         <MarkEditor key={product.mark.updated_at} mall={mall} spuId={spuId} mark={product.mark}
           onSaved={() => { setRevision(n => n + 1); onSaved(); }} />
-        <section className="tracking-detail-section"><h3>全生命周期里程碑</h3>
-          {detail.milestones?.length ? <ol className="tracking-milestones">{detail.milestones.map(event =>
-            <li key={event.kind + event.date}><time>{event.date}</time><strong>{event.label}</strong></li>)}</ol> : <p>暂无里程碑记录。</p>}
-        </section>
         {(product.decline?.warning || Boolean(detail.declineClues?.length)) && <section className="tracking-detail-section tracking-decline-clues">
           <h3>跌因诊断线索</h3>
           {product.decline?.dropPct != null && <p>近3日均 {product.decline.recentAvg} 笔 · 前7日均 {product.decline.baselineAvg} 笔 · 跌幅 {product.decline.dropPct}%</p>}

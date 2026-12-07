@@ -37,17 +37,26 @@
   --font-display: 'LXGW WenKai', 'STKaiti', 'KaiTi', 'Songti SC', 'Noto Serif SC', 'FangSong', 'STSong', serif;
   --font-serif: var(--font-display);
   --font-sans: 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+  --moon-paper-grain:
+    repeating-linear-gradient(2deg, rgb(118 104 76 / var(--moon-fiber-horizontal)) 0 1px, transparent 1px 6px, rgb(118 104 76 / var(--moon-fiber-vertical)) 6px 7px, transparent 7px 17px),
+    repeating-linear-gradient(87deg, rgb(128 147 144 / var(--moon-fiber-vertical)) 0 1px, transparent 1px 13px);
+  --moon-celadon-paper: color-mix(in srgb, var(--moon-porcelain), var(--celadon) 8%);
+  --moon-cinnabar-paper: color-mix(in srgb, var(--moon-porcelain), var(--cinnabar) 8%);
+  --moon-jade-paper: color-mix(in srgb, var(--moon-porcelain), var(--jade-green) 8%);
+  --moon-gold-paper: color-mix(in srgb, var(--moon-porcelain), var(--moon-gold) 14%);
+  --moon-scroll-mount: linear-gradient(90deg, var(--celadon), var(--moon-gold) 60%, var(--ink-muted));
+  --moon-dialog-shade: rgb(15 24 31 / 56%);
 
   /* ── 默认预设：青岚护眼（柔光哑面月青宣纸，彻底告别刺眼惨白）── */
   --moon-paper: #e6e9e2;          /* 低眩光柔雾青宣底色 */
   --moon-paper-end: #dfe4dc;
   --moon-porcelain: #f1f3ed;      /* 哑光素瓷卡面（不刺眼） */
   --moon-porcelain-soft: #eaede7; /* 次级子卡片底色 */
-  --moon-sidebar: rgba(235, 239, 232, 0.76);
-  --moon-header: rgba(230, 233, 226, 0.58);
-  --moon-sheet-bg: rgba(245, 247, 239, 0.78);
-  --moon-sheet-soft: rgba(241, 244, 235, 0.45);
-  --moon-sheet-hover: rgba(247, 249, 241, 0.92);
+  --moon-sidebar: #eaeee7;
+  --moon-fiber-horizontal: 0.016;
+  --moon-fiber-vertical: 0.009;
+  --moon-sheet-soft: var(--moon-porcelain-soft);
+  --moon-sheet-hover: #f6f8f0;
   --moon-hairline: rgba(73, 100, 96, 0.18);
   --patrol-amber: #846020;
   --scenery-water-ink: #477886;
@@ -97,11 +106,11 @@
   --moon-paper-end: #e0d8c8;
   --moon-porcelain: #f2ede2;
   --moon-porcelain-soft: #ebe4d6;
-  --moon-sidebar: rgba(237, 231, 218, 0.76);
-  --moon-header: rgba(232, 226, 213, 0.58);
-  --moon-sheet-bg: rgba(248, 241, 226, 0.79);
-  --moon-sheet-soft: rgba(242, 233, 215, 0.48);
-  --moon-sheet-hover: rgba(250, 243, 231, 0.93);
+  --moon-sidebar: #ebe4d6;
+  --moon-fiber-horizontal: 0.023;
+  --moon-fiber-vertical: 0.014;
+  --moon-sheet-soft: var(--moon-porcelain-soft);
+  --moon-sheet-hover: #f8f1e5;
   --moon-hairline: rgba(116, 92, 58, 0.19);
   --snow-landscape-opacity: 0.72;
   --snow-landscape-filter: sepia(0.14) saturate(0.85);
@@ -128,11 +137,11 @@
   --moon-paper-end: #e9ece5;
   --moon-porcelain: #f9faf6;
   --moon-porcelain-soft: #f2f4ee;
-  --moon-sidebar: rgba(247, 248, 244, 0.75);
-  --moon-header: rgba(240, 242, 236, 0.56);
-  --moon-sheet-bg: rgba(250, 251, 246, 0.8);
-  --moon-sheet-soft: rgba(245, 248, 242, 0.44);
-  --moon-sheet-hover: rgba(253, 254, 250, 0.94);
+  --moon-sidebar: #f4f6f1;
+  --moon-fiber-horizontal: 0.013;
+  --moon-fiber-vertical: 0.008;
+  --moon-sheet-soft: var(--moon-porcelain-soft);
+  --moon-sheet-hover: #fafbf5;
   --moon-hairline: rgba(86, 110, 113, 0.17);
   --snow-landscape-opacity: 0.72;
   --snow-landscape-filter: saturate(0.73) brightness(1.035);
@@ -145,15 +154,16 @@
 
 /* ── 预设 4：松烟夜月（柔和深色墨青护眼模式，夜晚零眩光）── */
 :root[data-mingyue-preset='ink-night'] {
-  --moon-paper: #16202a;
+  --moon-dialog-shade: rgb(6 11 16 / 67%);
+  --moon-paper: #141d26;
   --moon-paper-end: #121a23;
-  --moon-porcelain: #1d2a37;
-  --moon-porcelain-soft: #233241;
-  --moon-sidebar: rgba(23, 34, 45, 0.78);
-  --moon-header: rgba(22, 32, 42, 0.63);
-  --moon-sheet-bg: rgba(29, 43, 55, 0.83);
-  --moon-sheet-soft: rgba(27, 42, 54, 0.47);
-  --moon-sheet-hover: rgba(35, 52, 65, 0.94);
+  --moon-porcelain: #1c2834;
+  --moon-porcelain-soft: #22303e;
+  --moon-sidebar: #18222d;
+  --moon-fiber-horizontal: 0.024;
+  --moon-fiber-vertical: 0.014;
+  --moon-sheet-soft: var(--moon-porcelain-soft);
+  --moon-sheet-hover: #263747;
   --moon-hairline: rgba(161, 189, 202, 0.21);
   --patrol-amber: #e6c17c;
   --scenery-water-ink: #9bc6d8;
@@ -161,7 +171,7 @@
   --snow-landscape-filter: grayscale(0.78) invert(0.9) sepia(0.36) hue-rotate(157deg) saturate(1.37) brightness(0.88);
   --heartbeat-green: #8bd9bc;
   --heartbeat-paused: #f4ad8e;
-  --moon-input-bg: #17232f;
+  --moon-input-bg: #15202b;
   --moon-table-head: #223140;
   --moon-table-hover: #263747;
   --ink-deep: #dde4e8;
@@ -174,7 +184,7 @@
   --celadon-soft: rgba(115, 174, 188, 0.16);
   --moon-gold: #d9be83;
   --moon-gold-soft: rgba(217, 190, 131, 0.14);
-  --cinnabar: #e06b63;
+  --cinnabar: #f08a80;
   --cinnabar-soft: rgba(224, 107, 99, 0.15);
   --jade-green: #53b893;
   --jade-soft: rgba(83, 184, 147, 0.15);
@@ -475,10 +485,8 @@
 
 /* ── 左侧宣纸素栏（全站无毛玻璃）& 红色朱砂「月」印品牌区 ── */
 .sidebar {
-  background: var(--moon-sidebar) !important;
-  border-color: var(--moon-hairline) !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
+  background: var(--moon-paper-grain) var(--moon-sidebar) !important;
+  border-color: color-mix(in srgb, var(--moon-gold) 35%, var(--moon-hairline)) !important;
   box-shadow: 5px 0 24px -18px rgba(20, 34, 48, 0.19) !important;
   color: var(--ink-secondary) !important;
 }
@@ -964,8 +972,6 @@ body {
 main > header {
   position: relative;
   background: transparent !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
   border-bottom: 0 !important;
   box-shadow: none !important;
 }
@@ -993,8 +999,6 @@ h2 {
 .temu-traffic {
   position: relative;
   background: transparent !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
   border: 0 !important;
   border-radius: 0 !important;
   box-shadow: none !important;
@@ -1090,9 +1094,7 @@ h2 {
 .product-rule-actions,
 .panel.studio-offline-card {
   position: relative;
-  background: color-mix(in srgb, var(--moon-porcelain) 90%, transparent) !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
+  background: var(--moon-paper-grain) var(--moon-porcelain) !important;
   border: 1px solid var(--moon-hairline) !important;
   border-radius: 8px !important;
   box-shadow: 0 6px 18px -14px color-mix(in srgb, var(--ink-deep) 35%, transparent) !important;
@@ -1110,11 +1112,6 @@ h2 {
   border-bottom: 0 !important;
 }
 
-.focus-telemetry-chip {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-
 /* 无框水墨题额指标列（打破笨重统计方砖，透出背后雪山长卷）*/
 .metricgrid,
 .stats {
@@ -1127,8 +1124,6 @@ h2 {
 .stats > .stat {
   position: relative;
   background: transparent !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
   border: 0 !important;
   border-radius: 4px !important;
   box-shadow: none !important;
@@ -1142,7 +1137,7 @@ h2 {
   transform: none !important;
   border-color: transparent !important;
   box-shadow: none !important;
-  background: color-mix(in srgb, var(--moon-sheet-hover) 48%, transparent) !important;
+  background: var(--moon-sheet-hover) !important;
 }
 
 .metricgrid > div::before,
@@ -1209,9 +1204,7 @@ h2 {
 .simple-task-stats > div,
 .simple-task-stats > button,
 .focus-grid > button {
-  background: color-mix(in srgb, var(--moon-porcelain) 88%, transparent) !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
+  background: var(--moon-paper-grain) var(--moon-porcelain) !important;
   border: 1px solid var(--moon-hairline) !important;
   border-radius: 6px !important;
   box-shadow: 0 4px 12px -10px color-mix(in srgb, var(--ink-deep) 35%, transparent) !important;
@@ -1220,7 +1213,7 @@ h2 {
 
 .tt-card:hover,
 .focus-grid > button:hover {
-  background: var(--moon-porcelain) !important;
+  background: var(--moon-paper-grain) var(--moon-sheet-hover) !important;
   border-color: color-mix(in srgb, var(--celadon) 42%, var(--moon-hairline)) !important;
 }
 
@@ -1270,11 +1263,10 @@ h2 {
 .tt-audit pre,
 .tt-status-fold > summary,
 .tt-compare-bar {
-  background: color-mix(in srgb, var(--moon-porcelain) 88%, transparent) !important;
+  background: var(--moon-paper-grain) var(--moon-porcelain) !important;
   border: 1px solid var(--moon-hairline) !important;
   color: var(--ink-deep) !important;
   border-radius: 6px !important;
-  backdrop-filter: none !important;
 }
 
 .temu-traffic { padding: 12px 0 22px; min-width: 0; }
@@ -1386,6 +1378,21 @@ h2 {
 .tt-compare-bar button:disabled { opacity: 0.55; cursor: default; }
 
 .tt-card { padding: 9px 10px; }
+.tt-card, .tt-chart {
+  border-block-start-color: color-mix(in srgb, var(--celadon) 60%, var(--moon-porcelain)) !important;
+}
+.tt-card:nth-child(even), .tt-chart:nth-child(even) {
+  border-block-start-color: color-mix(in srgb, var(--moon-gold) 70%, var(--moon-porcelain)) !important;
+}
+.tt-card > span::before, .tt-chart h3::before, .tt-chart-head h4::before {
+  content: '';
+  display: inline-block;
+  width: 2px;
+  height: .75em;
+  margin-inline: 0 .5em;
+  border-radius: 85% 35% 75% 30%;
+  background: var(--celadon);
+}
 .tt-card.selected { border-color: var(--celadon) !important; }
 .tt-card > strong { margin: 4px 0; overflow-wrap: anywhere; }
 .tt-card-compare { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; border-top: 1px solid var(--moon-hairline); padding-top: 4px; margin-top: 4px; }
@@ -1467,15 +1474,7 @@ h2 {
   border: 0;
   border-radius: 0;
   background: transparent;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
   box-shadow: none;
-}
-
-.is-patrol-page > header,
-.shell:has(.is-patrol-page) > .sidebar {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
 }
 
 .workspace-context-card::after,
@@ -1562,7 +1561,6 @@ h2 {
   box-shadow: var(--shadow-card);
 }
 
-.shop-switcher-dialog::backdrop { background: rgba(19, 32, 41, .09); }
 .shop-switcher-sheet { display: grid; gap: 14px; padding: 16px; }
 .shop-switcher-heading, .shop-switcher-actions { display: flex; align-items: center; gap: 10px; justify-content: space-between; }
 .shop-switcher-heading h2 { margin: 0; font: 650 19px/1.4 var(--font-serif); }
@@ -1598,7 +1596,6 @@ h2 {
   background: transparent !important;
   border: 0 !important;
   box-shadow: none !important;
-  backdrop-filter: none;
 }
 
 .panel:is(.patrol-overview, .patrol-list, .patrol-footer-panel)::before { content: none; }
@@ -1799,7 +1796,7 @@ h2 {
 .patrol-alert-item { border-bottom: 1px solid var(--moon-hairline); }
 .patrol-alert-item:not(.patrol-alert-item + .patrol-alert-item) { border-top: 1px solid var(--moon-hairline); }
 .patrol-alert-item:is(:hover, :focus-within) {
-  background: color-mix(in srgb, var(--moon-sheet-hover) 58%, transparent);
+  background: var(--moon-paper-grain) var(--moon-sheet-hover);
   box-shadow: inset 2px 0 var(--celadon);
 }
 #patrol-health .patrol-alert-item:is(:hover, :focus-within) { box-shadow: inset 2px 0 var(--cinnabar); }
@@ -1807,8 +1804,8 @@ h2 {
 
 .panel.patrol-strategy {
   min-width: 0;
-  border: 1px solid var(--moon-hairline);
-  background: var(--moon-porcelain) !important;
+  border: 0 !important;
+  background: transparent !important;
   overflow-wrap: anywhere;
 }
 .patrol-strategy .sectionhead { align-items: baseline; flex-wrap: wrap; gap: 6px 16px; }
@@ -1861,7 +1858,7 @@ h2 {
 }
 
 .panel.patrol-footer-panel {
-  background: color-mix(in srgb, var(--moon-porcelain) 88%, transparent) !important;
+  background: var(--moon-paper-grain) var(--moon-porcelain) !important;
   border-radius: 0;
 }
 
@@ -1880,17 +1877,16 @@ td strong {
 
 /* 宋式素宣线装账簿表格（0 毛玻璃，高对比护眼） */
 .tablewrap {
-  background: color-mix(in srgb, var(--moon-porcelain) 91%, transparent) !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
+  background: var(--moon-paper-grain) var(--moon-porcelain) !important;
   border: 0 !important;
   border-block: 1px solid var(--border-strong) !important;
+  border-inline-start: 2px solid color-mix(in srgb, var(--celadon) 55%, var(--moon-hairline)) !important;
   border-radius: 4px !important;
   box-shadow: none !important;
 }
 
 th, caption {
-  background: color-mix(in srgb, var(--moon-table-head) 95%, transparent) !important;
+  background: var(--moon-table-head) !important;
   color: var(--ink-secondary) !important;
   border-bottom-color: var(--border) !important;
 }
@@ -2015,9 +2011,7 @@ textarea,
   justify-content: space-between;
   gap: 12px;
   padding: 12px 15px 12px 17px !important;
-  background: linear-gradient(105deg, color-mix(in srgb, var(--celadon-soft) 90%, transparent) 0%, color-mix(in srgb, var(--moon-porcelain) 88%, transparent) 82%) !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
+  background: var(--moon-paper-grain) var(--moon-celadon-paper) !important;
   color: var(--ink-deep) !important;
   border: 1px solid var(--moon-hairline) !important;
   border-left: 0 !important;
@@ -2043,7 +2037,7 @@ textarea,
 
 .banner.danger,
 .danger {
-  background: linear-gradient(105deg, color-mix(in srgb, var(--cinnabar-soft) 90%, transparent) 0%, color-mix(in srgb, var(--moon-porcelain) 88%, transparent) 86%) !important;
+  background: var(--moon-paper-grain) var(--moon-cinnabar-paper) !important;
   color: var(--ink-deep) !important;
   border: 1px solid rgba(181, 58, 53, 0.24) !important;
   box-shadow: 0 6px 16px -12px rgba(181, 58, 53, 0.22);
@@ -2055,7 +2049,7 @@ textarea,
 
 .banner.success,
 .success {
-  background: linear-gradient(105deg, color-mix(in srgb, var(--jade-soft) 90%, transparent) 0%, color-mix(in srgb, var(--moon-porcelain) 88%, transparent) 86%) !important;
+  background: var(--moon-paper-grain) var(--moon-jade-paper) !important;
   color: var(--ink-deep) !important;
   border: 1px solid rgba(38, 116, 89, 0.24) !important;
 }
@@ -2065,7 +2059,7 @@ textarea,
 }
 
 .banner.warning {
-  background: linear-gradient(105deg, color-mix(in srgb, var(--moon-gold-soft) 90%, transparent) 0%, color-mix(in srgb, var(--moon-porcelain) 88%, transparent) 86%) !important;
+  background: var(--moon-paper-grain) var(--moon-gold-paper) !important;
   color: var(--ink-deep) !important;
   border: 1px solid rgba(193, 161, 100, 0.34) !important;
 }
@@ -2088,9 +2082,7 @@ textarea,
   gap: 12px;
   padding: 11px 15px;
   border-radius: 6px;
-  background: color-mix(in srgb, var(--moon-porcelain) 86%, transparent);
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
+  background: var(--moon-paper-grain) var(--moon-porcelain);
   border: 1px solid var(--moon-hairline);
   border-inline-start: 2.5px solid var(--celadon);
   box-shadow: 0 4px 12px -10px color-mix(in srgb, var(--ink-deep) 35%, transparent);
@@ -2099,18 +2091,18 @@ textarea,
 
 .status-notice-card:hover {
   transform: translateY(-1px);
-  background: color-mix(in srgb, var(--moon-porcelain) 94%, transparent);
+  background: var(--moon-paper-grain) var(--moon-porcelain);
   box-shadow: 0 10px 20px -14px color-mix(in srgb, var(--ink-deep) 35%, transparent);
 }
 
 .status-notice-card.is-warn {
-  background: color-mix(in srgb, var(--moon-porcelain) 84%, var(--cinnabar-soft));
+  background-color: var(--moon-cinnabar-paper);
   border-color: rgba(181, 58, 53, 0.26);
   border-inline-start-color: var(--cinnabar);
 }
 
 .status-notice-card.is-ok {
-  background: color-mix(in srgb, var(--moon-porcelain) 84%, var(--jade-soft));
+  background-color: var(--moon-jade-paper);
   border-color: rgba(38, 116, 89, 0.26);
   border-inline-start-color: var(--jade-green);
 }
@@ -2173,17 +2165,12 @@ textarea,
 }
 
 .daily-hero {
-  background: linear-gradient(135deg, color-mix(in srgb, var(--moon-porcelain) 90%, transparent) 0%, color-mix(in srgb, var(--celadon-soft) 88%, transparent) 64%, color-mix(in srgb, var(--moon-gold-soft) 88%, transparent) 100%) !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
+  background: var(--moon-paper-grain) var(--moon-porcelain) !important;
   border-color: var(--moon-hairline) !important;
   border-radius: 8px !important;
 }
 
 .patrol-toast-dialog {
-  background: var(--moon-porcelain) !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
   border: 1px solid rgba(181, 58, 53, 0.34) !important;
   border-inline-start: 3px solid var(--cinnabar) !important;
   border-radius: 8px !important;
@@ -2192,19 +2179,20 @@ textarea,
 }
 
 .patrol-stale-notice {
-  background: linear-gradient(155deg, var(--moon-porcelain), var(--moon-porcelain-soft));
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
   border-color: var(--border-strong);
+  border-inline-start: 3px solid var(--cinnabar);
   border-radius: 10px;
   color: var(--ink-deep);
   box-shadow: 0 28px 70px -20px rgba(15, 23, 42, 0.42);
 }
 
 .patrol-stale-notice::backdrop {
-  background: color-mix(in srgb, var(--night-sky-start) 40%, transparent);
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
+  background: var(--moon-dialog-shade);
+}
+
+:is(.patrol-toast-dialog, .patrol-stale-notice) {
+  background: linear-gradient(90deg, var(--cinnabar), var(--moon-gold) 48%, var(--moon-porcelain)) top /
+    100% 2.5px no-repeat, var(--moon-paper-grain) var(--moon-porcelain) !important;
 }
 
 .patrol-footer-panel .silent-collector-bar {
@@ -2288,14 +2276,9 @@ textarea,
   color: var(--ink-deep);
   border: 1px solid var(--border-strong);
   border-radius: 10px;
-  background: linear-gradient(152deg, var(--moon-porcelain), var(--moon-porcelain-soft));
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
   box-shadow: 0 24px 66px -14px rgba(14, 24, 31, .48);
 }
 
-:is(.rabbit-guide-dialog, .patrol-settings-dialog)::backdrop { background: rgba(19, 32, 41, .27); }
-:root[data-mingyue-preset='ink-night'] :is(.rabbit-guide-dialog, .patrol-settings-dialog)::backdrop { background: rgba(8, 13, 18, .40); }
 .patrol-settings-dialog { width: min(760px, calc(100vw - 28px)); }
 
 .rabbit-guide-heading h2,
@@ -2507,9 +2490,7 @@ textarea,
   border: 1px solid var(--moon-hairline);
   border-inline-start: 2.5px solid var(--collector-status-ink, var(--celadon));
   border-radius: 6px;
-  background: color-mix(in srgb, var(--moon-porcelain) 88%, transparent);
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
+  background: var(--moon-paper-grain) var(--moon-porcelain);
   color: var(--ink-deep);
   overflow-wrap: anywhere;
 }
@@ -2844,13 +2825,13 @@ textarea,
 .site-join-filter, .price-adjustment-step {
   min-inline-size: 0;
   border: 1px solid var(--moon-hairline);
+  border-inline-start: 2.5px solid var(--celadon);
   border-radius: 6px;
-  background: color-mix(in srgb, var(--moon-porcelain) 80%, transparent);
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
+  background: var(--moon-paper-grain) var(--moon-porcelain);
   padding: 0.7rem 0.85rem;
   margin-block: 0.65rem;
 }
+.price-adjustment-step { border-inline-start-color: var(--moon-gold); }
 .site-join-filter legend, .price-adjustment-step legend { padding-inline: 0.35rem; font-weight: 650; }
 .site-join-controls, .price-adjustment-options, .price-adjustment-choices {
   display: flex;
@@ -2899,7 +2880,17 @@ textarea,
   border: 1px solid var(--moon-hairline);
   border-radius: 14px;
 }
-.price-adjustment-dialog::backdrop { background: rgb(16 25 30 / 50%); }
+:is(.tracking-detail-dialog, .rabbit-guide-dialog, .patrol-settings-dialog, .shop-switcher-dialog,
+  .batch-selection-dialog, .price-adjustment-dialog) {
+  background: var(--moon-scroll-mount) top / 100% 2.5px no-repeat,
+    var(--moon-paper-grain) var(--moon-porcelain);
+  color: var(--ink-deep);
+}
+.tracking-detail-dialog { background-size: 100% 3px, auto, auto; }
+:is(.tracking-detail-dialog, .rabbit-guide-dialog, .patrol-settings-dialog, .shop-switcher-dialog,
+  .batch-selection-dialog, .price-adjustment-dialog)::backdrop {
+  background: var(--moon-dialog-shade);
+}
 .price-adjustment-heading { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
 .price-adjustment-choices > label {
   flex: 1 1 14rem;
