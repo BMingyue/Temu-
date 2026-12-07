@@ -63,6 +63,21 @@ test('foreign frames, commands, invalid scopes and stale bridge instances cannot
   const foreign=harness('http://localhost:5173');await foreign.load(foreign.runtime());
   assert.equal(foreign.listeners.size,0);assert.equal(foreign.posted.length,0);
 });
+test('SPU prefill sanitizes IDs, caps the request and drops submission fields',async()=>{
+  const h=harness();await h.load(h.runtime());
+  const request={command:'WORKBENCH_OPEN_TRAFFIC_ACCELERATOR',bridgeInstance:h.posted[0].data.bridgeInstance,mallId:'123'};
+  const spuIds=Array.from({length:501},(_,index)=>String(index+10));
+  await h.request({...request,spuIds:['101',0,'01','bad','101',...spuIds],scan:true,submit:true});
+  const expected=[...new Set(['101',...spuIds])].slice(0,500);
+  assert.deepEqual(h.calls.at(-1).message,{type:'WORKBENCH_OPEN_TRAFFIC_ACCELERATOR',expectedMallId:'123',spuIds:expected});
+  for(const invalid of ['101',['bad'],['0']]){
+    await h.request({...request,spuIds:invalid});
+    assert.equal(h.posted.at(-1).data.result.code,'INVALID_SPUS');
+  }
+  assert.equal(h.calls.length,1);
+  await h.request({...request,spuIds:[]});
+  assert.deepEqual(h.calls.at(-1).message,{type:'WORKBENCH_OPEN_TRAFFIC_ACCELERATOR',expectedMallId:'123'});
+});
 test('live duplicate injection preserves its instance while invalidated runtime is replaced without reload',async()=>{
   const h=harness(),old=h.runtime('old');await h.load(old);
   const first=h.window.__wbLocalWebBridge.instance;

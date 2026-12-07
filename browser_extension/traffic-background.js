@@ -101,7 +101,11 @@
     await chrome.scripting.executeScript({target:{tabId},world:'MAIN',files:['traffic/identity-reader.js']});
     await chrome.scripting.executeScript({target:{tabId},files:['traffic/rules.js','traffic/adapter.js','traffic/scan-only.js','traffic/records-transfer.js','traffic/runner.js']});
   }
-  async function openPanel(sender, expectedMallId) {
+  async function openPanel(sender, expectedMallId, spuIds) {
+    if (spuIds?.length) {
+      await initialized;
+      if ((await chrome.storage.session.get('trafficLease')).trafficLease) throw Error('流量加速器任务正在运行，请先停止再带入查询');
+    }
     const tabs = (await chrome.tabs.query({url:'https://agentseller-us.temu.com/main/flux-analysis*'})).filter(tab => allowed(tab.url));
     const [active] = await chrome.tabs.query({active:true,currentWindow:true});
     let tab = tabs.find(item => item.id === sender.tab?.id) || tabs.find(item => item.id === active?.id);
@@ -112,13 +116,21 @@
       if (String(cookie?.value || '') !== expectedMallId) throw Error('美国站当前店铺与工作台选择不一致，请先打开并登录所选店铺');
     }
     if (!tab) tab = await chrome.tabs.create({url:TARGET,active:true});
-    await waitLoaded(tab.id);
-    await verifyPanelShop(tab,expectedMallId);
+    tab = await waitLoaded(tab.id);
+    await verifyPanelShop(tab,expectedMallId,allowed,Boolean(spuIds?.length));
     await chrome.tabs.update(tab.id,{active:true});
     const saved = (await chrome.storage.local.get(VISIBILITY))[VISIBILITY] || {};
     await chrome.storage.local.set({[VISIBILITY]:{...saved,traffic:true}});
     await injectPanel(tab.id);
-    return {ok:true,tabId:tab.id,panelOnly:true,...(expectedMallId ? {mallId:expectedMallId} : {})};
+    const result = {ok:true,tabId:tab.id,panelOnly:true,...(expectedMallId ? {mallId:expectedMallId} : {})};
+    if (spuIds?.length) {
+      const checked = await chrome.tabs.sendMessage(tab.id,{type:'TRAFFIC_PREFILL_SPUS',mallId:expectedMallId,spuIds},{frameId:0});
+      if (checked?.ok !== true || checked.mallId !== expectedMallId || checked.prefilledCount !== spuIds.length) {
+        throw Error(checked?.error || '面板已打开，请更新扩展后重新带入 SPU 查询');
+      }
+      result.prefilledCount = spuIds.length;
+    }
+    return result;
   }
 
   async function closeWorkerTab(tabId, runId) {
@@ -317,6 +329,8 @@
     if (!allowed(sourceTab.url) || typeof wbSellerIdentity !== 'function') throw Error('流量分析来源页已变化');
     const mallId = lease.mallId || (await wbSellerIdentity(sourceTab,{verifiedOnly:true})).current_mall_id;
     if (!validId(mallId) || (message.mallId != null && message.mallId !== mallId)) throw Error('无法核对原操作页店铺');
+    if (config.mode !== 'workbench' || config.plan?.mallId !== mallId || !Number.isSafeInteger(config.markupCents) ||
+        config.markupCents < 0 || config.markupCents > 100000) throw Error('并发活动价计划与店铺或加价设置不一致');
     await verifyPanelShop(sourceTab,mallId,allowed,true);
     const run = {runId:message.runId,tabId:tab.id,mallId,config,candidates,windowMode,next:0,phase:'starting',reason:'',records:[],workers:[]};
     for (let index = 0; index < Math.min(concurrency,candidates.length); index++) run.workers.push({workerNumber:index+1,assigned:new Map()});
@@ -530,16 +544,28 @@
       if ((fromWorkbench || message.expectedMallId != null) && !/^[1-9]\d{0,39}$/.test(expectedMallId)) {
         respond({ok:false,error:'请先在工作台选择当前店铺，再打开流量加速器面板'});return false;
       }
+      const spuIds = message.spuIds;
+      if (spuIds !== undefined && (!Array.isArray(spuIds) || spuIds.length > 500 || spuIds.some(id => !validId(id)) ||
+          new Set(spuIds).size !== spuIds.length || (spuIds.length && !validId(expectedMallId)))) {
+        respond({ok:false,error:'SPU 查询范围无效'});return false;
+      }
       if (opening && opening.mallId !== expectedMallId) {
         respond({ok:false,error:'另一个店铺的面板正在打开，请稍后重试'});return false;
       }
+      const scope = spuIds?.join(',') || '';
+      if (opening && opening.scope !== scope) {
+        respond({ok:false,error:'另一个商品查询正在准备，请稍后重试'});return false;
+      }
       if (!opening) {
-        const pending = openPanel(sender,expectedMallId).finally(() => { if (opening?.promise === pending) opening = null; });
-        opening = {mallId:expectedMallId,promise:pending};
+        const pending = openPanel(sender,expectedMallId,spuIds).finally(() => { if (opening?.promise === pending) opening = null; });
+        opening = {mallId:expectedMallId,scope,promise:pending};
       }
       opening.promise.then(respond,error => respond({ok:false,error:String(error.message || error)})); return true;
     }
     if (!['acquire','release','heartbeat'].includes(message?.trafficLock) || !sender.tab || !allowed(sender.tab.url) || !validRun(message.runId)) return false;
+    if (message.trafficLock === 'acquire' && opening?.scope) {
+      respond({ok:false,message:'工作台 SPU 查询正在准备，请等待查询完成'}); return false;
+    }
     // Reserve before awaiting storage so an automatic collector cannot win the same turn.
     if (message.trafficLock === 'acquire') globalThis.wbTrafficActive = true;
     serial(async () => {
@@ -559,7 +585,7 @@
         if (busy || (reservation && reservation.expiresAt > Date.now())) { globalThis.wbTrafficActive = Boolean(trafficLease); return {ok:false,message:'工作台正在采集或等待继续采集，请先完成或停止采集，再运行流量加速器'}; }
         let mallId;
         try {
-          if (message.mode === 'apply') {
+          if (message.mode === 'apply' || message.mode === 'scan') {
             const tab = await chrome.tabs.get(tabId);
             if (!allowed(tab.url) || typeof wbSellerIdentity !== 'function') throw Error('无法核对当前店铺');
             mallId = (await wbSellerIdentity(tab,{verifiedOnly:true})).current_mall_id;

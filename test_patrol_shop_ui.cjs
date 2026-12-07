@@ -1,6 +1,7 @@
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
+const {workbenchAssets}=require('./traffic-workbench-test-fixture.cjs');
 const playwrightPath=path.join(__dirname,'local_tools/dxm-uploader/_internal/playwright/driver/package');
 const {chromium}=require(process.env.WORKBENCH_TEST_PLAYWRIGHT||(fs.existsSync(playwrightPath)?playwrightPath:'playwright'));
 const localChrome=path.join(__dirname,'runtime/gpt-chrome/chrome-win64/chrome.exe');
@@ -62,7 +63,7 @@ const snapshot=mall=>{
    };
   });
   await page.route('**/*',route=>{
-   if(new URL(route.request().url()).origin===testUrl.origin)return route.continue();
+   if(new URL(route.request().url()).origin===testUrl.origin)return workbenchAssets(route);
    result.external.push(route.request().url());return route.abort('blockedbyclient');
   });
   await page.route('**/api/**',async route=>{

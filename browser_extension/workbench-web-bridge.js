@@ -57,13 +57,26 @@
       return;
     }
     const mall = typeof data.mallId === 'string' ? data.mallId.trim() : '';
-    if (data.command === 'WORKBENCH_OPEN_TRAFFIC_ACCELERATOR' && !/^\d{1,40}$/.test(mall)) {
+    const openingTraffic = data.command === 'WORKBENCH_OPEN_TRAFFIC_ACCELERATOR';
+    if (openingTraffic && !/^[1-9]\d{0,39}$/.test(mall)) {
       reply(data.id,{ok:false,code:'INVALID_MALL_SCOPE',error:'工作台店铺编号无效，请重新选择店铺'});
       return;
     }
+    let spuIds;
+    if (openingTraffic && data.spuIds !== undefined) {
+      if (!Array.isArray(data.spuIds)) {
+        reply(data.id,{ok:false,code:'INVALID_SPUS',error:'SPU 查询范围格式无效'});
+        return;
+      }
+      spuIds = [...new Set(data.spuIds.filter(id => typeof id === 'string' && /^[1-9]\d{0,39}$/.test(id)))].slice(0, 500);
+      if (data.spuIds.length && !spuIds.length) {
+        reply(data.id,{ok:false,code:'INVALID_SPUS',error:'没有可查询的有效 SPU 编号'});
+        return;
+      }
+    }
     let result;
     try {
-      result = await runtime.sendMessage({type:data.command,...(data.command === 'WORKBENCH_OPEN_TRAFFIC_ACCELERATOR' ? {expectedMallId:mall} : {})});
+      result = await runtime.sendMessage({type:data.command,...(openingTraffic ? {expectedMallId:mall} : {}),...(spuIds?.length ? {spuIds} : {})});
       if (!result || typeof result !== 'object') result = {ok:false,code:'BRIDGE_NO_RESPONSE',retryable:true,error:'插件没有返回连接结果，请重新检测'};
     } catch {
       result = {ok:false,code:'EXTENSION_CONTEXT_INVALIDATED',retryable:true,error:'插件连接已失效，请刷新工作台页面后重试'};

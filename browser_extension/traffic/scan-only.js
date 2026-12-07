@@ -3,6 +3,7 @@
  const D=root.TrafficDOM,R=root.TrafficRules;
  async function collect(config,options){
   const saved=R.validate(config),started=new Date().toISOString(),mutable=options.allowCompletedRemoval===true;
+  if(!saved.plan?.products)throw Error('工作台活动价计划尚未加载');
   const sleep=ms=>D.sleep(ms,options.allowHidden===true);
   const check=options.gate||(async()=>{if(!D.allowedPage())throw Error('已离开流量分析页面')});
   const gate=async()=>{
@@ -24,7 +25,7 @@
   }
   const initial=await waitInfo('等待商品分页加载');
   const total=initial.total,size=initial.pageSize,seen=new Set(),pages=[],items=[];let rowCount=0,previousPage='',lastIdentityError='';
-  const summary=complete=>({version:'1.1.0',started,finished:new Date().toISOString(),complete,total,scanned:seen.size,rowsRead:rowCount,uniqueSpu:new Set(items.map(item=>item.id)).size,matched:items.filter(item=>item.matched).length,pages,items});
+  const summary=complete=>({version:'2.0.0',started,finished:new Date().toISOString(),complete,total,scanned:seen.size,rowsRead:rowCount,uniqueSpu:new Set(items.map(item=>item.id)).size,matched:items.filter(item=>item.matched).length,pages,items});
   function validate(info){
    if(info.pageSize!==size)throw Error('运行中更改了每页条数，已停止；请在停止状态设置好后重新扫描');
    const completed=mutable?Number(options.completedCount?.()||0):0;
@@ -72,6 +73,7 @@
     const result=await ready(number,allowSame);
     if(result.redirect){number=result.redirect;allowSame=true;continue}
     const{info,products,signature}=result;previousPage=signature;rowCount+=products.length;
+    if(options.prefilledSpus&&products.some(product=>!options.prefilledSpus.has(product.id)))throw Error('当前结果包含工作台查询范围外的 SPU，已停止，请重新带入查询');
     const fresh=products.filter(product=>!seen.has(product.key));
     const freshItems=fresh.map(product=>{const match=R.matchProduct(product,saved);return{id:product.id,goodsId:product.goodsId,key:product.key,title:product.title,category:product.category,tags:product.tags,hidden:product.hidden,opportunity:product.opportunity,matched:match.ok,reason:match.reason,page:number,pass:1}});
     fresh.forEach(product=>seen.add(product.key));items.push(...freshItems);

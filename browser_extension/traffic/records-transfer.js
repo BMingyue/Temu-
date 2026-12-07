@@ -8,6 +8,10 @@
   const validDate = value => str(value,40) && Number.isFinite(Date.parse(value));
   const pendingKey = item => String(item.key || item.goodsId || 'spu:' + item.id) + ':' + item.runId;
   const pendingRecords = value => [value.trafficPending,...(value.trafficPendingQueue || [])].filter(Boolean);
+  function settings(config) {
+    const {plan, ...saved} = globalThis.TrafficRules.validate(config);
+    return saved;
+  }
   function product(value) {
     if (!value || !id(value.id) || !(value.goodsId === '' || value.goodsId === undefined || id(value.goodsId)) || !str(value.key,40) || value.key !== (value.goodsId || 'spu:' + value.id)) throw Error('商品标识或保护键无效');
     if (value.prices !== undefined && (!Array.isArray(value.prices) || value.prices.length > 200 || value.prices.some(item => !item || !str(item.spec,200) || !/^\d{1,8}(\.\d{1,2})?$/.test(String(item.price))))) throw Error('规格价格记录无效');
@@ -36,7 +40,7 @@
     const runs = new Map();
     for (const run of originalRuns) {
       if (!run || !Array.isArray(run.records) || run.records.length > 50000 || !Array.isArray(run.logs || []) || (run.logs || []).length > 50000) throw Error('任务记录格式无效');
-      runs.set(run, run.config ? {...run,config:globalThis.TrafficRules.validate(run.config)} : run);
+      runs.set(run, run.config ? {...run,config:settings(run.config)} : run);
       for (const record of run.records) { product(record); if (!['success','failed','unknown','excluded','candidate','skipped'].includes(record.result)) throw Error('结果状态无效'); }
     }
     const records = originalRuns.flatMap(run => run.records);
@@ -48,7 +52,7 @@
     }
     if (unresolved.size > 4) throw Error('备份待核实结果超过4条，请先人工核实');
     const [firstPending,...trafficPendingQueue] = [...unresolved.values()];
-    const config = value.trafficConfig ? globalThis.TrafficRules.validate(value.trafficConfig) : undefined;
+    const config = value.trafficConfig ? settings(value.trafficConfig) : undefined;
     return {mallId:data.mallId,storage:{trafficConfig:config,trafficConfirmedSuccess:entries,trafficPending:firstPending,trafficPendingQueue,trafficLastRun:runs.get(value.trafficLastRun),trafficImportedRuns:(value.trafficImportedRuns || []).filter(Boolean).map(run => runs.get(run))}};
   }
   function parse(text) { if (typeof text !== 'string' || new TextEncoder().encode(text).length > LIMIT) throw Error('备份超过5MB上限'); return normalize(JSON.parse(text)); }

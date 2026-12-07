@@ -1,13 +1,31 @@
 const assert=require('node:assert/strict');
 const {test,before,after}=require('node:test');
+const {spawnSync}=require('node:child_process');
 const fs=require('node:fs');
 const path=require('node:path');
 const {chromium}=require('./local_tools/dxm-uploader/_internal/playwright/driver/package');
 const rules=fs.readFileSync('./browser_extension/traffic/rules.js','utf8');
 const adapter=fs.readFileSync('./browser_extension/traffic/adapter.js','utf8');
+const legacyRevision=spawnSync('git',['show','d44082a:browser_extension/traffic/adapter.js'],
+  {cwd:__dirname,encoding:'utf8',windowsHide:true});
 let browser;
 before(async()=>{browser=await chromium.launch({executablePath:process.env.WORKBENCH_TEST_CHROME||path.resolve('runtime/gpt-chrome/chrome-win64/chrome.exe'),headless:true});});
 after(async()=>{await browser?.close();});
+
+test('drawer identity accepts another category only when the SPU matches',async()=>{
+  const h=await fixture();
+  try{
+    await h.page.evaluate(()=>{
+      const drawer=document.createElement('section');
+      drawer.innerHTML='<div>SPU ID：1001</div><div class="goodsItem">类目：地垫</div>';
+      document.body.append(drawer);
+      TrafficDOM.verifyIdentity(drawer,{id:'1001',category:'毛毯'});
+      let mismatch=false;
+      try{TrafficDOM.verifyIdentity(drawer,{id:'1002',category:'地垫'});}catch{mismatch=true;}
+      if(!mismatch)throw Error('different SPU was accepted');
+    });
+  }finally{await h.close();}
+});
 async function fixture(options={},source=adapter){
   const context=await browser.newContext({viewport:{width:1000,height:700}});
   await context.route('**/*',route=>route.abort());
@@ -45,9 +63,9 @@ async function fixture(options={},source=adapter){
   await page.addScriptTag({content:rules});await page.addScriptTag({content:source});
   return {page,close:()=>context.close()};
 }
-test('hidden daily update bar reproduces the old zero-start error before platform reads',{skip:!fs.existsSync('./data/code-backups/20261101-traffic-adapter-preflight/adapter.js')},async()=>{
-  const old=fs.readFileSync('./data/code-backups/20261101-traffic-adapter-preflight/adapter.js','utf8');
-  const h=await fixture({},old);
+test('hidden daily update bar reproduces the old zero-start error before platform reads',
+  {skip:legacyRevision.status!==0&&'pre-fix revision is unavailable in this checkout'},async()=>{
+  const h=await fixture({},legacyRevision.stdout);
   try{
     const result=await h.page.evaluate(async()=>{
       try{await TrafficDOM.pauseUpdater();return {error:''}}catch(error){return {error:error.message,rects:document.querySelector('#wbDailyBar button').getClientRects().length,calls:__calls,clicks:__domClicks}}

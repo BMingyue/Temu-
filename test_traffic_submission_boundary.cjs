@@ -52,7 +52,7 @@ test('a new start with existing pending cannot scan, process, clear dedupe or re
  const $=id=>{if(!elements.has(id))elements.set(id,{textContent:'',classList:{add(){},remove(){}}});return elements.get(id)};
  let scans=0,processes=0;
  const context={state,$,host:{dataset:{}},D:{priceDialog:()=>null,confirmation:()=>null,drawer:()=>null},
-  readConfig:()=>({}),crypto:{randomUUID:()=> 'new-attempt'},runId:null,activeConfig:null,heartbeat:null,
+  readConfig:()=>({}),prefillFailed:false,crypto:{randomUUID:()=> 'new-attempt'},runId:null,activeConfig:null,heartbeat:null,
   chrome:{runtime:{sendMessage:async message=>{effects.push(message);return {ok:true}}},storage:{local:{
     get:async()=>storage,set:async()=>{throw Error('pending guard must run before any storage write')},remove:async()=>{throw Error('must not clear pending')}}}},
   TrafficScanOnly:{run:async()=>{scans++}},processProduct:async()=>{processes++},pendingNotice:async()=>{},

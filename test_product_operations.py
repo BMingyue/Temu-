@@ -53,6 +53,56 @@ class ProductOperationsTests(unittest.TestCase):
     def state(self, mall="123"):
         return product_operations.state(self.connect, mall)
 
+    def test_traffic_plan_exports_cny_activity_prices_and_excludes_unjoined_skus(self):
+        self.upload([
+            self.product(specification="40×50in", declaredPrice=66.12, sitePriceReviewStatus=2),
+            self.product(skc="200004", sku="300002", specification="60×40cm", sitePriceReviewStatus=2),
+            self.product(sku="300099", specification="未加站", sitePriceReviewStatus=3),
+            self.product("100002", "200002", "300003", specification="XL", sitePriceReviewStatus=2),
+            self.product("100002", "200002", "300004", specification="30×40in", sitePriceReviewStatus=2),
+            self.product("100003", "200003", "300005", specification="无活动"),
+        ])
+        self.upload([
+            self.activity(activityPrice=48.75),
+            self.activity(enrollId="400002", skcId="200004", skuId="300002", activityPrice=28),
+            self.activity(enrollId="400003", spuId="100002", skcId="200002", skuId="300003", activityPrice=29),
+            self.activity(enrollId="400004", spuId="100002", skcId="200002", skuId="300004", currency="USD"),
+            self.activity(enrollId="400005", skuId="300099", activityPrice=1),
+        ], kind="activities")
+        self.upload([self.product("100002", "200002", "300003", specification="XL")], mall="999")
+        self.upload([self.activity(spuId="100002", skcId="200002", skuId="300003", activityPrice=12.34)],
+                    kind="activities", mall="999", complete=False)
+        now = datetime.fromisoformat(self.captured)
+        plan = product_operations.traffic_accelerator_plan(self.connect, "123", now)
+        self.assertEqual((plan["success"], plan["mallId"], plan["defaultMarkupCents"]), (True, "123", 100))
+        self.assertEqual(plan["generatedAt"], self.captured)
+        self.assertEqual(plan["summary"], {"enrolledSpus": 2, "readySpus": 1, "partialSpus": 1})
+        self.assertEqual(set(plan["products"]), {"100001", "100002"})
+        for source in plan["sources"].values():
+            self.assertTrue(source["complete"])
+            self.assertFalse(source["stale"])
+            self.assertEqual(source["captured"], self.captured)
+        ready = plan["products"]["100001"]
+        self.assertTrue(ready["allActiveSkusEnrolled"])
+        self.assertEqual((ready["activeSkuCount"], ready["enrolledSkuCount"], ready["missingActivitySpecs"]), (2, 2, []))
+        by_id = {sku["skuId"]: sku for sku in ready["skus"]}
+        self.assertEqual(set(by_id), {"300001", "300002"})
+        self.assertEqual(by_id["300001"], {
+            "skuId": "300001", "skcId": "200001", "specification": "40×50in",
+            "declaredPriceCents": 6612, "enrolledActivityPriceCents": 4875, "activityNames": ["黑五"],
+        })
+        partial = plan["products"]["100002"]
+        self.assertFalse(partial["allActiveSkusEnrolled"])
+        self.assertEqual((partial["enrolledSkuCount"], partial["missingActivitySpecs"]), (1, ["30×40in"]))
+        self.assertEqual(next(sku for sku in partial["skus"] if sku["skuId"] == "300004")["enrolledActivityPriceCents"], None)
+        other = product_operations.traffic_accelerator_plan(self.connect, "999", now)
+        self.assertEqual(set(other["products"]), {"100002"})
+        self.assertEqual(other["products"]["100002"]["skus"][0]["enrolledActivityPriceCents"], 1234)
+        self.assertFalse(other["sources"]["activities"]["complete"])
+        self.assertEqual(product_operations.traffic_accelerator_plan(self.connect, "777", now)["products"], {})
+        with self.assertRaises(ValueError):
+            product_operations.traffic_accelerator_plan(self.connect, "not-a-mall", now)
+
     def price_preset(self, name, size_prices, *, category="未分类", category_match=None, scope="shared", **options):
         config = {"category": category, "size_prices": size_prices, **options}
         if category_match:

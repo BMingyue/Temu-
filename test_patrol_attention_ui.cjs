@@ -2,6 +2,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
 const crypto=require('node:crypto');
+const {mockTrafficBridge,trafficCommands,workbenchAssets}=require('./traffic-workbench-test-fixture.cjs');
 const {chromium}=require(process.env.WORKBENCH_TEST_PLAYWRIGHT||'./local_tools/dxm-uploader/_internal/playwright/driver/package');
 const testUrl=new URL(process.env.WORKBENCH_TEST_BASE_URL||'http://127.0.0.1:5173/?client_id=ui&mall_id=111&browser=Chrome');
 const workbenchVersion=JSON.parse(fs.readFileSync(path.join(__dirname,'workbench-release.json'),'utf8')).version;
@@ -24,8 +25,9 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,inventoryMonitoring,health:{i
  const page=await browser.newPage({viewport:{width:1540,height:1100},locale:'zh-CN'});
  page.setDefaultTimeout(15000);page.on('pageerror',error=>result.errors.push(error.message));
  await page.addInitScript(()=>{localStorage.setItem('workbench.quickstart.v20261029','seen');window.__copied='';Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{window.__copied=text;}}});});
+ await mockTrafficBridge(page);
  await page.route('**/*',route=>{
-  if(new URL(route.request().url()).origin===testUrl.origin)return route.continue();
+  if(new URL(route.request().url()).origin===testUrl.origin)return workbenchAssets(route);
   result.externalRequests.push(route.request().url());return route.abort('blockedbyclient');
  });
  await page.route('**/api/**',async route=>{
@@ -274,6 +276,21 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,inventoryMonitoring,health:{i
   assert.deepEqual(await visibleSpus(filteredHealth),['SPU 601','SPU 603']);
   assert.equal(await filteredHealth.getByText('类目：T恤',{exact:false}).count(),2);
   assert(await filteredHealth.getByRole('button',{name:'全选当前筛选（2）',exact:true}).isVisible());
+  const opensBefore=result.writes.length;
+  await filteredHealth.getByRole('button',{name:'一键去开流量加速器（2）',exact:true}).click();
+  await page.getByText('已带入 2 个 SPU 并完成查询',{exact:true}).waitFor();
+  const picked=filteredHealth.getByLabel('选择健康预警 SPU 603',{exact:true});
+  await picked.check();
+  await filteredHealth.getByRole('button',{name:'一键去开流量加速器（1）',exact:true}).click();
+  await page.getByText('已带入 1 个 SPU 并完成查询',{exact:true}).waitFor();
+  await picked.uncheck();
+  const bridgeCalls=await trafficCommands(page);
+  assert.deepEqual(bridgeCalls.map(call=>call.command),['WORKBENCH_PING','WORKBENCH_OPEN_TRAFFIC_ACCELERATOR','WORKBENCH_PING','WORKBENCH_OPEN_TRAFFIC_ACCELERATOR']);
+  const openings=bridgeCalls.filter(call=>call.command==='WORKBENCH_OPEN_TRAFFIC_ACCELERATOR');
+  assert.deepEqual(openings.map(call=>call.spuIds),[['601','603'],['603']]);
+  assert(openings.every(call=>call.mallId==='111'&&call.bridgeInstance==='traffic-test-bridge'&&!Object.keys(call.extra).length));
+  assert.equal(result.writes.length,opensBefore);
+  result.checks.push('健康预警优先带入已勾选 SPU，无勾选时带入当前类目内的有活动无加速器商品，桥接无提交');
   await page.keyboard.press('Control+k');
   await search.fill('604');
   await guide.getByRole('option',{name:/^SPU 604/}).waitFor();

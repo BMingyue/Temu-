@@ -1,6 +1,7 @@
 const assert=require('node:assert/strict');
 const fs=require('node:fs');const path=require('node:path');const os=require('node:os');
 const {chromium}=require('./local_tools/dxm-uploader/_internal/playwright/driver/package');
+const {workbenchAssets}=require('./traffic-workbench-test-fixture.cjs');
 const workbenchVersion=JSON.parse(fs.readFileSync(path.join(__dirname,'workbench-release.json'),'utf8')).version;
 const evidence=process.env.WORKBENCH_TEST_EVIDENCE_DIR
  ? path.resolve(process.env.WORKBENCH_TEST_EVIDENCE_DIR)
@@ -40,7 +41,7 @@ const result={at:new Date().toISOString(),mode:'isolated headless UI; fake exten
    }
   });
  });
- await page.route('**/*',route=>new URL(route.request().url()).origin==='http://127.0.0.1:5173'?route.continue():route.abort('blockedbyclient'));
+ await page.route('**/*',route=>new URL(route.request().url()).origin==='http://127.0.0.1:5173'?workbenchAssets(route):route.abort('blockedbyclient'));
  await page.route('**/api/**',async route=>{
   const req=route.request(),u=new URL(req.url()),p=u.pathname;if(req.method()!=='GET'){result.writes.push(p);return route.abort('blockedbyclient');}
   let data={};const now=new Date().toISOString();
@@ -60,7 +61,11 @@ const result={at:new Date().toISOString(),mode:'isolated headless UI; fake exten
  const healthy=async()=>{await status().filter({hasText:'插件已连接 · 0.20.14'}).waitFor();};
  try{
   await page.goto('http://127.0.0.1:5173/?client_id=ui&mall_id=111&browser=Chrome',{waitUntil:'domcontentloaded',timeout:45000});
-  await page.locator('.connection.connected').waitFor();await page.getByRole('navigation',{name:'工作板块',exact:true}).getByRole('button',{name:'维护',exact:true}).click();await page.getByRole('navigation',{name:'板块工具',exact:true}).getByRole('button',{name:'流量加速器',exact:true}).click();
+  await page.locator('.connection.connected').waitFor();
+  await page.keyboard.press('Control+k');
+  const guide=page.getByRole('dialog',{name:'青瓷玉兔向导 · 快捷搜索'});
+  await guide.getByRole('combobox').fill('流量加速器');
+  await guide.getByRole('option',{name:/^流量加速器/}).click();
   await healthy();assert.equal(await page.getByRole('alert').count(),0);
   result.checks.push('失效legacy回复先到时仍等待并采用健康协议2桥；真实PING成功才显示已连接');
   await reset('healthy');await open().click();await page.getByRole('status').filter({hasText:'目标店铺面板已打开'}).waitFor();

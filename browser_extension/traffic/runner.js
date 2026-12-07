@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  const version = '1.1.0';
+  const version = '2.0.0';
   if (globalThis.__temuTrafficAssistant?.version === version) { globalThis.__temuTrafficAssistant.show(); return; }
   if (globalThis.__temuTrafficAssistant?.state.running || globalThis.__temuTrafficAssistant?.state.starting) return;
   document.querySelectorAll('[data-traffic-assistant]').forEach(el => el.remove());
@@ -24,24 +24,26 @@
     <div id="wrap"><div class="miniBar"><button class="mini" id="expand">↗ 流量加速助手</button><div class="miniActions hidden" id="miniActions"><button id="miniPause">暂停</button><button class="danger" id="miniStop">停止</button></div></div><div class="panel">
       <div class="header"><div class="logo">↗</div><div><div class="name">流量加速助手</div><div class="sub">TEMU · 美国站 · v${version}</div></div><div class="tools"><button id="collapse" title="收起">—</button><button id="hide" title="隐藏面板">×</button></div></div>
       <div id="progress" class="progress"></div><div class="body">
-        <span class="badge">持续14天 · 固定价格</span><p class="intro">同时满足类目、活动标签和开启机会才处理。将从第1页扫描至末页，先逐项校验全部规格，再提交加速。</p>
-        <fieldset id="settings" style="border:0;padding:0;margin:0"><label class="label" for="categories">匹配类目（每行一个，满足任意一个）</label><textarea id="categories"></textarea><div class="hint">可填完整类目路径，或完整末级类目；不使用模糊匹配。</div>
-        <label class="label" for="tags">活动标签（每行一个，必须全部满足）</label><textarea id="tags"></textarea>
-        <label class="label">规格与申报价格（人民币）</label><div class="grid tablehead"><span>完整SKU规格</span><span>固定价格</span><span></span></div><div id="skuRules"></div><button class="tiny" id="addRule" type="button">＋ 添加规格</button>
-        <details><summary>更多设置与规则备份</summary><label class="label" for="maxPages">最多扫描页数</label><input id="maxPages" type="number" min="1" max="2000"><label class="label" for="scanPageSeconds">扫描翻页间隔（秒，0～120，默认2秒）</label><input id="scanPageSeconds" type="number" min="0" max="120" step="0.1"><label class="label" for="delayMs">操作间隔（毫秒，80～10000，默认150）</label><input id="delayMs" type="number" min="80" max="10000"><div class="row"><button id="exportRules" class="tiny" type="button">导出规则</button><button id="importRules" class="tiny" type="button">导入规则</button><button id="reset" class="tiny" type="button">恢复默认</button></div><input type="file" accept=".json,application/json" id="file" class="hidden"></details>
+        <span class="badge">工作台联动 · 持续14天 · 活动价 + ¥1</span>
+        <section class="status" aria-label="工作台联动状态"><strong>工作台联动状态</strong><p id="planStatus" role="status">正在读取同店活动价计划…</p>
+        <button id="refreshPlan" class="tiny" type="button">刷新工作台规则</button></section>
+        <div id="prefillStatus" class="status hidden" role="status" style="border:1px solid #b7d1bc;background:#eef4e9"></div>
+        <fieldset id="settings" style="border:0;padding:0;margin:0">
+        <label class="label" for="markupYuan">活动价加价（元，默认 1）</label><input id="markupYuan" type="number" min="0" max="1000" step="0.01" required>
         <div class="row"><label class="label" for="concurrency">并发窗口数（1～4，默认2）<input id="concurrency" type="number" min="1" max="4" step="1"></label><label class="label" for="windowMode">运行方式<select id="windowMode"><option value="tiled">自动平铺小窗口</option><option value="tabs">后台标签页</option></select></label></div>
-        <div class="hint">1 路为单页极速。多路先扫描候选，再在同店窗口中并行处理。</div></fieldset>
+        <details><summary>更多设置</summary><label class="label" for="maxPages">最多扫描页数</label><input id="maxPages" type="number" min="1" max="2000"><label class="label" for="scanPageSeconds">扫描翻页间隔（秒，0～120，默认2秒）</label><input id="scanPageSeconds" type="number" min="0" max="120" step="0.1"><label class="label" for="delayMs">操作间隔（毫秒，80～10000，默认150）</label><input id="delayMs" type="number" min="80" max="10000"></details></fieldset>
         <div id="errors"></div><div class="row" id="startActions"><button id="scan">只读扫描</button><button class="primary" id="start">一键开启</button></div><div class="hint">“只读扫描”只读取列表和翻页，不打开报名窗口或填写价格。扫描总数必须与网站总数一致。</div>
         <div class="row hidden" id="runActions"><button id="pause">暂停</button><button id="stop" class="danger">停止</button></div>
         <div class="stats" style="grid-template-columns:repeat(6,1fr)"><div class="stat"><b id="read">0</b><span>已读取</span></div><div class="stat"><b id="matched">0</b><span>符合</span></div><div class="stat"><b id="seen">0</b><span>已处理</span></div><div class="stat"><b id="success">0</b><span>成功</span></div><div class="stat"><b id="failed">0</b><span>失败</span></div><div class="stat"><b id="unknown">0</b><span>待核实</span></div></div>
         <div id="status" class="status">就绪 · 建议先仅扫描，核对匹配范围。</div><div id="workerSummary" class="hint hidden"></div><div class="sectionTitle">处理记录</div><div class="logs" id="logs"><div class="log">尚未运行</div></div><div class="row"><button id="exportResults" class="tiny">导出结果CSV</button><button id="diagnose" class="tiny">导出页面诊断</button></div>
-      </div><div class="footer">操作范围为已核对的美国站店铺 · 规则和记录保存在本机</div>
+      </div><div class="footer">操作范围为已核对的美国站店铺 · 处理记录保存在本机</div>
     </div></div><div id="workerStatus" class="hidden" role="status"></div>`;
   document.documentElement.append(host);
   const $ = id => shadow.getElementById(id);
   const state = {worker, ready: false, running: false, paused: false, stop: false, committed: false, step: '', lastError: null, logs: [], records: [], successful: new Set(), counts: {read: 0, seen: 0, matched: 0, success: 0, failed: 0, unknown: 0}};
   let loadedConfig = R.validate(R.defaults);
   let activeConfig, runId, heartbeat, persistQueue = Promise.resolve();
+  let planRequest = 0, prefilledSpus, prefilledMall, prefillFailed = false;
   function setStatus(message) {
     if (state.worker) { $('workerStatus').textContent = '并发窗口 #' + (state.workerNumber || workerId) + ' · ' + message; return; }
     $('status').textContent = message; $('expand').textContent = '↗ ' + message.slice(0, 25);
@@ -59,7 +61,8 @@
     $('logs').replaceChildren(fragment);
   }
   function persist() {
-    const snapshot = JSON.parse(JSON.stringify({config: activeConfig || loadedConfig, runId, records: state.records, logs: state.logs, counts: state.counts, coverage:state.coverage, scanScope:state.scanScope, step:state.step, lastError:state.lastError, status: $('status').textContent, time: new Date().toISOString()}));
+    const {plan, ...config} = activeConfig || loadedConfig;
+    const snapshot = JSON.parse(JSON.stringify({config, runId, records: state.records, logs: state.logs, counts: state.counts, coverage:state.coverage, scanScope:state.scanScope, step:state.step, lastError:state.lastError, status: $('status').textContent, time: new Date().toISOString()}));
     persistQueue = persistQueue.catch(() => {}).then(() => chrome.storage.local.set({trafficLastRun: snapshot}));
     return persistQueue;
   }
@@ -81,27 +84,75 @@
     await chrome.storage.local.set({trafficConfirmedSuccess:entries});
     state.successful.add(product.key);
   }
-  function ruleRow(rule = {spec: '', price: ''}) {
-    const row = document.createElement('div'); row.className = 'grid';
-    const spec = document.createElement('input'); spec.value = rule.spec; spec.placeholder = '如40*50in-法兰绒'; spec.setAttribute('aria-label', '完整SKU规格');
-    const price = document.createElement('input'); price.value = rule.price; price.inputMode = 'decimal'; price.placeholder = '元'; price.setAttribute('aria-label', '固定价格');
-    const remove = document.createElement('button'); remove.type = 'button'; remove.textContent = '×'; remove.title = '删除规格'; remove.onclick = () => row.remove();
-    row.append(spec, price, remove); $('skuRules').append(row);
-  }
   function populate(config) {
-    loadedConfig = R.validate(config);
-    $('categories').value = config.categories.join('\n'); $('tags').value = config.tags.join('\n');
+    const {plan, ...settings} = R.validate(config);
+    loadedConfig = settings;
+    $('markupYuan').value = loadedConfig.markupCents / 100;
     $('maxPages').value = loadedConfig.maxPages; $('delayMs').value = loadedConfig.delayMs; $('scanPageSeconds').value = loadedConfig.scanPageDelayMs / 1000;
     $('concurrency').value = loadedConfig.concurrency; $('windowMode').value = loadedConfig.windowMode;
-    $('skuRules').replaceChildren(); config.skuRules.forEach(ruleRow);
   }
   function readConfig() {
+    if (!$('markupYuan').value) throw new Error('请填写活动价加价金额');
     return R.validate({...loadedConfig, duration: 14,
-      categories: $('categories').value.split(/\r?\n/).map(x => x.trim()).filter(Boolean),
-      tags: $('tags').value.split(/\r?\n/).map(x => x.trim()).filter(Boolean),
-      skuRules: [...$('skuRules').children].map(row => ({spec: row.children[0].value.trim(), price: row.children[1].value.trim()})),
+      markupYuan: $('markupYuan').value,
       maxPages: Number($('maxPages').value), delayMs: Number($('delayMs').value), scanPageDelayMs: Number($('scanPageSeconds').value) * 1000,
       concurrency:Number($('concurrency').value), windowMode:$('windowMode').value});
+  }
+  async function refreshPlan(expectedMallId) {
+    const request = ++planRequest;
+    $('planStatus').textContent = '正在读取同店活动价计划…';
+    try {
+      const result = await chrome.runtime.sendMessage({type:'TRAFFIC_FETCH_WORKBENCH_PLAN',...(expectedMallId ? {mallId:expectedMallId} : {})});
+      const plan = result?.plan;
+      if (result?.ok !== true || !/^[1-9]\d{0,39}$/.test(result.mallId || '') || plan?.mallId !== result.mallId ||
+          (expectedMallId && result.mallId !== expectedMallId)) throw new Error(result?.error || '未取得同店的工作台活动价计划');
+      R.validate({plan});
+      const captured = Date.parse(plan.sources?.activities?.captured);
+      const status = '店铺 ' + plan.mallId + ' · 生效活动 ' + (plan.summary?.enrolledSpus ?? 0)
+        + ' 款（完整可开 ' + (plan.summary?.readySpus ?? 0) + ' · 部分缺规格 ' + (plan.summary?.partialSpus ?? 0) + '）'
+        + (Number.isFinite(captured) ? ' · 活动更新于 ' + new Date(captured).toLocaleString('zh-CN',{hour12:false}) : ' · 暂无活动更新时间')
+        + (!Number.isFinite(captured) || Date.now() - captured > 12 * 3600000 ? '。建议先到工作台同步活动，再核对计划。' : '');
+      if (request === planRequest) $('planStatus').textContent = status;
+      return plan;
+    } catch (error) {
+      if (request === planRequest) $('planStatus').textContent = '工作台联动失败 · ' + error.message;
+      throw error;
+    }
+  }
+  function updateStartButtons() {
+    $('start').disabled = $('scan').disabled = !state.ready || state.prefilling || prefillFailed;
+  }
+  async function prefill({mallId, spuIds}) {
+    if (state.running || state.starting || state.resolvingPending || state.prefilling) throw new Error('助手正在处理任务，请停止后再带入查询');
+    state.prefilling = true;
+    prefillFailed = true;
+    prefilledMall = mallId;
+    updateStartButtons();
+    const notice = $('prefillStatus');
+    notice.classList.remove('hidden');
+    notice.textContent = '正在从工作台带入 ' + spuIds.length + ' 个 SPU…';
+    try {
+      await panelReady;
+      if (!state.ready) throw new Error('未能读到本机任务记录');
+      const checkPage = async () => {
+        if (!D.allowedPage()) throw new Error('已离开美国站流量分析页');
+        const problem = D.serverProblem();
+        if (problem) throw new Error(problem);
+        if (D.drawer() || D.priceDialog() || D.confirmation()) throw new Error('请先关闭商品操作窗口');
+      };
+      await D.searchBySpuIds(spuIds,{gate:checkPage,allowPagination:true});
+      await refreshPlan(mallId);
+      prefilledSpus = new Set(spuIds);
+      prefillFailed = false;
+      notice.textContent = '已从工作台带入 ' + spuIds.length + ' 个 SPU 并完成查询，核对无误后点击「只读扫描」或「一键开启」。';
+      return {ok:true,mallId,prefilledCount:spuIds.length};
+    } catch (error) {
+      notice.textContent = '工作台带入查询未完成 · ' + error.message;
+      throw error;
+    } finally {
+      state.prefilling = false;
+      updateStartButtons();
+    }
   }
   function download(filename, content, type) {
     const blob = new Blob([content], {type}), url = URL.createObjectURL(blob), link = document.createElement('a');
@@ -277,6 +328,7 @@
       const registered = await trafficMessage('TRAFFIC_WORKER_REGISTER');
       state.workerNumber = registered.workerNumber;
       activeConfig = R.validate(registered.config);
+      if (!registered.mallId || activeConfig.plan?.mallId !== registered.mallId) throw new Error('并发活动价计划与店铺不一致');
       try { await waitFor(D.searchControls,'商品ID查询控件',{timeout:Math.min(activeConfig.timeoutMs,10000)}); }
       catch (error) {
         if (!error.searchUnsupported) throw error;
@@ -351,21 +403,21 @@
       await act(D.getMore(D.drawer()));
       let modal = await waitFor(D.priceDialog, '调整申报价窗口');
       phase('核对全部规格和价格');
-      const initialPlan = R.pricePlan(D.readPriceRows(modal), activeConfig);
-      prices = initialPlan.map(({spec, target}) => ({spec, price: R.money(target)}));
+      const initialPlan = R.pricePlan(D.readPriceRows(modal), activeConfig, product);
+      prices = initialPlan.map(({spec, price, activityPrice, matchedSkuId}) => ({spec, price, activityPrice, matchedSkuId}));
       // Check every row before writing any price. Re-query after each change to handle reactive rerenders.
       for (const item of initialPlan) {
         phase('填写 ' + item.spec);
         await gate();
         modal = D.priceDialog();
-        const currentPlan = R.pricePlan(D.readPriceRows(modal), activeConfig);
-        const current = currentPlan.find(x => R.spec(x.spec) === R.spec(item.spec));
+        const currentPlan = R.pricePlan(D.readPriceRows(modal), activeConfig, product);
+        const current = currentPlan.find(x => x.matchedSkuId === item.matchedSkuId && R.spec(x.spec) === R.spec(item.spec));
         if (!current || currentPlan.length !== initialPlan.length) throw new Error('填写过程中SKU列表发生变化');
         D.setValue(current.input, current.price); await settle(Math.min(activeConfig.delayMs, 40));
       }
       modal = D.priceDialog();
-      const finalPlan = R.pricePlan(D.readPriceRows(modal), activeConfig);
-      if (finalPlan.length !== initialPlan.length || finalPlan.some(x => !initialPlan.some(y => R.spec(x.spec) === R.spec(y.spec)))) throw new Error('确认前SKU集合发生变化');
+      const finalPlan = R.pricePlan(D.readPriceRows(modal), activeConfig, product);
+      if (finalPlan.length !== initialPlan.length || finalPlan.some(x => !initialPlan.some(y => x.matchedSkuId === y.matchedSkuId && R.spec(x.spec) === R.spec(y.spec)))) throw new Error('确认前SKU集合发生变化');
       D.verifyValues(finalPlan);
       if (!D.is14Selected(D.drawer())) throw new Error('确认价格前，持续14天已不再选中');
       phase('确认填写的申报价');
@@ -468,12 +520,12 @@
     }
   }
   async function run(mode) {
-    if (state.running || state.starting || state.resolvingPending || !state.ready) return;
+    if (state.running || state.starting || state.resolvingPending || state.prefilling || prefillFailed || !state.ready) return;
     state.starting = true;
     let acquired = false;
     try {
       $('errors').textContent = '';
-      activeConfig = readConfig();
+      const settings = readConfig();
       if (D.priceDialog() || D.confirmation() || D.drawer()) throw new Error('请先关闭手动打开的加速器窗口，再开始任务');
       runId = crypto.randomUUID();
       const lock = await chrome.runtime.sendMessage({trafficLock: 'acquire', runId, mode});
@@ -483,11 +535,14 @@
       const {trafficPending, trafficPendingQueue=[],trafficConfirmedSuccess=[]} = await chrome.storage.local.get(['trafficPending','trafficPendingQueue','trafficConfirmedSuccess']);
       const unresolved = trafficPending || trafficPendingQueue[0];
       if (unresolved) throw new Error('上次提交的SPU ' + unresolved.id + '结果未确认。请先人工核实，再使用面板里的“已核实”按钮解除记录。');
-      state.mallId = lock.mallId;
+      if (!/^[1-9]\d{0,39}$/.test(lock.mallId || '') || (prefilledMall && prefilledMall !== lock.mallId)) throw new Error('当前店铺与已核对的操作范围不一致');
+      const plan = await refreshPlan(lock.mallId);
+      activeConfig = {...settings, plan};
+      state.mallId = plan.mallId;
       state.successful = new Set(trafficConfirmedSuccess.filter(item => Date.parse(item.expiresAt) > Date.now()).map(item => item.key));
       state.successfulSpus = new Set(trafficConfirmedSuccess.filter(item => Date.parse(item.expiresAt) > Date.now()).map(item => item.id));
       state.attempted = new Set();
-      await chrome.storage.local.set({trafficConfig: activeConfig});
+      await chrome.storage.local.set({trafficConfig: settings});
       state.running = true; host.dataset.trafficRunning = 'true'; state.stop = false; state.paused = false; state.committed = false;
       state.logs = []; state.records = []; state.coverage = []; state.scanScope = null; state.lastError = null; state.step = ''; state.counts = {read: 0, seen: 0, matched: 0, success: 0, failed: 0, unknown: 0}; refreshCounts();
       $('settings').disabled = true; $('startActions').classList.add('hidden'); $('runActions').classList.remove('hidden'); $('progress').classList.add('running'); $('pause').textContent = '暂停';
@@ -499,10 +554,10 @@
         try { const result = await chrome.runtime.sendMessage({trafficLock: 'heartbeat', runId}); if (!result?.ok) { state.stop = true; log('运行锁失效，任务停止', 'failed'); } }
         catch { state.stop = true; }
       }, 15000);
-      log(mode === 'scan' ? '仅扫描开始，不打开商品窗口' : '批量开启开始：完整规格固定价格，持续14天');
+      log(mode === 'scan' ? '仅扫描开始，不打开商品窗口' : '批量开启开始 · 生效活动价 + ¥' + R.money(activeConfig.markupCents) + ' · 持续14天');
       const collectCandidates = mode === 'apply' && activeConfig.concurrency >= 2;
       const candidates = [], candidateSpus = new Set();
-      const summary = await globalThis.TrafficScanOnly.run(activeConfig, {gate,allowCompletedRemoval:mode==='apply'&&!collectCandidates,completedCount:()=>state.counts.success,
+      const summary = await globalThis.TrafficScanOnly.run(activeConfig, {gate,prefilledSpus,allowCompletedRemoval:mode==='apply'&&!collectCandidates,completedCount:()=>state.counts.success,
         onLoading: ({message}) => { state.step=message;setStatus(message+' · 等待页面，无额外请求'); },
         onScope: scope => { state.scanScope = scope; log('本轮范围：共' + scope.total + '条，每页' + scope.pageSize + '条，预计' + scope.pageCount + '页；末页' + scope.lastPageExpected + '条'); },
         onProgress: ({page, expected, observed, percent}) => { state.step = '读取第' + page + '页'; setStatus('正在读取第' + page + '页 · 已识别' + observed + '/' + expected + '条' + (percent === undefined ? '' : ' · 滚动' + percent + '%')); },
@@ -512,7 +567,11 @@
         state.page = page.current;
         for (const [index,item] of items.entries()) {
           if (!collectCandidates) state.counts.seen++;
-          if (!item.matched) { await record(item,'excluded',item.reason,[],false); continue; }
+          if (!item.matched) {
+            await record(item,'excluded',item.reason,[],false);
+            if (activeConfig.plan.products[item.id]?.allActiveSkusEnrolled === false && item.opportunity) log(item.reason,'failed',item.id);
+            continue;
+          }
           if (mode === 'scan') { await record(item,'candidate',item.reason,[],false); continue; }
           if (collectCandidates) {
             if (state.successful.has(item.key) || state.successfulSpus.has(item.id) || candidateSpus.has(item.id)) {
@@ -592,8 +651,22 @@
     failedButton.onclick = () => resolvePending(false).catch(error => { $('errors').textContent = error.message; });
     box.append(message, successButton, failedButton); $('status').after(box);
   }
-  globalThis.__temuTrafficAssistant = {version,show() { host.style.display = ''; if (!state.worker) $('wrap').classList.remove('collapsed'); },state};
+  globalThis.__temuTrafficAssistant = {version,show() {
+    host.style.display = '';
+    if (!state.worker) {
+      $('wrap').classList.remove('collapsed');
+      if (!state.running && !state.starting && !state.prefilling) void refreshPlan(prefilledMall).catch(() => {});
+    }
+  },state};
   if (worker) { void runWorker(); return; }
+  chrome.runtime.onMessage?.addListener((message,sender,respond) => {
+    if (sender.id !== chrome.runtime.id || message?.type !== 'TRAFFIC_PREFILL_SPUS') return false;
+    const {mallId,spuIds} = message;
+    if (!/^[1-9]\d{0,39}$/.test(mallId || '') || !Array.isArray(spuIds) || !spuIds.length || spuIds.length > 500 ||
+        new Set(spuIds).size !== spuIds.length || spuIds.some(id => typeof id !== 'string' || !/^[1-9]\d{0,39}$/.test(id))) return false;
+    prefill(message).then(respond,error => respond({ok:false,error:error.message}));
+    return true;
+  });
   globalThis.TrafficRecordsTransfer?.mount(shadow,state,async patch=>{
     for(const item of patch.trafficConfirmedSuccess||[])if(Date.parse(item.expiresAt)>Date.now())state.successful.add(item.key);
     if(patch.trafficConfig)populate(patch.trafficConfig);
@@ -620,20 +693,23 @@
   $('stop').onclick = requestStop; $('miniStop').onclick = requestStop;
   $('collapse').onclick = () => $('wrap').classList.add('collapsed'); $('expand').onclick = () => $('wrap').classList.remove('collapsed');
   $('hide').onclick = () => { if (state.running) $('wrap').classList.add('collapsed'); else host.style.display = 'none'; };
-  $('addRule').onclick = () => ruleRow(); $('reset').onclick = () => populate(R.defaults);
-  $('exportRules').onclick = () => { try { download('temu-规则-' + stamp() + '.json', JSON.stringify(readConfig(), null, 2), 'application/json'); } catch (e) { $('errors').textContent = e.message; } };
-  $('importRules').onclick = () => $('file').click();
-  $('file').onchange = async () => { try { const file = $('file').files[0]; if (file) populate(R.validate(JSON.parse(await file.text()))); $('errors').textContent = ''; } catch (e) { $('errors').textContent = '导入失败：' + e.message; } $('file').value = ''; };
+  $('refreshPlan').onclick = () => { if (!state.running && !state.starting && !state.prefilling) void refreshPlan(prefilledMall).catch(() => {}); };
   $('exportResults').onclick = () => {
-    const rows = [['运行ID', '页码', '商品ID(goodsId)', 'SPU ID', '商品', '类目', '活动标签', '结果', '原因', '规格价格CNY', '时间UTC']];
+    const rows = [['运行ID', '页码', '商品ID(goodsId)', 'SPU ID', '商品', '类目', '活动标签', '结果', '原因', '规格目标价CNY', '规格活动价CNY', '时间UTC']];
     const labels = {success: '加速成功', failed: '失败跳过', unknown: '待人工核实', excluded: '不匹配', candidate: '符合列表筛选（未核验SKU）', skipped: '已成功过，跳过'};
-    for (const item of state.records) rows.push([item.runId, item.page, item.goodsId, item.id, item.title, item.category, item.tags, labels[item.result], item.reason, item.prices.map(x => x.spec + '=' + x.price).join('; '), item.time]);
+    for (const item of state.records) {
+      const prices = item.prices || [];
+      const targets = prices.map(x => x.spec + '=' + x.price).join('; ');
+      const activities = prices.filter(x => x.activityPrice != null).map(x => x.spec + '=' + x.activityPrice).join('; ');
+      rows.push([item.runId,item.page,item.goodsId,item.id,item.title,item.category,item.tags,
+        labels[item.result],item.reason,targets,activities,item.time]);
+    }
     download('temu-加速结果-' + stamp() + '.csv', '\uFEFF' + rows.map(row => row.map(csvCell).join(',')).join('\r\n'), 'text/csv;charset=utf-8');
   };
   $('diagnose').onclick = () => { try { download('temu-页面诊断-' + stamp() + '.json', JSON.stringify({...D.diagnostics(), run:{step:state.step, lastError:state.lastError, scanScope:state.scanScope, coverage:state.coverage, counts:state.counts, status:$('status').textContent}}, null, 2), 'application/json'); } catch (e) { $('errors').textContent = e.message; } };
   populate(R.defaults);
   $('start').disabled = true; $('scan').disabled = true;
-  chrome.storage.local.get(['trafficConfig', 'trafficLastRun', 'trafficConfirmedSuccess']).then(async data => {
+  const panelReady = chrome.storage.local.get(['trafficConfig', 'trafficLastRun', 'trafficConfirmedSuccess']).then(async data => {
     if (data.trafficConfig) { try { populate(data.trafficConfig); } catch {} }
     for (const item of data.trafficConfirmedSuccess || []) if (Date.parse(item.expiresAt) > Date.now()) state.successful.add(item.key);
     if (data.trafficLastRun?.records) {
@@ -655,5 +731,6 @@
     if (!shadow.getElementById('pending') && /当前页码识别结果不是唯一.*0处/.test(data.trafficLastRun?.status || '')) {
       try { const current=D.pageInfo(); setStatus('分页已就绪 · 共'+current.total+'条，每页'+current.pageSize+'条'+(current.single?'，单页无需翻页':'')+'；任务未运行，请按需启动'); log('已恢复分页识别；旧停止记录保留，没有自动继续报名'); } catch {}
     }
-  }).then(() => { state.ready = true; $('start').disabled = false; $('scan').disabled = false; }).catch(error => { $('errors').textContent = '读取本机记录失败：' + error.message; });
+  }).then(() => { state.ready = true; updateStartButtons(); }).catch(error => { $('errors').textContent = '读取本机记录失败：' + error.message; });
+  void refreshPlan().catch(() => {});
 })();

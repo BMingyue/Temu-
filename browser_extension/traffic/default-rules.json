@@ -1,12 +1,7 @@
 {
-  "categories": ["小盖毯、午休毯"],
-  "tags": ["限时秒杀"],
+  "mode": "workbench",
   "duration": 14,
-  "skuRules": [
-    {"spec": "40*50in-法兰绒", "price": "49"},
-    {"spec": "50*60in-法兰绒", "price": "68"},
-    {"spec": "60*80in-法兰绒", "price": "83"}
-  ],
+  "markupCents": 100,
   "maxPages": 200,
   "delayMs": 150,
   "scanPageDelayMs": 2000,

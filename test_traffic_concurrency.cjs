@@ -9,7 +9,8 @@ const traffic = name => readFileSync(path.join(__dirname, 'browser_extension', '
 const background = readFileSync(path.join(__dirname, 'browser_extension', 'traffic-background.js'), 'utf8');
 const target = 'https://agentseller-us.temu.com/main/flux-analysis';
 const runId = 'isolated-traffic-test-123';
-const config = { concurrency: 2, windowMode: 'tiled', resultTimeoutMs: 500 };
+const config = { mode:'workbench', markupCents:107, concurrency:2, windowMode:'tiled', resultTimeoutMs:500,
+  plan:{mallId:'123',products:{1001:{skus:[{skuId:'801',enrolledActivityPriceCents:4875}]}}} };
 const candidates = Array.from({ length: 19 }, (_, index) => ({
   id: String(1001 + index), goodsId: String(3001 + index), key: String(3001 + index),
   title: '隔离测试商品', category: '小盖毯', tags: ['限时秒杀'], page: 1
@@ -102,6 +103,7 @@ function harness(options = {}) {
       const registration = await worker(tab, 'REGISTER');
       assert.equal(registration.mallId, '123');
       assert.equal(registration.workerNumber, index + 1);
+      assert.deepEqual(registration.config,requested);
     }
     return workers;
   }
@@ -135,16 +137,36 @@ test('new defaults and boundaries apply to existing rules and historical backup 
   for (const patch of [{concurrency:0}, {concurrency:5}, {concurrency:1.5}, {windowMode:'other'}, {delayMs:79}, {delayMs:10001}, {scanPageDelayMs:-1}, {scanPageDelayMs:120001}]) {
     assert.throws(() => rules.validate({...defaults,...patch}));
   }
-  const {concurrency,windowMode,...oldConfig} = {...defaults,delayMs:1200,scanPageDelayMs:30000};
+  const {concurrency,windowMode,mode,markupCents,...oldConfig} = {...defaults,delayMs:1200,scanPageDelayMs:30000,
+    categories:['旧类目'],tags:['旧标签'],skuRules:[{spec:'旧规格',price:'49.00'}]};
+  const time = new Date().toISOString(), expiry = new Date(Date.now()+14*86400000).toISOString();
+  const oldPrice = [{spec:'旧规格',price:'49.00'}];
+  const success = {id:'1001',key:'spu:1001',prices:oldPrice,confirmedAt:time,expiresAt:expiry};
+  const unresolved = {id:'1002',key:'spu:1002',prices:oldPrice,time,runId:'previous-run'};
   const oldBackup = {format:'temu-traffic-records',schemaVersion:1,origin:new URL(target).origin,mallId:'123',exportedAt:new Date().toISOString(),storage:{
-    trafficConfig:oldConfig,trafficLastRun:{records:[],logs:[],config:oldConfig}
+    trafficConfig:oldConfig,trafficLastRun:{records:[],logs:[],config:oldConfig},
+    trafficConfirmedSuccess:[success],trafficPending:unresolved
   }};
   const {storage} = context.TrafficRecordsTransfer.parse(JSON.stringify(oldBackup));
   for (const value of [rules.validate(oldConfig),storage.trafficConfig,storage.trafficLastRun.config]) {
     assert.equal(value.concurrency,2);
     assert.equal(value.windowMode,'tiled');
     assert.equal(value.delayMs,1200);
+    assert.equal(value.markupCents,100);
+    assert.equal(value.mode,'workbench');
+    assert.equal('skuRules' in value,false);
   }
+  assert.deepEqual(structuredClone(storage.trafficConfirmedSuccess),[success]);
+  assert.deepEqual(structuredClone(storage.trafficPending),unresolved);
+});
+
+test('parallel launch rejects a foreign plan before opening worker tabs', async () => {
+  const h = harness();
+  assert.equal((await h.send({trafficLock:'acquire',mode:'apply'})).ok,true);
+  const result = await h.send({type:'TRAFFIC_PARALLEL_START',config:{...config,plan:{...config.plan,mallId:'999'}},
+    concurrency:2,windowMode:'tiled',mallId:'123',candidates});
+  assert.match(result.error,/活动价计划与店铺/);
+  assert.deepEqual(h.opened,[]);
 });
 
 test('worker preflight barrier, atomic claim, pending promotion and serialized concurrent success writes', async () => {
@@ -356,18 +378,78 @@ test('browser fixture switches to SPU, queries the exact IDs, and refuses ambigu
   });
 });
 
-async function priceFixture(page, {mismatch=false,parallel=false}={}) {
-  await page.evaluate(({specs,mismatch,parallel}) => {
+test('workbench prefill waits for panel setup, queries a paginated SPU batch and never starts a run', async () => {
+  await withTrafficPage(async page => {
+    await page.evaluate(() => {
+      const footer = document.createElement('nav');
+      footer.className = 'pagination-wrapper_fixture';
+      footer.setAttribute('aria-label','商品分页');
+      document.querySelector('main').append(footer);
+      footer.innerHTML='<span id="total">共有 3 条</span><span>每页 20 条</span>';
+      const input = document.querySelector('#spus'), type = document.querySelector('#kind');
+      document.querySelector('#queryButton').onclick = () => {
+        const ids = input.value.split(' ');
+        fixture.queries.push([type.value,input.value]);
+        renderProducts(ids.slice(0,20));
+        footer.innerHTML='<span>共有 '+ids.length+' 条</span><span>每页 20 条</span><button aria-current="page">1</button><button aria-label="下一页">›</button>';
+      };
+      fixture.calls = [];
+      fixture.business = 0;
+      document.addEventListener('click',event=>{if(event.target.closest('[data-open]'))fixture.business++;});
+      const gate = new Promise(resolve=>{window.releaseFixtureStorage=resolve;});
+      window.chrome = {runtime:{
+        id:'traffic-extension',
+        onMessage:{addListener(fn){window.receivePrefill=fn;}},
+        async sendMessage(message){
+          fixture.calls.push(message);
+          if(message.type!=='TRAFFIC_FETCH_WORKBENCH_PLAN')throw Error('unexpected request '+JSON.stringify(message));
+          return {ok:true,mallId:'123',plan:{mallId:'123',products:{},summary:{enrolledSpus:21}}};
+        },
+      },storage:{local:{get:async()=>{await gate;return {};},set:async()=>{throw Error('prefill must not save a run');}}}};
+    });
+    await page.addScriptTag({content:traffic('runner.js')});
+    const result = await page.evaluate(async () => {
+      const spuIds=Array.from({length:21},(_,index)=>String(1001+index));
+      const message={type:'TRAFFIC_PREFILL_SPUS',mallId:'123',spuIds};
+      const ignored=receivePrefill(message,{id:'untrusted'},()=>{throw Error('untrusted reply');});
+      const pending=new Promise(resolve=>receivePrefill(message,{id:'traffic-extension'},resolve));
+      const panel=document.querySelector('[data-traffic-assistant]').shadowRoot;
+      const early={ready:__temuTrafficAssistant.state.ready,queries:fixture.queries.length,disabled:panel.getElementById('start').disabled};
+      releaseFixtureStorage();
+      const reply=await pending;
+      return {early,ignored,reply,fixture,spuIds,notice:panel.getElementById('prefillStatus').textContent,
+        running:__temuTrafficAssistant.state.running};
+    });
+    assert.deepEqual(result.early,{ready:false,queries:0,disabled:true});
+    assert.equal(result.ignored,false);
+    assert.deepEqual(result.reply,{ok:true,mallId:'123',prefilledCount:21});
+    assert.deepEqual(result.fixture.queries,[['SPU',result.spuIds.join(' ')]]);
+    assert.deepEqual(result.fixture.calls.map(call=>[call.type,call.mallId]),[
+      ['TRAFFIC_FETCH_WORKBENCH_PLAN',undefined],['TRAFFIC_FETCH_WORKBENCH_PLAN','123'],
+    ]);
+    assert.match(result.notice,/已从工作台带入 21 个 SPU 并完成查询/);
+    assert.equal(result.running,false);
+    assert.equal(result.fixture.business,0);
+  });
+});
+
+async function priceFixture(page, {mismatch=false,parallel=false,cap=9500}={}) {
+  await page.evaluate(({specs,mismatch,parallel,cap}) => {
     const panel = document.querySelector('#overlays');
-    const opts = {categories:['小盖毯'],concurrency:parallel ? 2 : 1,delayMs:1000,timeoutMs:500,resultTimeoutMs:500};
+    const opts = {concurrency:parallel ? 2 : 1,delayMs:1000,timeoutMs:500,resultTimeoutMs:500};
     document.cookie = 'mallid=123; path=/';
     const storage = {trafficConfig:{...TrafficRules.defaults,...opts}};
     Object.assign(fixture,{calls:[],submitted:[],skuInputs:[],stagedChecks:0,valueChecks:0});
+    const products = Object.fromEntries(['1001','1002'].map(id=>[id,{
+      activityStatus:'enrolled',allActiveSkusEnrolled:true,
+      skus:specs.map((specification,index)=>({specification,skuId:String(4001+index),enrolledActivityPriceCents:[2800,4875,6000][index]})),
+    }]));
     window.fixtureStorage = storage;
     window.chrome = {runtime:{sendMessage:async msg => {
       fixture.calls.push(msg.type || msg.trafficLock);
       if (msg.trafficLock === 'acquire') return {ok:true,mallId:'123'};
       if (msg.trafficLock || msg.type === 'TRAFFIC_SOURCE_VERIFY') return {ok:true};
+      if (msg.type === 'TRAFFIC_FETCH_WORKBENCH_PLAN') return {ok:true,mallId:'123',plan:{mallId:'123',products}};
       if (msg.type === 'TRAFFIC_PARALLEL_START' || msg.type === 'TRAFFIC_PARALLEL_STATUS') {
         return {ok:true,status:{phase:'fallback',reason:'未唯一识别商品ID查询',records:[],workers:[]}};
       }
@@ -389,8 +471,8 @@ async function priceFixture(page, {mismatch=false,parallel=false}={}) {
     const showPrices = () => {
       const dialog = document.createElement('section');
       dialog.setAttribute('role','dialog');
-      dialog.innerHTML = `<h3>调整申报价</h3><span>人民币 CNY</span><table><thead><tr><th>SKU信息</th><th>日常申报价格</th><th>设置</th></tr></thead><tbody>${specs.map(spec =>
-        `<tr><td>${spec}</td><td>¥100</td><td>参考申报价格：¥95 <input data-spec="${spec}"></td></tr>`).join('')}
+      dialog.innerHTML = `<h3>调整申报价</h3><span>人民币 CNY</span><table><thead><tr><th>SKU信息</th><th>日常申报价</th><th>设置</th></tr></thead><tbody>${specs.map((spec,index) =>
+        `<tr><td>${spec}</td><td>¥100</td><td>参考申报价上限：¥${index === 1 ? (cap / 100).toFixed(2) : '95'} <input data-spec="${spec}"></td></tr>`).join('')}
         </tbody></table><button data-accept>确认</button><button data-cancel>取消</button>`;
       panel.append(dialog);
       for (const input of dialog.querySelectorAll('input')) input.addEventListener('input', () => {
@@ -429,7 +511,7 @@ async function priceFixture(page, {mismatch=false,parallel=false}={}) {
         };
       };
     };
-  },{specs:skuSpecs,mismatch,parallel});
+  },{specs:skuSpecs,mismatch,parallel,cap});
   await page.addScriptTag({content:traffic('runner.js')});
   await page.getByRole('button',{name:'一键开启'}).click();
   await page.waitForFunction(() => !__temuTrafficAssistant.state.starting);
@@ -440,6 +522,7 @@ test('browser fixture fills every SKU promptly, rereads staged prices, and works
   await withTrafficPage(async page => {
     const result = await priceFixture(page);
     assert.deepEqual(result.skuInputs.map(sku => sku.spec),skuSpecs,JSON.stringify(result.records));
+    assert.deepEqual(result.skuInputs.map(sku => sku.value),['29.00','49.75','61.00']);
     assert.ok(result.skuInputs[2].time - result.skuInputs[0].time < 700,'each SKU should use just a short pause');
     assert.equal(result.valueChecks,1);
     assert.ok(result.stagedChecks >= 3);
@@ -448,6 +531,27 @@ test('browser fixture fills every SKU promptly, rereads staged prices, and works
     assert.equal(result.submitted[0].verified,true);
     assert.equal(result.oldToast,true);
     assert.equal(result.records[0].result,'success');
+    assert.deepEqual(result.records[0].prices.map(sku=>sku.activityPrice),['28.00','48.75','60.00']);
+    const exportReady = page.waitForEvent('download');
+    await page.getByRole('button',{name:'导出结果CSV',exact:true}).click();
+    const csv = readFileSync(await (await exportReady).path(),'utf8');
+    assert.match(csv,/规格目标价CNY.*规格活动价CNY/);
+    assert.match(csv,/50\*60in-法兰绒=49\.75/);
+    assert.match(csv,/50\*60in-法兰绒=48\.75/);
+  });
+});
+
+test('one over-limit SKU skips the whole modal before any price input or submission', async () => {
+  await withTrafficPage(async page => {
+    const result = await priceFixture(page,{cap:4974});
+    assert.deepEqual(result.skuInputs,[]);
+    assert.deepEqual(result.submitted,[]);
+    assert.equal(result.records[0].result,'failed');
+    assert.match(result.records[0].reason,/50\*60in-法兰绒.*48\.75.*49\.75.*49\.74/);
+    const exportReady = page.waitForEvent('download');
+    await page.getByRole('button',{name:'导出结果CSV',exact:true}).click();
+    const csv = readFileSync(await (await exportReady).path(),'utf8');
+    assert.match(csv,/50\*60in-法兰绒.*48\.75.*49\.75.*49\.74/);
   });
 });
 

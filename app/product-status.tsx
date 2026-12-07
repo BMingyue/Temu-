@@ -5,6 +5,7 @@ import {Button} from '@/components/ui/button';
 import ProductRuleEditor,{ProductMaintenance} from './product-rule-editor';
 import PriceAdjustmentModal,{isUnjoinedPriceVariant,priceTierLabels,type PriceAdjustmentProduct,type PriceTier} from './price-adjustment-modal';
 import {useWorkbenchMode} from './workbench-mode';
+import {useTrafficAcceleratorEntry} from './traffic-accelerator-bridge';
 
 import {BatchSelectionTools,useBatchSelection} from './batch-selection';
 import CollectorProgress, {useCollectorControl, wakeCollector, mallClient} from './collector-progress';
@@ -212,6 +213,9 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
  const batch=useBatchSelection(rows,JSON.stringify([mall,pool,trashFilter,category,platformCategory,query,activity,boost,
   joinDates,joinStart,joinEnd,selectedPriceTiers,needsAdjustment,minPrice,maxPrice,onlyHot,onlyLowStock]),row=>String(row.spuId));
  const selected=batch.selectedRows.map(row=>String(row.spuId));
+ const trafficEntry=useTrafficAcceleratorEntry(!showSync&&pool==='on_sale'&&data?.mallId===mall?mall:'',
+  selected.length?selected:rows.filter(row=>row.activityStatus==='enrolled'&&row.acceleratorSwitchStatus!=='enabled')
+   .map(row=>String(row.spuId)));
  const canBatch=pool==='on_sale'&&data?.mallId===mall&&!!data?.categoryConfig;
  function openPriceAdjustment(){
   const snapshot=(products:Row[]):PriceAdjustmentProduct[]=>products.map(row=>({
@@ -414,6 +418,10 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
    {pool==='on_sale'&&<div className="buttons product-list-actions">
     <Button disabled={!rows.length} onClick={openPriceAdjustment}>
      智能生成调价表格（{selected.length?`已选 ${selected.length}`:`当前筛选 ${rows.length}`} 个 SPU）
+    </Button>
+    <Button variant="outline" disabled={!trafficEntry.count||trafficEntry.opening||data?.mallId!==mall}
+     title={trafficEntry.title} onClick={trafficEntry.open}>
+     {trafficEntry.opening?'正在打开流量加速器…':`一键去开流量加速器（${trafficEntry.count}）`}
     </Button>
     {professional&&<>
      <select aria-label="批量归类目标" value={batchCategory} disabled={!selected.length||busy||!canBatch} onChange={event=>setBatchCategory(event.target.value)}><option value="">恢复自动匹配</option>{data?.categoryConfig?.rules.map((rule:Row)=><option key={rule.name} value={rule.name}>{rule.name}</option>)}</select>

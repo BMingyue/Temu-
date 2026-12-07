@@ -8,6 +8,7 @@ import {useMingyueDialog} from './mingyue-rabbit';
 
 import {batchCellText,type BatchColumn,BatchSelectionTools,useBatchSelection} from './batch-selection';
 import {MingyueNumber, MingyueSkeleton, mingyueToast} from './mingyue-motion';
+import {useTrafficAcceleratorEntry} from './traffic-accelerator-bridge';
 import {playMingyueSound} from './mingyue-sound';
 import workbenchRelease from '../workbench-release.json';
 const STALE_MINUTES = 12 * 60;
@@ -543,6 +544,9 @@ export default function Patrol({
   const trafficCoverage = current?.trafficAttention.coverage;
   const trafficComplete = !!trafficCoverage && trafficCoverage.fresh === trafficCoverage.total && trafficCoverage.unknown === 0 && trafficCoverage.stale === 0;
   const healthBatch=useBatchSelection(filteredHealth,preferredMall+'|health|'+activeHealthReason+'|'+activeHealthCategory,item=>item.alertKey);
+  const healthTrafficEntry=useTrafficAcceleratorEntry(current?.mallId || '',
+    (healthBatch.selectedRows.length ? healthBatch.selectedRows : filteredHealth.filter(item=>item.reasons.includes('有活动无加速器')))
+      .map(item=>String(item.spuId)));
   const trafficBatch=useBatchSelection(filteredTraffic,preferredMall+'|traffic|'+activeTrafficCategory,item=>item.alertKey);
   const strategyBatch=useBatchSelection(filteredStrategy,preferredMall+'|strategy|'+strategyCategory+'|'+activeStrategyProductCategory,item=>item.alertKey);
   const inventoryItems = (inventory?.items || []).filter(item => !item.cleared).sort((first, second) =>
@@ -1072,6 +1076,13 @@ export default function Patrol({
             {healthCategoryOptions.length > 0 && <PatrolFilters label="健康预警类目筛选" value={activeHealthCategory}
               onChange={setHealthCategory} options={healthCategoryOptions}/>}
             {filteredHealth.length > 0 && batchTools(healthBatch,filteredHealth.length,'健康预警')}
+            <div className="buttons">
+              <Button variant="outline" size="sm" disabled={!healthTrafficEntry.count||healthTrafficEntry.opening}
+                title={healthTrafficEntry.title} onClick={healthTrafficEntry.open}>
+                {healthTrafficEntry.opening?'正在打开流量加速器…':`一键去开流量加速器（${healthTrafficEntry.count}）`}
+              </Button>
+              {!healthTrafficEntry.count&&<span className="panelnote">当前范围没有可带入的 SPU。</span>}
+            </div>
             {alerts(healthBatch.visibleRows,healthBatch,'健康预警')}
             {!healthItems.length && <p className="panelnote">当前快照未发现健康异常。</p>}
           </div>

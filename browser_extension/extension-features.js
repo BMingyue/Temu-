@@ -195,6 +195,29 @@ chrome.runtime.onStartup?.addListener(()=>{wbfRestoreAlarms();wbfRefreshImageReg
 
 chrome.runtime.onMessage.addListener((message,sender,reply)=>{
  if(sender.id!==chrome.runtime.id)return false;
+ if(message?.type==='TRAFFIC_FETCH_WORKBENCH_PLAN'){
+  const isTrafficPage=value=>{
+   try{
+    const url=new URL(value);
+    return url.origin==='https://agentseller-us.temu.com'&&/^\/main\/flux-analysis\/?$/.test(url.pathname)
+     &&!url.searchParams.has('wb_accelerator_status')&&!url.searchParams.has('wb_auto_flow');
+   }catch{return false;}
+  };
+  if(!Number.isInteger(sender.tab?.id)||!isTrafficPage(sender.tab.url)||(sender.frameId!=null&&sender.frameId!==0))return false;
+  (async()=>{
+   const context=await wbfCurrentMall(sender);
+   const mallId=context.mall_id;
+   if(!/^[1-9]\d{0,39}$/.test(mallId)||(message.mallId!=null&&message.mallId!==mallId))throw Error('美国站当前店铺与工作台选择不一致');
+   const checked=await wbAutoCall(sender.tab.id,'VERIFY_SELLER_SHOP',{mallId,name:context.store_name});
+   if(checked?.matches!==true)throw Error('美国站页面店铺尚未确认，请刷新后重试');
+   const plan=await wbfFeatureFetch('/api/features/traffic-accelerator-plan?mall_id='+encodeURIComponent(mallId));
+   const tab=await chrome.tabs.get(sender.tab.id);
+   if(!isTrafficPage(tab.url)||(tab.pendingUrl&&tab.pendingUrl!==tab.url)||await wbSellerMallCookie(tab)!==mallId)throw Error('美国站当前店铺或页面已变化');
+   if(plan?.success!==true||plan.mallId!==mallId)throw Error('工作台活动价计划与当前店铺不一致');
+   return {ok:true,mallId,plan};
+  })().then(reply,error=>reply({ok:false,error:String(error.message||error)}));
+  return true;
+ }
  if(message?.type==='SAVE_LOCAL_SCHEDULE'){
   (async()=>{const schedule=message.schedule||{};for(const key of ['morning','night'])if(schedule[key]?.enabled&&wbfScheduleMinutes(schedule[key].time)==null)throw new Error('定时时间格式无效');schedule.enabled=Boolean(schedule.morning?.enabled||schedule.night?.enabled);schedule.modes=(schedule.modes||[]).filter(mode=>['seller','products','ads'].includes(mode));schedule.updatedAt=Date.now();await chrome.storage.local.set({[WBF_SCHEDULE_KEY]:schedule});await wbfRestoreAlarms();reply({success:true,schedule});})().catch(error=>reply({success:false,error:String(error.message||error)}));return true;
  }
@@ -203,7 +226,13 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
  if(message?.type==='IMAGE_HOVER_SETTINGS_UPDATED'){wbfRefreshImageRegistration().then(reply).catch(error=>reply({success:false,error:String(error.message||error)}));return true;}
  if(message?.type==='DOWNLOAD_HOVERED_IMAGE'){wbfDownload(message,sender).then(reply).catch(error=>reply({success:false,error:String(error.message||error)}));return true;}
  if(message?.type==='WORKBENCH_FEATURE_API'){
-  (async()=>{const context=await wbfCurrentMall(sender);const url=new URL(message.path,WORKBENCH_CONFIG.api);if(!url.searchParams.has('mall_id'))url.searchParams.set('mall_id',context.mall_id);reply(await wbfFeatureFetch(url.href));})().catch(error=>reply({success:false,error:String(error.message||error)}));return true;
+  (async()=>{
+   const url=new URL(message.path,WORKBENCH_CONFIG.api);
+   if(url.pathname==='/api/features/traffic-accelerator-plan')throw Error('请从已核对店铺的流量分析页读取活动价计划');
+   const context=await wbfCurrentMall(sender);
+   if(!url.searchParams.has('mall_id'))url.searchParams.set('mall_id',context.mall_id);
+   return wbfFeatureFetch(url.href);
+  })().then(reply,error=>reply({success:false,error:String(error.message||error)}));return true;
  }
  if(message?.type==='WORKBENCH_PRODUCT_CONTEXT'||message?.type==='WORKBENCH_PRODUCT_EVIDENCE'){
    (async()=>{

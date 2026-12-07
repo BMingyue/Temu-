@@ -676,7 +676,11 @@ def state(connect, mall_id, now=None, *, include_tracking=True, spu_id=None):
         })
 
     # A successful full on-sale snapshot can establish catalog absence.
-    if product_scope and product_scope["meta"].get("complete") is True and product_scope["meta"].get("source") == "browser_extension" and str(product_scope["meta"].get("source_mall_id") or "") == mall and product_scope["meta"].get("sale_scope", "on_sale") == "on_sale":
+    product_complete = bool(product_scope and product_scope["meta"].get("complete") is True
+                            and product_scope["meta"].get("source") == "browser_extension"
+                            and str(product_scope["meta"].get("source_mall_id") or "") == mall
+                            and product_scope["meta"].get("sale_scope", "on_sale") == "on_sale")
+    if product_complete:
         for spu in known_skcs_by_spu.keys() - grouped.keys():
             grouped[spu] = {"spuId": spu, "saleStatus": "not_on_sale", "skus": [], "images": []}
 
@@ -855,8 +859,10 @@ def state(connect, mall_id, now=None, *, include_tracking=True, spu_id=None):
                    "acceleratorSwitchUnknown": sum(p["acceleratorSwitchStatus"] == "unknown" for p in active),
                    "trafficAttention": sum(p["trafficAttentionStatus"] == "attention" for p in active),
                    "trafficAttentionUnknown": sum(p["trafficAttentionStatus"] == "unknown" for p in active)},
-        "sources": {"products": freshness(product_scope["captured"] if product_scope else "", now),
-                    "activities": freshness(activity_scope["captured"] if activity_scope else "", now),
+        "sources": {"products": {**freshness(product_scope["captured"] if product_scope else "", now),
+                                 "complete": product_complete},
+                    "activities": {**freshness(activity_scope["captured"] if activity_scope else "", now),
+                                   "complete": activity_complete},
                     "accelerators": {**freshness(max((b["_captured"] for b in boosts), default=""), now),
                                      "observedProducts": sum(bool(p["accelerators"]) for p in active),
                                      "freshProducts": fresh_accelerators,
@@ -869,4 +875,45 @@ def state(connect, mall_id, now=None, *, include_tracking=True, spu_id=None):
         "refreshIntervalSeconds": 15, "collectionIntervalMinutes": COLLECTION_INTERVAL_MINUTES,
         "freshnessWindowMinutes": FRESHNESS_WINDOW_MINUTES,
         "todo": "逐商品流量诊断与长期跟踪：后续共同确定指标、采样频率和保存周期。",
+    }
+
+
+def traffic_accelerator_plan(connect, mall_id, now=None):
+    current = state(connect, mall_id, now=now, include_tracking=False)
+    products = {}
+    ready = 0
+    for product in current["products"]:
+        if product["saleStatus"] != "on_sale" or product["activityStatus"] != "enrolled":
+            continue
+        skus = []
+        missing = []
+        for sku in product["skus"]:
+            if is_unjoined_sku(sku):
+                continue
+            price = sku["enrolledActivityPriceCents"]
+            if price is None:
+                missing.append(sku["specification"] or f'SKU {sku["skuId"]}')
+            names = sorted({a.get("activityName") or a.get("activityTypeName") or a["enrollId"]
+                            for a in sku["activities"] if a["status"] in CURRENT_ACTIVITY_STATES})
+            skus.append({
+                **{field: sku[field] for field in ("skuId", "skcId", "specification")},
+                "declaredPriceCents": (price_review.parse_cents(sku["declaredPrice"])
+                                       if sku["currency"] == "CNY" else None),
+                "enrolledActivityPriceCents": price, "activityNames": names,
+            })
+        all_enrolled = bool(skus) and not missing
+        ready += all_enrolled
+        products[product["spuId"]] = {
+            **{field: product[field] for field in ("spuId", "skcIds", "categoryName", "activityStatus",
+                                                  "activityNames", "acceleratorSwitchStatus")},
+            "activeSkuCount": len(skus), "enrolledSkuCount": len(skus) - len(missing),
+            "allActiveSkusEnrolled": all_enrolled, "missingActivitySpecs": missing, "skus": skus,
+        }
+    return {
+        "success": True, "mallId": current["mallId"], "generatedAt": current["generatedAt"],
+        "defaultMarkupCents": 100,
+        "sources": {name: current["sources"][name] for name in ("products", "activities")},
+        "summary": {"enrolledSpus": len(products), "readySpus": ready,
+                    "partialSpus": len(products) - ready},
+        "products": products,
     }

@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowUpRight, RefreshCw, Zap } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import {extensionRequest,ExtensionConnectionError,isCurrentBridge,type ExtensionReply} from './traffic-accelerator-bridge';
+import {checkTrafficAcceleratorBridge,ExtensionConnectionError,openTrafficAcceleratorForMall,type ExtensionReply} from './traffic-accelerator-bridge';
 const recoverableConnectionErrors=new Set(['EXTENSION_CONTEXT_INVALIDATED','BRIDGE_GENERATION_CHANGED','BRIDGE_TIMEOUT','BRIDGE_UPDATE_REQUIRED','BRIDGE_NO_RESPONSE']);
 
 export default function TrafficAccelerator({ preferredMall = '', preferredStore = '' }: { preferredMall?: string; preferredStore?: string }) {
@@ -30,10 +30,7 @@ export default function TrafficAccelerator({ preferredMall = '', preferredStore 
     const request:Promise<ExtensionReply>=(async()=>{
       if(reportFailure)setChecking(true);
       try {
-        const result = await extensionRequest('WORKBENCH_PING', signal);
-        if (!result.ok || !result.capabilities?.includes('traffic-accelerator') || !isCurrentBridge(result)) {
-          throw new ExtensionConnectionError(result.error || '当前插件尚未提供可用的面板连接，请使用随包统一助手；页面会继续尝试重连。',result.code||'CAPABILITY_MISSING');
-        }
+        const result = await checkTrafficAcceleratorBridge(signal);
         if(signal.aborted)throw new ExtensionConnectionError('页面已关闭','ABORTED');
         connectedRef.current=true;setConnected(true);setVersion(result.version||'');setConnectionError('');
         if(recoverableConnectionErrors.has(actionErrorCode.current)){actionErrorCode.current='';setError('');}
@@ -75,12 +72,11 @@ export default function TrafficAccelerator({ preferredMall = '', preferredStore 
     actionErrorCode.current='';
     setMessage('');
     try {
-      const bridge=await checkConnection(signal);
-      if(scope.current!==requestedMall)throw new ExtensionConnectionError('工作台店铺范围已变化，请在当前范围重新打开面板。','SCOPE_CHANGED');
-      const result = await extensionRequest('WORKBENCH_OPEN_TRAFFIC_ACCELERATOR', signal,{timeoutMs:45000,bridgeInstance:bridge.bridgeInstance,mallId:requestedMall});
-      if (!result.ok) throw new ExtensionConnectionError(result.error || '面板打开失败，请确认已登录 Temu 美国站卖家后台。',result.code||'OPEN_FAILED');
-      if(result.panelOnly!==true)throw new ExtensionConnectionError('未取得仅打开面板的确认，请查看卖家标签页后核对。','PANEL_NOT_CONFIRMED');
-      if(result.mallId!==requestedMall)throw new ExtensionConnectionError('未取得所选店铺的面板确认，请核对卖家店铺后再操作。','MALL_NOT_CONFIRMED');
+      const result = await openTrafficAcceleratorForMall(signal,requestedMall,undefined,async signal=>{
+        const bridge=await checkConnection(signal);
+        if(scope.current!==requestedMall)throw new ExtensionConnectionError('工作台店铺范围已变化，请在当前范围重新打开面板。','SCOPE_CHANGED');
+        return bridge;
+      });
       if(scope.current!==requestedMall)throw new ExtensionConnectionError('面板已打开，但工作台店铺范围已变化。请核对卖家店铺后再操作。','SCOPE_CHANGED');
       setConnected(true);
       setMessage(result.message || '已打开卖家后台的流量加速器面板。请核对当前店铺和规则，面板不会自动开始任务。');
@@ -100,7 +96,7 @@ export default function TrafficAccelerator({ preferredMall = '', preferredStore 
   return <div className="feature-center">
     <section className="panel">
       <div className="sectionhead">
-        <div><h2><Zap size={21} style={{ display: 'inline', verticalAlign: 'middle' }} /> 流量加速器</h2><p>流量加速助手 v1.1.0 · 工作台扩展 0.25.0</p></div>
+        <div><h2><Zap size={21} style={{ display: 'inline', verticalAlign: 'middle' }} /> 流量加速器</h2><p>流量加速助手 v2.0.0 · 工作台联动（活动价 + ¥1）</p></div>
         <span className={'tag ' + (connected ? 'green' : 'amber')} aria-label="加速器插件连接状态">{checking ? '正在连接插件' : connected ? `插件已连接${version ? ' · ' + version : ''}` : '未连接，正在自动重试'}</span>
       </div>
       <p>在当前浏览器打开 Temu 美国站“经营分析 → 流量分析”，并显示加速器操作面板。</p>
@@ -120,13 +116,13 @@ export default function TrafficAccelerator({ preferredMall = '', preferredStore 
     <section className="panel">
       <div className="sectionhead"><div><h2>使用顺序</h2><p>每位同事使用自己浏览器登录的店铺，先确认规则，再开始任务。</p></div><span className="tag">默认 2 路并发</span></div>
       <ol>
-        <li>打开面板，核对店铺、商品筛选范围、类目、活动标签和每条完整 SKU 的价格。</li>
+        <li>打开面板，核对店铺、SPU 查询范围、工作台活动更新时间和加价金额。巡店健康预警和商品状态可以直接带入 SPU。</li>
         <li>先点“只读扫描”，核对独立商品数量和列表筛选结果。扫描不会打开商品或提交；SKU 和价格窗口仍需在实际开启流程中核验。</li>
         <li>并发可设为 1～4 路，默认平铺 2 个小窗口，也可选后台标签页。只读扫描始终在主页执行，正式运行选择 1 路时也在主页处理。</li>
         <li>点“一键开启”后，助手逐件核对规则、选择持续 14 天、填写并复核价格。并发模式先扫描候选，再按 SPU 分批查询。搜索控件无法确认时会退回单页处理。</li>
         <li>运行中可统一暂停、继续或停止，遇到结果待核实会停止派发。请保持原操作页打开，运行期间避免切换店铺、筛选或每页条数，结束后可导出结果 CSV。</li>
       </ol>
-      <div className="banner"><span><strong>随包规则需按自己的店铺核对</strong><br />默认类目“小盖毯、午休毯”，活动标签“限时秒杀”；40*50in、50*60in、60*80in 法兰绒 SKU 的申报价分别为 49、68、83 元。可在面板修改并导出规则备份，持续时间固定为 14 天。</span></div>
+      <div className="banner"><span><strong>按每个 SKU 的生效活动价计算</strong><br />默认加 ¥1，可在面板调整。只处理当前店铺有生效活动、且页面提供开启机会的商品。任一在售已加站规格缺少活动价，或计算价超过参考申报价或日常申报价时，整款跳过。</span></div>
       <p className="panelnote">成功记录与待核实记录保存在当前浏览器的本机扩展存储中。不同同事和不同插件 ID 不共享记录；更换为统一插件前，先在旧助手导出完整 JSON 备份，再在统一助手导入同一店铺的完整备份，并人工核对来源店铺 ID；结果 CSV 仅供查看，不能迁移去重历史。</p>
     </section>
 

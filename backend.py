@@ -536,6 +536,12 @@ class Handler(BaseHTTPRequestHandler):
   if url.path=='/api/features/product-status/accelerator-targets':
    try:return self.reply(product_operations.accelerator_targets(connect,parse_qs(url.query).get('mall_id',[''])[0]))
    except ValueError as e:return self.reply({'error':str(e)},400)
+  if url.path=='/api/features/traffic-accelerator-plan':
+   try:
+    mall_values=parse_qs(url.query,keep_blank_values=True).get('mall_id',[])
+    if len(mall_values)!=1:raise ValueError('请选择有效店铺')
+    return self.reply(product_operations.traffic_accelerator_plan(connect,mall_values[0]))
+   except ValueError as e:return self.reply({'error':str(e)},400)
   if url.path=='/api/features/catalog':
    query=parse_qs(url.query)
    try:return self.reply(feature_tools.catalog(connect,query.get('mall_id',[''])[0]))

@@ -3,6 +3,7 @@ const {mkdtemp, realpath, rm} = require('node:fs/promises');
 const {basename, dirname, join} = require('node:path');
 const {chromium} = require(process.env.WORKBENCH_TEST_PLAYWRIGHT || './local_tools/dxm-uploader/_internal/playwright/driver/package');
 const {after, before, test} = require('node:test');
+const {ORIGIN,portable,workbenchAssets,mockTrafficBridge,trafficCommands} = require('./traffic-workbench-test-fixture.cjs');
 
 const now = new Date().toISOString();
 const mall = '111';
@@ -109,6 +110,10 @@ let webUrl;
 let cacheDir;
 const cachePrefix = '.workbench-product-status-';
 before(async () => {
+  if (portable) {
+    webUrl = new URL(ORIGIN);
+    return;
+  }
   const override = process.env.WORKBENCH_TEST_BASE_URL;
   if (override) {
     webUrl = new URL(override);
@@ -122,7 +127,7 @@ before(async () => {
   webServer = await createServer({
     ...config, root: __dirname, configFile: false, cacheDir,
     plugins: config.plugins.filter(plugin => plugin.name !== 'sites'),
-    server: {...config.server, port: 5199, proxy: {}, watch: null},
+    server: {...config.server, port: 5199, proxy: {}, watch: null, hmr: false},
   });
   await webServer.listen();
   webUrl = new URL('http://127.0.0.1:' + webServer.httpServer.address().port);
@@ -138,7 +143,7 @@ after(async () => {
   }
 });
 
-async function openPage(t, {rejectFirstExport = false, statusFixtures = {}, autoState = {}} = {}) {
+async function openPage(t, {rejectFirstExport = false, statusFixtures = {}, autoState = {}, trafficBridge = false} = {}) {
   const browser = await chromium.launch({
     executablePath: process.env.WORKBENCH_TEST_CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe',
     headless: true,
@@ -151,8 +156,10 @@ async function openPage(t, {rejectFirstExport = false, statusFixtures = {}, auto
   const errors = [], writes = [], presetReads = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.addInitScript(() => localStorage.setItem('workbench.quickstart.v20261029', 'seen'));
-  await page.route('**/*', route => new URL(route.request().url()).origin === webUrl.origin
-    ? route.continue() : route.abort('blockedbyclient'));
+  if (trafficBridge) await mockTrafficBridge(page);
+  const pageOrigin = trafficBridge ? ORIGIN : webUrl.origin;
+  await page.route('**/*', route => new URL(route.request().url()).origin === pageOrigin
+    ? workbenchAssets(route,webUrl.origin) : route.abort('blockedbyclient'));
   await page.route('**/api/**', async route => {
     const request = route.request();
     const url = new URL(request.url());
@@ -209,7 +216,7 @@ async function openPage(t, {rejectFirstExport = false, statusFixtures = {}, auto
     }
     return route.fulfill({json: body});
   });
-  const pageUrl = new URL(webUrl);
+  const pageUrl = new URL(pageOrigin);
   pageUrl.search = new URLSearchParams({client_id: 'ui', mall_id: mall, browser: 'Chrome'});
   await page.goto(pageUrl.href, {waitUntil: 'domcontentloaded', timeout: 45000});
   await page.locator('.connection.connected').waitFor();
@@ -218,6 +225,32 @@ async function openPage(t, {rejectFirstExport = false, statusFixtures = {}, auto
   await page.getByRole('group', {name: '加站时间筛选', exact: true}).waitFor();
   return {page, errors, writes, presetReads};
 }
+
+test('in-sale traffic action follows selected SPUs, otherwise the filtered enrollment and switch states', async t => {
+  const rows = [
+    {...products[0],activityStatus:'enrolled',activityStatusLabel:'已报名'},
+    products[1],
+    {...products[2],activityStatus:'enrolled',activityStatusLabel:'已报名',acceleratorSwitchStatus:'unknown'},
+    products[3],
+  ];
+  const {page,errors,writes} = await openPage(t,{trafficBridge:true,statusFixtures:{[mall]:{products:rows}}});
+  const button = count => page.getByRole('button',{name:'一键去开流量加速器（'+count+'）',exact:true});
+  await button(2).click();
+  await page.getByText('已带入 2 个 SPU 并完成查询',{exact:true}).waitFor();
+  await page.getByLabel('选择商品状态 SPU 11104',{exact:true}).check();
+  await button(1).click();
+  await page.getByText('已带入 1 个 SPU 并完成查询',{exact:true}).waitFor();
+  await page.getByLabel('选择商品状态 SPU 11104',{exact:true}).uncheck();
+  await page.getByLabel('搜索商品状态',{exact:true}).fill('11102');
+  assert.equal(await button(0).isDisabled(),true);
+  const bridgeCalls = await trafficCommands(page);
+  assert.deepEqual(bridgeCalls.map(call=>call.command),['WORKBENCH_PING','WORKBENCH_OPEN_TRAFFIC_ACCELERATOR','WORKBENCH_PING','WORKBENCH_OPEN_TRAFFIC_ACCELERATOR']);
+  const openings = bridgeCalls.filter(call=>call.command==='WORKBENCH_OPEN_TRAFFIC_ACCELERATOR');
+  assert.deepEqual(openings.map(call=>call.spuIds),[['11101','11103'],['11104']]);
+  assert(openings.every(call=>call.mallId===mall&&call.bridgeInstance==='traffic-test-bridge'&&!Object.keys(call.extra).length));
+  assert.deepEqual(writes,[]);
+  assert.deepEqual(errors,[]);
+});
 
 test('sync status prefers the older of two newer verified snapshots over a frozen extension timestamp', async t => {
   const productsCaptured = '2026-12-04T03:24:02Z';

@@ -149,10 +149,9 @@
   function drawer() { return overlay('流量加速器', el => clickTargets(el, ['立即加速']).length === 1 && /SPU\s*ID/i.test(text(el))); }
   function priceDialog() { return overlay('调整申报价', el => el.querySelector('input') && clickTargets(el, ['确认', '确定']).length === 1); }
   function confirmation() { return overlay('确认选择?', el => clickTargets(el, ['确认', '确定']).length === 1) || overlay('确认选择？', el => clickTargets(el, ['确认', '确定']).length === 1); }
-  function verifyIdentity(el, product, config) {
+  function verifyIdentity(el, product) {
     const actual = readProduct(el);
-    if (actual.id !== product.id) throw new Error('窗口SPU ID与目标商品不一致');
-    if (!config.categories.some(c => R.categoryMatches(actual.category, c))) throw new Error('窗口类目与配置不一致');
+    if (!/^[1-9]\d{0,39}$/.test(actual.id) || actual.id !== product.id) throw new Error('窗口SPU ID与目标商品不一致');
   }
   function durationCard(el) {
     const headings = exact(el, ['持续14天', '持续14天流量加权']);
@@ -205,7 +204,7 @@
     if (!header) throw new Error('未识别SKU表头');
     const headings = cells(header).map(x => compact(text(x)));
     const skuIndex = headings.findIndex(x => x === 'SKU信息');
-    const dailyIndex = headings.findIndex(x => x.includes('日常申报价格'));
+    const dailyIndex = headings.findIndex(x => x.includes('日常申报价'));
     if (skuIndex < 0 || dailyIndex < 0) throw new Error('未识别规格或日常价格列');
     const bodyRows = rows.filter(row => row.querySelector('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])'));
     const inputs = [...table.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])')];
@@ -220,7 +219,7 @@
       const full = skuCell?.getAttribute('title') || skuCell?.querySelector('[title]')?.getAttribute('title') || text(skuCell).trim();
       const dailyRaw = text(columns[dailyIndex]);
       const daily = /[¥￥]|CNY/.test(dailyRaw) ? amount(dailyRaw, '日常申报价') : R.cents(dailyRaw.trim());
-      const referenceMatch = text(row).match(/参考申报价格?\s*[:：]\s*([¥￥]\s*\d+(?:\.\d{1,2})?)/);
+      const referenceMatch = text(row).match(/参考申报价格?(?:上限)?\s*[:：]\s*((?:[¥￥]|CNY)\s*\d+(?:\.\d{1,2})?)(?![\d.])/i);
       if (!referenceMatch) throw new Error('未识别SKU参考申报价格');
       return {spec: full, daily, reference: amount(referenceMatch[1], '参考价'), input, row};
     });
@@ -498,10 +497,11 @@
     const value = input?.value || type.getAttribute('aria-valuetext') || text(type);
     return compact(value);
   }
-  async function searchBySpuIds(spuIds, {gate=async()=>{}, timeoutMs=15000}={}) {
-    if (!Array.isArray(spuIds) || spuIds.length < 1 || spuIds.length > 20 ||
-        new Set(spuIds).size !== spuIds.length || spuIds.some(id => typeof id !== 'string' || !/^\d{1,30}$/.test(id))) {
-      throw new Error('商品ID查询需要1～20个不同的数字SPU ID');
+  async function searchBySpuIds(spuIds, {gate=async()=>{}, timeoutMs=15000, allowPagination=false}={}) {
+    const limit = allowPagination ? 500 : 20;
+    if (!Array.isArray(spuIds) || spuIds.length < 1 || spuIds.length > limit ||
+        new Set(spuIds).size !== spuIds.length || spuIds.some(id => typeof id !== 'string' || !/^[1-9]\d{0,39}$/.test(id))) {
+      throw new Error('商品ID查询需要1～' + limit + '个不同的数字SPU ID');
     }
     async function wait(predicate, waitMs, error) {
       let deadline = Date.now() + waitMs;
@@ -516,7 +516,10 @@
       throw error;
     }
     await gate();
-    let {input, type} = searchControls();
+    const initial = allowPagination ? await wait(() => {
+      try { return searchControls(); } catch { return null; }
+    }, Math.min(timeoutMs, 5000), searchError('商品ID查询控件尚未就绪')) : searchControls();
+    let {input, type} = initial;
     if (selectedSearchType(type) !== 'SPU') {
       if (type instanceof HTMLSelectElement) {
         const option = [...type.options].filter(el => compact(el.textContent) === 'SPU' && !el.disabled);
@@ -558,10 +561,13 @@
       try { page = pageInfo(); } catch {}
       if (!rows.length && page?.total !== 0 && ![...document.querySelectorAll('[class*="empty" i],[data-testid*="empty" i]')]
         .some(el => visible(el) && /^(?:暂无数据|暂无(?:符合条件的)?商品|未查询到(?:相关)?商品|没有符合条件的商品)$/.test(compact(text(el))))) return null;
-      if (page?.total !== undefined && page.total !== null && page.total !== rows.length) return null;
+      if (allowPagination) {
+        if (page ? page.current !== 1 || page.expected !== rows.length : rows.length > 0) return null;
+      } else if (page?.total !== undefined && page.total !== null && page.total !== rows.length) return null;
       try { await refreshIdentities(); } catch { last = null; return null; }
       const found = products();
       if (loading()) { last = null; return null; }
+      if (allowPagination && found.some(product => !wanted.has(product.id))) { last = null; return null; }
       const signature = found.map(product => product.id + ':' + product.key).join(',');
       if (signature !== last) { last = signature; stableSince = Date.now(); }
       return Date.now() - stableSince >= (found.length ? 300 : 600) ? found.filter(product => wanted.has(product.id)) : null;
