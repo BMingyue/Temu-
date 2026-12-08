@@ -69,10 +69,10 @@
   font-variant-numeric: tabular-nums;
 }
 .tracking-milestones {
-  --obelisk-width: 5.5rem;
-  --obelisk-height: 6.2rem;
+  --temple-width: 6.75rem;
+  --temple-height: 6.65rem;
   --seal-size: 1.35rem;
-  --seal-offset: 1.55rem;
+  --seal-offset: 1.65rem;
   display: flex;
   max-width: 100%;
   margin: .45rem 0 0;
@@ -87,7 +87,7 @@
   --seal-ink: var(--celadon-deep);
   --seal-wash: var(--moon-celadon-paper);
   position: relative;
-  flex: 1 0 8.6rem;
+  flex: 1 0 9.4rem;
   display: grid;
   align-content: start;
   justify-items: center;
@@ -98,7 +98,7 @@
 .tracking-milestones > li:not(:last-child)::after {
   content: '';
   position: absolute;
-  inset: calc(var(--seal-offset) + var(--obelisk-height) - 4px) auto auto 50%;
+  inset: calc(var(--seal-offset) + var(--temple-height) - 4px) auto auto 50%;
   width: 100%;
   height: 2px;
   background: linear-gradient(90deg, var(--milestone-axis-start), var(--milestone-axis-end));
@@ -129,14 +129,17 @@
   z-index: 1;
   display: grid;
   place-items: end center;
-  width: var(--obelisk-width);
-  height: var(--obelisk-height);
+  width: var(--temple-width);
+  height: var(--temple-height);
+  isolation: isolate;
   transition: transform var(--dur-micro) var(--ease-out-quart);
 }
 @media (prefers-reduced-motion: no-preference) {
   .tracking-milestones > li:hover .tracking-milestone-stage { transform: translateY(-2px); }
 }
-.tracking-milestone-obelisk {
+.tracking-milestone-temple {
+  position: relative;
+  z-index: 2;
   display: block;
   width: 100%;
   height: 100%;
@@ -145,11 +148,93 @@
   user-select: none;
   pointer-events: none;
 }
+/* Shimmering imperial golden aura & rays behind active/peak temples (zero backdrop-filter). */
+.tracking-milestone-aura {
+  position: absolute;
+  inset: -24% -24% -6% -24%;
+  z-index: 0;
+  pointer-events: none;
+}
+[data-milestone-glow="soft"] .tracking-milestone-aura {
+  background: radial-gradient(circle at 50% 54%, rgba(242, 204, 128, .24) 0%, rgba(212, 168, 86, .08) 34%, transparent 62%);
+}
+[data-milestone-glow="warm"] .tracking-milestone-aura {
+  background: radial-gradient(circle at 50% 48%, rgba(255, 224, 146, .48) 0%, rgba(232, 178, 74, .18) 34%, transparent 62%);
+  animation: mingyue-temple-breathe 4s ease-in-out infinite;
+}
+[data-milestone-glow="radiant"] .tracking-milestone-aura {
+  inset: -28% -26% -8% -26%;
+  background:
+    radial-gradient(circle at 50% 48%, rgba(255, 232, 164, .64) 0%, rgba(235, 182, 76, .24) 32%, transparent 60%),
+    repeating-conic-gradient(from 0deg at 50% 48%, rgba(255, 224, 138, .32) 0deg 7deg, transparent 7deg 22.5deg);
+  -webkit-mask-image: radial-gradient(circle at 50% 48%, #000 22%, transparent 60%);
+  mask-image: radial-gradient(circle at 50% 48%, #000 22%, transparent 60%);
+  animation: mingyue-sunbeam-spin 26s linear infinite;
+}
+[data-milestone-glow="rebirth"] .tracking-milestone-aura {
+  background: radial-gradient(circle at 50% 52%, rgba(124, 210, 178, .34) 0%, rgba(240, 204, 122, .14) 34%, transparent 62%);
+  animation: mingyue-temple-breathe 3.6s ease-in-out infinite;
+}
+[data-milestone-glow="danger"] .tracking-milestone-aura {
+  background: radial-gradient(circle at 50% 38%, rgba(212, 76, 58, .30) 0%, rgba(180, 62, 48, .10) 34%, transparent 60%);
+}
+[data-milestone-glow="radiant"] .tracking-milestone-temple {
+  filter: drop-shadow(0 0 8px rgba(246, 204, 108, .42));
+}
+[data-milestone-glow="warm"] .tracking-milestone-temple {
+  filter: drop-shadow(0 0 5px rgba(240, 196, 102, .28));
+}
+.tracking-milestone-sparks {
+  position: absolute;
+  inset: -8% -6% 10% -6%;
+  z-index: 3;
+  pointer-events: none;
+  overflow: visible;
+}
+.tracking-milestone-sparks i {
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: #ffe9a8;
+  box-shadow: 0 0 6px 1px rgba(255, 212, 108, .85);
+  opacity: 0;
+  animation: mingyue-spark-rise 3.4s ease-in-out infinite;
+}
+[data-milestone-glow="rebirth"] .tracking-milestone-sparks i {
+  background: #bff3de;
+  box-shadow: 0 0 6px 1px rgba(114, 212, 174, .85);
+}
+.tracking-milestone-sparks i:nth-child(1) { left: 18%; bottom: 26%; animation-delay: 0s; }
+.tracking-milestone-sparks i:nth-child(2) { left: 78%; bottom: 32%; animation-delay: .8s; }
+.tracking-milestone-sparks i:nth-child(3) { left: 34%; bottom: 52%; animation-delay: 1.5s; width: 5px; height: 5px; }
+.tracking-milestone-sparks i:nth-child(4) { left: 66%; bottom: 48%; animation-delay: 2.2s; }
+.tracking-milestone-sparks i:nth-child(5) { left: 50%; bottom: 64%; animation-delay: 2.8s; width: 5px; height: 5px; }
+[data-milestone-glow="warm"] .tracking-milestone-sparks i:nth-child(n+4) { display: none; }
+@keyframes mingyue-temple-breathe {
+  0%, 100% { opacity: .76; transform: scale(.96); }
+  50% { opacity: 1; transform: scale(1.05); }
+}
+@keyframes mingyue-sunbeam-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@keyframes mingyue-spark-rise {
+  0% { opacity: 0; transform: translateY(8px) scale(.5); }
+  35% { opacity: .95; transform: translateY(-4px) scale(1.1); }
+  75% { opacity: .65; transform: translateY(-16px) scale(.9); }
+  100% { opacity: 0; transform: translateY(-24px) scale(.4); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tracking-milestone-aura,
+  .tracking-milestone-sparks i { animation: none; }
+  .tracking-milestone-sparks i { opacity: .65; }
+}
 .tracking-milestone-seal {
   position: absolute;
-  right: 2px;
+  right: 1px;
   bottom: 2px;
-  z-index: 2;
+  z-index: 4;
   display: grid;
   place-items: center;
   width: var(--seal-size);
@@ -176,33 +261,66 @@
   align-self: stretch;
   display: grid;
   align-content: start;
-  gap: .15rem;
+  gap: .16rem;
   min-width: 0;
-  padding: .45rem .36rem .52rem;
+  padding: .46rem .38rem .52rem;
   text-align: center;
   font-size: .82rem;
   color: var(--ink-deep);
   background: var(--moon-paper-grain) var(--moon-porcelain-soft);
   border-block: 1px solid var(--moon-hairline);
-  border-radius: 3px;
+  border-radius: 4px;
   transition: translate var(--dur-micro) var(--ease-out-quart), background-color var(--dur-micro);
 }
 .tracking-milestone-plaque:hover { background-color: var(--moon-sheet-hover); }
 @media (prefers-reduced-motion: no-preference) {
   .tracking-milestone-plaque:hover { translate: 0 -2px; }
 }
+.tracking-milestone-metric {
+  display: inline-block;
+  justify-self: center;
+  margin-bottom: .1rem;
+  padding: .1rem .48rem;
+  border: 1px solid color-mix(in srgb, var(--seal-ink) 55%, var(--moon-hairline));
+  border-radius: 999px;
+  background: var(--seal-wash);
+  color: var(--seal-ink);
+  font: 700 .92rem/1.25 var(--font-display);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .02em;
+}
+:is([data-milestone-glow="warm"], [data-milestone-glow="radiant"]) .tracking-milestone-metric {
+  border-color: var(--patrol-amber);
+  color: var(--patrol-amber);
+  background: var(--moon-gold-paper);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--patrol-amber) 24%, transparent);
+}
+[data-milestone-glow="radiant"] .tracking-milestone-metric {
+  font-size: .98rem;
+  box-shadow: 0 0 14px color-mix(in srgb, var(--patrol-amber) 36%, transparent);
+}
+[data-milestone-kind="first_traffic_attention"] .tracking-milestone-metric {
+  border-color: var(--cinnabar);
+  color: var(--cinnabar);
+  background: var(--moon-cinnabar-paper);
+}
 :is([data-milestone-kind="first_order"], [data-milestone-kind="first_hot"],
+  [data-milestone-kind="units_10"], [data-milestone-kind="units_50"],
   [data-milestone-kind="units_100"], [data-milestone-kind="peak_orders"],
   [data-milestone-kind="first_traffic_attention"], [data-milestone-cycle="rebirth"],
   [data-milestone-tone="moss"]) .tracking-milestone-plaque {
   border-block-start-color: var(--seal-ink);
+}
+[data-milestone-glow="radiant"] .tracking-milestone-plaque {
+  border-block-start-width: 2px;
+  border-block-start-color: var(--patrol-amber);
 }
 [data-milestone-kind="first_traffic_attention"] .tracking-milestone-plaque {
   background: var(--moon-paper-grain) var(--moon-cinnabar-paper);
 }
 .tracking-milestone-gap {
   position: absolute;
-  z-index: 2;
+  z-index: 4;
   inset: .12rem auto auto 100%;
   translate: -50% 0;
   padding: .04rem .37rem;
@@ -280,8 +398,8 @@
 .tracking-price-cards span { color: var(--ink-secondary); font-size: .88rem; }
 @media (max-width: 640px) {
   .tracking-milestones {
-    --obelisk-width: 3.6rem;
-    --obelisk-height: 4.05rem;
+    --temple-width: 4.4rem;
+    --temple-height: 4.35rem;
     --seal-size: 1.15rem;
     flex-direction: column;
     padding: .3rem 0 .2rem;
@@ -289,7 +407,7 @@
   }
   .tracking-milestones > li {
     flex: none;
-    grid-template-columns: var(--obelisk-width) minmax(0, 1fr);
+    grid-template-columns: var(--temple-width) minmax(0, 1fr);
     align-items: center;
     justify-items: start;
     gap: .2rem .75rem;
@@ -297,12 +415,13 @@
   }
   .tracking-milestones > li:last-child { padding-bottom: 0; }
   .tracking-milestones > li:not(:last-child)::after {
-    inset: calc(var(--obelisk-height) / 2) auto auto calc(var(--obelisk-width) / 2 - 1px);
+    inset: calc(var(--temple-height) / 2) auto auto calc(var(--temple-width) / 2 - 1px);
     width: 2px;
     height: 100%;
     background: linear-gradient(var(--milestone-axis-start), var(--milestone-axis-end));
   }
   .tracking-milestone-plaque { padding: .36rem .6rem .44rem; text-align: start; }
+  .tracking-milestone-metric { justify-self: start; }
   .tracking-milestone-gap { position: static; grid-column: 2; justify-self: start; translate: none; }
 }
 @media (max-width: 520px) {

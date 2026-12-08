@@ -499,7 +499,7 @@ async function run() {
     milestoneOverride = undefined;
     console.log('通过：单节点、全部同日、空里程碑及未知阶段印记。');
 
-    // Verify full obelisk lifecycle including lightning destruction, rebirth recovery, and mossy decline + image loading.
+    // Verify full Imperial Temple of Heaven lifecycle including radiant golden light effects, prominent metrics, destruction, rebirth, and mossy decline.
     milestoneOverride = [
       {date: day(-40), kind: 'created', label: '商品创建'},
       {date: day(-36), kind: 'site_join', label: '商品加站'},
@@ -514,44 +514,47 @@ async function run() {
     ];
     await button(row('5104'), '全程监控').click();
     await dialog.getByText('共 10 个成长节点 · 历时 39 天', {exact: true}).waitFor();
-    const obeliskCheck = await chronicle.locator('li').evaluateAll(nodes => nodes.map(node => {
-      const img = node.querySelector('img.tracking-milestone-obelisk');
+    const templeCheck = await chronicle.locator('li').evaluateAll(nodes => nodes.map(node => {
+      const img = node.querySelector('img.tracking-milestone-temple');
+      const metric = node.querySelector('.tracking-milestone-metric');
       return {
         kind: node.dataset.milestoneKind,
-        obelisk: node.dataset.milestoneObelisk,
+        temple: node.dataset.milestoneTemple,
+        glow: node.dataset.milestoneGlow,
         cycle: node.dataset.milestoneCycle,
         seal: node.querySelector('.tracking-milestone-seal').textContent,
+        metric: metric ? metric.textContent : '',
         loaded: Boolean(img && img.complete && img.naturalWidth > 0),
       };
     }));
-    assert.deepEqual(obeliskCheck.map(x => [x.kind, x.obelisk, x.cycle, x.seal, x.loaded]), [
-      ['created', 'base', 'initial', '创', true],
-      ['site_join', 'scaffolding', 'initial', '站', true],
-      ['first_order', 'rising', 'initial', '破', true],
-      ['first_hot', 'complete', 'initial', '爆', true],
-      ['units_10', 'medal', 'initial', '拾', true],
-      ['peak_orders', 'peak', 'initial', '峰', true],
-      ['first_traffic_attention', 'destroyed', 'initial', '警', true],
-      ['rebirth_first_order', 'scaffolding', 'rebirth', '复', true],
-      ['rebirth_hot', 'complete', 'rebirth', '爆', true],
-      ['decline_warning', 'moss', 'initial', '降', true],
+    assert.deepEqual(templeCheck.map(x => [x.kind, x.temple, x.glow, x.cycle, x.seal, x.metric, x.loaded]), [
+      ['created', 'base', 'none', 'initial', '创', '', true],
+      ['site_join', 'scaffolding', 'none', 'initial', '站', '', true],
+      ['first_order', 'rising', 'soft', 'initial', '破', '破零首单', true],
+      ['first_hot', 'complete', 'warm', 'initial', '爆', '爆品殿成', true],
+      ['units_10', 'incense', 'warm', 'initial', '拾', '累计 10 件', true],
+      ['peak_orders', 'radiant', 'radiant', 'initial', '峰', '峰值 18 笔', true],
+      ['first_traffic_attention', 'destroyed', 'danger', 'initial', '警', '疑似调价单', true],
+      ['rebirth_first_order', 'scaffolding', 'rebirth', 'rebirth', '复', '震后重出首单', true],
+      ['rebirth_hot', 'complete', 'warm', 'rebirth', '爆', '震后重爆', true],
+      ['decline_warning', 'moss', 'none', 'initial', '降', '单量降 42%', true],
     ]);
-    if (process.env.OBELISK_UI_SCREENSHOT_DIR) {
-      await mkdir(process.env.OBELISK_UI_SCREENSHOT_DIR, {recursive: true});
+    if (process.env.TEMPLE_UI_SCREENSHOT_DIR) {
+      await mkdir(process.env.TEMPLE_UI_SCREENSHOT_DIR, {recursive: true});
       const prevPreset = await page.evaluate(() => document.documentElement.dataset.mingyuePreset || '');
       await page.evaluate(() => { document.documentElement.dataset.mingyuePreset = 'ink-night'; });
-      await dialog.locator('.tracking-chronicle').screenshot({path: join(process.env.OBELISK_UI_SCREENSHOT_DIR, 'obelisk-dark.png')});
+      await dialog.locator('.tracking-chronicle').screenshot({path: join(process.env.TEMPLE_UI_SCREENSHOT_DIR, 'temple-dark.png')});
       await chronicle.evaluate(el => { el.scrollLeft = el.scrollWidth; });
-      await dialog.locator('.tracking-chronicle').screenshot({path: join(process.env.OBELISK_UI_SCREENSHOT_DIR, 'obelisk-dark-tail.png')});
+      await dialog.locator('.tracking-chronicle').screenshot({path: join(process.env.TEMPLE_UI_SCREENSHOT_DIR, 'temple-dark-tail.png')});
       await page.evaluate(() => { document.documentElement.dataset.mingyuePreset = 'parchment-warm'; });
       await chronicle.evaluate(el => { el.scrollLeft = 0; });
-      await dialog.locator('.tracking-chronicle').screenshot({path: join(process.env.OBELISK_UI_SCREENSHOT_DIR, 'obelisk-light.png')});
+      await dialog.locator('.tracking-chronicle').screenshot({path: join(process.env.TEMPLE_UI_SCREENSHOT_DIR, 'temple-light.png')});
       await page.evaluate(preset => { document.documentElement.dataset.mingyuePreset = preset; }, prevPreset);
     }
     await page.keyboard.press('Escape');
     await dialog.waitFor({state: 'hidden'});
     milestoneOverride = undefined;
-    console.log('通过：宋式方尖碑 8 阶段（建造→成爆→勋章→登峰→雷劫摧毁→震后重建→荒碑生苔）实绘与加载验收。');
+    console.log('通过：皇家祈年殿 8 阶段（奠基→立柱→起殿→成爆→香火→双鹤瑞光→天雷震殿→震后重修→荒殿生苔）与熠熠生辉特效验收。');
 
     await button(nav, '巡店预警').click();
     const stock = page.locator('#patrol-inventory');

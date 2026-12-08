@@ -25,39 +25,66 @@ const money = (value?: Metric) => value == null ? '—' : '¥' + value.toFixed(2
 const percent = (value?: Metric) => value == null ? '—' : (value * 100).toFixed(2) + '%';
 const dayMs = 86400000;
 const calendarTime = (date: string) => Date.parse(date + 'T00:00:00Z');
-const OBELISK_ASSETS = {
-  base: '/assets/mingyue/milestones/obelisk-01-base.webp',
-  scaffolding: '/assets/mingyue/milestones/obelisk-02-scaffolding.webp',
-  rising: '/assets/mingyue/milestones/obelisk-03-rising.webp',
-  complete: '/assets/mingyue/milestones/obelisk-04-complete.webp',
-  medal: '/assets/mingyue/milestones/obelisk-05-medal.webp',
-  peak: '/assets/mingyue/milestones/obelisk-06-peak.webp',
-  destroyed: '/assets/mingyue/milestones/obelisk-07-destroyed.webp',
-  moss: '/assets/mingyue/milestones/obelisk-08-moss.webp',
+const TEMPLE_ASSETS = {
+  base: '/assets/mingyue/milestones/temple-01-base.webp',
+  scaffolding: '/assets/mingyue/milestones/temple-02-scaffolding.webp',
+  rising: '/assets/mingyue/milestones/temple-03-rising.webp',
+  complete: '/assets/mingyue/milestones/temple-04-complete.webp',
+  incense: '/assets/mingyue/milestones/temple-05-incense.webp',
+  radiant: '/assets/mingyue/milestones/temple-06-radiant.webp',
+  destroyed: '/assets/mingyue/milestones/temple-07-destroyed.webp',
+  moss: '/assets/mingyue/milestones/temple-08-moss.webp',
 } as const;
 
-type ObeliskKey = keyof typeof OBELISK_ASSETS;
+type TempleKey = keyof typeof TEMPLE_ASSETS;
+type GlowLevel = 'none' | 'soft' | 'warm' | 'radiant' | 'rebirth' | 'danger';
 
-const milestoneSeals = new Map<string, {tone: string; seal: string; obelisk: ObeliskKey; stageLabel: string}>([
-  ['created', {tone: 'ink', seal: '创', obelisk: 'base', stageLabel: '底座初立'}],
-  ['site_join', {tone: 'celadon', seal: '站', obelisk: 'scaffolding', stageLabel: '初筑施工'}],
-  ['first_flow', {tone: 'celadon', seal: '流', obelisk: 'scaffolding', stageLabel: '初筑引流'}],
-  ['first_order', {tone: 'jade', seal: '破', obelisk: 'rising', stageLabel: '碑身渐成'}],
-  ['units_10', {tone: 'gold', seal: '拾', obelisk: 'medal', stageLabel: '十单徽印'}],
-  ['units_50', {tone: 'gold', seal: '伍', obelisk: 'medal', stageLabel: '五十徽印'}],
-  ['units_100', {tone: 'gold', seal: '百', obelisk: 'peak', stageLabel: '百单登峰'}],
-  ['first_hot', {tone: 'cinnabar', seal: '爆', obelisk: 'complete', stageLabel: '金顶成爆'}],
-  ['peak_orders', {tone: 'peak', seal: '峰', obelisk: 'peak', stageLabel: '登峰极盛'}],
-  ['first_traffic_attention', {tone: 'cinnabar', seal: '警', obelisk: 'destroyed', stageLabel: '雷劫摧毁'}],
-  ['rebirth_first_order', {tone: 'jade', seal: '复', obelisk: 'scaffolding', stageLabel: '震后重建'}],
-  ['rebirth_units_10', {tone: 'gold', seal: '拾', obelisk: 'medal', stageLabel: '震后十单'}],
-  ['rebirth_units_50', {tone: 'gold', seal: '伍', obelisk: 'medal', stageLabel: '震后五十'}],
-  ['rebirth_hot', {tone: 'cinnabar', seal: '爆', obelisk: 'complete', stageLabel: '震后重爆'}],
-  ['rebirth_units_100', {tone: 'gold', seal: '百', obelisk: 'peak', stageLabel: '震后百单'}],
-  ['rebirth_peak_orders', {tone: 'peak', seal: '峰', obelisk: 'peak', stageLabel: '震后登峰'}],
-  ['decline_warning', {tone: 'moss', seal: '降', obelisk: 'moss', stageLabel: '荒碑生苔'}],
-  ['delisted', {tone: 'moss', seal: '下', obelisk: 'moss', stageLabel: '荒碑消亡'}],
+const milestoneSeals = new Map<string, {tone: string; seal: string; temple: TempleKey; glow: GlowLevel; stageLabel: string}>([
+  ['created', {tone: 'ink', seal: '创', temple: 'base', glow: 'none', stageLabel: '奠基初坛'}],
+  ['site_join', {tone: 'celadon', seal: '站', temple: 'scaffolding', glow: 'none', stageLabel: '筑坛立柱'}],
+  ['first_flow', {tone: 'celadon', seal: '流', temple: 'scaffolding', glow: 'none', stageLabel: '筑坛引流'}],
+  ['first_order', {tone: 'jade', seal: '破', temple: 'rising', glow: 'soft', stageLabel: '殿身初成'}],
+  ['first_hot', {tone: 'cinnabar', seal: '爆', temple: 'complete', glow: 'warm', stageLabel: '殿成祈福'}],
+  ['units_10', {tone: 'gold', seal: '拾', temple: 'incense', glow: 'warm', stageLabel: '香火初旺'}],
+  ['units_50', {tone: 'gold', seal: '伍', temple: 'incense', glow: 'radiant', stageLabel: '香火鼎盛'}],
+  ['units_100', {tone: 'gold', seal: '百', temple: 'radiant', glow: 'radiant', stageLabel: '万邦朝贺'}],
+  ['peak_orders', {tone: 'peak', seal: '峰', temple: 'radiant', glow: 'radiant', stageLabel: '瑞光登峰'}],
+  ['first_traffic_attention', {tone: 'cinnabar', seal: '警', temple: 'destroyed', glow: 'danger', stageLabel: '天雷震殿'}],
+  ['rebirth_first_order', {tone: 'jade', seal: '复', temple: 'scaffolding', glow: 'rebirth', stageLabel: '震后重修'}],
+  ['rebirth_hot', {tone: 'cinnabar', seal: '爆', temple: 'complete', glow: 'warm', stageLabel: '震后重爆'}],
+  ['rebirth_units_10', {tone: 'gold', seal: '拾', temple: 'incense', glow: 'warm', stageLabel: '震后香火'}],
+  ['rebirth_units_50', {tone: 'gold', seal: '伍', temple: 'incense', glow: 'radiant', stageLabel: '震后鼎盛'}],
+  ['rebirth_units_100', {tone: 'gold', seal: '百', temple: 'radiant', glow: 'radiant', stageLabel: '震后百单'}],
+  ['rebirth_peak_orders', {tone: 'peak', seal: '峰', temple: 'radiant', glow: 'radiant', stageLabel: '震后登峰'}],
+  ['decline_warning', {tone: 'moss', seal: '降', temple: 'moss', glow: 'none', stageLabel: '荒殿生苔'}],
+  ['delisted', {tone: 'moss', seal: '下', temple: 'moss', glow: 'none', stageLabel: '荒殿消亡'}],
 ]);
+
+function milestoneMetricCallout(event: Milestone): string {
+  switch (event.kind) {
+    case 'first_order': return '破零首单';
+    case 'rebirth_first_order': return '震后重出首单';
+    case 'first_hot': return '爆品殿成';
+    case 'rebirth_hot': return '震后重爆';
+    case 'units_10': return '累计 10 件';
+    case 'rebirth_units_10': return '震后 10 件';
+    case 'units_50': return '累计 50 件';
+    case 'rebirth_units_50': return '震后 50 件';
+    case 'units_100': return '累计 100 件';
+    case 'rebirth_units_100': return '震后 100 件';
+    case 'peak_orders':
+    case 'rebirth_peak_orders': {
+      const match = event.label.match(/(\d+)\s*笔/);
+      return match ? `峰值 ${match[1]} 笔` : '单日峰值';
+    }
+    case 'first_traffic_attention': return '疑似调价单';
+    case 'decline_warning': {
+      const match = event.label.match(/降\s*(\d+%)/);
+      return match ? `单量降 ${match[1]}` : '单量下降';
+    }
+    default: return '';
+  }
+}
 
 function milestoneAxisColor(position: number) {
   const beforeGold = position <= 0.65;
@@ -67,21 +94,21 @@ function milestoneAxisColor(position: number) {
   return `color-mix(in srgb, var(${end}) ${Math.min(100, blend * 100)}%, var(${start}))`;
 }
 
-const OBELISK_LEVEL: Partial<Record<ObeliskKey, number>> = {
+const TEMPLE_LEVEL: Partial<Record<TempleKey, number>> = {
   base: 1,
   scaffolding: 2,
   rising: 3,
   complete: 4,
-  medal: 5,
-  peak: 6,
+  incense: 5,
+  radiant: 6,
 };
-const LEVEL_TO_OBELISK: Record<number, ObeliskKey> = {
+const LEVEL_TO_TEMPLE: Record<number, TempleKey> = {
   1: 'base',
   2: 'scaffolding',
   3: 'rising',
   4: 'complete',
-  5: 'medal',
-  6: 'peak',
+  5: 'incense',
+  6: 'radiant',
 };
 
 function MilestoneChronicle({milestones}: {milestones: Milestone[]}) {
@@ -90,21 +117,20 @@ function MilestoneChronicle({milestones}: {milestones: Milestone[]}) {
   const span = last > 0 ? (calendarTime(events[last].date) - calendarTime(events[0].date)) / dayMs : 0;
   let cycleLevel = 0;
   const rendered = events.map(event => {
-    const meta = milestoneSeals.get(event.kind) ?? {tone: 'celadon', seal: '记', obelisk: 'base' as ObeliskKey, stageLabel: '成长节点'};
-    let obelisk: ObeliskKey = meta.obelisk;
-    if (obelisk === 'destroyed') {
+    const meta = milestoneSeals.get(event.kind) ?? {tone: 'celadon', seal: '记', temple: 'base' as TempleKey, glow: 'none' as GlowLevel, stageLabel: '成长节点'};
+    let temple: TempleKey = meta.temple;
+    if (temple === 'destroyed') {
       cycleLevel = 0;
-    } else if (obelisk !== 'moss') {
-      const targetLevel = OBELISK_LEVEL[obelisk] ?? 1;
-      // Preserve architectural progression within the same cycle (e.g. late-started flow tracking won't regress a built obelisk to scaffolding),
-      // while letting exact milestone badges (complete/medal/peak) show their distinctive emblem.
-      if (event.kind === 'first_flow' && cycleLevel > targetLevel) {
-        obelisk = LEVEL_TO_OBELISK[cycleLevel] ?? obelisk;
+    } else if (temple !== 'moss') {
+      const targetLevel = TEMPLE_LEVEL[temple] ?? 1;
+      // Preserve architectural progression within the same cycle so late flow tracking or hitting hot after 10 units never regresses the temple.
+      if ((event.kind === 'first_flow' || event.kind === 'first_hot' || event.kind === 'rebirth_hot') && cycleLevel > targetLevel) {
+        temple = LEVEL_TO_TEMPLE[cycleLevel] ?? temple;
       } else {
         cycleLevel = Math.max(cycleLevel, targetLevel);
       }
     }
-    return {event, meta, obelisk};
+    return {event, meta, temple, metric: milestoneMetricCallout(event)};
   });
   return <section className="tracking-detail-section tracking-chronicle">
     <div className="tracking-detail-heading tracking-chronicle-heading">
@@ -114,8 +140,8 @@ function MilestoneChronicle({milestones}: {milestones: Milestone[]}) {
       </p>}
     </div>
     {events.length > 0 ? <ol className="tracking-milestones" tabIndex={0} role="list" aria-labelledby="tracking-chronicle-title">
-      {rendered.map(({event, meta, obelisk}, index) => {
-        const {tone, seal, stageLabel} = meta;
+      {rendered.map(({event, meta, temple, metric}, index) => {
+        const {tone, seal, glow, stageLabel} = meta;
         const isRebirth = event.kind.startsWith('rebirth_');
         const next = events[index + 1];
         const gap = next ? (calendarTime(next.date) - calendarTime(event.date)) / dayMs : NaN;
@@ -125,12 +151,19 @@ function MilestoneChronicle({milestones}: {milestones: Milestone[]}) {
           '--milestone-axis-end': milestoneAxisColor(Math.min(index + 1, last) / segments),
         } as CSSProperties;
         return <li key={event.kind + event.date} data-milestone-tone={tone} data-milestone-kind={event.kind}
-          data-milestone-obelisk={obelisk} data-milestone-cycle={isRebirth ? 'rebirth' : 'initial'} style={axis}>
+          data-milestone-temple={temple} data-milestone-glow={glow} data-milestone-cycle={isRebirth ? 'rebirth' : 'initial'} style={axis}>
           <div className="tracking-milestone-stage" title={stageLabel}>
-            <img className="tracking-milestone-obelisk" src={OBELISK_ASSETS[obelisk]} alt="" width={88} height={99} loading="eager" decoding="async" />
+            {glow !== 'none' && <span className="tracking-milestone-aura" aria-hidden="true" />}
+            {(glow === 'warm' || glow === 'radiant' || glow === 'rebirth') && (
+              <span className="tracking-milestone-sparks" aria-hidden="true">
+                <i /><i /><i /><i /><i />
+              </span>
+            )}
+            <img className="tracking-milestone-temple" src={TEMPLE_ASSETS[temple]} alt="" width={108} height={106} loading="eager" decoding="async" />
             <span className="tracking-milestone-seal" aria-hidden="true">{seal}</span>
           </div>
           <div className="tracking-milestone-plaque">
+            {metric && <span className="tracking-milestone-metric">{metric}</span>}
             <time dateTime={event.date}>{event.date}</time>
             <strong>{event.label}</strong>
           </div>
