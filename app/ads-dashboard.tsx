@@ -419,7 +419,7 @@ export default function AdsDashboard({mall, dimension, selectedDay, comparisonDa
           </div>
           <div className="tt-actions">
             <button type="button" disabled={!mall || busy || olderExtension} onClick={() => collectOnly()}>仅更新推广</button>
-            <button type="button" aria-expanded={historyOpen} aria-controls="tt-ads-history" onClick={() => setHistoryOpen(!historyOpen)}>补采历史</button>
+            <button type="button" aria-expanded={historyOpen} aria-controls="tt-ads-history" onClick={() => setHistoryOpen(!historyOpen)}>补采历史推广</button>
           </div>
         </div>
       </div>
@@ -505,7 +505,7 @@ export default function AdsDashboard({mall, dimension, selectedDay, comparisonDa
       </div>
       {records?.mall === mall && records.error && <p role="status" className="tt-notice">{records.error}</p>}
       {mall && records?.mall !== mall && <p className="tt-notice">正在读取推广日报…</p>}
-      {(!mall || records?.mall === mall && !records.error && !covered.length) && <p className="tt-notice">此范围暂无推广数据。{customRange ? '可使用「补采历史」补采。' : '可点击「仅更新推广」或「立即采集并同步」。'}</p>}
+      {(!mall || records?.mall === mall && !records.error && !covered.length) && <p className="tt-notice">此范围暂无推广数据。{customRange ? '可使用「补采历史推广」。' : '可点击「仅更新推广」或「一键全量采集」。'}</p>}
       <div className="tt-cards" aria-label="商品推广指标">
         {metrics.map(metric => {
           const [key, title] = metric;

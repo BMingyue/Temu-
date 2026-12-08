@@ -1487,6 +1487,17 @@ h2 {
   background: linear-gradient(90deg, transparent, var(--moon-gold) 15%, var(--moon-hairline) 57%, transparent);
 }
 
+.workspace-store-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.workspace-store-actions > .full-collection-button {
+  font-weight: 650;
+}
+
 .store-heartbeat-badge {
   display: inline-flex;
   align-items: center;
@@ -2535,8 +2546,29 @@ textarea,
 }
 .collector-progress-card .task-progress i::after { content: none; animation: none; }
 .collector-stage-list { column-gap: 14px; }
+.collector-parallel ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.collector-parallel li {
+  display: grid;
+  align-content: start;
+  gap: 3px;
+  min-width: 0;
+  padding: 6px 9px;
+  border: 1px solid var(--moon-hairline);
+  border-radius: 6px;
+  background: var(--moon-sheet-soft);
+  overflow-wrap: anywhere;
+}
+.collector-parallel li > span { color: var(--ink-secondary); }
 .collector-stage-list .tag { position: relative; border-radius: 6px; }
-.collector-stage-list .tag + .tag::before {
+.collector-stage-status { font-size: .9em; }
+.collector-progress-card:not([data-parallel]) .collector-stage-list .tag + .tag::before {
   content: '';
   position: absolute;
   inset-inline-start: -12px;

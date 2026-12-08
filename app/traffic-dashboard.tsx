@@ -1,5 +1,5 @@
 'use client';
-import {mallClient, wakeCollector} from './collector-progress';
+import {FullCollectionButton, mallClient, refreshCollectorControl, useCollectorControl, wakeCollector} from './collector-progress';
 import { useCallback, useEffect, useState } from 'react';
 import {useWorkbenchMode} from './workbench-mode';
 import {resolveAutoCollection} from './product-status';
@@ -97,7 +97,7 @@ const taskStatuses: Record<string, string> = {
   queued: '等待插件', running: '采集中', paused: '已暂停',
   done: '任务结束', finished: '任务结束', failed: '未完成', partial: '部分完成', cancelled: '已取消',
 };
-const commandLabels: Record<string, string> = {flow: '流量', ads: '推广', analytics: '流量与推广'};
+const commandLabels: Record<string, string> = {flow: '流量', ads: '推广', analytics: '流量与推广', full_sync: '全量'};
 const taskPhases: Record<string, string> = {
   discover: '识别店铺', flow: '采集流量', orders: '采集订单',
   money: '补全订单金额', shipping: '采集物流费用', returns: '采集退货退款',
@@ -123,8 +123,8 @@ export default function TrafficDashboard({
   const [dayCache, setDayCache] = useState<Record<string, {data?: FlowHistory; error?: string}>>({});
   const [historyRefresh, setHistoryRefresh] = useState(0);
   const [adsRevision, setAdsRevision] = useState(0);
-  const [control, setControl] = useState<Row>({}),
-    [syncResult, setSyncResult] = useState<{mall: string; message: string; kind: string; commandId?: string; failed?: boolean} | null>(null),
+  const control = useCollectorControl() || {};
+  const [syncResult, setSyncResult] = useState<{mall: string; message: string; kind: string; commandId?: string; failed?: boolean} | null>(null),
     [syncBusy, setSyncBusy] = useState(false);
   const [snapshot, setSnapshot] = useState<Row>({}),
     [mall, setMall] = useState(''),
@@ -141,8 +141,7 @@ export default function TrafficDashboard({
       if (!r.ok) throw Error('本地数据服务暂时不可用');
       setSnapshot(await r.json());
       setAdsRevision(revision => revision + 1);
-      const c = await fetch('/api/collector/control');
-      if (c.ok) setControl(await c.json());
+      await refreshCollectorControl();
       setError('');
     } catch (e: any) {
       setError(e.message);
@@ -365,10 +364,10 @@ export default function TrafficDashboard({
   const captured = mainCaptured;
   const stale =
     timestamp(captured) && Date.now() - timestamp(captured) > 24 * 60 * 60 * 1000;
-  async function collectNow(onlyAds = false, range?: AdsDateRange) {
-    const kind = onlyAds ? 'ads' : olderExtension ? 'flow' : 'analytics';
+  async function collectAds(range?: AdsDateRange) {
+    const kind = 'ads';
     setSyncBusy(true);
-    setSyncResult({mall: selected, kind, message: onlyAds ? '正在提交商品推广采集请求…' : '正在提交采集请求…'});
+    setSyncResult({mall: selected, kind, message: '正在提交商品推广采集请求…'});
     try {
       const r = await fetch('/api/collector/collect-now', {
         method: 'POST',
@@ -421,9 +420,11 @@ export default function TrafficDashboard({
     .sort((a: Row, b: Row) => timestamp(b.created) - timestamp(a.created))
     .slice(0, 5);
   const adsCommands = recentCommands.filter(command => command.kind === 'ads' ||
-    command.kind === 'analytics' && (!command.stages || command.stages.includes('ads')));
+    command.kind === 'analytics' && (!command.stages || command.stages.includes('ads')) ||
+    command.kind === 'full_sync' && (command.stages?.includes('ads') ||
+      command.progress_state?.stages?.some((stage: Row) => stage.key === 'ads')));
   const adsCommand = adsCommands.find(command => ['queued', 'running'].includes(command.status));
-  const submittedAds = syncMessage?.kind === 'ads' || syncMessage?.kind === 'analytics' ? syncMessage : null;
+  const submittedAds = syncMessage?.kind === 'ads' ? syncMessage : null;
   const submittedCommand = submittedAds?.commandId ? adsCommands.find(command => command.id === submittedAds.commandId) : null;
   const shownAdsCommand = adsCommand || submittedCommand;
   const adsStage = shownAdsCommand?.progress_state?.stages?.find((stage: Row) => stage.key === 'ads');
@@ -456,9 +457,11 @@ export default function TrafficDashboard({
               </option>
             ))}
           </select>
-          <button disabled={syncBusy || !selected} onClick={() => void collectNow()}>
-            立即采集并同步
-          </button>
+          <FullCollectionButton mall={selected} clientId={connection?.client_id} disabled={syncBusy}
+            onSubmitted={result => {
+              setSyncResult({mall:selected, kind:'full_sync', message:result.message || '已提交全量采集', commandId:result.command_id});
+              void load();
+            }}/>
           <button onClick={refreshRecords}>刷新记录</button>
           <button onClick={() => open('collector')}>采集详情</button>
           <a
@@ -742,7 +745,7 @@ export default function TrafficDashboard({
         comparisonDay={compareDisabled ? undefined : activeCompareChoice?.day} revision={adsRevision}
         linkedPriceComparisonDay={compareDisabled ? 'none' : activeCompareChoice?.day || (isHistoricalView ? compareDay : undefined)} onOpenTracking={onOpenTracking}
         onPriceDay={day => { if (day === liveDay || dates.includes(day)) chooseViewDay(day); }}
-        busy={syncBusy || Boolean(adsCommand)} collectOnly={range => void collectNow(true, range)}
+        busy={syncBusy || Boolean(adsCommand)} collectOnly={range => void collectAds(range)}
         adsError={adsCommand ? undefined : autoState?.ads_error} syncMessage={adsSyncMessage} olderExtension={olderExtension} />
       <details className="tt-audit tt-day-audit">
         <summary>昨日 / 今日经营对比（所选店铺）</summary>
@@ -813,7 +816,7 @@ export default function TrafficDashboard({
           (r: Row) => r.dataset === 'flow' && r.mall_id === selected,
         ) && (
           <p>
-            所选店铺暂无近期流量入库回执。可以点击“立即采集并同步”，命令只会由登录这家店的浏览器领取。
+            所选店铺暂无近期流量入库回执。可以点击“一键全量采集”，命令只会由登录这家店的浏览器领取。
           </p>
         )}
       </details>}

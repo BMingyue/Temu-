@@ -1,9 +1,8 @@
 'use client';
 import { useState } from 'react';
-import { RefreshCw, VolumeX } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { VolumeX } from 'lucide-react';
 
-import CollectorProgress, {useCollectorControl, wakeCollector, mallClient} from './collector-progress';
+import CollectorProgress, {FullCollectionButton, useCollectorControl, wakeCollector, mallClient} from './collector-progress';
 type Row = Record<string, any>;
 
 const stamp = (v?: string) => {
@@ -87,38 +86,6 @@ export default function SilentCollectorBar({
     }
   }
 
-  async function runFullSilentSync() {
-    if (authPaused) {
-      setFeedback('账号已掉线，请先重新登录商家后台');
-      return;
-    }
-    if (!targetMall) {
-      setFeedback('请先保持已登录的卖家后台标签页打开以识别店铺');
-      return;
-    }
-    setBusy(true);
-    setFeedback('');
-    try {
-      const response = await fetch('/api/collector/collect-now', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
-        body: JSON.stringify({
-          mall_id: targetMall,
-          client_id: activeClientId,
-          task_type: 'full_sync',
-        }),
-      });
-      const data = (await response.json()) as Row;
-      if (!response.ok) throw Error(data.error || '静默同步发起失败');
-      setFeedback(data.message || '已下发后台全量静默同步');
-      wakeCollector();
-    } catch (e: any) {
-      setFeedback(e?.message || '发起失败');
-    } finally {
-      setBusy(false);
-    }
-  }
-
   return (
     <div className={'silent-collector-bar' + (compact ? ' compact' : '')} aria-label="静默自动采集控制台">
       <div className="scb-status">
@@ -186,16 +153,8 @@ export default function SilentCollectorBar({
           <option value="120">每 120 分钟</option>
         </select>
 
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={busy || authPaused || !targetMall || Boolean(runningCmd)}
-          onClick={runFullSilentSync}
-          title="在后台静默标签页依次同步商品、活动、加速器与店铺流量，不抢夺当前窗口焦点"
-        >
-          <RefreshCw size={13} className={runningAuto ? 'spin-slow' : ''} />
-          {runningCmd && !authPaused ? '后台同步中…' : '一键静默全量同步'}
-        </Button>
+        <FullCollectionButton mall={targetMall} clientId={activeClientId} outlined
+          disabled={busy || authPaused} onSubmitted={data => setFeedback(data.message || '已提交全量采集')}/>
       </div>
     </div>
   );

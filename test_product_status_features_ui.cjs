@@ -143,7 +143,7 @@ after(async () => {
   }
 });
 
-async function openPage(t, {rejectFirstExport = false, statusFixtures = {}, autoState = {}, trafficBridge = false} = {}) {
+async function openPage(t, {rejectFirstExport = false, statusFixtures = {}, autoState = {}, trafficBridge = false, acceptCollection = false} = {}) {
   const browser = await chromium.launch({
     executablePath: process.env.WORKBENCH_TEST_CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe',
     headless: true,
@@ -166,6 +166,9 @@ async function openPage(t, {rejectFirstExport = false, statusFixtures = {}, auto
     const requestedMall = url.searchParams.get('mall_id');
     if (request.method() !== 'GET') {
       writes.push({path: url.pathname, local: request.headers()['x-workbench'], body: request.postDataJSON()});
+      if (acceptCollection && url.pathname === '/api/collector/collect-now') {
+        return route.fulfill({json:{command_id:'status-full-sync',status:'queued',message:'已下发全量采集'}});
+      }
       if (url.pathname !== '/api/features/price-adjustment-sheet') return route.abort('blockedbyclient');
       const payload = request.postDataJSON();
       if (rejectFirstExport && writes.length === 1 && payload.batch_total === 1) {
@@ -284,8 +287,9 @@ test('sync status prefers the older of two newer verified snapshots over a froze
   const productsCaptured = '2026-12-04T03:24:02Z';
   const activitiesCaptured = '2026-12-04T03:29:02Z';
   const legacyTimestamp = Date.parse('2026-11-30T02:24:02Z');
-  const {page, errors} = await openPage(t, {
+  const {page, errors, writes} = await openPage(t, {
     autoState: {product_finished_at: legacyTimestamp},
+    acceptCollection: true,
     statusFixtures: {[mall]: {sources: {
       products: {captured: productsCaptured}, activities: {captured: activitiesCaptured}, accelerators: {captured: now},
     }}},
@@ -295,6 +299,13 @@ test('sync status prefers the older of two newer verified snapshots over a froze
   const stamp = page.getByText(`最近完整同步：${expected}`, {exact: true});
   await stamp.waitFor();
   assert.equal(await page.getByText(/最近完整同步：.*2026\/11\/30/).count(), 0);
+  const toolbar = page.locator('.product-status-head .filterbar');
+  await toolbar.getByRole('button',{name:'一键全量采集',exact:true}).click();
+  await page.getByText('已下发全量采集',{exact:true}).waitFor();
+  assert.deepEqual(writes,[{path:'/api/collector/collect-now',local:'local',
+    body:{mall_id:mall,client_id:'ui',task_type:'full_sync'}}]);
+  assert(await toolbar.getByRole('button',{name:'仅更新商品＋活动',exact:true}).isEnabled());
+  assert(await toolbar.getByRole('button',{name:'更新加速器状态',exact:true}).isEnabled());
   assert.deepEqual(errors, []);
 });
 

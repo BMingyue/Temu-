@@ -24,7 +24,7 @@ async function wbDailyMount(){
  const title=document.createElement('strong');title.textContent='每日数据更新 · 静默自动采集';box.append(title);
  const status=document.createElement('div');status.style.margin='6px 0';box.append(status);
  async function check(){try{const s=await chrome.runtime.sendMessage({type:'WORKBENCH_RETRY'});status.textContent=`待补传 ${s.pending??'未知'} 批 · 最近本地同步：${s.last_success?new Date(s.last_success).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}):'尚未成功'}。`;if(s.last_error)status.textContent+=' '+s.last_error;}catch{status.textContent='连接中断；请启动本地工作台后重试。'}}
- for(const [mode,label] of [['seller','更新订单＋流量'],['products','更新商品＋活动'],['ads','更新广告']]){const b=document.createElement('button');b.textContent=label;b.style.cssText='margin:3px;padding:6px;cursor:pointer';b.onclick=()=>document.dispatchEvent(new CustomEvent('temu-collector-open',{detail:{mode}}));box.append(b);}
+ for(const [mode,label] of [['seller','更新订单＋流量'],['products','更新商品＋活动'],['ads','更新广告']]){const b=document.createElement('button');b.textContent=label;b.style.cssText='margin:3px;padding:6px;cursor:pointer';b.onclick=()=>document.dispatchEvent(new CustomEvent('mingyue-collector-open',{detail:{mode}}));box.append(b);}
  const accel=document.createElement('button');accel.textContent='更新加速器状态';accel.style.cssText='margin:3px;padding:6px;cursor:pointer';
  accel.onclick=async()=>{accel.disabled=true;try{const s=await chrome.runtime.sendMessage({type:'WORKBENCH_ACCELERATOR_NOW'});if(s?.error)throw Error(s.error);showAuto(s);autoStatus.textContent=(s.queued_message?s.queued_message+' · ':'')+(autoStatus.textContent||'');}catch(error){autoStatus.textContent='加速器更新失败：'+String(error.message||error);}finally{accel.disabled=false;await check();}};
  box.append(accel);

@@ -86,7 +86,7 @@
   };
   const textAt = (cells, index) => index >= 0 && cells[index] ? clean(cells[index].innerText || cells[index].textContent) : "";
   const pageCampaignName = () => {
-    const heading = [...document.querySelectorAll("h1,h2")].find((node) => !node.closest("#temuCollectorRoot,#temuActivityEvidenceButton") && clean(node.innerText || node.textContent));
+    const heading = [...document.querySelectorAll("h1,h2")].find((node) => !node.closest("#mingyueCollectorRoot,#temuActivityEvidenceButton") && clean(node.innerText || node.textContent));
     return clean(heading?.innerText || document.title).replace(/\s*[|｜-]\s*Temu.*$/i, "");
   };
   const nearestMallId = () => (document.cookie.match(/(?:^|;\s*)mallid=([^;]+)/) || [])[1] || "";
@@ -206,11 +206,11 @@
     const id = crypto.randomUUID();
     const timer = setTimeout(() => { window.removeEventListener("message", receive); resolve({success:false,error:"页面网络批次读取超时"}); }, timeoutMs);
     function receive(event) {
-      if ((event.source && event.source !== window) || event.data?.source !== "temu-dashboard-page" || event.data?.id !== id || !event.data.result) return;
+      if ((event.source && event.source !== window) || event.data?.source !== "mingyue-workbench-page" || event.data?.id !== id || !event.data.result) return;
       clearTimeout(timer); window.removeEventListener("message", receive); resolve(event.data.result);
     }
     window.addEventListener("message", receive);
-    window.postMessage({source:"temu-dashboard-extension", id, command, payload}, "*");
+    window.postMessage({source:"mingyue-workbench-extension", id, command, payload}, "*");
   });
   const networkRows = async (since) => {
     const response = await requestPageBridge("ACTIVITY_NETWORK_EVIDENCE", {since});

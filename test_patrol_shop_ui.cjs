@@ -799,22 +799,23 @@ const snapshot=mall=>{
 
   await pollSources({...freshCore,ads:accurateButStale});
   await notice.getByText(/「商品推广」采集已超期.*已登录推广后台/).waitFor();
-  expectedTaskType='ads';
+  expectedTaskType='full_sync';
   await notice.getByRole('button',{name:'立即一键静默采集',exact:true}).click();
   await notice.waitFor({state:'hidden'});
   const adsToast=page.locator('.mingyue-toast-item').filter({hasText:'已下发后台静默同步'});
   await adsToast.waitFor();
   await adsToast.click();
   await adsToast.waitFor({state:'detached'});
-  assert.equal(result.writes.at(-1).body.task_type,'ads');
+  assert.equal(result.writes.at(-1).body.task_type,'full_sync');
   await pollSources({...freshCore,ads:accurate});
   await page.waitForFunction(key=>localStorage.getItem(key)===null,dismissalKey);
-  result.checks.push('仅推广过期时精准下发 ads，非巡店页面显示成功反馈');
+  result.checks.push('仅推广过期时主按钮仍下发全量采集，非巡店页面显示成功反馈');
 
   await pollSources({...freshCore,accelerators:{...accurate,accurate:false},ads:accurate});
   await notice.getByText('近 12 小时未获取准确数据',{exact:true}).waitFor();
   await notice.getByText(/「加速器与流量」近 12 小时未获取到准确数据/).waitFor();
   await pollSources({...freshCore,accelerators:{...accurate,accurate:false},ads:accurateButStale});
+  expectedTaskType='ads';
   const adsDispatch=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/collector/collect-now');
   await notice.getByRole('button',{name:'手动补采商品推广',exact:true}).click();
   assert((await adsDispatch).ok());

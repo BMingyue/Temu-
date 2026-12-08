@@ -2419,7 +2419,7 @@ function showScrapingOverlay() {
     background: rgba(0, 0, 0, 0.3);
     z-index: 9999998;
     pointer-events: auto;
-    backdrop-filter: blur(2px);
+
   `;
 
   // 阻止滚轮事件

@@ -3,6 +3,7 @@ const {mkdir, writeFile} = require('node:fs/promises');
 const {tmpdir} = require('node:os');
 const path = require('node:path');
 const {chromium} = require(process.env.WORKBENCH_TEST_PLAYWRIGHT || './local_tools/dxm-uploader/_internal/playwright/driver/package');
+const {workbenchAssets} = require('./traffic-workbench-test-fixture.cjs');
 const {version} = require('./workbench-release.json');
 
 const base = new URL(process.env.WORKBENCH_TEST_BASE_URL || 'http://127.0.0.1:5290/');
@@ -137,7 +138,7 @@ async function run() {
     const request = route.request();
     const url = new URL(request.url());
     if (url.origin !== base.origin) return route.abort('blockedbyclient');
-    if (!url.pathname.startsWith('/api/')) return route.continue();
+    if (!url.pathname.startsWith('/api/')) return workbenchAssets(route);
     const shopId = url.searchParams.get('mall_id') || mall;
     if (request.method() !== 'GET') {
       if (url.pathname === '/api/collector/collect-now') {
@@ -148,7 +149,7 @@ async function run() {
             progress_state:{stages:[{key:'ads',status:'running',summary:'正在采集商品推广 15/60 天'}]}});
           return route.fulfill({json:{message:'已请求历史推广补采',command_id:'custom-ads'}});
         }
-        return route.fulfill({json: {message: '流量采集请求已受理'}});
+        return route.fulfill({json: {message: '采集请求已受理'}});
       }
       result.unmockedWrites.push({method: request.method(), path: url.pathname});
       return route.abort('blockedbyclient');
@@ -278,7 +279,8 @@ async function run() {
     assert(await page.getByLabel('加站时间筛选').isVisible());
     assert(await page.getByRole('button', {name: /^智能生成调价表格/}).isVisible());
     assert.equal(await page.locator('.status-notice-deck, .collector-progress-card, .product-status-head .metricgrid').count(), 0);
-    assert.equal(await button('立即更新商品＋活动').count(), 0);
+    assert.equal(await button('仅更新商品＋活动').count(), 0);
+    assert(await page.getByRole('region', {name:'当前店铺与静默采集'}).getByRole('button', {name:'一键全量采集',exact:true}).isVisible());
     await screenshot('nav-maintenance-products-ink.png');
     result.checks.push('维护默认进入商品状态，左栏恰好三项，商品筛选、批量调价和商品列表直接可见');
 
@@ -311,7 +313,9 @@ async function run() {
     await page.locator('.metricgrid > div').nth(4).waitFor();
     assert.deepEqual(await page.locator('.metricgrid > div span').allTextContents(),
       ['在售 SPU', '有报名记录', '加速器已开启', '加速器未开启', '加速器待确认']);
-    for (const name of ['立即更新商品＋活动', '更新加速器状态', '刷新本地列表', '维护类目与规格']) assert(await button(name).isEnabled());
+    for (const name of ['一键全量采集', '仅更新商品＋活动', '更新加速器状态', '刷新本地列表', '维护类目与规格']) {
+      assert(await page.locator('.product-status-head').getByRole('button', {name,exact:true}).isEnabled());
+    }
     assert(await page.getByLabel('平台类目采集覆盖').isVisible());
     assert.equal(await page.getByLabel('搜索商品状态').count(), 0);
     await screenshot('nav-maintenance-sync-ink.png');
@@ -466,30 +470,31 @@ async function run() {
     await getText(/对比 2026-12-02 10:15/, compareBar).waitFor();
     result.checks.push('点击流量历史日期默认匹配同期最近时刻并切换核心指标与双图，支持手动切时刻、次要对比自动顺延与关闭');
 
-    await button('立即采集并同步').click();
+    const collectAll = page.locator('.tt-actions').getByRole('button',{name:'一键全量采集',exact:true});
+    await collectAll.click();
     await getText('有手动同步消息', status).waitFor();
     await status.locator('summary').click();
     assert(await getText(/流量同步超时/, status).isVisible());
-    assert(await getText(/流量采集请求已受理/, status).isVisible());
+    assert(await getText(/采集请求已受理/, status).isVisible());
     assert(await getText(/商品推广仍待登录/, status).isVisible());
-    assert.equal(collectRequests.at(-1).task_type, 'flow');
+    assert.equal(collectRequests.at(-1).task_type, 'full_sync');
     client.version = '0.28.7';
     await button('刷新记录').click();
     await getText(/插件版本：0\.28\.7/, status).waitFor();
-    await button('立即采集并同步').click();
+    await collectAll.click();
     await button('仅更新推广').click();
     client.version = '';
     await button('刷新记录').click();
     await getText(/插件版本：未知/, status).waitFor();
     const finalCollect = page.waitForResponse(response => new URL(response.url()).pathname === '/api/collector/collect-now');
-    await button('立即采集并同步').click();
+    await collectAll.click();
     await finalCollect;
-    assert.deepEqual(collectRequests.map(request => request.task_type), ['flow','analytics','ads','analytics']);
+    assert.deepEqual(collectRequests.map(request => request.task_type), ['full_sync','full_sync','ads','full_sync']);
     assert(collectRequests.every(request => request.mall_id === mall && request.client_id === 'ui'));
-    result.checks.push('新扩展和未知版本提交联合采集，旧版保留流量采集，单独推广提交 ads');
+    result.checks.push('数据分析主按钮统一提交全量采集，由后端按扩展版本分配阶段，单独推广提交 ads');
     const historyPanel = ads.locator('#tt-ads-history');
     assert.equal(await historyPanel.isVisible(), false);
-    await button('补采历史').click();
+    await button('补采历史推广').click();
     await historyPanel.waitFor();
     assert.deepEqual(await historyPanel.locator('.tt-periods button').allTextContents(), ['近30天','近60天','近90天','10月至今']);
     const startDate = historyPanel.getByLabel('开始日期');
@@ -539,7 +544,7 @@ async function run() {
     await setTheme(/^松烟夜月/,'ink-night');
     await historyPanel.screenshot({path:path.join(evidence,'analytics-ads-history-mobile.png'),animations:'disabled'});
     result.screenshots.push('analytics-ads-history-mobile.png');
-    await button('补采历史').click();
+    await button('补采历史推广').click();
     await darkMatte(status.locator('.tt-notice'));
     await page.setViewportSize({width: 1540, height: 1160});
     await screenshot('analytics-compare-table-ink.png');

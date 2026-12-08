@@ -1,9 +1,9 @@
 (() => {
   const SCRIPT_VERSION = "0.17.0";
-  if (globalThis.__temuImageHoverDownloadVersion === SCRIPT_VERSION) return;
-  try{globalThis.__temuImageHoverDownloadCleanup?.();}catch{}
-  document.getElementById("temu-image-hover-download-host")?.remove();
-  globalThis.__temuImageHoverDownloadVersion = SCRIPT_VERSION;
+  if (globalThis.__mingyueImageHoverDownloadVersion === SCRIPT_VERSION) return;
+  try{globalThis.__mingyueImageHoverDownloadCleanup?.();}catch{}
+  document.getElementById("mingyue-image-hover-download-host")?.remove();
+  globalThis.__mingyueImageHoverDownloadVersion = SCRIPT_VERSION;
 
   const SETTINGS_KEY = "temuImageHoverDownload.v1";
   let settings = null;
@@ -13,11 +13,11 @@
   const controller = new AbortController();
 
   const host = document.createElement("div");
-  host.id = "temu-image-hover-download-host";
+  host.id = "mingyue-image-hover-download-host";
   host.style.cssText = "position:fixed;z-index:2147483647;display:none;pointer-events:none;inset:0 auto auto 0;";
   const shadow = host.attachShadow({mode:"closed"});
   shadow.innerHTML = `<style>
-    button{display:flex;align-items:center;gap:5px;padding:7px 10px;border:1px solid rgba(255,255,255,.72);border-radius:9px;background:rgba(15,118,110,.94);color:#fff;font:700 12px/1.2 system-ui,"Microsoft YaHei",sans-serif;box-shadow:0 5px 16px rgba(15,23,42,.28);cursor:pointer;pointer-events:auto;backdrop-filter:blur(5px)}
+    button{display:flex;align-items:center;gap:5px;padding:7px 10px;border:1px solid rgba(255,255,255,.72);border-radius:9px;background:rgba(15,118,110,.94);color:#fff;font:700 12px/1.2 system-ui,"Microsoft YaHei",sans-serif;box-shadow:0 5px 16px rgba(15,23,42,.28);cursor:pointer;pointer-events:auto;}
     button:hover{background:#0d9488;transform:translateY(-1px)}button:disabled{opacity:.72;cursor:wait;transform:none}
     .toast{position:fixed;top:14px;left:50vw;transform:translateX(-50%);max-width:340px;padding:9px 12px;border-radius:9px;background:rgba(15,23,42,.94);color:#fff;font:12px/1.5 system-ui,"Microsoft YaHei",sans-serif;box-shadow:0 7px 22px rgba(15,23,42,.24);pointer-events:none}
   </style><button type="button" title="保存这张图片"><span>↓</span><span class="label">下载</span></button>`;
@@ -160,12 +160,12 @@
     if(!enabledHere())hideButton();
   };
   chrome.storage.onChanged.addListener(handleSettingsChange);
-  globalThis.__temuImageHoverDownloadCleanup=()=>{
+  globalThis.__mingyueImageHoverDownloadCleanup=()=>{
     controller.abort();
     clearTimeout(hideTimer);
     chrome.storage.onChanged.removeListener(handleSettingsChange);
     host.remove();
-    if(globalThis.__temuImageHoverDownloadVersion===SCRIPT_VERSION)delete globalThis.__temuImageHoverDownloadVersion;
+    if(globalThis.__mingyueImageHoverDownloadVersion===SCRIPT_VERSION)delete globalThis.__mingyueImageHoverDownloadVersion;
   };
   chrome.storage.local.get(SETTINGS_KEY).then((saved)=>{
     settings=saved[SETTINGS_KEY]||{};

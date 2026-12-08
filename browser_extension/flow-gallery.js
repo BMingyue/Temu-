@@ -10,7 +10,7 @@
     },
     productImage(element){
       const source=helpers.imageSource(element),rect=element?.getBoundingClientRect?.()||{};
-      if(!source||element?.closest?.('[data-temu-flow-gallery]'))return false;
+      if(!source||element?.closest?.('[data-mingyue-flow-gallery]'))return false;
       if(Number(rect.width||0)<28||Number(rect.height||0)<28)return false;
       return /(?:img\.kwcdn\.com\/product|temu|product)/i.test(source)||source.startsWith('blob:')||source.startsWith('data:image/');
     },
@@ -29,13 +29,13 @@
     },
   };
   if(typeof module!=='undefined'&&module.exports){module.exports=helpers;return;}
-  if(location.origin!=='https://agentseller-us.temu.com'||window.TemuFlowGallery)return;
+  if(location.origin!=='https://agentseller-us.temu.com'||window.MingyueFlowGallery)return;
   const views=new Map(),pending=new Map();
   let timer=0,loading=false,viewer=null,current=null;
   const style=`:host{display:inline-block;position:relative;z-index:auto;vertical-align:top;width:82px;margin-right:8px;color:#284454;font:11px/1.4 system-ui}button{cursor:pointer;border:0;font:inherit;padding:0;background:transparent;color:inherit}button:focus-visible{outline:2px solid #07988d;outline-offset:2px}.photo{display:block;width:82px;height:82px;border-radius:6px;overflow:hidden;background:#f2f6f7}.photo img{width:100%;height:100%;object-fit:contain}.request{display:block;width:82px;margin-top:3px;border:1px solid #8ccdc8;border-radius:5px;padding:3px 2px;color:#087e76;background:#effaf9}.nav,.thumbs{display:none}.nav{align-items:center;justify-content:space-between;gap:2px;margin:3px 0}.nav button{min-width:18px;min-height:22px;border-radius:4px;background:#eef7f6}.nav button:disabled{opacity:.3;cursor:default}.refresh{color:#087e76}.refresh.loading{animation:spin .8s linear infinite}.count{white-space:nowrap}.thumbs{gap:3px;overflow-x:auto;scrollbar-width:thin;scrollbar-color:#bdd8d4 transparent}.thumbs button{flex:0 0 23px;height:25px;border:1px solid transparent;border-radius:3px;overflow:hidden}.thumbs img{width:100%;height:100%;object-fit:cover}.thumbs .selected{border-color:#07988d}.retry{font-size:10px;color:#a05b11;text-align:left;margin-top:2px}:host([data-expanded="true"]) .request{display:none}:host([data-expanded="true"]) .nav,:host([data-expanded="true"]) .thumbs{display:flex}@keyframes spin{to{transform:rotate(360deg)}}`;
   function ensureViewer(){
     if(viewer)return viewer;
-    const host=document.createElement('div');host.id='temu-flow-image-viewer';
+    const host=document.createElement('div');host.id='mingyue-flow-image-viewer';
     const shadow=host.attachShadow({mode:'open'});
     shadow.innerHTML=`<style>dialog{border:1px solid #b8d5d1;border-radius:12px;padding:14px;background:#f8fbfb;color:#203d50;max-width:94vw;max-height:94vh;width:900px;box-sizing:border-box;font:14px system-ui}dialog::backdrop{background:#142432b8}header{display:flex;align-items:center;justify-content:space-between;gap:15px}button{cursor:pointer;border:1px solid #b9cfcd;background:white;border-radius:6px;padding:8px 14px;color:#24504e;font:inherit}.stage{display:flex;align-items:center;gap:10px;margin-top:12px}.stage img{display:block;flex:1;min-width:0;width:calc(100% - 110px);height:68vh;object-fit:contain}.message{font-size:12px;color:#697b81;margin:8px 0 0}button:disabled{opacity:.4}</style><dialog aria-label="商品图片预览"><header><strong></strong><button class="close" type="button">关闭 ×</button></header><div class="stage"><button class="prev" aria-label="上一张">‹</button><img alt="商品原图"><button class="next" aria-label="下一张">›</button></div><p class="message"></p></dialog>`;
     document.body.append(host);
@@ -133,17 +133,17 @@
     }catch(error){for(const view of batch)if(view.host.dataset.expanded==='true'){view.error=`${String(error.message||error)} · 点击这里重试`;paint(view);}}
     finally{for(const view of batch){view.loading=false;paint(view);}loading=false;if(pending.size&&!timer)timer=setTimeout(flush,150);}
   }
-  window.TemuFlowGallery={render(entries){
+  window.MingyueFlowGallery={render(entries){
     if(location.pathname!=='/main/flux-analysis'){viewer?.dialog.close();return;}
     // Temu rebuilds rows while filtering/paging. Release detached galleries;
     // every carousel the user opened on the current page remains expanded.
     for(const [host,view] of views)if(!host.isConnected){pending.delete(view);if(current===view){viewer?.dialog.close();current=null;}views.delete(host);}
     for(const entry of entries){
       const {cell,spuId}=entry;
-      if(document.querySelector(`[data-temu-flow-gallery="${CSS.escape(spuId)}"]`))continue;
+      if(document.querySelector(`[data-mingyue-flow-gallery="${CSS.escape(spuId)}"]`))continue;
       const original=helpers.findOriginal(entry,document);
       if(!original)continue;
-      const host=document.createElement('span');host.dataset.temuFlowGallery=spuId;
+      const host=document.createElement('span');host.dataset.mingyueFlowGallery=spuId;
       host.dataset.expanded='false';
       const shadow=host.attachShadow({mode:'open'});
       shadow.innerHTML=`<style>${style}</style><button class="photo" type="button" aria-label="点开该商品轮播"><img alt="商品图片" loading="lazy"></button><button class="request" type="button">▣ 查看轮播</button><div class="nav"><button class="prev" type="button" aria-label="上一张">‹</button><span class="count"></span><button class="next" type="button" aria-label="下一张">›</button><button class="refresh" type="button" aria-label="重新获取图片">↻</button><button class="collapse" type="button" aria-label="收起轮播">×</button></div><div class="thumbs"></div><button class="retry" type="button" hidden></button>`;

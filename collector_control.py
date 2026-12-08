@@ -80,9 +80,11 @@ STAGE_LABELS = {
     'flow': '店铺流量', 'ads': '商品推广', 'daily_audit': '每日必做巡检',
     'orders': '订单与出单价',
 }
+LEGACY_FULL_SYNC = ['products', 'activities', 'accelerators', 'flow']
+PARALLEL_FULL_SYNC_VERSION = (0,31,0)
 TASK_STAGES = {
     'product_status': ['products', 'activities'], 'accelerator_status': ['accelerators'],
-    'full_sync': ['products', 'activities', 'accelerators', 'flow'],
+    'full_sync': [*LEGACY_FULL_SYNC, 'ads', 'orders'],
     'orders': ['orders'],
     'flow': ['flow'], 'ads': ['ads'], 'analytics': ['flow', 'ads'], 'daily_audit': ['daily_audit'],
 }
@@ -106,14 +108,17 @@ def initial_progress(keys):
         'current': 0, 'total': 0, 'unit': '', 'items_collected': 0, 'items_total': 0,
         'elapsed_sec': 0, 'eta_sec': None, 'stages': [
             {'key': key, 'label': STAGE_LABELS[key], 'status': 'pending', 'summary': '',
+             'current': 0, 'total': 0, 'items_collected': 0, 'items_total': 0, 'unit': '',
              'duration_sec': 0, 'error': ''} for key in keys
-        ], 'failed_stages': [], 'cancel_requested': False,
+        ], 'running_stages': [], 'failed_stages': [], 'cancel_requested': False,
     }
 
 
 def command_progress(command):
     if 'progress_state' not in command:
-        keys = command.get('stages') or TASK_STAGES.get(command.get('kind'), [])
+        kind = command.get('kind')
+        defaults = LEGACY_FULL_SYNC if kind == 'full_sync' and command.get('status') != 'queued' else TASK_STAGES.get(kind, [])
+        keys = command.get('stages') or defaults
         command['progress_state'] = initial_progress(keys)
     return command['progress_state']
 
@@ -144,9 +149,13 @@ def apply_progress(command, body):
         for field in ('summary', 'error'):
             if field in item:
                 stage[field] = str(item[field] or '')[:500]
-        duration = item.get('duration_sec')
-        if type(duration) in (int, float) and math.isfinite(duration):
-            stage['duration_sec'] = max(0, duration)
+        for field in ('duration_sec', 'current', 'total', 'items_collected', 'items_total'):
+            number = item.get(field)
+            if type(number) in (int, float) and math.isfinite(number):
+                stage[field] = max(0, number)
+        if isinstance(item.get('unit'), str):
+            stage['unit'] = item['unit'][:24]
+    progress['running_stages'] = [key for key, stage in allowed.items() if stage['status'] == 'running']
     failed = body.get('failed_stages', incoming.get('failed_stages', progress['failed_stages']))
     progress['failed_stages'] = [key for key, stage in allowed.items()
                                  if stage['status'] == 'failed' or (isinstance(failed,list) and key in failed)]
@@ -170,6 +179,7 @@ def finish(command, status, message):
                 stage.update(status='failed', error=stage['error'] or message)
         # Older extensions cannot prove which steps succeeded. Retrying their whole kind is safest.
         progress['failed_stages'] = [s['key'] for s in progress['stages'] if s['status']=='failed']
+    progress['running_stages'] = []
     command.update(status=status, finished=now(), message=message, failed_stages=progress['failed_stages'])
 
 
@@ -300,6 +310,8 @@ def requested_stages(kind, requested):
 
 def command_minimum(command):
     minimum = MIN_VERSION.get(command['kind'])
+    if command['kind'] == 'full_sync' and any(stage not in LEGACY_FULL_SYNC for stage in command.get('stages', [])):
+        return PARALLEL_FULL_SYNC_VERSION
     return max((0,24,0), minimum or ()) if command.get('stages') else minimum
 
 
@@ -326,6 +338,10 @@ def request(data, body):
         target = state['clients'].get(client_id, {})
         if not target.get('online') or target.get('mall_id') != mall:
             client_id = ''
+        legacy_full_sync = (kind == 'full_sync' and body.get('stages') is None and client_id
+                            and not version_at_least(target.get('version'), PARALLEL_FULL_SYNC_VERSION))
+        if legacy_full_sync:
+            keys = LEGACY_FULL_SYNC
         running = next((c for c in state['commands'] if c['status'] == 'running' and c['mall_id'] == mall), None)
         blocking_message = ''
         if running:
@@ -339,6 +355,8 @@ def request(data, body):
             'progress_state': initial_progress(keys),
             'message': blocking_message or '等待登录这家店的浏览器插件领取采集任务',
         }
+        if legacy_full_sync and not blocking_message:
+            command['message'] = '等待旧版插件领取 4 项采集，重载 0.31.0 可启用全部 6 项'
         if body.get('stages') is not None:
             command['stages'] = keys
         if kind in ('ads', 'orders') and ('start_date' in body or 'end_date' in body):
@@ -357,8 +375,8 @@ def request(data, body):
         state['commands'].insert(0, command)
         state['commands'] = [item for index,item in enumerate(state['commands']) if index < 30 or item['status'] in LIVE]
         write(data, state)
-        return {'command_id': command['id'], 'status': 'queued',
-                'message': blocking_message or '已请求立即采集，等待同店插件领取'}
+        return {'command_id': command['id'], 'status': 'queued', 'message': blocking_message or
+                (command['message'] if legacy_full_sync else '已请求立即采集，等待同店插件领取')}
 
 
 def cancel(data, body):
@@ -497,10 +515,17 @@ def scheduled_command(state, identity, client, stages):
 
 
 def claim_command(command, identity):
+    legacy_full_sync = (command['kind'] == 'full_sync' and not command.get('stages')
+                        and not version_at_least(identity['version'], PARALLEL_FULL_SYNC_VERSION))
+    if command['kind'] == 'full_sync' and not command.get('stages'):
+        keys = LEGACY_FULL_SYNC if legacy_full_sync else TASK_STAGES['full_sync']
+        command['progress_state'] = initial_progress(keys)
+        command['stages'] = keys.copy()
     command.update(status='running', started=identity['at'], updated_at=identity['at'],
                    claimed_by=identity['client_id'], claimed_browser=identity['browser'],
                    store_name=identity['store_name'],
-                   message=f'{identity["browser"] or "浏览器"} 已领取采集任务，正在静默检查 {identity["store_name"] or identity["mall_id"]}')
+                   message=f'{identity["browser"] or "浏览器"} 已领取采集任务，正在静默检查 {identity["store_name"] or identity["mall_id"]}'
+                   + ('；当前扩展采集 4 项，重载 0.31.0 可启用全部 6 项' if legacy_full_sync else ''))
 
 
 def bridge(data, body):

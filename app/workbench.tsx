@@ -1,6 +1,6 @@
 'use client';
 import {batchSearchHint, batchSearchPlaceholder, handleBatchSearchPaste, matchesBatchSearch, parseBatchSearchQuery, skuSearchFields} from './batch-search';
-import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, type CSSProperties } from 'react';
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, type CSSProperties, type ReactNode } from 'react';
 import {
   PackageCheck,
   Settings2,
@@ -31,6 +31,7 @@ import ProductStatus from './product-status';
 import ProductTracking from './product-tracking';
 import TrafficAccelerator from './traffic-accelerator';
 import SilentCollectorBar from './silent-collector-bar';
+import CollectorProgress, {FullCollectionButton, fullCollectionTask, useCollectorControl} from './collector-progress';
 import MingyueSnowfall, {type SnowDensity} from './mingyue-snowfall';
 import MingyueScenery from './mingyue-scenery';
 import {RabbitGuide, RabbitStage, useMingyueDialog} from './mingyue-rabbit';
@@ -58,6 +59,37 @@ type SelectedShop = {kind: 'client'; client_id: string; mall_id: string; store_n
   | {kind: 'stored'; mall_id: string; store_name: string}
   | {kind: 'all'};
 type ShopContext = Omit<ShopClient, 'client_id'> & {client_id?: string};
+
+function WorkspaceStoreRow({mall, clientId, shopSwitcher, children}: {
+  mall: string;
+  clientId: string;
+  shopSwitcher: ReactNode;
+  children: ReactNode;
+}) {
+  const control = useCollectorControl();
+  const [detailsMall, setDetailsMall] = useState('');
+  const task = fullCollectionTask(control?.commands || [], mall);
+  const expanded = Boolean(task && detailsMall === mall);
+
+  return <>
+    <div className="workspace-store-row">
+      {children}
+      <div className="workspace-store-actions">
+        <FullCollectionButton mall={mall} clientId={clientId}/>
+        {task && <Button type="button" variant="outline" size="sm"
+          aria-expanded={expanded} aria-controls="workspace-collection-progress"
+          onClick={() => setDetailsMall(expanded ? '' : mall)}>
+          {expanded ? '收起采集进度' : '查看采集进度'}
+        </Button>}
+        {shopSwitcher}
+      </div>
+    </div>
+    {task && <div id="workspace-collection-progress" hidden={!expanded}>
+      {expanded && <CollectorProgress key={task.id} task={task}/>}
+    </div>}
+  </>;
+}
+
 const heartbeatLabels = {
   online: '店铺已连接 · 心跳正常',
   paused: '账号已掉线 · 已暂停',
@@ -916,41 +948,40 @@ function WorkbenchContent() {
               页面版本 {workbenchRelease.version}，后台服务版本 {serverVersion}。请先结束正在运行的任务，再从玉兔向导选择“重启工作台”加载更新。
             </div>
           )}
-          {!isStudioPage && (
-            <section className={'workspace-context-card' + (tab === 'patrol' ? ' is-patrol' : '')} aria-label="当前店铺与静默采集">
-              <div className="workspace-store-row">
-                <div className="workspace-store-title">
-                  <span className="store-monogram" aria-hidden="true">
-                    {displayShop.slice(0, 1)}
-                  </span>
-                  {selectedShop?.kind !== 'all' && <span className="tag green">{activeShopContext.browser || '浏览器'}</span>}
-                  <strong>{displayShop}</strong>
-                  {selectedShop?.kind !== 'all' && <span
-                    className={`store-heartbeat-badge is-${heartbeat}`}
-                    data-heartbeat-status={heartbeat}
-                    title={heartbeatTitle}
-                    role="status"
-                  >
-                    <span className="store-heartbeat-dot" aria-hidden="true" />
-                    {heartbeatLabels[heartbeat]}
-                  </span>}
-                  {selectedClientMatches && <span className="store-view-label">跨浏览器查看</span>}
-                  {selectedShop && <button type="button" className="shop-return" onClick={() => chooseShop(null)}>回本店</button>}
-                </div>
-                <Button
-                  ref={shopSwitcherButton}
-                  variant="outline"
-                  size="sm"
-                  aria-haspopup="dialog"
-                  aria-expanded={shopSwitcherOpen}
-                  onClick={openShopSwitcher}
+          <section className={'workspace-context-card' + (tab === 'patrol' ? ' is-patrol' : '')} aria-label="当前店铺与静默采集">
+            <WorkspaceStoreRow mall={scopeMall} clientId={scopeClientId} shopSwitcher={
+              <Button
+                ref={shopSwitcherButton}
+                variant="outline"
+                size="sm"
+                aria-haspopup="dialog"
+                aria-expanded={shopSwitcherOpen}
+                onClick={openShopSwitcher}
+              >
+                切换本机店铺{otherShopCount > 0 && ` (${otherShopCount})`}
+              </Button>
+            }>
+              <div className="workspace-store-title">
+                <span className="store-monogram" aria-hidden="true">
+                  {displayShop.slice(0, 1)}
+                </span>
+                {selectedShop?.kind !== 'all' && <span className="tag green">{activeShopContext.browser || '浏览器'}</span>}
+                <strong>{displayShop}</strong>
+                {selectedShop?.kind !== 'all' && <span
+                  className={`store-heartbeat-badge is-${heartbeat}`}
+                  data-heartbeat-status={heartbeat}
+                  title={heartbeatTitle}
+                  role="status"
                 >
-                  切换本机店铺{otherShopCount > 0 && ` (${otherShopCount})`}
-                </Button>
+                  <span className="store-heartbeat-dot" aria-hidden="true" />
+                  {heartbeatLabels[heartbeat]}
+                </span>}
+                {selectedClientMatches && <span className="store-view-label">跨浏览器查看</span>}
+                {selectedShop && <button type="button" className="shop-return" onClick={() => chooseShop(null)}>回本店</button>}
               </div>
-              {showInlineCollector && collectorBar}
-            </section>
-          )}
+            </WorkspaceStoreRow>
+            {showInlineCollector && collectorBar}
+          </section>
           <dialog ref={shopSwitcher} className="shop-switcher-dialog" aria-labelledby="shop-switcher-title"
             style={{'--shop-anchor-top': `${shopAnchor.top}px`, '--shop-anchor-right': `${shopAnchor.right}px`} as CSSProperties}
             onCancel={event => {event.preventDefault(); setShopSwitcherOpen(false);}}

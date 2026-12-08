@@ -1,5 +1,5 @@
 'use client';
-import {wakeCollector} from './collector-progress';
+import {FULL_COLLECTION_TITLE, requestFullCollection, wakeCollector} from './collector-progress';
 import {type ReactNode,type Ref,useCallback,useEffect,useImperativeHandle,useRef,useState} from 'react';
 import {Bell,BellOff,BellRing,Volume2,VolumeX} from 'lucide-react';
 import {Button} from '@/components/ui/button';
@@ -444,7 +444,7 @@ export default function Patrol({
     setCollectionError('');
   }
 
-  async function collectNow(taskTypeOverride?: 'full_sync' | 'ads' | 'product_status') {
+  async function collectNow(taskType: 'full_sync' | 'ads' | 'product_status' = 'full_sync') {
     if (collectorAuthPaused) {
       setCollectionError(COLLECTOR_LOGIN_REQUIRED);
       return COLLECTOR_LOGIN_REQUIRED;
@@ -455,8 +455,7 @@ export default function Patrol({
       return message;
     }
     if (collecting.current) return '正在下发后台静默同步。';
-    const taskType = taskTypeOverride ?? (notice?.needsAdsSync && !notice.needsCoreSync ? 'ads' : 'full_sync');
-    const needsBoth = showNotice && notice?.needsCoreSync && notice.needsAdsSync;
+    const keepNotice = taskType === 'ads' && showNotice && notice?.needsCoreSync;
     collecting.current = true;
     setCollectionBusy(true);
     setCollectionError('');
@@ -475,17 +474,18 @@ export default function Patrol({
           && ['queued', 'running'].includes(command.status) && command.kind !== taskType)) {
         throw Error('这个店铺已有其他手动采集任务，请等它完成后再补采。');
       }
-      const result = await api<{message?: string; command_id?: string}>('/api/collector/collect-now', {
+      const result = taskType === 'full_sync' ? await requestFullCollection(preferredMall, collectorClientId)
+        : await api<{message?: string; command_id?: string}>('/api/collector/collect-now', {
         mall_id: preferredMall,
         task_type: taskType,
         client_id: collectorClientId,
       });
-      wakeCollector();
+      if (taskType !== 'full_sync') wakeCollector();
       const feedback = result.command_id ? '已下发后台静默同步。' : result.message || '已下发后台静默同步。';
       if (scope.current !== preferredMall) return feedback;
       setCollectionFeedback(feedback);
-      if (!active || needsBoth) mingyueToast({title: feedback, tone: 'jade', seal: '采'});
-      if (!needsBoth && taskType !== 'product_status') dismissNotice();
+      if (!active || keepNotice) mingyueToast({title: feedback, tone: 'jade', seal: '采'});
+      if (!keepNotice && taskType !== 'product_status') dismissNotice();
       return feedback;
     } catch (reason: unknown) {
       const message = reason instanceof Error ? reason.message : '静默采集发起失败。';
@@ -976,8 +976,8 @@ export default function Patrol({
         <p id="patrol-stale-description">{notice.details}超过 12 小时未获取到准确数据，建议立即手动采集一次。{notice.needsAdsSync ? '（商品推广需确认已登录推广后台）' : ''}</p>
         {noticeError && <p className="banner danger" role="alert">{noticeError}</p>}
         <div className="patrol-notice-actions">
-          <Button disabled={collectionBusy} onClick={() => void collectNow()}>{collectionBusy ? '正在下发…' : '立即一键静默采集'}</Button>
-          {notice.needsCoreSync && notice.needsAdsSync && <Button variant="outline" disabled={collectionBusy}
+          <Button title={FULL_COLLECTION_TITLE} disabled={collectionBusy} onClick={() => void collectNow()}>{collectionBusy ? '正在下发…' : '立即一键静默采集'}</Button>
+          {notice.needsAdsSync && <Button variant="outline" disabled={collectionBusy}
             onClick={() => void collectNow('ads')}>手动补采商品推广</Button>}
           <Button variant="outline" disabled={collectionBusy} onClick={dismissNotice}>知道了（2 小时内不再提醒）</Button>
         </div>

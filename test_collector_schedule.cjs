@@ -61,7 +61,7 @@ function scheduledControlHarness({loseClaim=false, terminal}={}){
   scopes:{'agentseller.temu.com:123':{productsUpdatedAt:now,activitiesUpdatedAt:0},
    'https://agentseller-us.temu.com:123':{updatedAt:now},'https://ads.temu.com:123':{adsFinishedAt:now}}};
  const chrome={runtime:{onMessage:{addListener(){}}},storage:{local:{get:async()=>({}),remove:async()=>{}}}};
- const context={chrome,Date,URL,setInterval,clearInterval,calls,collections,state,
+ const context={chrome,Date,URL,AbortController,setInterval,clearInterval,calls,collections,state,
   wbSellerUrl:()=>true,wbProductHelper:()=>false,wbBrowserIdentity:async()=>({client_id:'browser_001',browser:'Chrome'}),
   wbAcceleratorStatusTick:async()=>{throw Error('accelerator is in backoff')},
   runOrders:async()=>{collections.push('orders');return {finishedAt:now,message:'订单采集完成'}},

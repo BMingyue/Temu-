@@ -128,7 +128,8 @@ async function mock(route) {
       const blocked = control.commands.some(c => c.mall_id === body.mall_id && c.status === 'running');
       control.commands.unshift({id, command_id: id, mall_id: mall, client_id: 'ui',
         kind: body.task_type, task_type: body.task_type, status: blocked ? 'queued' : 'running', created: now,
-        progress_state: {percent: blocked ? 0 : 24}});
+        progress_state: {percent: blocked ? 0 : 24, stages: body.task_type === 'full_sync' ?
+          [{key:'orders',label:'订单与出单价',status:'running',summary:'已核对 40 个父订单'}] : []}});
       return json({success: true, command_id: id});
     }
     if (path === '/api/collector/cancel') {
@@ -406,6 +407,14 @@ async function run() {
     const saved = await postClick(button(tracking, '保存规则'), '/api/tracking/settings');
     assert.equal(saved.mall_id, mall);
     assert.deepEqual(saved.settings, {...settings, new_product_days: 45});
+    const fullSync = await postClick(button(tracking, '一键全量采集'), '/api/collector/collect-now');
+    assert.deepEqual(fullSync, {mall_id: mall, client_id: 'ui', task_type:'full_sync'});
+    await button(tracking, '采集中 24%').waitFor();
+    assert(await button(tracking, '补采近90天').isDisabled());
+    await tracking.locator('[data-task-status="running"]').getByText('订单与出单价', {exact:false}).waitFor();
+    control.commands[0].status = 'finished';
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await tracking.locator('[data-task-status="finished"]').waitFor();
     for (const days of [7, 30, 60, 90]) {
       const label = days === 7 ? '同步近7日订单与出单价' : '补采近' + days + '天';
       const order = await postClick(button(tracking, label), '/api/collector/collect-now');

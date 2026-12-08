@@ -2,15 +2,20 @@
 
 import {type CSSProperties, useSyncExternalStore, useState} from 'react';
 import {Button} from '@/components/ui/button';
-import {MingyueNumber} from './mingyue-motion';
+import {MingyueNumber, mingyueToast} from './mingyue-motion';
 
 type Row = Record<string, any>;
+type CollectionReceipt = {command_id?: string; status?: string; message?: string};
 const listeners = new Set<() => void>();
+const fullRequests = new Map<string, Promise<CollectionReceipt>>();
 let control: Row | null = null;
 let pending: Promise<void> | undefined;
 let timer: ReturnType<typeof setTimeout> | undefined;
 
 export const isCollecting = (task: Row) => ['queued','running'].includes(task.status);
+export const collectionPercent = (task?: Row) =>
+  Math.max(0, Math.min(100, Number(task?.progress_state?.percent ?? task?.progress ?? 0) || 0));
+export const FULL_COLLECTION_TITLE = '一次并行采集在售商品、活动、加速器、流量、广告推广与订单出单价';
 
 function schedulePoll() {
   clearTimeout(timer);
@@ -58,12 +63,72 @@ export function mallClient(clients: Row[], mall: string, preferredId = '') {
     || live.find(client => client.client_id === preferredId) || live[0];
 }
 
+export function fullCollectionTask(commands: Row[], mall: string) {
+  const matching = commands.filter(task => task.mall_id === mall && task.kind === 'full_sync');
+  return matching.find(task => task.status === 'running') || matching.find(isCollecting) || matching[0];
+}
+
 export function wakeCollector() {
   window.postMessage({source:'temu-workbench-web', command:'WORKBENCH_WAKE_COLLECTOR',
     id:crypto.randomUUID()}, window.location.origin);
   // A GET started before the POST may contain the previous state.
-  if (pending) void pending.then(refreshCollectorControl);
-  else void refreshCollectorControl();
+  return pending ? pending.then(refreshCollectorControl) : refreshCollectorControl();
+}
+
+export function requestFullCollection(mall: string, clientId?: string) {
+  const existing = fullRequests.get(mall);
+  if (existing) return existing;
+  const request = (async () => {
+    const response = await fetch('/api/collector/collect-now', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json','X-Workbench':'local'},
+      body: JSON.stringify({mall_id:mall, task_type:'full_sync', ...(clientId ? {client_id:clientId} : {})}),
+      signal: AbortSignal.timeout(8000),
+    });
+    const data = await response.json() as CollectionReceipt & {error?: string};
+    if (!response.ok) throw Error(data.error || '全量采集请求提交失败');
+    await wakeCollector();
+    return data;
+  })().finally(() => fullRequests.delete(mall));
+  fullRequests.set(mall, request);
+  return request;
+}
+
+export function FullCollectionButton({mall, clientId, disabled, outlined, onSubmitted}: {
+  mall: string;
+  clientId?: string;
+  disabled?: boolean;
+  outlined?: boolean;
+  onSubmitted?: (receipt: CollectionReceipt) => void;
+}) {
+  const snapshot = useCollectorControl();
+  const [submittingMall, setSubmittingMall] = useState('');
+  const client = mallClient(Object.values(snapshot?.clients || {}), mall, clientId);
+  const commands: Row[] = snapshot?.commands || [];
+  const active = commands.some(task =>
+    task.mall_id === mall && !task.scheduled && isCollecting(task));
+  const fullSync = fullCollectionTask(commands, mall);
+  const submitting = Boolean(mall && submittingMall === mall);
+  async function submit() {
+    setSubmittingMall(mall);
+    try {
+      const receipt = await requestFullCollection(mall, client?.client_id || clientId);
+      if (onSubmitted) onSubmitted(receipt);
+      else mingyueToast({title:receipt.message || '已提交全量采集', tone:'jade', seal:'采'});
+    } catch (reason) {
+      mingyueToast({title:'全量采集请求提交失败',
+        description:reason instanceof Error ? reason.message : undefined, tone:'cinnabar', seal:'采'});
+    } finally {
+      setSubmittingMall(current => current === mall ? '' : current);
+    }
+  }
+  return <Button type="button" variant={outlined ? 'outline' : 'default'} size="sm"
+    className="full-collection-button" title={FULL_COLLECTION_TITLE}
+    disabled={disabled || !mall || submitting || active || Boolean(fullSync && isCollecting(fullSync)) || client?.auto_state?.auth_paused}
+    onClick={submit}>
+    {fullSync?.status === 'running' ? `采集中 ${Math.round(collectionPercent(fullSync))}%`
+      : fullSync?.status === 'queued' ? '全量采集排队中…' : submitting ? '正在下发…' : '一键全量采集'}
+  </Button>;
 }
 
 const labels: Record<string,string> = {queued:'等待领取', running:'正在采集', finished:'同步完成',
@@ -80,8 +145,11 @@ export default function CollectorProgress({task}: {task:Row}) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const progress = task.progress_state || {};
-  const percent = Math.max(0, Math.min(100, Number(progress.percent ?? task.progress ?? 0)));
+  const percent = collectionPercent(task);
   const stages:Row[] = progress.stages || [];
+  const runningKeys: string[] = progress.running_stages || [];
+  const runningStages = stages.filter(stage => stage.status === 'running' || runningKeys.includes(stage.key));
+  const parallel = task.status === 'running' && runningStages.length > 1;
   const running = isCollecting(task);
   const retry = ['partial','failed'].includes(task.status);
   const cancelling = progress.cancel_requested || task.cancel_requested;
@@ -99,20 +167,31 @@ export default function CollectorProgress({task}: {task:Row}) {
     finally { setBusy(false); }
   }
   return <section className="collector-progress-card" aria-label="采集进度" data-task-status={task.status}
-    data-running={running ? 'true' : 'false'}>
+    data-running={running ? 'true' : 'false'} data-parallel={parallel || undefined}>
     <div className="collector-progress-heading"><strong>{task.store_name || task.mall_id} · {labels[task.status] || task.status}</strong>
       <span><MingyueNumber value={Math.round(percent)} />%</span></div>
     <div className="task-progress" role="progressbar" aria-label="采集完成进度" aria-valuemin={0}
       aria-valuemax={100} aria-valuenow={percent}><i style={{'--collector-percent':percent + '%'} as CSSProperties} /></div>
-    <p>{progress.stage_index > 0 && `第 ${progress.stage_index}/${progress.stage_total} 步 · `}
+    {parallel ? <div className="collector-parallel">
+      <p>并行采集中：{runningStages.map(stage => stage.label || stage.key).join(' · ')}</p>
+      <ul aria-label="并行采集阶段">
+        {runningStages.map(stage => <li key={stage.key}>
+          <strong>{stage.label || stage.key}</strong>
+          {stage.summary && <span>{stage.summary}</span>}
+          {stage.total > 0 && <small>{stage.current ?? 0}/{stage.total}{stage.unit ? ' ' + stage.unit : ''}</small>}
+          {stage.items_total > 0 && <small>{stage.items_collected ?? 0}/{stage.items_total} 条</small>}
+        </li>)}
+      </ul>
+    </div> : <p>{progress.stage_index > 0 && `第 ${progress.stage_index}/${progress.stage_total} 步 · `}
       {progress.stage_label || task.message}
       {progress.total > 0 && ` · 第 ${progress.current}/${progress.total} ${progress.unit || ''}`}
-      {progress.items_total > 0 && `（${progress.items_collected}/${progress.items_total} 条）`}</p>
+      {progress.items_total > 0 && `（${progress.items_collected}/${progress.items_total} 条）`}</p>}
     <div className="collector-stage-list">{stages.map(stage => {
       const [icon,color,status] = stageDisplay[stage.status] || ['○','','待执行'];
       return <span key={stage.key} className={'tag '+color} data-stage-status={stage.status}
         title={[status,stage.summary].filter(Boolean).join(' · ')}>
-        <span aria-hidden="true">{icon}</span> {stage.label || stage.key}<span className="sr-only"> · {status}</span>
+        <span aria-hidden="true">{icon}</span> {stage.label || stage.key}
+        <span className={stageDisplay[stage.status] ? 'collector-stage-status' : 'sr-only'}> · {status}</span>
       </span>;
     })}</div>
     {progress.elapsed_sec != null && <small>已用 {duration(progress.elapsed_sec)}

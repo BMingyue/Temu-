@@ -27,7 +27,7 @@
       priceKind:price == null ? "" : status === "enabled" ? "current" : "offer",
       evidence:[enabled ? "流量加速中" : "", max ? "Max模式待开启" : "", eligible ? "待开启" : "", disabled ? "已关闭" : "", quote?.[0] || ""].filter(Boolean).join(" · ")};
   }
-  const excluded = element => element.closest("#temuCollectorRoot,#wbDailyBar,#workbench-flow-tools");
+  const excluded = element => element.closest("#mingyueCollectorRoot,#wbDailyBar,#workbench-flow-tools");
   const visible = element => element.getClientRects().length > 0 && !excluded(element);
   const disabled = element => {
     for(let current=element;current;current=current.parentElement){

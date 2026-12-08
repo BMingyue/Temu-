@@ -4,7 +4,7 @@ import {batchSearchHint, batchSearchPlaceholder, handleBatchSearchPaste, matches
 import {useCallback, useEffect, useMemo, useRef, useState, type FormEvent} from 'react';
 import {Button} from '@/components/ui/button';
 import {BatchSelectionTools, useBatchSelection} from './batch-selection';
-import CollectorProgress, {isCollecting, useCollectorControl, wakeCollector} from './collector-progress';
+import CollectorProgress, {collectionPercent, FullCollectionButton, isCollecting, useCollectorControl, wakeCollector} from './collector-progress';
 import {MingyueNumber, MingyueSkeleton, mingyueToast} from './mingyue-motion';
 import ProductTrackingDetail from './product-tracking-detail';
 import type {TrackingMark, TrackingOverview, TrackingProduct, TrackingSettings, TrackingStage} from './product-tracking-types';
@@ -109,14 +109,19 @@ function OrderCollection({mall, clientId, onUpdated}: {mall: string; clientId?: 
   const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState<{command_id: string; status: string; message: string} | null>(null);
   const shopCommands: Record<string, any>[] = (control?.commands || []).filter((c: Record<string, any>) => c.mall_id === mall);
-  const orders = shopCommands.filter(c => c.kind === 'orders');
+  const includesOrders = (command: Record<string, any>) => command.kind === 'orders' ||
+    command.kind === 'full_sync' && (command.stages?.includes('orders') ||
+      command.progress_state?.stages?.some((stage: Record<string, any>) => stage.key === 'orders'));
+  const orders = shopCommands.filter(includesOrders);
   const submittedTask = shopCommands.find(c => c.id === submitted?.command_id);
-  const task = orders.find(isCollecting) || submittedTask || (!submitted ? orders[0] : undefined);
-  const blockingTask = shopCommands.find(c => c.kind !== 'orders' && c.status === 'running');
+  const task = orders.find(isCollecting) || orders[0] || submittedTask;
+  const blockingTask = shopCommands.find(c => !includesOrders(c) && c.status === 'running');
   const blockingProgress = blockingTask?.progress_state;
   const blockingLabel = blockingProgress?.stage_label || blockingProgress?.stages?.[0]?.label || '采集任务';
-  const blockingPercent = Math.max(0, Math.min(100, Math.round(Number(blockingProgress?.percent ?? blockingTask?.progress ?? 0))));
-  const completed = orders.find(c => ['partial', 'finished'].includes(c.status));
+  const blockingPercent = Math.round(collectionPercent(blockingTask));
+  const completed = orders.find(c => c.status === 'finished' || c.status === 'partial' &&
+    (c.kind === 'orders' || c.progress_state?.stages?.some((stage: Record<string, any>) =>
+      stage.key === 'orders' && stage.status === 'finished')));
   const completeId = completed?.id || '';
   const lastComplete = useRef(completeId);
   useEffect(() => {
@@ -141,13 +146,14 @@ function OrderCollection({mall, clientId, onUpdated}: {mall: string; clientId?: 
   }
   return <section aria-label="订单与出单价同步" className="tracking-collection">
     <div className="tracking-actions">
-      {[7, 30, 60, 90].map(days => <Button key={days} variant={days === 7 ? 'default' : 'outline'} size="sm"
+      <FullCollectionButton mall={mall} clientId={clientId} disabled={submitting}/>
+      {[7, 30, 60, 90].map(days => <Button key={days} variant="outline" size="sm"
         disabled={submitting || Boolean(task && isCollecting(task))} onClick={() => collect(days)}>
         {days === 7 ? '同步近7日订单与出单价' : '补采近' + days + '天'}
       </Button>)}
     </div>
     {submitted && !submittedTask && <small role="status">{submitted.message || '已提交，正在读取采集进度…'}</small>}
-    {submittedTask && submittedTask.kind !== 'orders' && <small role="status">本店已有其他采集任务，完成后可再次提交订单采集。</small>}
+    {submittedTask && !includesOrders(submittedTask) && <small role="status">本店已有其他采集任务，完成后可再次提交订单采集。</small>}
     {task?.status === 'queued' && blockingTask && <>
       <p className="tracking-collection-blocker" role="status">
         当前浏览器正在{blockingTask.scheduled && '后台'}执行<strong>「{blockingLabel}（{blockingPercent}%）」</strong>。完成后将自动开始订单采集。

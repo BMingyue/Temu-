@@ -156,7 +156,7 @@ export default function Collector({
   const name = (id: string) =>
     visibleShops.find((r: Row) => r.mall_id === id)?.name || id;
   const taskMode: Record<string, string> = {
-    product_status: '商品与活动', accelerator_status: '加速器状态', full_sync: '全量静默同步',
+    product_status: '商品与活动', accelerator_status: '加速器状态', full_sync: '全量采集',
     flow: '店铺流量', daily_audit: '每日必做巡检', seller: '订单＋流量＋物流费',
     products: '商品＋活动',
     ads: '广告',

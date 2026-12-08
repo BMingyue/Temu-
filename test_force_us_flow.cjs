@@ -12,7 +12,7 @@ const MALL = '123';
 const AUTO_KEY = 'workbench.auto.v1';
 const read = file => readFileSync('browser_extension/'+file,'utf8');
 const between = (source,start,end) => source.slice(source.indexOf(start),source.indexOf(end));
-const content = read('content.js').split('if (!document.getElementById("temuCollectorRoot"))')[0];
+const content = read('content.js').split('if (!document.getElementById("mingyueCollectorRoot"))')[0];
 const bridge = between(read('page-bridge.js'),'  const usFlowSite','  function seconds(');
 const panel = read('sidepanel.js');
 const panelUsUrl = panel.match(/^const COLLECTOR_US_FLOW_URL = .*;$/m)[0];
@@ -62,7 +62,7 @@ function page(options={}) {
     .append(new Element('span','美国'));
   const rail = new Element('div').append(new Element('button','全球',{attrs:{'aria-selected':String(options.activeGlobal===true)}}),us,new Element('span','欧区'),new Element('span','商家中心'));
   if (options.duplicate) rail.append(new Element('button','美国站'));
-  const bar = new Element('header','',{attrs:options.overlay ? {id:'temuQuickNavHost'} : {}}).append(rail);
+  const bar = new Element('header','',{attrs:options.overlay ? {id:'mingyueQuickNavHost'} : {}}).append(rail);
   if (!options.noBar) body.append(bar);
   body.append(contentGroup);
   const document = {body,readyState:'complete',cookie:options.cookie ?? 'mallid=123',querySelectorAll:selector=>body.querySelectorAll(selector)};

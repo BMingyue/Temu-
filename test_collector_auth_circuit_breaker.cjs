@@ -436,9 +436,9 @@ test('all three forced stages wait for a refreshing seller source before verifyi
 });
 
 const acceleratorTargets=Array.from({length:337},(_,index)=>String(1000+index));
-const ACCELERATOR_BATCH_PAUSE_MS=350;
+const ACCELERATOR_BATCH_PAUSE_MS=200;
 
-test('accelerator finishes all 17 batches after source, silent tab and USER_INFO readiness flicker',async()=>{
+test('accelerator finishes all nine batches after source, silent tab and USER_INFO readiness flicker',async()=>{
   const h=await harness({targetIds:acceleratorTargets});
   h.setRedirect(false);
   let refreshed=false;
@@ -456,8 +456,8 @@ test('accelerator finishes all 17 batches after source, silent tab and USER_INFO
   assert.equal(result.authPaused,false);
   assert.equal(result.acceleratorResult.unknown,0);
   assert.equal(result.acceleratorResult.rows,337);
-  assert.equal(h.calls.filter(call=>call.command==='ACCELERATORS_QUERY').length,17);
-  assert.deepEqual(h.uploads.map(value=>value.body.rows.length),[100,100,100,37]);
+  assert.equal(h.calls.filter(call=>call.command==='ACCELERATORS_QUERY').length,9);
+  assert.deepEqual(h.uploads.map(value=>value.body.rows.length),[200,137]);
   assert.deepEqual(h.closed,[helperId]);
 });
 

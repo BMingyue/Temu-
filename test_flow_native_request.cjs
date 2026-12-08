@@ -100,7 +100,7 @@ test('timeout diagnostics use only the fixed safe schema',async()=>{
 });
 test('content response propagates only the separate safe technical diagnostics',async()=>{
  let listener;
- const completeSource=fs.readFileSync('./browser_extension/content.js','utf8').split('if (!document.getElementById("temuCollectorRoot"))')[0];
+ const completeSource=fs.readFileSync('./browser_extension/content.js','utf8').split('if (!document.getElementById("mingyueCollectorRoot"))')[0];
  const context={crypto:{randomUUID:()=> 'request1'},setTimeout:(fn,ms)=>{if(ms===250)fn();return 1},clearTimeout(){},
   window:{addEventListener(){},removeEventListener(){}},
   chrome:{runtime:{onMessage:{addListener:fn=>listener=fn},sendMessage:async()=>({headers:{},payload:null})}}};

@@ -83,14 +83,14 @@ test('collector preserves the one empty-summary code and never promotes generic 
  }
 });
 test('page-to-content response keeps only the empty-summary code on failed FLOW commands',async()=>{
- const content=fs.readFileSync('browser_extension/content.js','utf8').split('if (!document.getElementById("temuCollectorRoot"))')[0];
+ const content=fs.readFileSync('browser_extension/content.js','utf8').split('if (!document.getElementById("mingyueCollectorRoot"))')[0];
  for(const code of ['FLOW_EMPTY_SUMMARY','UNKNOWN_ERROR']){
   let listener,resultListener;
   const context={crypto:{randomUUID:()=> 'request1'},setTimeout:()=>1,clearTimeout(){},
    window:{addEventListener:(_name,fn)=>resultListener=fn,removeEventListener(){},postMessage(){}},
    chrome:{runtime:{onMessage:{addListener:fn=>listener=fn},sendMessage:async()=>({headers:{},payload:null})}}};
   vm.createContext(context);vm.runInContext(content+';prepareCapturedRequest=async()=>({headers:{},payload:null});',context);
-  const result=await new Promise(resolve=>{listener({type:'TEMU_COLLECT',command:'FLOW'},{},resolve);resultListener({source:context.window,data:{source:'temu-dashboard-page',id:'request1',result:{success:false,error:'empty-looking text',errorCode:code}}})});
+  const result=await new Promise(resolve=>{listener({type:'TEMU_COLLECT',command:'FLOW'},{},resolve);resultListener({source:context.window,data:{source:'mingyue-workbench-page',id:'request1',result:{success:false,error:'empty-looking text',errorCode:code}}})});
   assert.equal(result.errorCode,code==='FLOW_EMPTY_SUMMARY'?code:undefined);
  }
 });
@@ -100,7 +100,7 @@ test('page bridge serializes only the allowed code on FLOW failures',async()=>{
   let listener,response;const error=Error('failed');error.errorCode=errorCode;
   const context={handlers:{[command]:async()=>{throw error}},window:{addEventListener:(_name,fn)=>listener=fn,postMessage:value=>response=value}};
   vm.createContext(context);vm.runInContext(listenerSource,context);
-  await listener({source:context.window,data:{source:'temu-dashboard-extension',id:'request1',command,payload:{}}});
+  await listener({source:context.window,data:{source:'mingyue-workbench-extension',id:'request1',command,payload:{}}});
   assert.equal(response.result.errorCode,command==='FLOW'&&errorCode==='FLOW_EMPTY_SUMMARY'?errorCode:undefined);
  }
 });

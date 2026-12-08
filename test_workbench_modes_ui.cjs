@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require(process.env.WORKBENCH_TEST_PLAYWRIGHT || './local_tools/dxm-uploader/_internal/playwright/driver/package');
+const {workbenchAssets} = require('./traffic-workbench-test-fixture.cjs');
 
 const evidence = path.resolve(process.env.WORKBENCH_TEST_EVIDENCE_DIR || path.join(__dirname, 'data/verification/20261126-workbench-modes-ui'));
 fs.mkdirSync(evidence, { recursive: true });
@@ -45,7 +46,7 @@ const priceReviewState = {ok:true,mall_id:'111',counts:{activity_eligible:0,bare
   await page.addInitScript(() => { localStorage.setItem('workbench.quickstart.v20261029', 'seen'); });
   await page.route('**/*', route => {
     const url = new URL(route.request().url());
-    if (url.origin === testUrl.origin) return route.continue();
+    if (url.origin === testUrl.origin) return workbenchAssets(route);
     result.external.push(url.href);
     return route.abort('blockedbyclient');
   });
@@ -192,9 +193,19 @@ const priceReviewState = {ok:true,mall_id:'111',counts:{activity_eligible:0,bare
         {key:'activities',label:'当前活动报名',status:'running'}],failed_stages:[],
     };
     const command = {id:'command-ui',kind:'product_status',mall_id:'222',store_name:'另一家店',status:'running',progress_state:progress};
+    const fullCommand = {id:'full-ui',kind:'full_sync',mall_id:'111',store_name:'验收店铺',status:'running',
+      progress_state:{percent:45,running_stages:['products','flow','ads','orders'],stages:[
+        {key:'products',label:'在售商品',status:'running',summary:'正在读取在售商品',current:2,total:5,unit:'页'},
+        {key:'activities',label:'当前活动报名',status:'pending'},
+        {key:'accelerators',label:'加速器状态',status:'finished'},
+        {key:'flow',label:'店铺流量',status:'running',summary:'正在获取美国站流量'},
+        {key:'ads',label:'商品推广',status:'running',summary:'正在核对历史推广',current:3,total:7,unit:'天'},
+        {key:'orders',label:'订单与出单价',status:'running',summary:'正在核对供货价',current:40,total:80,unit:'单'},
+      ]}};
     handleAction = action => {
       if (action.path.endsWith('collect-now')) {
         if (action.body.task_type==='product_status') setCommand(command);
+        else if (action.body.task_type==='full_sync') setCommand(fullCommand);
         else setCommand({...command,kind:action.body.task_type,mall_id:action.body.mall_id,status:'finished'});
       } else if (action.path.endsWith('retry')) {
         setCommand({...command,id:'retry-ui',status:'running',progress_state:{...progress,stage_total:1,stage_index:1,
@@ -205,7 +216,7 @@ const priceReviewState = {ok:true,mall_id:'111',counts:{activity_eligible:0,bare
       return {command_id:control.commands[0].id,message:'已受理'};
     };
     const getCard = page.getByRole('region',{name:'采集进度',exact:true});
-    await page.getByRole('button',{name:'立即更新商品＋活动',exact:true}).click();
+    await page.getByRole('button',{name:'仅更新商品＋活动',exact:true}).click();
     await getCard.getByRole('progressbar').waitFor();
     assert.equal(await getCard.getByRole('progressbar').getAttribute('aria-valuenow'),'37');
     assert.match(await getCard.innerText(),/第 2\/2 步 · 当前活动报名 · 第 4\/7 页（200\/349 条）/);
@@ -224,16 +235,41 @@ const priceReviewState = {ok:true,mall_id:'111',counts:{activity_eligible:0,bare
     await page.getByRole('button',{name:'更新加速器状态',exact:true}).click();
     await getCard.getByText('另一家店 · 同步完成',{exact:true}).waitFor();
     assert.equal(performed[3].body.task_type,'accelerator_status');
-    await mode(true);
-    await openCollector();
-    await storeContext.getByRole('button',{name:'一键静默全量同步',exact:true}).click();
+    await openStudio();
+    const headerCollect = storeContext.getByRole('button',{name:'一键全量采集',exact:true});
+    assert.equal(await headerCollect.getAttribute('title'),'一次并行采集在售商品、活动、加速器、流量、广告推广与订单出单价');
+    await headerCollect.click();
     await page.waitForFunction(() => window.collectorWakes.length===5);
     assert.equal(new Set(await page.evaluate(()=>window.collectorWakes)).size, 5);
     assert.deepEqual(performed[4].body,{mall_id:'111',client_id:'ui',task_type:'full_sync'});
     assert(performed.every(action=>action.marker==='local'));
+    const activeFull = storeContext.getByRole('button',{name:'采集中 45%',exact:true});
+    await activeFull.waitFor();
+    assert(await activeFull.isDisabled());
+    await activeFull.evaluate(button => button.click());
+    await page.getByRole('navigation',{name:'工作板块',exact:true}).getByRole('button',{name:'维护',exact:true}).click();
+    await activeFull.waitFor();
+    assert.equal(performed.length,5);
+    await storeContext.getByRole('button',{name:'查看采集进度',exact:true}).click();
+    const parallel = storeContext.getByRole('region',{name:'采集进度',exact:true});
+    await parallel.getByText('并行采集中：在售商品 · 店铺流量 · 商品推广 · 订单与出单价',{exact:true}).waitFor();
+    const lanes = parallel.getByRole('list',{name:'并行采集阶段'}).getByRole('listitem');
+    assert.equal(await lanes.count(),4);
+    assert.match(await lanes.filter({hasText:'在售商品'}).innerText(),/正在读取在售商品.*2\/5 页/s);
+    assert.match(await lanes.filter({hasText:'订单与出单价'}).innerText(),/正在核对供货价.*40\/80 单/s);
+    assert.equal(await parallel.locator('[data-stage-status="finished"]').count(),1);
+    const cancel = parallel.getByRole('button',{name:'取消任务',exact:true});
+    await cancel.click();
+    await parallel.getByRole('button',{name:'正在取消…',exact:true}).waitFor();
+    assert.deepEqual(performed[5].body,{command_id:'full-ui'});
+    setCommand({...fullCommand,status:'partial',progress_state:{...fullCommand.progress_state,running_stages:[],
+      failed_stages:['ads'],stages:fullCommand.progress_state.stages.map(stage => ({...stage,
+        status:stage.key==='ads' ? 'failed' : 'finished',error:stage.key==='ads' ? '推广后台需要登录' : ''}))}});
+    await parallel.getByRole('alert').filter({hasText:'推广后台需要登录'}).waitFor({timeout:4000});
+    assert(await parallel.getByRole('button',{name:'重试失败步骤',exact:true}).isEnabled());
+    await storeContext.getByRole('button',{name:'收起采集进度',exact:true}).click();
     handleAction = undefined;
-    result.checks.push('商品、加速器、全量及取消重试五个入口在隔离接口上唤醒；跨店选择仅发送所选店铺，显示阶段计数与 ETA，运行时轮询可见部分失败和取消。');
-    await mode(false);
+    result.checks.push('商品、加速器及全量采集按店唤醒；顶栏跨板块保留并行进度，展示各阶段明细，可取消任务与重试失败步骤');
     await openStudio();
     await page.screenshot({ path: path.join(evidence, 'studio-simple-desktop.png'), fullPage: true });
     await page.setViewportSize({ width: 375, height: 850 });

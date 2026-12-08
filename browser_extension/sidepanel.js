@@ -4,8 +4,10 @@ const HISTORY_KEY = "temuCollectorHistory.v1";
 const ETA_PROFILE_KEY = "temuCollectorEtaProfile.v1";
 const LAUNCH_KEY = "temuCollectorLaunch.v1";
 const COLLECTOR_US_FLOW_URL = "https://agentseller-us.temu.com/main/flux-analysis";
-const $ = (id) => document.getElementById(id);
-if (!$('temuCollectorRoot')) throw new Error('Temu 采集界面未加载');
+const collectorRoot = document.getElementById("mingyueCollectorRoot");
+const collectorOverlay = collectorRoot?.querySelector("#mingyueCollectorOverlay");
+const $ = (id) => collectorRoot?.querySelector(`#mingyueCollector-${id}`);
+if (!collectorRoot || !collectorOverlay) throw new Error('Temu 采集界面未加载');
 
 const emptyStats = () => ({requests:0,bytes:0,networkMs:0,retryWaitMs:0,pages:0,rows:0,parents:0,parentTotal:0,shipping:0,returns:0,dates:0,deferredRows:0,deferredParents:0});
 const freshState = (mode = "seller") => ({status:"idle",taskMode:mode,shops:[],shopIndex:0,phase:"discover",startedAt:0,logs:[],stats:emptyStats()});
@@ -223,8 +225,8 @@ function render() {
   $("elapsed").textContent=state.startedAt?formatElapsed((state.endedAt||Date.now())-state.startedAt):"00:00:00";
   $("shops").innerHTML=(state.shops||[]).map((item,index)=>{
     const disabled=Boolean(item.ads_collection_disabled),status=disabled?"无需采集广告":item.status||(index===state.shopIndex?phaseLabel(state.phase):"等待");
-    const control=state.taskMode==="ads"?`<button class="shop-ad-toggle ${disabled?"is-disabled":""}" data-shop-index="${index}" type="button">${disabled?"恢复广告采集":"无需广告"}</button>`:"";
-    return `<div class="shop-row"><strong>${escapeHtml(item.name)}</strong><div class="shop-row-actions"><span>${escapeHtml(status)}</span>${control}</div><small>${escapeHtml(item.mall_id)}</small></div>`;
+    const control=state.taskMode==="ads"?`<button class="mingyue-collector-shop-ad-toggle ${disabled?"mingyue-collector-is-disabled":""}" data-shop-index="${index}" type="button">${disabled?"恢复广告采集":"无需广告"}</button>`:"";
+    return `<div class="mingyue-collector-shop-row"><strong>${escapeHtml(item.name)}</strong><div class="mingyue-collector-shop-row-actions"><span>${escapeHtml(status)}</span>${control}</div><small>${escapeHtml(item.mall_id)}</small></div>`;
   }).join("");
   $("log").textContent=(state.logs||[]).join("\n");
   const speed=stats.networkMs?stats.bytes/(stats.networkMs/1000)/1024:0;
@@ -240,9 +242,9 @@ function render() {
 function syncElapsedTimer() { if(elapsedTimer){clearInterval(elapsedTimer);elapsedTimer=null;}if(state.status==="running")elapsedTimer=setInterval(()=>{if($("elapsed"))$("elapsed").textContent=formatElapsed(Date.now()-state.startedAt);if($("eta"))$("eta").textContent=etaText(progressPercent());},1000); }
 function showView(name) {
   for (const id of ["confirmView","progressView","exitView","completeView"]) $(id).hidden=id!==name;
-  $("temuCollectorOverlay").hidden=false;
+  collectorOverlay.hidden=false;
 }
-function closeOverlay() { $("temuCollectorOverlay").hidden=true; }
+function closeOverlay() { collectorOverlay.hidden=true; }
 function settings() { return {}; }
 function normalizedErrorText(error) { return String(error?.message||error||"").trim().replace(/^(?:Error|TypeError):\s*/i,""); }
 function friendlyErrorMessage(error, fallback="操作失败，请稍后重试") {
@@ -684,13 +686,13 @@ async function toggleAdsCollection(index,button){
 }
 async function recordCompletion(){const endedAt=Date.now();state.endedAt=endedAt;syncElapsedTimer();history=[...history,{mode:state.taskMode,endedAt,duration:Math.max(1,(endedAt-state.startedAt)/1000),shopCount:state.shops.length,stats:state.stats}].slice(-40);await storageSet({[HISTORY_KEY]:history});const pendingText=Number(state.stats.deferredParents||0)>0?`本次其他数据已保存；另有 ${state.stats.deferredParents} 个父订单缺少金额，下次采集会继续补全。`:(flowWarningsText()?`有效流量、订单、金额、精准物流费用和退货退款已保存到本机；${flowWarningsText()}。`:"流量、订单、金额、精准物流费用和退货退款均已保存到本机。");$("completeMessage").textContent=state.taskMode==="seller"?`${pendingText} 是否继续采集当前浏览器店铺的广告？`:state.taskMode==="products"?"在售商品目录、活动价格和活动状态已保存到本机。":"广告数据已保存到本机。是否返回 Seller Center 采集订单、流量和退货退款？";$("runOther").textContent=state.taskMode==="seller"?"前往采集广告":"前往采集订单＋流量";if(state.taskMode==="seller"&&flowWarningsText()&&!$("completeMessage").textContent.includes(flowWarningsText()))$("completeMessage").textContent+=` ${flowWarningsText()}。`;showView("completeView");render();syncTaskToWorkbench(true);if(pendingLaunchContext?.scheduleRunId)runtime({type:"LOCAL_SCHEDULE_STAGE_DONE",runId:pendingLaunchContext.scheduleRunId,failed:false}).catch(()=>{});}
 async function run(){const manualRunId=crypto.randomUUID(),admission=await runtime({type:'WORKBENCH_COLLECTOR_RESERVE',runId:manualRunId});if(!admission?.ok){state.message=admission?.error||'当前任务占用中，请稍后重试';render();return;}paused=false;const generation=++runGeneration;const resumedAt=Date.now();if(state.endedAt&&state.startedAt)state.startedAt+=Math.max(0,resumedAt-state.endedAt);delete state.endedAt;state.status="running";state.startedAt ||= resumedAt;syncElapsedTimer();try{await save()}finally{await runtime({type:'WORKBENCH_COLLECTOR_COMMIT',runId:manualRunId})}try{while(!paused&&generation===runGeneration&&state.phase!=="done"){if(state.phase==="discover"){await discover();continue;}if(state.phase==="ads"){await runAds();continue;}const shop=currentShop();shop.etaStartedAt ||= Date.now();const tabId=await temuTab(state.taskMode==="products"?"products":"seller");if(state.phase==="products"){const switchResult=await switchSeller(tabId,shop);if(switchResult==="navigating")return;const result=await runProducts(tabId,shop);if(result==="navigating")return;continue;}if(state.phase==="activities"){const result=await runProductActivities(tabId,shop);if(result==="navigating")return;continue;}if(state.phase==="flow"){if(await enterFlowPage(tabId,shop))return;const switchResult=await switchSeller(tabId,shop);if(switchResult==="navigating")return;await runFlow(tabId,shop);continue;}if(state.phase==="orders"){const verified=await collect(tabId,"VERIFY_SELLER_SHOP",{name:shop.name,mallId:shop.mall_id},30000);if(!verified.matches||verified.refreshNotice)throw new Error(`订单采集前店铺校验失败：目标 ${shop.name}，页面顶部显示 ${verified.currentShop||"未知店铺"}；已停止以避免数据错位`);const result=await runOrders(tabId,shop);if(result==="navigating")return;continue;}if(state.phase==="money"){const verified=await collect(tabId,"VERIFY_SELLER_SHOP",{name:shop.name,mallId:shop.mall_id},30000);if(!verified.matches||verified.refreshNotice)throw new Error(`金额采集前店铺校验失败：目标 ${shop.name}，页面顶部显示 ${verified.currentShop||"未知店铺"}；已停止以避免数据错位`);await runMoney(tabId,shop);continue;}if(state.phase==="shipping"){const verified=await collect(tabId,"VERIFY_SELLER_SHOP",{name:shop.name,mallId:shop.mall_id},30000);if(!verified.matches||verified.refreshNotice)throw new Error(`物流费用采集前店铺校验失败：目标 ${shop.name}，页面顶部显示 ${verified.currentShop||"未知店铺"}；已停止以避免数据错位`);await runShipping(tabId,shop);continue;}if(state.phase==="returns"){const verified=await collect(tabId,"VERIFY_SELLER_SHOP",{name:shop.name,mallId:shop.mall_id},30000);if(!verified.matches||verified.refreshNotice)throw new Error(`退货退款采集前店铺校验失败：目标 ${shop.name}，页面顶部显示 ${verified.currentShop||"未知店铺"}；已停止以避免数据错位`);const result=await runReturns(tabId,shop);if(result==="navigating")return;continue;}}if(state.phase==="done"&&generation===runGeneration)await recordCompletion();}catch(error){if(generation!==runGeneration)return;const shop=currentShop();if(shop&&state.phase!=="done")shop.status=`${phaseLabel(state.phase)}失败，可继续`;state.status="failed";state.endedAt=Date.now();syncElapsedTimer();state.message=friendlyErrorMessage(error);log(`失败：${state.message}`);logTechnicalError(error);await save();if(pendingLaunchContext?.scheduleRunId)runtime({type:"LOCAL_SCHEDULE_STAGE_DONE",runId:pendingLaunchContext.scheduleRunId,failed:true,error:state.message}).catch(()=>{});}}
-async function beginMode(mode,launchContext={}){pendingMode=mode;pendingLaunchContext=launchContext||{};const label=mode==="seller"?"订单＋流量信息抓取":mode==="products"?"商品与活动采集":"广告抓取";$("confirmTitle").textContent=`确认开始${label}`;let message=mode==="seller"?"插件会锁定当前浏览器正在登录的店铺，采集流量、订单、金额和退货退款并保存到本机。":mode==="products"?"插件会锁定当前浏览器店铺，采集在售商品、SKU 申报价和活动状态并保存到本机。":"插件会锁定广告平台当前店铺，采集最近30天广告数据并保存到本机。";if(forceFreshTask)message="当前浏览器登录店铺与保存中的任务不同。确认后将为当前店铺开始新任务，旧店铺已经保存的数据不会删除。";$("confirmMessage").textContent=message;$("confirmMessage").classList.remove("collector-error");$("confirmStart").disabled=false;$("confirmStart").textContent=mode==="ads"?"确认并检查店铺":"确认并开始";showView("confirmView");}
+async function beginMode(mode,launchContext={}){pendingMode=mode;pendingLaunchContext=launchContext||{};const label=mode==="seller"?"订单＋流量信息抓取":mode==="products"?"商品与活动采集":"广告抓取";$("confirmTitle").textContent=`确认开始${label}`;let message=mode==="seller"?"插件会锁定当前浏览器正在登录的店铺，采集流量、订单、金额和退货退款并保存到本机。":mode==="products"?"插件会锁定当前浏览器店铺，采集在售商品、SKU 申报价和活动状态并保存到本机。":"插件会锁定广告平台当前店铺，采集最近30天广告数据并保存到本机。";if(forceFreshTask)message="当前浏览器登录店铺与保存中的任务不同。确认后将为当前店铺开始新任务，旧店铺已经保存的数据不会删除。";$("confirmMessage").textContent=message;$("confirmMessage").classList.remove("mingyue-collector-error");$("confirmStart").disabled=false;$("confirmStart").textContent=mode==="ads"?"确认并检查店铺":"确认并开始";showView("confirmView");}
 async function startConfirmed(){
   const [launch] = arguments;
   const button=$("confirmStart");
   button.disabled=true;
   button.textContent=pendingMode==="ads"?"正在检查登录账号…":"正在启动…";
-  $("confirmMessage").classList.remove("collector-error");
+  $("confirmMessage").classList.remove("mingyue-collector-error");
   try{
     const admission=await runtime({type:'WORKBENCH_COLLECTOR_STATUS'});
     if(!admission?.ok)throw Error(admission?.error||'采集状态检查失败，请刷新当前页面后重试');
@@ -741,13 +743,13 @@ async function startConfirmed(){
     button.disabled=false;
     button.textContent=pendingMode==="ads"?"重新检查登录账号":"重新尝试";
     $("confirmMessage").textContent=errorDisplayText("启动失败：",extensionUnavailable(error));
-    $("confirmMessage").classList.add("collector-error");
+    $("confirmMessage").classList.add("mingyue-collector-error");
     showView("confirmView");
   }
 }
 function requestExit(){if(state.status==="running")showView("exitView");else closeOverlay();}
 async function confirmExit(){paused=true;runGeneration+=1;state.status="paused";state.endedAt=Date.now();state.message="任务已停止；已经保存到本机的数据保留";syncElapsedTimer();await save();const id=await currentTab();if(id)await tabReload(id);}
-async function showOther(){const mode=state.taskMode==="seller"?"ads":"seller";closeOverlay();const result=await runtime({type:"OPEN_COLLECTOR",mode});if(!result?.success){await beginMode(mode,{});$("confirmMessage").textContent=`页面打开失败：${friendlyErrorMessage(result?.error,"无法打开对应的 Temu 页面")}`;$("confirmMessage").classList.add("collector-error");}}
+async function showOther(){const mode=state.taskMode==="seller"?"ads":"seller";closeOverlay();const result=await runtime({type:"OPEN_COLLECTOR",mode});if(!result?.success){await beginMode(mode,{});$("confirmMessage").textContent=`页面打开失败：${friendlyErrorMessage(result?.error,"无法打开对应的 Temu 页面")}`;$("confirmMessage").classList.add("mingyue-collector-error");}}
 
 $("confirmStart").addEventListener("click",startConfirmed);
 $("confirmCancel").addEventListener("click",closeOverlay);
@@ -759,10 +761,10 @@ $("finishClose").addEventListener("click",closeOverlay);
 $("runOther").addEventListener("click",showOther);
 $("start").addEventListener("click",()=>{showView("progressView");run();});
 $("reset").addEventListener("click",async()=>{paused=true;runGeneration+=1;etaTracker=null;etaDisplay={context:"",seconds:null,updatedAt:0};state=freshState(state.taskMode);await save();closeOverlay();});
-$("shops").addEventListener("click",(event)=>{const button=event.target.closest(".shop-ad-toggle");if(button)toggleAdsCollection(Number(button.dataset.shopIndex),button);});
+$("shops").addEventListener("click",(event)=>{const button=event.target.closest(".mingyue-collector-shop-ad-toggle");if(button)toggleAdsCollection(Number(button.dataset.shopIndex),button);});
 function receiveProgress(progress={}){if(state.status!=="running")return;observeEtaProgress(progress);if(progress.metric){state.stats.requests+=1;state.stats.bytes+=Number(progress.metric.bytes||0);state.stats.networkMs+=Number(progress.metric.durationMs||0);}if(progress.stage==="retry")state.stats.retryWaitMs+=Number(progress.waitMs||0);if(progress.stage==="orders"){state.stats.pages=Math.max(state.stats.pages,Number(progress.current||0));state.stats.rows=Math.max(state.stats.rows,Number(progress.rows||0));}if(progress.stage==="money"){state.stats.parents=Math.max(0,Number(progress.current||0));state.stats.parentTotal=Math.max(0,Number(progress.total||0));}if(progress.stage==="returns")state.stats.returns=Math.max(state.stats.returns,Number(progress.rows||0));if(progress.stage==="ads")state.stats.dates=Math.max(state.stats.dates,Number(progress.current||0));state.message=progress.message||state.message;render();syncTaskToWorkbench();}
-document.addEventListener("temu-collector-progress",(event)=>receiveProgress(event.detail));
-document.addEventListener("temu-collector-open",async(event)=>{const mode=event.detail?.mode==="ads"?"ads":event.detail?.mode==="products"?"products":"seller",active=(state.status==="running"||state.status==="failed"||state.status==="paused")&&state.phase!=="done"&&state.taskMode===mode;if(active&&currentLoginMatchesSavedTask){showView("progressView");return;}forceFreshTask=Boolean(active&&!currentLoginMatchesSavedTask);await beginMode(mode,event.detail||{});});
+document.addEventListener("mingyue-collector-progress",(event)=>receiveProgress(event.detail));
+document.addEventListener("mingyue-collector-open",async(event)=>{const mode=event.detail?.mode==="ads"?"ads":event.detail?.mode==="products"?"products":"seller",active=(state.status==="running"||state.status==="failed"||state.status==="paused")&&state.phase!=="done"&&state.taskMode===mode;if(active&&currentLoginMatchesSavedTask){showView("progressView");return;}forceFreshTask=Boolean(active&&!currentLoginMatchesSavedTask);await beginMode(mode,event.detail||{});});
 
 (async()=>{
  history=await storageGet(HISTORY_KEY)||[];
@@ -789,7 +791,7 @@ document.addEventListener("temu-collector-open",async(event)=>{const mode=event.
  forceFreshTask=Boolean(activeSavedTask&&authenticated&&!currentLoginMatchesSavedTask);
  const resuming=state.status==="running"&&correctTaskHost&&currentLoginMatchesSavedTask&&(!state.scheduleRunId||ownsScheduledTask);
  const recoverable=state.status==="failed"&&state.phase!=="done"&&correctTaskHost&&currentLoginMatchesSavedTask;
- $("temuCollectorRoot").hidden=!(authenticated||resuming||recoverable);
+ collectorRoot.hidden=!(authenticated||resuming||recoverable);
  render();
  if(authenticated&&typeof wbDailyMount==="function")wbDailyMount().catch(()=>{});
  if(resuming){

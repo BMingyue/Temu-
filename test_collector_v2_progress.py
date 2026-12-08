@@ -31,7 +31,7 @@ class ProgressTests(unittest.TestCase):
         return control.read(self.data)
 
     def test_ads_tasks_and_failed_stage_retries_require_0287(self):
-        self.assertEqual(control.TASK_STAGES['full_sync'], ['products','activities','accelerators','flow'])
+        self.assertEqual(control.TASK_STAGES['full_sync'], ['products','activities','accelerators','flow','ads','orders'])
         for kind, stages in [('ads', ['ads']), ('analytics', ['flow','ads'])]:
             with self.subTest(kind=kind):
                 self.assertEqual(control.MIN_VERSION[kind], (0,28,7))
@@ -92,13 +92,15 @@ class ProgressTests(unittest.TestCase):
         initial = self.read()['active_tasks'][0]['progress_state']
         self.assertEqual(set(initial), {
             'percent','stage_index','stage_total','stage_key','stage_label','current','total','unit',
-            'items_collected','items_total','elapsed_sec','eta_sec','stages','failed_stages','cancel_requested',
+            'items_collected','items_total','elapsed_sec','eta_sec','stages','running_stages','failed_stages','cancel_requested',
         })
         progress = {
             'percent': 37.5, 'stage_key': 'activities','current': 4,'total': 7,'unit':'页',
             'items_collected': 200, 'items_total':349,'elapsed_sec':12,'eta_sec':20,
             'stages':[{'key':'products','status':'finished','summary':'337 个商品','duration_sec':10},
-                      {'key':'activities','status':'running','duration_sec':2}],
+                      {'key':'activities','status':'running','duration_sec':2,'current':4,'total':7,'unit':'页',
+                       'items_collected':200,'items_total':349},
+                      {'key':'flow','status':'running','duration_sec':3,'current':1,'total':6}],
         }
         self.assertFalse(self.bridge(progress_id=command_id, progress_state=progress)['cancel_requested'])
         state = self.read()
@@ -108,15 +110,20 @@ class ProgressTests(unittest.TestCase):
             self.assertEqual(record['command_id'], command_id)
             self.assertEqual(record['progress_state']['stage_index'], 2)
             self.assertEqual(record['progress'], 37.5)
+            self.assertEqual(record['progress_state']['running_stages'], ['activities','flow'])
+            activity = record['progress_state']['stages'][1]
+            self.assertEqual([activity['current'],activity['total'],activity['items_collected'],activity['items_total']], [4,7,200,349])
         self.assertEqual(state['task_summary']['running'], 1)
         self.bridge(finished_id=command_id, status='partial', failed_stages=['activities'],
-                    progress_state={'stages':[{'key':'activities','status':'failed','error':'请求超时'}]})
+                    progress_state={'stages':[{'key':'activities','status':'failed','error':'请求超时'},
+                                              {'key':'flow','status':'finished'}]})
         self.bridge(finished_id=command_id, status='finished')  # late or duplicated delivery
         state = self.read()
         self.assertEqual(state['active_tasks'], [])
         run, = state['task_runs']
         self.assertEqual(run['status'], 'partial')
         self.assertEqual(run['failed_stages'], ['activities'])
+        self.assertEqual(run['progress_state']['running_stages'], [])
         self.assertEqual(run['progress_state']['stages'][1]['error'], '请求超时')
         retried = control.retry(self.data, {'command_id':command_id})
         self.assertNotEqual(retried['command_id'], command_id)

@@ -7,10 +7,10 @@ const wait = (ms) => {
 };
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("message", (event) => {
-    if (event.source !== window || event.data?.source !== "temu-dashboard-page-sleep" || !event.data?.id) return;
+    if (event.source !== window || event.data?.source !== "mingyue-workbench-page-sleep" || !event.data?.id) return;
     const id = event.data.id;
     wait(event.data.ms).finally(() => {
-      window.postMessage({source: "temu-dashboard-extension-sleep", id}, "*");
+      window.postMessage({source: "mingyue-workbench-extension-sleep", id}, "*");
     });
   });
 }
@@ -26,12 +26,12 @@ async function observedAdsEndpoint(deadline) {
   let receive;
   const result = new Promise(resolve => {
     receive = event => {
-      if (event.source === window && event.data?.source === "temu-dashboard-page" && event.data?.id === id) {
+      if (event.source === window && event.data?.source === "mingyue-workbench-page" && event.data?.id === id) {
         resolve(event.data.result?.pathname || "");
       }
     };
     window.addEventListener("message", receive);
-    window.postMessage({source:"temu-dashboard-extension",id,command:"ADS_OBSERVED_ENDPOINT"}, "*");
+    window.postMessage({source:"mingyue-workbench-extension",id,command:"ADS_OBSERVED_ENDPOINT"}, "*");
   });
   try { return await Promise.race([result,deadline.then(() => "")]); }
   finally { window.removeEventListener("message", receive); }
@@ -49,7 +49,7 @@ function triggerReturnRefundSearch() {
 function triggerProductSearch() {
   // Read-only list controls only; exclude the collector's own overlay/buttons.
   const button = [...document.querySelectorAll('button,[role="button"],input[type="submit"]')].find((item) =>
-    !item.closest("#temuCollectorRoot,#wbDailyBar") && !item.disabled &&
+    !item.closest("#mingyueCollectorRoot,#wbDailyBar") && !item.disabled &&
     item.getClientRects().length > 0 &&
     /^(查询|搜索|Search|Query)$/i.test(String(item.innerText || item.value || item.getAttribute("aria-label") || "").replace(/\s+/g,"").trim())
   );
@@ -149,7 +149,7 @@ function flowBodyStatus(captured) {
 
 const WB_FLOW_ORIGIN = "https://agentseller-us.temu.com";
 const WB_FLOW_PATH = "/main/flux-analysis";
-const WB_FLOW_OVERLAYS = "#temuCollectorRoot,#wbDailyBar,#workbench-flow-tools,#temuQuickNavHost";
+const WB_FLOW_OVERLAYS = "#mingyueCollectorRoot,#wbDailyBar,#workbench-flow-tools,#mingyueQuickNavHost";
 const WB_FLOW_CONTROLS = 'a,button,[role="tab"],[role="button"],[role="link"]';
 const wbFlowSiteTitle = /^商品流量\s*[·・—-]\s*(美国|全球|欧区|[^·\n]{1,12})$/;
 const wbFlowUsLabel = /^(?:美国(?:站)?|US|USA)$/i;
@@ -484,8 +484,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       sendResponse({success:false, waitingForLogin:true});
       return false;
     }
-    document.dispatchEvent(new CustomEvent("temu-collector-open", {detail:{mode:message.mode}}));
-    const overlay = document.getElementById("temuCollectorOverlay");
+    document.dispatchEvent(new CustomEvent("mingyue-collector-open", {detail:{mode:message.mode}}));
+    const overlay = document.getElementById("mingyueCollectorOverlay");
     const opened = Boolean(overlay && !overlay.hidden);
     sendResponse(opened
       ? {success:true}
@@ -509,7 +509,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     }
     const captured=await prepareCapturedRequest(message,kind,refresh);
     direct=captured?.cookieRequest===true;
-    window.postMessage({source:"temu-dashboard-extension",id,command:message.command,
+    window.postMessage({source:"mingyue-workbench-extension",id,command:message.command,
       payload:{...(message.payload || {}),requestHeaders:{...(message.payload?.requestHeaders || {}),...(captured?.headers || {})},
         capturedMallId:capturedHeader(captured,"mallid"),capturedPayload:captured?.payload || null,
         ...(kind === "ads" ? {capturedUrl:captured?.requestPath || ""} : {}),
@@ -525,10 +525,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     sendResponse({success: false, error: "页面采集超时"});
   }, Number(message.timeout || 180000));
   function onResult(event) {
-    if (event.source !== window || event.data?.source !== "temu-dashboard-page" || event.data?.id !== id) return;
+    if (event.source !== window || event.data?.source !== "mingyue-workbench-page" || event.data?.id !== id) return;
     if (event.data.progress) {
       chrome.runtime.sendMessage({type:"COLLECT_PROGRESS", progress:event.data.progress}).catch(() => {});
-      document.dispatchEvent(new CustomEvent("temu-collector-progress", {detail:event.data.progress}));
+      document.dispatchEvent(new CustomEvent("mingyue-collector-progress", {detail:event.data.progress}));
       return;
     }
     const result = event.data.result;
@@ -549,28 +549,28 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return true;
 });
 
-if (!document.getElementById("temuCollectorRoot")) {
+if (!document.getElementById("mingyueCollectorRoot")) {
   const root = document.createElement("div");
-  root.id = "temuCollectorRoot";
+  root.id = "mingyueCollectorRoot";
   root.hidden = true;
   root.innerHTML = `
-    <div id="temuCollectorOverlay" hidden>
-      <section id="temuCollectorDialog" role="dialog" aria-modal="true">
-        <header><div class="dialog-brand"><span class="dialog-logo">↻</span><div><h1>Temu 数据采集助手</h1><p id="dialogSubtitle">采集当前浏览器店铺并保存到本机</p></div></div><button id="dialogClose" aria-label="关闭">×</button></header>
-        <div id="confirmView">
-          <div class="confirm-grid">
-            <section class="confirm-intro"><span class="eyebrow">开始新任务</span><h2 id="confirmTitle">确认开始</h2><p id="confirmMessage">采集期间 Temu 后台将被遮罩，不能操作页面。</p><ul><li>只采集当前浏览器正在登录的店铺</li><li>每个阶段完成后立即保存到本机</li><li>店铺发生变化时立即停止，避免串店</li></ul></section>
-            <section class="confirm-form"><p class="local-scope-note">无需填写手机号，也不需要登录外部数据服务器。本次结果只进入这台电脑上的织品工作台。</p><div class="collector-choice"><button id="confirmStart">确认并开始</button><button id="confirmCancel" class="secondary">取消</button></div></section>
+    <div id="mingyueCollectorOverlay" hidden>
+      <section id="mingyueCollectorDialog" role="dialog" aria-modal="true">
+        <header><div class="mingyue-collector-dialog-brand"><span class="mingyue-collector-dialog-logo">↻</span><div><h1>Temu 数据采集助手</h1><p id="mingyueCollector-dialogSubtitle">采集当前浏览器店铺并保存到本机</p></div></div><button id="mingyueCollector-dialogClose" aria-label="关闭">×</button></header>
+        <div id="mingyueCollector-confirmView">
+          <div class="mingyue-collector-confirm-grid">
+            <section class="mingyue-collector-confirm-intro"><span class="mingyue-collector-eyebrow">开始新任务</span><h2 id="mingyueCollector-confirmTitle">确认开始</h2><p id="mingyueCollector-confirmMessage">采集期间 Temu 后台将被遮罩，不能操作页面。</p><ul><li>只采集当前浏览器正在登录的店铺</li><li>每个阶段完成后立即保存到本机</li><li>店铺发生变化时立即停止，避免串店</li></ul></section>
+            <section class="mingyue-collector-confirm-form"><p class="mingyue-collector-local-scope-note">无需填写手机号，也不需要登录外部数据服务器。本次结果只进入这台电脑上的织品工作台。</p><div class="mingyue-collector-choice"><button id="mingyueCollector-confirmStart">确认并开始</button><button id="mingyueCollector-confirmCancel" class="mingyue-collector-secondary">取消</button></div></section>
           </div>
         </div>
-        <div id="progressView" hidden>
-          <section class="summary"><div><span>采集来源</span><strong id="phone">当前浏览器</strong></div><div><span>当前店铺</span><strong id="shop">--</strong></div><div><span>店铺进度</span><strong id="overall">0 / 0</strong></div><div class="elapsed-card"><span>已运行</span><strong id="elapsed">00:00:00</strong></div><div class="eta-card"><span>预计剩余</span><strong id="eta">正在学习</strong></div></section>
-          <div class="progress"><i id="progressBar"></i></div>
-          <div class="progress-layout"><div class="progress-main"><section class="current"><span class="eyebrow">当前任务</span><strong id="stage">等待开始</strong><p id="message">正在准备</p><small id="nextStep"></small></section><section id="workStats" class="work-stats">请求 0 次 · 接收 0 KB · 平均 0 KB/s</section><section class="log-card"><div class="section-title">运行日志</div><pre id="log"></pre></section></div><aside><div class="section-title">店铺队列</div><section id="shops" class="shops"></section></aside></div>
-          <footer><span>执行期间请保持此页面打开</span><div><button id="start" hidden>开始/继续</button><button id="pause" class="danger">停止任务</button><button id="reset" class="danger" hidden>清除任务</button></div></footer>
+        <div id="mingyueCollector-progressView" hidden>
+          <section class="mingyue-collector-summary"><div><span>采集来源</span><strong id="mingyueCollector-phone">当前浏览器</strong></div><div><span>当前店铺</span><strong id="mingyueCollector-shop">--</strong></div><div><span>店铺进度</span><strong id="mingyueCollector-overall">0 / 0</strong></div><div class="mingyue-collector-elapsed-card"><span>已运行</span><strong id="mingyueCollector-elapsed">00:00:00</strong></div><div class="mingyue-collector-eta-card"><span>预计剩余</span><strong id="mingyueCollector-eta">正在学习</strong></div></section>
+          <div class="mingyue-collector-progress"><i id="mingyueCollector-progressBar"></i></div>
+          <div class="mingyue-collector-progress-layout"><div class="mingyue-collector-progress-main"><section class="mingyue-collector-current"><span class="mingyue-collector-eyebrow">当前任务</span><strong id="mingyueCollector-stage">等待开始</strong><p id="mingyueCollector-message">正在准备</p><small id="mingyueCollector-nextStep"></small></section><section id="mingyueCollector-workStats" class="mingyue-collector-work-stats">请求 0 次 · 接收 0 KB · 平均 0 KB/s</section><section class="mingyue-collector-log-card"><div class="mingyue-collector-section-title">运行日志</div><pre id="mingyueCollector-log"></pre></section></div><aside><div class="mingyue-collector-section-title">店铺队列</div><section id="mingyueCollector-shops" class="mingyue-collector-shops"></section></aside></div>
+          <footer><span>执行期间请保持此页面打开</span><div><button id="mingyueCollector-start" hidden>开始/继续</button><button id="mingyueCollector-pause" class="mingyue-collector-danger">停止任务</button><button id="mingyueCollector-reset" class="mingyue-collector-danger" hidden>清除任务</button></div></footer>
         </div>
-        <div id="exitView" hidden><h2>确定退出采集？</h2><p>退出会停止当前页面命令，已经保存到本机的数据保留。</p><div class="collector-choice"><button id="confirmExit" class="danger">退出并恢复页面</button><button id="continueTask" class="secondary">继续采集</button></div></div>
-        <div id="completeView" hidden><h2>本部分采集完成</h2><p id="completeMessage"></p><div class="collector-choice"><button id="runOther">采集另一部分</button><button id="finishClose" class="secondary">完成</button><button id="collectorTrafficOpen" class="secondary">打开流量加速器</button></div></div>
+        <div id="mingyueCollector-exitView" hidden><h2>确定退出采集？</h2><p>退出会停止当前页面命令，已经保存到本机的数据保留。</p><div class="mingyue-collector-choice"><button id="mingyueCollector-confirmExit" class="mingyue-collector-danger">退出并恢复页面</button><button id="mingyueCollector-continueTask" class="mingyue-collector-secondary">继续采集</button></div></div>
+        <div id="mingyueCollector-completeView" hidden><h2>本部分采集完成</h2><p id="mingyueCollector-completeMessage"></p><div class="mingyue-collector-choice"><button id="mingyueCollector-runOther">采集另一部分</button><button id="mingyueCollector-finishClose" class="mingyue-collector-secondary">完成</button><button id="mingyueCollector-collectorTrafficOpen" class="mingyue-collector-secondary">打开流量加速器</button></div></div>
       </section>
     </div>`;
   document.documentElement.appendChild(root);

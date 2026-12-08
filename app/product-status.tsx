@@ -9,7 +9,7 @@ import {useWorkbenchMode} from './workbench-mode';
 import {useTrafficAcceleratorEntry} from './traffic-accelerator-bridge';
 
 import {BatchSelectionTools,useBatchSelection} from './batch-selection';
-import CollectorProgress, {useCollectorControl, wakeCollector, mallClient} from './collector-progress';
+import CollectorProgress, {FullCollectionButton, useCollectorControl, wakeCollector, mallClient} from './collector-progress';
 type Row=Record<string,any>;
 const trashFilters=[
  {id:'all',label:'全部',countKey:'notOnSale'},
@@ -237,7 +237,7 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
  }
  const client=mallClient(Object.values(control?.clients || {}),mall,clientId);
  const targetClient=client?.client_id || '';
- const sync=useCallback(async(taskType='product_status')=>{
+ const sync=useCallback(async(taskType: 'product_status' | 'accelerator_status')=>{
   if(!mall)return;setBusy(true);setError('');try{
    const value=await api('/api/collector/collect-now',{mall_id:mall,task_type:taskType,...(targetClient?{client_id:targetClient}:{})});
    wakeCollector();setMessage(value.message);setReload(value=>value+1);
@@ -285,7 +285,9 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
      {shops.map(shop=><option key={shop.mall_id} value={shop.mall_id}>{shop.name||shop.mall_id}</option>)}
     </select>
     {showSync&&<>
-     <Button disabled={!mall||busy||!!pendingCommand||client?.auto_state?.auth_paused} onClick={()=>sync()}>{pendingCommand?.kind==='product_status'?(pendingCommand.status==='running'?'正在采集…':'等待插件领取…'):busy?'请求中…':'立即更新商品＋活动'}</Button>
+     <FullCollectionButton mall={mall} clientId={targetClient} disabled={busy}
+      onSubmitted={value=>{setError('');setMessage(value.message || '已提交全量采集');setReload(revision=>revision+1)}}/>
+     <Button variant="outline" disabled={!mall||busy||!!pendingCommand||client?.auto_state?.auth_paused} onClick={()=>sync('product_status')}>{pendingCommand?.kind==='product_status'?(pendingCommand.status==='running'?'正在采集商品与活动…':'商品与活动等待领取…'):'仅更新商品＋活动'}</Button>
      <Button variant="outline" disabled={!mall||busy||!!pendingCommand||client?.auto_state?.auth_paused||!!client&&!catalogQueryReady(client.version)} onClick={()=>sync('accelerator_status')}>{pendingCommand?.kind==='accelerator_status'?(pendingCommand.status==='running'?'正在采集加速器…':'加速器等待领取…'):'更新加速器状态'}</Button>
     </>}
     <Button variant="outline" disabled={!mall} onClick={()=>setReload(value=>value+1)}>刷新本地列表</Button>

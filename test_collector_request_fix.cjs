@@ -9,7 +9,7 @@ function harness(manual,options={}){
   get:async key=>({[key]:key==='temuCollectorState.v2'?manual:saved}),
   set:async value=>{if(value['workbench.auto.v1'])saved=value['workbench.auto.v1']}
  }},runtime:{id:'extension1',getManifest:()=>({version:'0.19.1'}),onMessage:{addListener:fn=>listeners.push(fn)}}};
- const context={chrome,Date,URL,AbortSignal,setInterval,clearInterval,
+ const context={chrome,Date,URL,AbortSignal,AbortController,setInterval,clearInterval,
   wbSellerUrl:()=>true,wbProductHelper:()=>false,
   wbSellerIdentity:async()=>({current_mall_id:'123',store_name:'shop'}),
   wbBrowserIdentity:async()=>({client_id:'chromeclient1',browser:'Chrome'}),

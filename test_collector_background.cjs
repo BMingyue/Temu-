@@ -2,7 +2,7 @@ const assert=require('node:assert/strict'),{test}=require('node:test');
 const fs=require('node:fs'),vm=require('node:vm');
 const sw=fs.readFileSync('./browser_extension/service-worker.js','utf8');
 test('all imported background scripts share a valid global lexical scope',()=>{
- const files=['traffic-background.js','workbench-config.js','workbench-sync.js','workbench-auto.js','product-status-sync.js','workbench-daily-audit.js','sidebar-alerts.js','extension-features.js','service-worker.js'];
+ const files=['traffic-background.js','workbench-config.js','workbench-sync.js','collector-engine.js','workbench-auto.js','product-status-sync.js','workbench-daily-audit.js','sidebar-alerts.js','extension-features.js','service-worker.js'];
  const source=files.map(file=>fs.readFileSync('./browser_extension/'+file,'utf8')).join('\n');
  assert.doesNotThrow(()=>new vm.Script(source));
 });
@@ -30,7 +30,7 @@ test('captured headers are tied to actual sender tab, expire, and clear on navig
 const source=fs.readFileSync('./browser_extension/workbench-auto.js','utf8');
 test('control state recovers complete V2 timestamps per shop from stored scopes',async()=>{
  const chrome={runtime:{onMessage:{addListener(){}}},storage:{local:{get:async()=>({})}}};
- const context=vm.createContext({chrome});
+ const context=vm.createContext({chrome,URL});
  vm.runInContext(source+';globalThis.readControlState=wbControlAutoState;',context);
  const scopes={
   'agentseller.temu.com:123':{productUpdatedAt:400,productsUpdatedAt:300,activitiesUpdatedAt:200},
@@ -111,4 +111,53 @@ test('flow all-empty response is not updated while explicit zero is usable',asyn
 test('flow outbox pending state cannot advance synchronized timestamp',async()=>{
  const state=await runFlow({pending:1});
  assert.match(state.error,/待补传/);assert.equal(Object.keys(state.scopes).length,0);assert.equal(state.finishedAt,undefined);
+});
+
+test('full sync orders and ads keep short default windows while standalone historical scans remain available',async()=>{
+ const requests=[];
+ const chrome={runtime:{onMessage:{addListener(){}}}};
+ const context=vm.createContext({chrome,Date,AbortSignal,wbBridgeFetch:async (_path,options)=>{
+  requests.push(JSON.parse(options.body));
+  return {ok:true,json:async()=>({mall_id:'123',missing_dates:['2026-11-26'],refresh_dates:[]})};
+ }});
+ vm.runInContext(source,context);
+ const today='2026-12-01';
+ const explicit={start_date:'2026-10-01',end_date:today};
+ assert.equal(context.wbOrderRange({kind:'full_sync'},today).start_date,'2026-11-29');
+ assert.equal(context.wbOrderRange({kind:'orders'},today).start_date,'2026-11-25');
+ assert.equal(context.wbOrderRange(explicit,today).start_date,explicit.start_date);
+ const ads=await context.wbAdsDates('123',today,true,true,null,7);
+ assert.deepEqual(requests[0],{mall_id:'123',start_date:'2026-11-25',end_date:today});
+ assert.deepEqual(Array.from(ads.dates),['2026-11-26','2026-11-30',today]);
+ await context.wbAdsDates('123',today,true,true,explicit,7);
+ assert.deepEqual(requests[1],{mall_id:'123',...explicit});
+});
+
+test('outbox drains uploads queued by other tracks during a flush without falsely reporting pending',async()=>{
+ const pendingPrefix='workbench.outbox.v1.';
+ const storage={[pendingPrefix+'products']:{id:'products',observed_at:'1'}};
+ const writes=[];
+ const chrome={storage:{local:{
+  get:async key=>key==null?{...storage}:{[key]:storage[key]},
+  set:async patch=>Object.assign(storage,patch),
+  remove:async key=>delete storage[key],
+ }}};
+ let releaseProducts;
+ const productReceipt=new Promise(resolve=>{releaseProducts=resolve});
+ const context=vm.createContext({chrome,AbortSignal,WORKBENCH_CONFIG:{api:'local'},wbBridgeFetch:async(_url,options)=>{
+  const {id}=JSON.parse(options.body);
+  writes.push(id);
+  if(id==='products')await productReceipt;
+  return {ok:true,json:async()=>({id})};
+ }});
+ const sync=fs.readFileSync('browser_extension/workbench-sync.js','utf8');
+ vm.runInContext(sync.slice(sync.indexOf('const WB_PREFIX='),sync.indexOf('async function wbMirror')),context);
+ const first=context.wbFlush();
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(writes,['products']);
+ storage[pendingPrefix+'ads']={id:'ads',observed_at:'2'};
+ const second=context.wbFlush();
+ releaseProducts();
+ assert.deepEqual((await Promise.all([first,second])).map(result=>result.pending),[0,0]);
+ assert.deepEqual(writes,['products','ads']);
 });

@@ -2,7 +2,8 @@
 const WBF_SCHEDULE_KEY='workbench.collector.schedule.v2';
 const WBF_SCHEDULE_RUN_KEY='workbench.collector.schedule.run.v2';
 const WBF_IMAGE_KEY='temuImageHoverDownload.v1';
-const WBF_IMAGE_SCRIPT_ID='temu-image-hover-download';
+const WBF_IMAGE_SCRIPT_ID='mingyue-image-hover-download';
+const WBF_IMAGE_SCRIPT='image-hover-download.js';
 const WBF_ALARMS={morning:'workbench-collector-morning',night:'workbench-collector-night'};
 const WBF_LAUNCH_KEY='temuCollectorLaunch.v1';
 const WBF_STAGE_TIMEOUT=60*60000;
@@ -162,12 +163,14 @@ function wbfPrefixes(settings){return [...new Set((Array.isArray(settings?.urlPr
 function wbfOrigins(prefixes){return [...new Set(prefixes.map(prefix=>`${new URL(prefix).origin}/*`))]}
 async function wbfRefreshImageRegistration(){
  if(!chrome.scripting?.getRegisteredContentScripts)return {success:false,error:'当前浏览器不支持动态图片工具'};
- const existing=await chrome.scripting.getRegisteredContentScripts({ids:[WBF_IMAGE_SCRIPT_ID]}).catch(()=>[]);
- if(existing.length)await chrome.scripting.unregisterContentScripts({ids:[WBF_IMAGE_SCRIPT_ID]}).catch(()=>null);
+ // An update can retain the previous registration for this same extension file.
+ const registrations=await chrome.scripting.getRegisteredContentScripts().catch(()=>[]);
+ const ids=registrations.filter(script=>script.id===WBF_IMAGE_SCRIPT_ID||script.js?.includes(WBF_IMAGE_SCRIPT)).map(script=>script.id);
+ if(ids.length)await chrome.scripting.unregisterContentScripts({ids});
  const settings=(await chrome.storage.local.get(WBF_IMAGE_KEY))[WBF_IMAGE_KEY]||{},prefixes=wbfPrefixes(settings),matches=wbfOrigins(prefixes);
  if(settings.enabled!==true||!matches.length)return {success:true,active:false};
  if(!await chrome.permissions.contains({origins:matches}))throw new Error('适用网站权限尚未授予');
- await chrome.scripting.registerContentScripts([{id:WBF_IMAGE_SCRIPT_ID,js:['image-hover-download.js'],matches,runAt:'document_idle',persistAcrossSessions:true}]);
+ await chrome.scripting.registerContentScripts([{id:WBF_IMAGE_SCRIPT_ID,js:[WBF_IMAGE_SCRIPT],matches,runAt:'document_idle',persistAcrossSessions:true}]);
  return {success:true,active:true,prefixCount:prefixes.length};
 }
 function wbfSafeFolder(value){const parts=String(value||'').replace(/\\/g,'/').split('/').map(v=>v.trim()).filter(Boolean);if(!parts.length||parts.some(v=>v==='.'||v==='..'))throw new Error('请设置有效的下载子目录');return parts.map(v=>v.replace(/[<>:"|?*\u0000-\u001f]/g,'_').replace(/[. ]+$/g,'')||'图片').join('/')}

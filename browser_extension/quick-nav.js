@@ -4,7 +4,7 @@
 
   const STORAGE_KEY = "temuQuickNavItems.v2";
   const LEGACY_STORAGE_KEY = "temuPopupShortcuts.v1";
-  const HOST_ID = "temuQuickNavHost";
+  const HOST_ID = "mingyueQuickNavHost";
   const DEFAULT_LINKS = Object.freeze([
     {id:"default-flow", name:"流量分析", url:"https://agentseller-us.temu.com/main/flux-analysis", tone:"teal"},
     {id:"default-products", name:"商品列表", url:"https://agentseller-us.temu.com/goods/list", tone:"orange"},
@@ -83,8 +83,8 @@
     return;
   }
   if (helpers.shouldHideOnPage(location.href)) return;
-  if (window.__temuQuickNavInstalled) return;
-  window.__temuQuickNavInstalled = true;
+  if (window.__mingyueQuickNavInstalled) return;
+  window.__mingyueQuickNavInstalled = true;
 
   const cloneDefaults = () => DEFAULT_LINKS.map((item) => ({...item}));
   let navItems = cloneDefaults();
@@ -201,7 +201,7 @@
         .nav:hover,.add:hover{transform:translateY(-1px);filter:saturate(1.2);box-shadow:0 4px 10px #0f172a18}.nav.active{background:var(--accent,#16877e);color:#fff;box-shadow:0 4px 12px color-mix(in srgb,var(--accent,#16877e) 35%,transparent)}
         .nav[data-tone=teal]{--accent:#078b80}.nav[data-tone=orange]{--accent:#dd7808}.nav[data-tone=blue]{--accent:#2874dc}.nav[data-tone=purple]{--accent:#7a42db}.nav[data-tone=custom]{--accent:#526879}
         .add{--accent:#0d766e;flex:0 0 105px;min-width:105px;background:#0d766e;color:#fff}
-        dialog{font:13px/1.45 Inter,"Microsoft YaHei",system-ui,sans-serif}.manager{position:fixed;width:min(860px,calc(100vw - 40px));max-height:calc(100vh - 70px);margin:auto;padding:0;border:1px solid #8dc7c2;border-radius:17px;background:#f7fbfb;color:#183348;box-shadow:0 24px 75px #0f172a66;overflow:hidden}.manager::backdrop{background:#102e3b70;backdrop-filter:blur(2px)}
+        dialog{font:13px/1.45 Inter,"Microsoft YaHei",system-ui,sans-serif}.manager{position:fixed;width:min(860px,calc(100vw - 40px));max-height:calc(100vh - 70px);margin:auto;padding:0;border:1px solid #8dc7c2;border-radius:17px;background:#f7fbfb;color:#183348;box-shadow:0 24px 75px #0f172a66;overflow:hidden}.manager::backdrop{background:#102e3b70;}
         .manager-head{display:flex;align-items:center;justify-content:space-between;padding:17px 20px;border-bottom:1px solid #d4e5e6;background:#fff}.manager h2{margin:0;font-size:20px}.manager-head p{margin:4px 0 0;color:#657b86}.close{width:34px;height:34px;border:0;border-radius:8px;background:#edf4f4;color:#607684;font-size:23px;cursor:pointer}
         .manager-body{max-height:calc(100vh - 235px);overflow:auto;padding:15px 20px}.manager-columns,.manager-row{display:grid;grid-template-columns:42px minmax(130px,.65fr) minmax(280px,1.6fr) 70px;gap:9px;align-items:center}.manager-columns{padding:0 8px 7px;color:#607885;font-weight:700}.manager-row{margin-bottom:8px;padding:8px;border:1px solid #d0e1e3;border-radius:10px;background:#fff;transition:border-color .15s,box-shadow .15s,transform .15s}.manager-row.dragging{border-color:#07988d;box-shadow:0 10px 26px #0d766e30;transform:scale(1.008);opacity:.94;z-index:2}
         .drag-handle{height:36px;border:0;border-radius:7px;background:#edf7f6;color:#087e76;font-size:19px;font-weight:800;cursor:grab;touch-action:none;user-select:none}.drag-handle:active{cursor:grabbing}.manager input{min-width:0;width:100%;height:36px;border:1px solid #c5d9dc;border-radius:7px;padding:0 10px;color:#173349;outline:0}.manager input:focus{border-color:#0d9488;box-shadow:0 0 0 2px #0d948820}.delete{height:36px;border:1px solid #efc2bf;border-radius:7px;background:#fff5f4;color:#bf3f36;font-weight:700;cursor:pointer}

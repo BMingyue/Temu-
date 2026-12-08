@@ -1,6 +1,6 @@
 (() => {
-  if (window.__TEMU_DASHBOARD_BRIDGE__) return;
-  window.__TEMU_DASHBOARD_BRIDGE__ = true;
+  if (window.__MINGYUE_WORKBENCH_BRIDGE__) return;
+  window.__MINGYUE_WORKBENCH_BRIDGE__ = true;
   const sleep = (ms) => {
     const duration = Math.max(0, Number(ms) || 0);
     if (typeof document !== "undefined" && document.hidden && duration >= 50 && duration <= 15000 && typeof window.postMessage === "function") {
@@ -15,11 +15,11 @@
           resolve();
         };
         const onReply = (event) => {
-          if (event.source === window && event.data?.source === "temu-dashboard-extension-sleep" && event.data?.id === id) done();
+          if (event.source === window && event.data?.source === "mingyue-workbench-extension-sleep" && event.data?.id === id) done();
         };
         const fallback = setTimeout(done, duration + 1500);
         window.addEventListener("message", onReply);
-        window.postMessage({source: "temu-dashboard-page-sleep", id, ms: duration}, "*");
+        window.postMessage({source: "mingyue-workbench-page-sleep", id, ms: duration}, "*");
       });
     }
     return new Promise((resolve) => setTimeout(resolve, duration));
@@ -487,22 +487,29 @@
     const template = observedAdsTemplates.get("report") || observedAdsTemplates.get("summary") || observedAdsTemplates.get("detail");
     return {success:true,observed:Boolean(template),pathname:template?.url.split("?")[0] || ""};
   };
-  const nativeFetch = window.fetch.bind(window);
-  window.fetch = async function activityAwareFetch(input, init) {
-    const url = typeof input === "string" || input instanceof URL ? String(input) : String(input?.url || "");
-    const activity = activityPage() && activityRequestUrl(url);
-    const ad = adsUrl(url);
-    const replayId = init?.headers?.["x-ad-request-id"] ?? init?.headers?.get?.("x-ad-request-id") ??
-      input?.headers?.get?.("x-ad-request-id");
-    const observeAds = ad && !adsReplayIds.has(replayId);
-    const method = String(init?.method || input?.method || "GET").toUpperCase();
-    const observedAt = Date.now();
-    let requestBody = init?.body ?? null;
-    if ((activity || observeAds) && requestBody == null && typeof Request !== "undefined" && input instanceof Request) {
-      try { requestBody = input.clone().text().catch(() => null); } catch {}
-    }
-    const response = await nativeFetch(input, init);
-    if (activity || observeAds) {
+  const previousFetch = window.fetch;
+  window.fetch = async function activityAwareFetch(...args) {
+    let observation;
+    try {
+      const [input,init] = args;
+      const url = typeof input === "string" || input instanceof URL ? String(input) : String(input?.url || "");
+      const activity = activityPage() && activityRequestUrl(url);
+      const ad = adsUrl(url);
+      const replayId = init?.headers?.["x-ad-request-id"] ?? init?.headers?.get?.("x-ad-request-id") ??
+        input?.headers?.get?.("x-ad-request-id");
+      const observeAds = ad && !adsReplayIds.has(replayId);
+      if (activity || observeAds) {
+        const method = String(init?.method || input?.method || "GET").toUpperCase();
+        let requestBody = init?.body ?? null;
+        if (requestBody == null && typeof Request !== "undefined" && input instanceof Request) {
+          requestBody = input.clone().text().catch(() => null);
+        }
+        observation = {url,activity,ad,observeAds,method,observedAt:Date.now(),requestBody};
+      }
+    } catch {}
+    const response = await Reflect.apply(previousFetch,this,args);
+    if (observation) {
+      const {url,activity,ad,observeAds,method,observedAt,requestBody} = observation;
       try {
         Promise.all([response.clone().text(),requestBody]).then(([text, body]) => {
           const data = parseJsonValue(text);
@@ -513,29 +520,42 @@
     }
     return response;
   };
-  const xhrMeta = new WeakMap(), nativeXhrOpen = XMLHttpRequest.prototype.open, nativeXhrSend = XMLHttpRequest.prototype.send;
-  XMLHttpRequest.prototype.open = function(method, url, ...rest) {
-    xhrMeta.set(this, {method:String(method || "GET"), url:String(url || ""), body:null});
-    return nativeXhrOpen.call(this, method, url, ...rest);
+  const xhrMeta = new WeakMap(), previousXhrOpen = XMLHttpRequest.prototype.open, previousXhrSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function(...args) {
+    const result = Reflect.apply(previousXhrOpen,this,args);
+    try {
+      const [method,url] = args;
+      xhrMeta.set(this, {method:String(method || "GET"), url:String(url || "")});
+    } catch {}
+    return result;
   };
-  XMLHttpRequest.prototype.send = function(body) {
-    const meta = xhrMeta.get(this) || {url:""};
-    meta.body = body;
-    xhrMeta.set(this, meta);
-    if (activityPage() && activityRequestUrl(meta.url)) this.addEventListener("loadend", () => {
-      let value = null;
-      try { value = this.responseType === "json" ? this.response : parseJsonValue(this.responseText); } catch {}
-      rememberActivityResponse(meta.url, meta.body, value);
-    }, {once:true});
-    const ad = adsUrl(meta.url), observedAt = Date.now();
-    if (ad) this.addEventListener("loadend", () => {
-      let value = null;
-      try { value = this.responseType === "json" ? this.response : parseJsonValue(this.responseText); } catch {}
-      rememberAdsResponse(ad,meta.method.toUpperCase(),body,value,observedAt);
-    }, {once:true});
-    return nativeXhrSend.call(this, body);
+  XMLHttpRequest.prototype.send = function(...args) {
+    let observe;
+    try {
+      const meta = xhrMeta.get(this);
+      if (meta) {
+        const activity = activityPage() && activityRequestUrl(meta.url), ad = adsUrl(meta.url);
+        const observedAt = Date.now(), [body] = args;
+        if (activity || ad) {
+          observe = () => {
+            try {
+              const value = this.responseType === "json" ? this.response : parseJsonValue(this.responseText);
+              if (activity) rememberActivityResponse(meta.url,body,value);
+              if (ad) rememberAdsResponse(ad,meta.method.toUpperCase(),body,value,observedAt);
+            } catch {}
+          };
+          this.addEventListener("loadend",observe,{once:true});
+        }
+      }
+    } catch {}
+    try {
+      return Reflect.apply(previousXhrSend,this,args);
+    } catch (error) {
+      try { if (observe) this.removeEventListener("loadend",observe); } catch {}
+      throw error;
+    }
   };
-  const progress = (detail) => window.postMessage({source:"temu-dashboard-page", id:activeRequestId, progress:detail}, "*");
+  const progress = (detail) => window.postMessage({source:"mingyue-workbench-page", id:activeRequestId, progress:detail}, "*");
   const technicalRequestInfo = ({status = 0, errorCode = NaN, url = ""} = {}) => {
     const parts = [];
     if (Number(status) > 0) parts.push(`Temu HTTP ${Number(status)}`);
@@ -559,6 +579,8 @@
     if (Number(status) >= 500) return "Temu 服务暂时异常，请稍后重试";
     return raw && !/^\d{3}\b/.test(raw) && !/^\s*[\[{]/.test(raw) ? raw : "Temu 数据请求失败，请刷新页面后重试";
   };
+  const isTemuRateLimited = (status, code, message) => status === 429 || code === 40002 ||
+    /too many (?:visitors|requests)|rate.?limit|try again later|访问人数过多|请求频繁|操作太快|限流/i.test(message);
   function checkOrderAccess(status, code, message, url) {
     if (status === 401 || code === 40001 || /invalid login state|not logged|login.*expired|未登录|登录.*(?:失效|过期)/i.test(message) ||
         /\/(?:auth|login|signin|authorize)(?:[/.?#_-]|$)/i.test(url || "")) {
@@ -567,8 +589,8 @@
     if (status === 403 || code === 400020037 || /forbidden|no permission|permission denied|没有权限|无权限/i.test(message)) {
       throw Object.assign(Error("当前 Temu 账号没有权限访问这项数据"), {orderAccessBlocked:true});
     }
-    if (status === 429 || code === 40002 || /too many (?:visitors|requests)|rate.?limit|try again later|请求频繁|操作太快|限流/i.test(message)) {
-      throw Object.assign(Error("Temu 订单接口限流，请稍后继续任务"), {orderAccessBlocked:true});
+    if (isTemuRateLimited(status,code,message)) {
+      throw Object.assign(Error("Temu 订单接口限流，请稍后继续任务"), {orderAccessBlocked:true,rateLimited:true});
     }
   }
   const jsonFetch = async (url, options = {}, requestContext = {}) => {
@@ -620,7 +642,7 @@
         const errorCode = Number(data?.error_code ?? data?.errorCode);
         const errorMessage = String(data?.error_msg || data?.errorMsg || "");
         if (requestContext.guardShop || requestContext.priceBatch) checkOrderAccess(status,errorCode,errorMessage,response.url);
-        visitorLimited = response.status === 429 || /too many visitors/i.test(errorMessage);
+        visitorLimited = response.status === 429 || /too many visitors|访问人数过多/i.test(errorMessage);
         if (requestContext.adsAuth) {
           if (/invalid login state|not logged|login.*expired|登录.*(?:过期|失效)/i.test(errorMessage)) {
             throw Object.assign(Error("Temu 账号未登录或登录已失效，请重新登录"),{authExpired:true});
@@ -630,14 +652,18 @@
             /too many requests|rate.?limit|try again later|network timeout|操作太快|请求频繁|限流/i.test(errorMessage);
           if (adsForbidden || adsLimited) throw Object.assign(Error("广告平台暂时不可用"),{adsForbidden,adsLimited});
         }
-        const transient = response.status === 429 || errorCode === 40002 || /network timeout|try again later|操作太快/i.test(errorMessage);
+        const rateLimited = isTemuRateLimited(response.status,errorCode,errorMessage);
+        if (rateLimited && requestContext.adaptiveFlowBatch) {
+          throw Object.assign(Error("Temu 流量列表限流，请降低批量后重试"), {rateLimited:true});
+        }
+        const transient = rateLimited || /network timeout/i.test(errorMessage);
         if (response.ok && data && !transient && !visitorLimited) return data;
         lastError = friendlyTemuError({status:response.status,errorCode,errorMessage,fallback:text.slice(0,300)});
         lastTechnicalInfo = technicalRequestInfo({status:response.status,errorCode,url});
         requestContext.lastReason = lastError;
         if ((!transient && !visitorLimited) || (visitorLimited ? attempt >= visitorRetryDelays.length : attempt >= retryDelays.length)) throw errorWithTechnicalInfo(lastError,lastTechnicalInfo);
       } catch (error) {
-        if(error?.authExpired || error?.orderAccessBlocked)throw error;
+        if(error?.authExpired || error?.orderAccessBlocked || error?.rateLimited)throw error;
         const rawError = String(error?.message || error);
         visitorLimited ||= /429|too many visitors/i.test(rawError);
         if (requestContext.adsAuth) {
@@ -1202,6 +1228,7 @@
         break;
       }
       page += 1;
+      if (page <= 100) await sleep(150);
     }
     const categoryCoverage = {skuCount:rows.length,
       classifiedSkus:rows.filter(row => row.categoryId || row.categoryName).length,
@@ -1335,7 +1362,7 @@
         break;
       }
       pageNo += 1;
-      await sleep(300);
+      await sleep(180);
     }
     const represented = new Set(rows.filter(row=>row.skuId).map(row=>row.enrollId));
     if (represented.size !== seen.size) throw new Error("部分报名记录未返回 SKU 明细，保留上次完整状态");
@@ -1435,7 +1462,7 @@
     return Array.from(document.querySelectorAll("div")).some((element) => {
       if (!visible(element)) return false;
       const text = String(element.innerText || element.textContent || "").replace(/\s+/g, " ");
-      return !element.closest("#temuCollectorRoot") && text.length < 80 && text.includes("检测到店铺已切换") && text.includes("即将刷新页面");
+      return !element.closest("#mingyueCollectorRoot") && text.length < 80 && text.includes("检测到店铺已切换") && text.includes("即将刷新页面");
     });
   }
   async function verifySellerShop({name, mallId}) {
@@ -1461,7 +1488,7 @@
     return {success:true, matches:!refreshNotice && mallIdMatches, nameMatches, mallIdMatches, currentShop, currentMallId:actualMallId, identitySource:"mall_id", refreshNotice};
   }
   const usFlowSite = /^(?:美国(?:站)?|US|USA)$/i;
-  const flowSiteOverlays = "#temuCollectorRoot,#wbDailyBar,#workbench-flow-tools,#temuQuickNavHost";
+  const flowSiteOverlays = "#mingyueCollectorRoot,#wbDailyBar,#workbench-flow-tools,#mingyueQuickNavHost";
   function flowSiteVisible(element, topOnly=false) {
     if (element.closest?.(flowSiteOverlays) || !element.getBoundingClientRect) return false;
     const rect = element.getBoundingClientRect(), style = getComputedStyle(element);
@@ -1544,7 +1571,7 @@
       const label = dimensionNames[dimension] || `维度 ${dimension}`;
       const overview = await post("/api/flow/analysis/overview", {...(capturedPayload || {}), timeDimension: dimension}, requestHeaders, {label:`${label}概览接口`});
       const overviewReceivedAt = new Date().toISOString();
-      await sleep(450);
+      await sleep(200);
       siteLabel = requireUsFlowSite() || siteLabel;
       const trend = await post("/api/flow/analysis/trend", {...(capturedTrendPayload || {}), trendType: 1, timeDimension: dimension}, requestHeaders, {label:`${label}趋势接口`});
       siteLabel = requireUsFlowSite() || siteLabel;
@@ -1855,31 +1882,37 @@
   }
   const validMoney = value => (typeof value === "number" || (typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value))) &&
     Number.isFinite(Number(value)) && Number(value) > 0;
+  const ORDER_MONEY_BATCH_SIZE = 20;
+  const ORDER_MONEY_API_CONCURRENCY = 6;
+  const ORDER_MONEY_RETRY_DELAYS = [30000,60000];
   async function querySupplierPricesBatch(parentOrderSns, requestHeaders = {}, guardShop = false, requiredByParent = null) {
-    if (!parentOrderSns.length || parentOrderSns.length > 30) throw Error("供货价每批需 1 至 30 个父订单");
+    if (!parentOrderSns.length || parentOrderSns.length > ORDER_MONEY_BATCH_SIZE) throw Error(`供货价每批需 1 至 ${ORDER_MONEY_BATCH_SIZE} 个父订单`);
     const body = await post("/bg-visage-agent-seller/product/sku/supplierPrice/batchQueryByOrder",
       {parentOrderSnList:parentOrderSns},requestHeaders,{label:"批量供货价",priceBatch:true,guardShop});
     if (body.success !== true) throw Error(friendlyTemuError({errorCode:body.errorCode ?? body.error_code,
       errorMessage:body.errorMsg || body.error_msg,fallback:"供货价查询失败"}));
-    const prices = new Map();
+    const prices = new Map(parentOrderSns.map(parent => [parent,new Map()]));
     for (const result of body.result?.querySupplierPriceByOrderRespList || []) {
-      if (result.parentOrderSn && !parentOrderSns.includes(String(result.parentOrderSn))) continue;
+      const parent = String(result.parentOrderSn || (parentOrderSns.length === 1 ? parentOrderSns[0] : ""));
+      const parentPrices = prices.get(parent);
+      if (!parentPrices) continue;
       for (const order of result.supplierPriceWithSubOrderRespList || []) {
         const id = String(order.orderSn || "");
-        if (requiredByParent && result.parentOrderSn && !requiredByParent.get(String(result.parentOrderSn))?.has(id)) continue;
+        if (requiredByParent && !requiredByParent.get(parent)?.has(id)) continue;
         const entries = order.productSkuSupplierPriceRespList;
         if (!id || !Array.isArray(entries) || !entries.length) continue;
+        if (entries.some(item => item?.currencyType && item.currencyType !== "CNY")) continue;
         const amounts = entries.map(item => validMoney(item?.activitySupplierPrice) ? item.activitySupplierPrice : item?.supplierPrice);
         if (!amounts.every(value => validMoney(value) && Number(value) === Number(amounts[0]))) continue;
         const amount = Number((Number(amounts[0])/100).toFixed(2));
-        prices.set(id,prices.has(id) && prices.get(id) !== amount ? null : amount);
+        parentPrices.set(id,parentPrices.has(id) && parentPrices.get(id) !== amount ? null : amount);
       }
     }
     return prices;
   }
   async function querySupplierPrices(parentOrderSn, requestHeaders = {}) {
     const prices = await querySupplierPricesBatch([parentOrderSn],requestHeaders);
-    return Object.fromEntries([...prices].filter(([,amount]) => validMoney(amount)));
+    return Object.fromEntries([...prices.get(parentOrderSn)].filter(([,amount]) => validMoney(amount)));
   }
   async function orderDetails({parentOrderSns = [], requestHeaders = {}}) {
     const parents = [...new Set((parentOrderSns || []).map((value) => String(value || "").trim()).filter(Boolean))].slice(0, 200);
@@ -1959,16 +1992,16 @@
     const stopOnError = error => error.authExpired || error.orderAccessBlocked || /店铺不匹配|店铺.*变化/.test(String(error.message || error));
     let stopped = false;
     // Let in-flight reads settle before returning an auth/scope failure. Never start another batch after it.
-    async function runConcurrent(jobs, read) {
+    async function runConcurrent(jobs, concurrency, read, canStart = () => true) {
       let cursor = 0;
       async function worker() {
-        while (!stopped && cursor < jobs.length) {
+        while (!stopped && canStart() && cursor < jobs.length) {
           const job = jobs[cursor++];
           try { await read(job); }
           catch (error) { stopped = true; throw error; }
         }
       }
-      const outcomes = await Promise.allSettled(Array.from({length:Math.min(3,jobs.length)},worker));
+      const outcomes = await Promise.allSettled(Array.from({length:Math.min(concurrency,jobs.length)},worker));
       const failed = outcomes.find(item => item.status === "rejected");
       if (failed) throw failed.reason;
     }
@@ -1976,23 +2009,63 @@
     const report = () => progress({stage:"money",message:`供货价已核对 ${completed}/${parents.length} 个父订单`,
       current:completed,total:parents.length,unit:"个父订单"});
     const batches = [];
-    for (let offset = 0; offset < parents.length; offset += 30) batches.push(parents.slice(offset,offset+30));
+    for (let offset = 0; offset < parents.length; offset += ORDER_MONEY_BATCH_SIZE) {
+      batches.push({parents:parents.slice(offset,offset+ORDER_MONEY_BATCH_SIZE),attempts:0});
+    }
     report();
-    await runConcurrent(batches,async batch => {
+    const readBatch = async batch => {
       orderScope(mallId,requestHeaders,marker);
+      batch.attempts++;
       let found;
-      try { found = await querySupplierPricesBatch(batch,requestHeaders,mallId != null,needed); }
+      try { found = await querySupplierPricesBatch(batch.parents,requestHeaders,mallId != null,needed); }
       catch (error) { if (stopOnError(error)) throw error; return; }
-      for (const parent of batch) {
+      orderScope(mallId,requestHeaders,marker);
+      if (stopped) return;
+      for (const parent of batch.parents) {
         for (const order of needed.get(parent)) {
-          if (validMoney(found.get(order))) prices.get(parent).set(order,found.get(order));
+          const amount = found.get(parent)?.get(order);
+          if (validMoney(amount)) prices.get(parent).set(order,amount);
         }
         if (prices.get(parent).size === needed.get(parent).size) completed++;
       }
       report();
-    });
+    };
+    const deferred = [];
+    let startedBatches = 0;
+    await runConcurrent(batches,ORDER_MONEY_API_CONCURRENCY,async batch => {
+      startedBatches++;
+      try {
+        await readBatch(batch);
+      } catch (error) {
+        if (!error.rateLimited) throw error;
+        deferred.push(batch);
+      }
+      // Already started requests may finish, but no new request starts during backoff.
+      if (!deferred.length && !stopped && startedBatches < batches.length) await sleep(200);
+    },() => !deferred.length);
+    if (deferred.length) {
+      const backoff = async waitMs => {
+        progress({stage:"money",message:`供货价接口限流，${waitMs / 1000} 秒后改为单路查询，已核对 ${completed}/${parents.length} 个父订单`,
+          current:completed,total:parents.length,unit:"个父订单",waitMs});
+        await sleep(waitMs);
+      };
+      await backoff(ORDER_MONEY_RETRY_DELAYS[0]);
+      for (const batch of [...deferred,...batches.slice(startedBatches)]) {
+        while (true) {
+          try {
+            await readBatch(batch);
+            break;
+          } catch (error) {
+            const waitMs = ORDER_MONEY_RETRY_DELAYS[batch.attempts - 1];
+            if (!error.rateLimited || waitMs === undefined) throw error;
+            await backoff(waitMs);
+          }
+        }
+        await sleep(200);
+      }
+    }
     const unresolved = parents.filter(parent => prices.get(parent).size !== needed.get(parent).size);
-    await runConcurrent(unresolved,async parent => {
+    await runConcurrent(unresolved,deferred.length ? 1 : 3,async parent => {
       const missing = needed.get(parent);
       let reason = "", attempts = 0;
       for (let attempt = 1; attempt <= 3; attempt++) {
@@ -2001,7 +2074,8 @@
         try {
           const startedAt = performance.now();
           const response = await fetch(`/mmsos/order-detail.html?parent_order_sn=${encodeURIComponent(parent)}`,
-            {credentials:"include",headers:requestHeaders});
+            {credentials:"include",headers:requestHeaders,
+              ...(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? {signal:AbortSignal.timeout(30000)} : {})});
           const html = await response.text();
           orderScope(mallId,requestHeaders,marker);
           progress({stage:"network",metric:{url:"/mmsos/order-detail.html",bytes:new TextEncoder().encode(html).length,
@@ -2359,17 +2433,19 @@
     responses:activityResponses.filter((item) => Number(item.capturedAt || 0) >= Number(since || 0)),
     diagnostics:activityResponseDiagnostics.filter((item) => Number(item.capturedAt || 0) >= Number(since || 0)),
   });
-  const handlers = {ACCELERATORS_QUERY:payload=>{if (!window.TemuAcceleratorQuery) throw Error("加速器查询器尚未加载，请刷新商家后台");return window.TemuAcceleratorQuery.readBatch(payload,post);},USER_INFO: userInfo, ADS_AUTH_STATUS:adsAuthStatus, VERIFY_SELLER_SHOP: verifySellerShop, PREPARE_FLOW:prepareFlow, FLOW: flow, PREPARE_ORDERS: prepareOrders, ORDERS: orders, ORDER_AUDIT:orderAudit, ORDER_DETAILS:orderDetails, MONEY: money, PRECISE_SHIPPING:preciseShipping, RETURNS: returns, ADS_REPORTS: adsReports, PRODUCTS: products, ACTIVITIES:activities, ACTIVITY_NETWORK_EVIDENCE:activityNetworkEvidence, ACTIVITY_REACT_EVIDENCE:activityReactEvidence};
+  const handlers = {ACCELERATORS_QUERY:payload=>{if (!window.MingyueAcceleratorQuery) throw Error("加速器查询器尚未加载，请刷新商家后台");return window.MingyueAcceleratorQuery.readBatch(payload,post);},USER_INFO: userInfo, ADS_AUTH_STATUS:adsAuthStatus, VERIFY_SELLER_SHOP: verifySellerShop, PREPARE_FLOW:prepareFlow, FLOW: flow, PREPARE_ORDERS: prepareOrders, ORDERS: orders, ORDER_AUDIT:orderAudit, ORDER_DETAILS:orderDetails, MONEY: money, PRECISE_SHIPPING:preciseShipping, RETURNS: returns, ADS_REPORTS: adsReports, PRODUCTS: products, ACTIVITIES:activities, ACTIVITY_NETWORK_EVIDENCE:activityNetworkEvidence, ACTIVITY_REACT_EVIDENCE:activityReactEvidence};
   window.addEventListener("message", async (event) => {
-    if (event.source !== window || event.data?.source !== "temu-dashboard-extension") return;
+    if (event.source !== window || event.data?.source !== "mingyue-workbench-extension") return;
     if (event.data.command === "ADS_OBSERVED_ENDPOINT") {
-      window.postMessage({source:"temu-dashboard-page",id:event.data.id,result:adsObservedEndpoint()},"*");
+      window.postMessage({source:"mingyue-workbench-page",id:event.data.id,result:adsObservedEndpoint()},"*");
       return;
     }
     let result;
     activeRequestId = event.data.id;
     try { result = await handlers[event.data.command](event.data.payload || {}); }
-    catch (error) { result = {success: false, ...(error?.authExpired ? {authExpired:true,authUrl:error.authUrl} : {}), error: String(error?.message || error), technicalInfo:String(error?.technicalInfo || ""), ...(event.data.command === "FLOW" && error?.errorCode === "FLOW_EMPTY_SUMMARY" ? {errorCode:"FLOW_EMPTY_SUMMARY"} : {})}; }
-    window.postMessage({source: "temu-dashboard-page", id: event.data.id, result}, "*");
+    catch (error) { result = {success: false, ...(error?.authExpired ? {authExpired:true,authUrl:error.authUrl} : {}), error: String(error?.message || error), technicalInfo:String(error?.technicalInfo || ""),
+      ...(error?.rateLimited ? {rateLimited:true} : {}), ...(error?.acceleratorBatchTruncated ? {acceleratorBatchTruncated:true} : {}),
+      ...(event.data.command === "FLOW" && error?.errorCode === "FLOW_EMPTY_SUMMARY" ? {errorCode:"FLOW_EMPTY_SUMMARY"} : {})}; }
+    window.postMessage({source: "mingyue-workbench-page", id: event.data.id, result}, "*");
   });
 })();

@@ -3,6 +3,7 @@ const {randomUUID} = require('node:crypto');
 const {readFileSync} = require('node:fs');
 const {test} = require('node:test');
 const vm = require('node:vm');
+const {pageBridge,batchResponse,group,pricePath} = require('./test_fixtures/orders-page-bridge.cjs');
 
 const auto = readFileSync('browser_extension/workbench-auto.js','utf8');
 const engine = readFileSync('browser_extension/collector-engine.js','utf8');
@@ -52,7 +53,7 @@ function harness(options={}) {
     },
   };
   const context = vm.createContext({
-    chrome, URL, Intl, AbortSignal, crypto:{randomUUID}, setTimeout, clearTimeout, setInterval, clearInterval,
+    chrome, URL, Intl, AbortSignal, AbortController, crypto:{randomUUID}, setTimeout, clearTimeout, setInterval, clearInterval,
     Date:class extends Date{
       static now(){return now;}
       constructor(...args){super(...(args.length?args:[now]));}
@@ -237,4 +238,77 @@ test('claimed order command reports day/row counts and its terminal summary thro
   assert.deepEqual([final.progress_state.current,final.progress_state.total,final.progress_state.items_collected],[1,1,1]);
   assert.ok(posts.every(post=>post.progress_state.unit==='天'));
   assert.deepEqual(h.closed,[2]);
+});
+
+function requestedPrices(parents) {
+  return batchResponse(...parents.map(parent => group(parent,{
+    ['O'+parent.slice(1)]:[{supplierPrice:1000+Number(parent.slice(1)),currencyType:'CNY'}]
+  })));
+}
+
+test('MONEY starts six overlapping 20-parent batches and reports every parent exactly once',{timeout:3000},async()=>{
+  const rows=Array.from({length:155},(_,index)=>order(index+1));
+  let releaseFirstWave;
+  const firstWave=new Promise(resolve=>{releaseFirstWave=resolve;});
+  let inFlight=0,maxInFlight=0,calls=0;
+  const bridge=pageBridge(async ({url,body,signal})=>{
+    assert.equal(url,pricePath);
+    assert.equal(signal.ms,30000);
+    calls++;
+    inFlight++;
+    maxInFlight=Math.max(maxInFlight,inFlight);
+    if(calls===6)releaseFirstWave();
+    await firstWave;
+    inFlight--;
+    return requestedPrices(body.parentOrderSnList);
+  });
+  const result=await bridge.run('MONEY',{rows,mallId:'123',marker:'worker'});
+  assert.equal(result.success,true,result.error);
+  assert.equal(maxInFlight,6);
+  assert.deepEqual(bridge.requests.map(request=>request.body.parentOrderSnList.length),[20,20,20,20,20,20,20,15]);
+  assert.deepEqual(result.rows.map(row=>row.money),rows.map((_,index)=>(1001+index)/100));
+  const progress=bridge.messages.map(event=>event.progress).filter(event=>event?.stage==='money');
+  assert.equal(progress[0].current,0);
+  assert.equal(progress.at(-1).current,rows.length);
+  assert.ok(progress.every((event,index)=>event.total===rows.length && (!index || event.current>progress[index-1].current)));
+});
+
+test('MONEY drains in-flight batches after a rate limit, then retries at one request at a time',async()=>{
+  for(const limit of [{status:429},{json:{success:false,errorMsg:'操作太快'}}]){
+    const rows=Array.from({length:155},(_,index)=>order(index+1)),attempts=new Map();
+    let initialInFlight=0,serialInFlight=0,maxInitial=0,maxSerial=0;
+    const bridge=pageBridge(async ({url,body})=>{
+      assert.equal(url,pricePath);
+      const ids=body.parentOrderSnList,batch=ids[0];
+      const attempt=(attempts.get(batch)||0)+1;
+      attempts.set(batch,attempt);
+      const serial=bridge.delays.includes(30000);
+      if(serial){
+        assert.equal(initialInFlight,0);
+        serialInFlight++;
+        maxSerial=Math.max(maxSerial,serialInFlight);
+      }else{
+        initialInFlight++;
+        maxInitial=Math.max(maxInitial,initialInFlight);
+      }
+      if(batch==='P1'&&attempt===1){
+        initialInFlight--;
+        return limit;
+      }
+      await new Promise(resolve=>setImmediate(resolve));
+      if(serial)serialInFlight--;else initialInFlight--;
+      return requestedPrices(ids);
+    });
+    const result=await bridge.run('MONEY',{rows,mallId:'123',marker:'worker'});
+    assert.equal(result.success,true,result.error);
+    assert.equal(result.missingCount,0);
+    assert.equal(maxInitial,5);
+    assert.equal(maxSerial,1);
+    assert.deepEqual([...attempts.values()],[2,1,1,1,1,1,1,1]);
+    assert.equal(bridge.delays.filter(delay=>delay===30000).length,1);
+    assert.deepEqual(result.rows.map(row=>row.money),rows.map((_,index)=>(1001+index)/100));
+    const progress=bridge.messages.map(event=>event.progress).filter(event=>event?.stage==='money');
+    assert.equal(progress.at(-1).current,rows.length);
+    assert.ok(progress.every((event,index)=>event.total===rows.length && (!index || event.current>=progress[index-1].current)));
+  }
 });

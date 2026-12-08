@@ -88,7 +88,7 @@ test('the checked US helper is shared between accelerator and flow and never ado
   assert.equal((await context.wbCheckWorker(flow,task)).id,11);
   await assert.rejects(context.wbStageWorker(task,US,'/main/flux-analysis','wb_auto_flow','123',
     {...source,cookieStoreId:'another-profile'}),/会话已变化/);
-  assert.equal(created.length,2);assert.deepEqual(registered,[10,11]);assert.deepEqual(closed,[10]);
+  assert.equal(created.length,2);assert.deepEqual(registered,[10,null,11]);assert.deepEqual(closed,[10]);
   await context.wbReleaseStageWorker(task);await context.wbReleaseStageWorker(task);
   assert.deepEqual(closed,[10,11]);
 });
@@ -111,7 +111,7 @@ function dailyCommand(options={}){
   const bridge=read('page-bridge.js');
   vm.runInContext(bridge.slice(bridge.indexOf('  const technicalRequestInfo'),bridge.indexOf('  function normalizeShops'))+
     bridge.slice(bridge.indexOf('  function seconds('),bridge.indexOf('  function shippingAmountFromText')),page);
-  const context={URL,Intl,Date,crypto:webcrypto,wbAutoTick(){},wbCheckTabAuth:async()=>{},wbAutoRead:async()=>({}),wbAutoWrite:async()=>{},
+  const context={URL,Intl,Date,AbortController,crypto:webcrypto,wbAutoTick(){},wbCheckTabAuth:async()=>{},wbAutoRead:async()=>({}),wbAutoWrite:async()=>{},
     wbIsAuthExpiredError:()=>false,wbPauseOnAuthError:async()=>false,wbCollectionIdentity:async()=>identity,
     setTimeout:fn=>{queueMicrotask(fn);return 1},setInterval:()=>1,clearInterval(){},
     wbCreateSilentTab:async(url,create)=>{

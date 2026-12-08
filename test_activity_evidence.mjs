@@ -40,7 +40,7 @@ const context = {
   postMessage(message){
     if (message?.command === "ACTIVITY_NETWORK_EVIDENCE" || message?.command === "ACTIVITY_REACT_EVIDENCE") setTimeout(() => {
       const result=message.command === "ACTIVITY_REACT_EVIDENCE" ? {success:true,rootCount:0,candidates:[]} : {success:true,responses:[]};
-      const event={source:null,data:{source:"temu-dashboard-page",id:message.id,result}};
+      const event={source:null,data:{source:"mingyue-workbench-page",id:message.id,result}};
       for(const listener of messageListeners)listener(event);
     }, 0);
   },

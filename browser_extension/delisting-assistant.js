@@ -89,7 +89,7 @@
     </style>
     <section class="bda-panel bda-hidden" aria-label="商品批量下架助手">
       <header class="bda-head">
-        <div><span class="bda-title">商品批量下架助手</span><span class="bda-version">工作台版 0.30.1</span></div>
+        <div><span class="bda-title">商品批量下架助手</span><span class="bda-version">工作台版 0.31.0</span></div>
         <button class="bda-icon-btn" data-act="hide" title="收起" type="button">−</button>
       </header>
       <div class="bda-body">
@@ -770,7 +770,7 @@
   const DIALOG_SELECTOR = '[role="dialog"],.el-dialog,.ant-modal,.ant-modal-content,[class*="modal"],[class*="Modal"],[class*="dialog"],[class*="Dialog"]';
   const OPTIONS_SELECTOR = '[role="option"],li,button,[role="button"],[class*="option"],[class*="Option"]';
   const CHAT_SELECTOR = '[data-chat],[class*="chat-panel"],[class*="ChatPanel"],[class*="chat-container"],[class*="ChatContainer"]';
-  const OWN_SURFACE = `#${ROOT_ID},#wbPanelManager,#temuCollectorRoot`;
+  const OWN_SURFACE = `#${ROOT_ID},#wbPanelManager,#mingyueCollectorRoot`;
 
   const REAL_TOAST_SELECTOR = '[role="alert"],[role="status"],[aria-live],.el-message,.ant-message-notice,[class*="Toast"],[class*="toast"]';
 

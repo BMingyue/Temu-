@@ -205,7 +205,7 @@ test('flow site-join fallback recovers missing SPUs via 30-day (5) and realtime 
     }
     return {success: true, result: {pageItems: [], total: 0}};
   };
-  const result = await context.window.TemuAcceleratorQuery.readBatch({
+  const result = await context.window.MingyueAcceleratorQuery.readBatch({
     mallId: '123', capturedMallId: '123', marker: 'owned', requestHeaders: {mallid: '123'},
     productIds: ['100001', '100002', '100003', '100004'], includeTrafficAttention: true, includeSiteJoinFallback: true,
   }, post);

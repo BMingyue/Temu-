@@ -121,24 +121,32 @@ async function wbEnqueue(message){
  return true;
 }
 async function wbFlush(){
- if(wbFlushLock)return wbFlushLock;
+ if(wbFlushLock){
+  const result=await wbFlushLock;
+  if(result.pending)return result;
+  // The current flush may have taken its last snapshot before this enqueue.
+  if((await wbStatus()).pending)return wbFlush();
+  return result;
+ }
  wbFlushLock=(async()=>{
-  const all=await chrome.storage.local.get(null);
-  const pending=Object.entries(all).filter(([key])=>key.startsWith(WB_PREFIX)).sort((a,b)=>a[1].observed_at.localeCompare(b[1].observed_at));
-  for(const [key,payload] of pending){
-   try{
-    const r=await wbBridgeFetch(WORKBENCH_CONFIG.api+'/api/bridge/collector',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:AbortSignal.timeout(30000)});
-    const receipt=await r.json();if(!r.ok)throw Error(receipt.error||'本地写入失败');
-    if(receipt.id!==payload.id)throw Error('本地回执不匹配，已保留待传数据');
-    await wbSerial(()=>chrome.storage.local.remove(key));
-    await chrome.storage.local.set({'workbench.status.v1':{last_success:new Date().toISOString(),last_error:'',last_receipt:receipt}});
-   }catch(error){
-    const previous=(await chrome.storage.local.get('workbench.status.v1'))['workbench.status.v1']||{};
-    await chrome.storage.local.set({'workbench.status.v1':{...previous,last_error:'本地同步未完成，数据保留待补传：'+String(error.message||error),failed_at:new Date().toISOString()}});
-    break;
+  while(true){
+   const all=await chrome.storage.local.get(null);
+   const pending=Object.entries(all).filter(([key])=>key.startsWith(WB_PREFIX)).sort((a,b)=>a[1].observed_at.localeCompare(b[1].observed_at));
+   if(!pending.length)return {pending:0,...(all['workbench.status.v1']||{}),url:WORKBENCH_CONFIG.ui};
+   for(const [key,payload] of pending){
+    try{
+     const r=await wbBridgeFetch(WORKBENCH_CONFIG.api+'/api/bridge/collector',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:AbortSignal.timeout(30000)});
+     const receipt=await r.json();if(!r.ok)throw Error(receipt.error||'本地写入失败');
+     if(receipt.id!==payload.id)throw Error('本地回执不匹配，已保留待传数据');
+     await wbSerial(()=>chrome.storage.local.remove(key));
+     await chrome.storage.local.set({'workbench.status.v1':{last_success:new Date().toISOString(),last_error:'',last_receipt:receipt}});
+    }catch(error){
+     const previous=(await chrome.storage.local.get('workbench.status.v1'))['workbench.status.v1']||{};
+     await chrome.storage.local.set({'workbench.status.v1':{...previous,last_error:'本地同步未完成，数据保留待补传：'+String(error.message||error),failed_at:new Date().toISOString()}});
+     return wbStatus();
+    }
    }
   }
-  return wbStatus();
  })().finally(()=>{wbFlushLock=null});
  return wbFlushLock;
 }

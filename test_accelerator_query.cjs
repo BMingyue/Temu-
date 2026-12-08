@@ -33,7 +33,7 @@ test('daily and realtime metrics reuse validated native windows and report schem
 });
 
 test('metric parser preserves unknowns, zeros and platform rates',()=>{
- const {extractFlowMetrics}=harness().context.window.TemuAcceleratorQuery;
+ const {extractFlowMetrics}=harness().context.window.MingyueAcceleratorQuery;
  for(const value of [null,true,[],{},'',Infinity,NaN,-1,'12%','0x3']){
   assert.equal(extractFlowMetrics({clickCount:value},1),null);
  }
@@ -50,11 +50,11 @@ function harness(options={}){
   assert.equal(args[0],'/api/flow/analysis/list','badge queries must not call a single-product detail endpoint');
   return Object.hasOwn(options,'response')?options.response:response([activeItem(100001)]);
  };
- return {context,payload,calls,run:patch=>context.window.TemuAcceleratorQuery.readBatch({...payload,...patch},post)};
+ return {context,payload,calls,run:patch=>context.window.MingyueAcceleratorQuery.readBatch({...payload,...patch},post)};
 }
 
 test('MAIN and CJS expose readBatch without starting requests',()=>{
- const h=harness();assert.equal(typeof h.context.window.TemuAcceleratorQuery.readBatch,'function');
+ const h=harness();assert.equal(typeof h.context.window.MingyueAcceleratorQuery.readBatch,'function');
  const cjs={module:{exports:{}}};vm.createContext(cjs);vm.runInContext(source,cjs);
  assert.equal(typeof cjs.module.exports.readBatch,'function');assert.equal(h.calls.length,0);
 });
@@ -196,13 +196,17 @@ test('navigation or marker changes during the response prevent any absence concl
  }
 });
 
-test('bad targets and batches larger than twenty cannot issue native requests',async()=>{
- for(const productIds of [undefined,null,[],['100001','x'],[null],[true],[1.5],['0'],['9007199254740993'],Array.from({length:21},(_,index)=>String(100001+index))]){
+test('native requests accept forty valid product IDs and reject larger or invalid batches',async()=>{
+ for(const productIds of [undefined,null,[],['100001','x'],[null],[true],[1.5],['0'],['9007199254740993'],Array.from({length:41},(_,index)=>String(100001+index))]){
   const h=harness({payload:{productIds}});await assert.rejects(h.run(),/商品标识/);assert.equal(h.calls.length,0);
  }
- const ids=Array.from({length:20},(_,index)=>String(100001+index));
+ const ids=Array.from({length:40},(_,index)=>String(100001+index));
  const h=harness({payload:{productIds:ids},response:response(ids.map(productId=>activeItem(productId)))}),result=await h.run();
- assert.equal(result.rows.length,20);assert.equal(result.rawCount,20);assert.equal(result.detailRequests,0);assert.equal(h.calls.length,1);
+ assert.equal(result.rows.length,40);assert.equal(result.rawCount,40);assert.equal(result.detailRequests,0);assert.equal(h.calls.length,1);
+ assert.equal(h.calls[0][3].adaptiveFlowBatch,true);
+ const smaller=harness();
+ await smaller.run();
+ assert.equal(smaller.calls[0][3].adaptiveFlowBatch,false);
 });
 
 test('failed, missing or ambiguous responses cannot be interpreted as an empty active set',async()=>{
@@ -223,6 +227,17 @@ test('nonempty totals with empty or short pages cannot turn unreturned targets o
   response([activeItem(100001)],101)
  ]){
   const h=harness({response:value});await assert.rejects(h.run(),/未读全|分页上界/);assert.equal(h.calls.length,1);
+ }
+});
+
+test('a truncated 40-SPU active set or attention page requests a smaller batch',async()=>{
+ const productIds=Array.from({length:40},(_,index)=>String(100001+index));
+ const truncated=response(productIds.slice(0,20).map(productId=>activeItem(productId)),40);
+ for(const active of [true,false]){
+  const h=harness({payload:{productIds,includeTrafficAttention:true},
+   post:async(_url,body)=>active||body.flowGrowStatus!==1?truncated:response([])});
+  await assert.rejects(h.run(),error=>error.acceleratorBatchTruncated===true);
+  assert.equal(h.calls.length,active?1:2);
  }
 });
 

@@ -15,7 +15,7 @@ function harness(options={}){
   if(options.post)return options.post(context);
   return Object.hasOwn(options,'attention')?options.attention:response([item(ids[0],0),item(ids[1],2)]);
  };
- return {calls,run:()=>context.window.TemuAcceleratorQuery.readBatch(payload,post)};
+ return {calls,run:()=>context.window.MingyueAcceleratorQuery.readBatch(payload,post)};
 }
 test('attention queries are independent and preserve complete enabled-set decisions',async()=>{
  const h=harness({payload:{flowGrowStatus:99,flowLimitStatus:2,flowLimitingStatus:1,siteIdList:[101]}}),result=await h.run();

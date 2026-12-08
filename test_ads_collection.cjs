@@ -271,7 +271,7 @@ test('platform limits preserve both completed batches and usable days in the int
 test('analytics retains a successful flow stage and forwards ads progress before reporting partial', async () => {
   const writes = [], progress = [];
   const context = vm.createContext({
-    Date, setInterval, clearInterval,
+    AbortController, Date, setInterval, clearInterval,
     wbProductStatusTick(){}, wbAcceleratorStatusTick(){},
     wbAutoTick:async () => { writes.push('/api/client/flow-overviews'); return {message:'流量已保存'}; },
     wbAdsTick:async (_tab, _force, _mall, _report, run) => {
@@ -322,12 +322,12 @@ function pageBridge(respond) {
   const call = (command,payload) => new Promise(resolve => {
     const id = randomUUID();
     const onMessage = ({data}) => {
-      if (data.id !== id || data.source !== 'temu-dashboard-page' || !data.result) return;
+      if (data.id !== id || data.source !== 'mingyue-workbench-page' || !data.result) return;
       listeners.delete(onMessage);
       resolve(plain(data.result));
     };
     listeners.add(onMessage);
-    window.postMessage({source:'temu-dashboard-extension',id,command,payload});
+    window.postMessage({source:'mingyue-workbench-extension',id,command,payload});
   });
   return {window,Xhr,call,posts,progress,changeShop:value => {mall = value;},changeRegion:value => {region = value;}};
 }
@@ -650,7 +650,7 @@ test('content waits for native advertising evidence and fetches headers by its p
     postMessage:({id,command}) => {
       assert.equal(command,'ADS_OBSERVED_ENDPOINT');
       probes++;
-      for (const listener of listeners) listener({source:window,data:{source:'temu-dashboard-page',id,
+      for (const listener of listeners) listener({source:window,data:{source:'mingyue-workbench-page',id,
         result:{pathname:isObserved && probes >= 3 ? pathname : ''}}});
     },
   };

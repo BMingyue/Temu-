@@ -3,59 +3,13 @@ const assert = require('node:assert/strict');
 const {readFileSync} = require('node:fs');
 const vm = require('node:vm');
 
-const source = readFileSync(require.resolve('./browser_extension/page-bridge.js'), 'utf8');
-const usOrigin = 'https://agentseller-us.temu.com';
+const {pageBridge,batchResponse,group,pricePath,usOrigin,sellerPage} = require('./test_fixtures/orders-page-bridge.cjs');
 const globalOrigin = 'https://agentseller.temu.com';
-const sellerPage = usOrigin+'/mmsos/orders.html?wb_auto_orders=worker';
 const globalOrdersPage = new URL('/mmsos/orders.html?wb_auto_orders=worker',globalOrigin).href;
-const pricePath = '/bg-visage-agent-seller/product/sku/supplierPrice/batchQueryByOrder';
 const plain = value => JSON.parse(JSON.stringify(value));
-
-// Run the registered MAIN-world handlers with an in-memory seller page. All
-// network requests and sleep timers are synthetic, including detail HTML.
-function pageBridge(respond, pageUrl = sellerPage) {
-  const requests = [], messages = [];
-  let listener;
-  const page = {
-    URL, TextEncoder, performance,
-    AbortSignal: {timeout: ms => ({ms})},
-    location:new URL(pageUrl), document:{cookie:'mallid=123'},
-    XMLHttpRequest:class {},
-    DOMParser:class {
-      parseFromString(html) {
-        const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(match => ({textContent:match[1]}));
-        return {scripts};
-      }
-    },
-    setTimeout:callback => queueMicrotask(callback),
-    addEventListener:(type, callback) => { if (type === 'message') listener = callback; },
-    postMessage:message => messages.push(message),
-    fetch:async (url, options) => {
-      const request = {url, origin:new URL(url,page.location.href).origin, headers:options.headers,
-        body:options.body && JSON.parse(options.body), signal:options.signal};
-      requests.push(request);
-      const result = await respond(request, page);
-      const status = result.status ?? 200;
-      return {ok:status >= 200 && status < 300, status, url:result.url || new URL(url,pageUrl).href,
-        text:async () => result.html ?? JSON.stringify(result.json)};
-    },
-  };
-  page.window = page;
-  vm.createContext(page);
-  vm.runInContext(source, page);
-  const run = async (command, payload) => {
-    // The event source is the actual window identity inside this VM context.
-    await listener({source:vm.runInContext('window',page), data:{source:'temu-dashboard-extension', id:'test', command, payload}});
-    return plain(messages.findLast(message => message.result).result);
-  };
-  return {run, requests, messages};
-}
 const scope = {mallId:'123', marker:'worker'};
 const dayRange = {...scope,startDate:'2026-12-01',endDate:'2026-12-02'};
 const row = (parentOrderSn,orderSn,money=null) => ({parentOrderSn,orderSn,skuId:'31',money});
-const batchResponse = (...groups) => ({json:{success:true,result:{querySupplierPriceByOrderRespList:groups}}});
-const group = (parentOrderSn, orders) => ({parentOrderSn,supplierPriceWithSubOrderRespList:
-  Object.entries(orders).map(([orderSn,entries]) => ({orderSn,productSkuSupplierPriceRespList:entries}))});
 function detailPage(parent, amounts, mall = '123') {
   const data = {store:{store:{orderDetailData:{parentOrderMap:{parentOrderSn:parent,mallId:mall},
     orderList:Object.keys(amounts).map(orderSn => ({orderSn}))}, orderSupplierPriceMap:amounts}}};
@@ -162,8 +116,19 @@ test('MONEY bounds parent batch size and preserves ambiguous or missing prices f
   assert.equal(result.rows[0].money,null);
   assert.equal(result.missingCount,1);
   assert.equal(result.failedByParent.P0.attempts,3);
-  assert.deepEqual(h.requests.filter(request=>request.url===pricePath).map(request=>request.body.parentOrderSnList.length),[30,2]);
+  assert.deepEqual(h.requests.filter(request=>request.url===pricePath).map(request=>request.body.parentOrderSnList.length),[20,12]);
   assert.equal(h.requests.filter(request=>request.url.endsWith('=P0')).length,3);
+});
+
+test('MONEY keeps identical child order numbers under different parents separate',async () => {
+  const h=pageBridge(({url})=>{
+    assert.equal(url,pricePath);
+    return batchResponse(group('P1',{CHILD:[{supplierPrice:1200,currencyType:'CNY'}]}),
+      group('P2',{CHILD:[{supplierPrice:3500,currencyType:'CNY'}]}));
+  });
+  const result=await h.run('MONEY',{...scope,rows:[row('P1','CHILD'),row('P2','CHILD')]});
+  assert.equal(result.success,true,result.error);
+  assert.deepEqual(result.rows.map(item=>item.money),[12,35]);
 });
 
 test('MONEY terminates on batch auth, permission, rate limit, store mismatch or worker navigation',async () => {
@@ -176,7 +141,9 @@ test('MONEY terminates on batch auth, permission, rate limit, store mismatch or 
     const h = pageBridge(()=>response);
     const result = await h.run('MONEY',{...scope,rows:[row('P1','A')]});
     assert.equal(result.success,false); assert.match(result.error,pattern);
-    assert.equal(h.requests.length,1);
+    const wasLimited = /限流/.test(result.error);
+    assert.equal(h.requests.length,wasLimited?3:1);
+    if(wasLimited)assert.deepEqual(h.delays,[30000,60000]);
   }
   const moved = pageBridge((_request,page) => {
     page.location = new URL(sellerPage.replace('worker','foreign'));

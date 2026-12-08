@@ -178,6 +178,31 @@ class CollectorControlIsolationTests(unittest.TestCase):
         self.assertTrue(req['command_id'])
         claimed = collector_control.bridge(self.data, client)['command']
         self.assertEqual(claimed['kind'], 'full_sync')
+        self.assertEqual(claimed['stages'], ['products','activities','accelerators','flow'])
+        self.assertEqual(claimed['progress_state']['stage_total'], 4)
+        self.assertIn('0.31.0', claimed['message'])
+
+    def test_new_full_sync_has_six_stages_and_can_retry_only_ads(self):
+        client = {**self.client('chromeclient1', '10001', 'Chrome'), 'version':'0.31.0'}
+        request = collector_control.request(self.data, {'mall_id':'10001', 'task_type':'full_sync'})
+        claimed = collector_control.bridge(self.data, client)['command']
+        self.assertEqual(claimed['id'], request['command_id'])
+        self.assertEqual(claimed['stages'], ['products','activities','accelerators','flow','ads','orders'])
+        self.assertEqual(claimed['progress_state']['stage_total'], 6)
+        collector_control.bridge(self.data, {**client, 'claim':False, 'finished_id':claimed['id'],
+                                              'status':'partial', 'failed_stages':['ads']})
+        retry = collector_control.retry(self.data, {'command_id':claimed['id']})
+        self.assertIsNone(collector_control.bridge(self.data, {**client, 'version':'0.30.1'})['command'])
+        claimed_retry = collector_control.bridge(self.data, client)['command']
+        self.assertEqual(claimed_retry['id'], retry['command_id'])
+        self.assertEqual(claimed_retry['stages'], ['ads'])
+
+    def test_new_client_can_claim_pending_legacy_target_at_full_capability(self):
+        client = {**self.client('chromeclient1', '10001', 'Chrome'), 'version':'0.30.1'}
+        collector_control.bridge(self.data, {**client, 'claim':False})
+        collector_control.request(self.data, {**client, 'task_type':'full_sync'})
+        claimed = collector_control.bridge(self.data, {**client, 'version':'0.31.0'})['command']
+        self.assertEqual(claimed['stages'], ['products','activities','accelerators','flow','ads','orders'])
 
 
 if __name__ == '__main__':

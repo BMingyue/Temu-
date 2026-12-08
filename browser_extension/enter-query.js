@@ -4,7 +4,7 @@
 
   const helpers = {
     actionLabels:new Set(["查询", "搜索"]),
-    extensionRootSelector:"#temuCollectorRoot,#temuKeywordAccelerator,#temu-flow-image-viewer,#temu-embedded-retail-price,#temuQuickNavHost",
+    extensionRootSelector:"#mingyueCollectorRoot,#temuKeywordAccelerator,#mingyue-flow-image-viewer,#temu-embedded-retail-price,#mingyueQuickNavHost",
     normalizeText(value) {
       return String(value || "").replace(/\s+/g, "").trim();
     },
@@ -101,8 +101,8 @@
     module.exports = helpers;
     return;
   }
-  if (window.__temuEnterQueryInstalled) return;
-  window.__temuEnterQueryInstalled = true;
+  if (window.__mingyueEnterQueryInstalled) return;
+  window.__mingyueEnterQueryInstalled = true;
 
   document.addEventListener("keydown", (event) => {
     if (!helpers.shouldHandle(event)) return;

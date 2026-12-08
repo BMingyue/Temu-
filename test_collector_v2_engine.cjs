@@ -16,7 +16,7 @@ function harness({stages=['products','activities'], fails, onStage}={}) {
     alarms:{create(){},onAlarm:{addListener:fn=>alarms.push(fn)}},
     storage:{local:{get:async key=>({[key]:saved[key]}),set:async value=>Object.assign(saved,value)}},
   };
-  const sandbox={chrome,URL,AbortSignal,setTimeout,clearTimeout,setInterval,clearInterval,
+  const sandbox={chrome,URL,AbortSignal,AbortController,setTimeout,clearTimeout,setInterval,clearInterval,
     Date:class extends Date {static now(){return now}},
     wbSellerUrl:url=>url?.startsWith('https://agentseller.temu.com/'),wbProductHelper:()=>false,
     wbSellerMallCookie:async()=> '123',wbBrowserIdentity:async()=>({client_id:'testclient123',browser:'Chrome'}),
@@ -32,8 +32,9 @@ function harness({stages=['products','activities'], fails, onStage}={}) {
   const send=(message,sender)=>{let response;for(const fn of messages)fn(message,sender,r=>{response=r});return response};
   async function tick(_tab,_force,_mall,report,ctx) {
     calls.push(ctx.stage);
-    ctx.worker={id:90};
-    ctx.onWorkerTab(90);
+    const id=['products','activities'].includes(ctx.stage)?90:91;
+    ctx.worker={id};
+    ctx.onWorkerTab(id);
     now+=5000;
     if(onStage)await onStage({ctx,report,send,seller,setCancel:()=>{cancel=true},sandbox});
     ctx.checkCancelled();
@@ -41,7 +42,7 @@ function harness({stages=['products','activities'], fails, onStage}={}) {
     return {finishedAt:now,message:'已保存'+ctx.stage};
   }
   Object.assign(sandbox,{wbProductStatusTick:tick,wbAcceleratorStatusTick:tick,tick,
-    release:async ctx=>{if(ctx.worker)closed.push(ctx.worker.id);ctx.worker=null}});
+    release:async ctx=>{if(ctx.worker)closed.push(ctx.worker.id);ctx.worker=null;ctx.onWorkerTab(null)}});
   vm.runInNewContext(source+'\nwbAutoTick=tick;wbReleaseStageWorker=release;',sandbox);
   async function terminal(){
     for(let i=0;i<100;i++){

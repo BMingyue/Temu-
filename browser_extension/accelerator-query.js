@@ -3,7 +3,7 @@
  * batch is not enabled. Failed or incomplete queries never establish absence. */
 (() => {
   const ORIGIN="https://agentseller-us.temu.com",PATH="/main/flux-analysis";
-  const ENDPOINT="/api/flow/analysis/list",PAGE_SIZE=100,MAX_IDS=20,US_SITE=100;
+  const ENDPOINT="/api/flow/analysis/list",PAGE_SIZE=100,MAX_IDS=40,FALLBACK_IDS=20,US_SITE=100;
   const STATE_RULE="flow_grow_badge_v1";
   const ATTENTION_RULE="temu_native_flow_limit_v1";
   // Historical official flux-analysis enum + its Chinese translation map:
@@ -138,7 +138,7 @@
     };
     assertContext();
     if(!Array.isArray(payload.productIds)||!payload.productIds.length||payload.productIds.length>MAX_IDS){
-      throw Error("加速器每批须提供 1 至 20 个在售商品标识");
+      throw Error(`加速器每批须提供 1 至 ${MAX_IDS} 个在售商品标识`);
     }
     const productIds=[];
     for(const value of payload.productIds){
@@ -148,11 +148,13 @@
       if(!productIds.includes(productId))productIds.push(productId);
     }
     const requested=new Set(productIds);
-    // At most twenty single-site identities fit in one native 100-row page.
-    // A larger total or a partial page invalidates the entire active set.
+    const adaptiveFlowBatch=productIds.length>FALLBACK_IDS;
+    const request=(body,label)=>postFn(ENDPOINT,body,{...headers},{label,adaptiveFlowBatch});
+    const truncated=message=>Object.assign(Error(message),{acceleratorBatchTruncated:true});
+    // One native page must prove the exact active set for every requested SPU.
     // Legacy skcIdsBySpu is accepted but is irrelevant to this badge rule.
     const body={pageSize:PAGE_SIZE,pageNumber:1,timeDimension:1,productIdList:productIds.map(Number),siteIdList:[US_SITE],flowGrowStatus:1};
-    const response=await postFn(ENDPOINT,body,{...headers},{label:"完整加速中标志集合"});
+    const response=await request(body,"完整加速中标志集合");
     assertContext();
     if(!object(response)||response.success!==true)throw Error("加速器原生列表接口未明确返回成功，不能判定未开启");
     const result=response.result;
@@ -165,7 +167,7 @@
     }
     if((Object.hasOwn(result,"pageNumber")&&result.pageNumber!==1)||
        (Object.hasOwn(result,"pageSize")&&result.pageSize!==PAGE_SIZE)){
-      throw Error("加速器原生列表页码或每页条数不匹配");
+      throw truncated("加速器原生列表页码或每页条数不匹配");
     }
     for(const value of [response,result]){
       for(const key of ["mallId","mall_id"]){
@@ -200,7 +202,7 @@
       active.add(productId);
       collectMetrics(productId, item, 1);
     }
-    if(items.length!==total)throw Error("加速器小批列表未读全：已返回 "+items.length+" / "+total+"，不能判定未开启");
+    if(items.length!==total)throw truncated("加速器小批列表未读全：已返回 "+items.length+" / "+total+"，不能判定未开启");
     const fluxSeen=new Set(active);
     const attention=new Map();
     const siteJoinBySpu=new Map();
@@ -212,17 +214,18 @@
       // Read native rows without growing/eligibility/warning filters. Membership
       // in the separate enabled set cannot establish this independent badge.
       const attentionBody={pageSize:PAGE_SIZE,pageNumber:1,timeDimension:1,productIdList:productIds.map(Number),siteIdList:[US_SITE]};
-      const attentionResponse=await postFn(ENDPOINT,attentionBody,{...headers},{label:"商品流量待关注原生标记"});
+      const attentionResponse=await request(attentionBody,"商品流量待关注原生标记");
       assertContext();
       const value=attentionResponse?.result;
       if(!object(attentionResponse)||attentionResponse.success!==true||!object(value)||!Array.isArray(value.pageItems)||!Number.isSafeInteger(value.total)||value.total<0){
         throw Error("流量待关注原生列表未明确成功或缺少有效 pageItems/total，本批未保存");
       }
-      if(value.total>productIds.length||value.pageItems.length!==value.total||value.pageItems.length>PAGE_SIZE){
+      if(value.total>productIds.length||value.pageItems.length>value.total||value.pageItems.length>PAGE_SIZE){
         throw Error("流量待关注原生列表未读全或超出本批分页上界，本批未保存");
       }
+      if(value.pageItems.length<value.total)throw truncated("流量待关注原生列表未读全，本批未保存");
       if((Object.hasOwn(value,"pageNumber")&&value.pageNumber!==1)||(Object.hasOwn(value,"pageSize")&&value.pageSize!==PAGE_SIZE)){
-        throw Error("流量待关注原生列表页码或每页条数不匹配");
+        throw truncated("流量待关注原生列表页码或每页条数不匹配");
       }
       for(const scope of [attentionResponse,value]){
         for(const key of ["mallId","mall_id"]){
@@ -260,15 +263,18 @@
           if(!missing.length)continue;
           let fallbackResponse;
           try{
-            fallbackResponse=await postFn(ENDPOINT,{pageSize:PAGE_SIZE,pageNumber:1,timeDimension:dim,productIdList:missing.map(Number),siteIdList:[US_SITE]},{...headers},{label:dimLabel});
+            fallbackResponse=await request({pageSize:PAGE_SIZE,pageNumber:1,timeDimension:dim,productIdList:missing.map(Number),siteIdList:[US_SITE]},dimLabel);
           }catch(error){
             assertContext();
-            if (error?.authExpired || /未登录|登录.*失效|限流|访问人数过多|店铺不匹配/.test(String(error?.message || error))) throw error;
+            if (error?.authExpired || error?.rateLimited || /未登录|登录.*失效|限流|访问人数过多|店铺不匹配/.test(String(error?.message || error))) throw error;
             continue;
           }
           assertContext();
           const fval=fallbackResponse?.result;
           if(!object(fallbackResponse)||fallbackResponse.success!==true||!object(fval)||!Array.isArray(fval.pageItems))continue;
+          if(adaptiveFlowBatch && Number.isSafeInteger(fval.total) && fval.total>fval.pageItems.length && fval.total<=missing.length){
+            throw truncated(`${dimLabel}未读全，本批未保存`);
+          }
           if(fval.total!==fval.pageItems.length||fval.total>missing.length||
              (Object.hasOwn(fval,"pageNumber")&&fval.pageNumber!==1)||(Object.hasOwn(fval,"pageSize")&&fval.pageSize!==PAGE_SIZE))continue;
           let scopeOk=true;
@@ -342,5 +348,5 @@
   }
   const api={readBatch, extractFlowMetrics};
   if(typeof module!=="undefined"&&module.exports)module.exports=api;
-  else window.TemuAcceleratorQuery=api;
+  else window.MingyueAcceleratorQuery=api;
 })();

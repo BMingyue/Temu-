@@ -6,8 +6,12 @@ function harness(options={}){
  let state={enabled:true,scopes:{},...options.state},changed=false,queries=0,targetReads=0;
  const ids=options.ids||Array.from({length:43},(_,i)=>String(100001+i));
  const tabs=new Map([[1,{id:1,url:'https://agentseller.temu.com/goods/list',status:'complete'}]]);
- const saved=[],created=[],closed=[],calls=[],progress=[],batchDelays=[];
- const context={URL,Date,AbortSignal,crypto:require('node:crypto').webcrypto,setTimeout:(fn,ms)=>{batchDelays.push(ms);fn()},
+ const saved=[],created=[],closed=[],calls=[],progress=[],batchDelays=[],clearedDelays=[];
+ const context={URL,Date,AbortSignal,crypto:require('node:crypto').webcrypto,setTimeout:(fn,ms)=>{
+   batchDelays.push(ms);
+   if(ms===30000 && options.deferBackoff)return ms;
+   fn();
+  },clearTimeout:ms=>clearedDelays.push(ms),
   WORKBENCH_CONFIG:{api:'http://127.0.0.1:18769'},wbBridgeFetch:async url=>{
    targetReads++;assert.match(url,/accelerator-targets\?mall_id=123$/);
    return {ok:!options.targetError,json:async()=>options.targetError?{error:'缺少完整在售快照'}:{success:true,mallId:'123',complete:true,
@@ -15,7 +19,7 @@ function harness(options={}){
   },
   wbAutoRunning:false,wbSellerUrl:url=>/^https:\/\/agentseller(?:-us)?\.temu\.com\//.test(url),
   wbManualTaskBusy:task=>task?.status==='running',wbSellerIdentity:async()=>({current_mall_id:changed?'999':'123',store_name:'shop'}),
-  wbAutoRead:async()=>structuredClone(state),wbAutoWrite:async patch=>{state={...state,...patch}},
+  wbAutoRead:async()=>structuredClone(state),wbAutoWrite:async patch=>{state={...state,...(typeof patch==='function'?patch(state):patch)}},
   wbEnqueue:async value=>saved.push(value),wbFlush:async()=>({pending:options.pending||0}),
   wbAutoCall:async(id,command,payload)=>{
    calls.push({id,command,payload});
@@ -23,6 +27,7 @@ function harness(options={}){
    assert.equal(command,'ACCELERATORS_QUERY','DOM-pagination commands must never be used');
    assert.deepEqual(Object.keys(payload.skcIdsBySpu),Array.from(payload.productIds));
    queries++;
+   if(options.retryFlag && queries===1)throw Object.assign(Error('Temu 流量列表降级'),{[options.retryFlag]:true});
    if(options.queryError&&queries===options.queryError)throw Error('原生查询失败');
    if(options.switchShop)changed=true;
    const rows=payload.productIds.filter(id=>id!==options.missing).map((id,index)=>({...row(id,options.unknown===id?'unknown':options.allDisabled||index%2?'disabled':'enabled'),
@@ -46,15 +51,16 @@ function harness(options={}){
  });
  context.wbCheckTabAuth=async()=>{};
  vm.createContext(context);require('./test_fixtures/collector-worker.cjs').loadWorkerFunctions(context);vm.runInContext(source+';globalThis.tick=wbAcceleratorStatusTick;',context);
- return {run:(force=true,mall='123')=>context.tick(tabs.get(1),force,mall,message=>progress.push(message)),saved,created,closed,calls,context,read:()=>state,progress,batchDelays};
+ return {run:(force=true,mall='123',stages)=>context.tick(tabs.get(1),force,mall,message=>progress.push(message),stages),
+  saved,created,closed,calls,context,read:()=>state,progress,batchDelays,clearedDelays};
 }
 test('queries every on-sale SPU with a complete badge-rule result in bounded native batches',async()=>{
  const h=harness();await h.run();assert.equal(h.read().acceleratorError,'');
  assert.equal(h.created.length,1);assert.equal(h.created[0].active,false);assert.deepEqual(h.closed,[2]);
  const calls=h.calls.filter(c=>c.command==='ACCELERATORS_QUERY');
- assert.deepEqual(calls.map(c=>c.payload.productIds.length),[20,20,3]);
- assert.deepEqual(h.batchDelays,[350,350]);
- assert.ok(calls.every(c=>c.payload.includeSiteJoinFallback===true && !Object.hasOwn(c.payload,'includeRealtimeFlow')));
+ assert.deepEqual(calls.map(c=>c.payload.productIds.length),[40,3]);
+ assert.deepEqual(h.batchDelays,[200]);
+ assert.ok(calls.every(c=>c.payload.includeSiteJoinFallback===true && c.payload.includeRealtimeFlow===false));
  assert.equal(new Set(calls.flatMap(c=>c.payload.productIds)).size,43);
  assert.equal(h.saved.length,1);assert.equal(h.read().acceleratorResult.targetCount,43);
  assert.equal(h.read().acceleratorResult.enabled+h.read().acceleratorResult.disabled,43);
@@ -63,6 +69,33 @@ test('queries every on-sale SPU with a complete badge-rule result in bounded nat
  assert.ok(h.saved.every(item=>item.body.crawl_result.state_rule===STATE_RULE));
  assert.deepEqual(h.saved.map(item=>[item.body.crawl_result.raw_count,item.body.crawl_result.total]),[[22,22]]);
  assert.ok(h.read().acceleratorFinishedAt);assert.equal(h.context.wbAutoRunning,false);
+});
+test('truncated or throttled 40-product reads downgrade to 20 and retry the same targets',async()=>{
+ for(const [retryFlag,backoff] of [['acceleratorBatchTruncated',200],['rateLimited',30000]]){
+  const h=harness({retryFlag});
+  await h.run();
+  assert.equal(h.read().acceleratorError,'');
+  const calls=h.calls.filter(call=>call.command==='ACCELERATORS_QUERY');
+  assert.deepEqual(calls.map(call=>call.payload.productIds.length),[40,20,20,3]);
+  assert.deepEqual(h.batchDelays,[backoff,200,200]);
+  assert.deepEqual(Array.from(calls[0].payload.productIds),calls.slice(1,3).flatMap(call=>Array.from(call.payload.productIds)));
+  assert.equal(h.saved.length,1);
+  assert.equal(h.saved[0].body.rows.length,43);
+  assert.equal(new Set(h.saved[0].body.rows.map(row=>row.spuId)).size,43);
+ }
+});
+test('shared cancellation interrupts accelerator backoff before it schedules another request',async()=>{
+ const h=harness({retryFlag:'rateLimited',deferBackoff:true});
+ const controller=new AbortController();
+ const result=h.run(true,'123',{signal:controller.signal,cancelled:()=>controller.signal.aborted,
+  checkCancelled:()=>controller.signal.throwIfAborted()});
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(h.batchDelays,[30000]);
+ controller.abort(Error('用户已取消采集'));
+ assert.match((await result).error,/取消/);
+ assert.deepEqual(h.clearedDelays,[30000]);
+ assert.equal(h.calls.filter(call=>call.command==='ACCELERATORS_QUERY').length,1);
+ assert.equal(h.saved.length,0);
 });
 test('attention is requested and uploaded with the same existing switch rows and parser proof',async()=>{
  const h=harness({ids:['100001','100002'],attention:true,queryReply:{trafficAttentionRule:'temu_native_flow_limit_v1',trafficAttentionRows:2,trafficAttentionKnown:2}});
@@ -150,13 +183,13 @@ test('inconsistent active totals or returned-row statistics cannot certify an en
  }
 });
 test('later batch errors preserve prior observations and do not mark a complete scan',async()=>{
- const h=harness({ids:Array.from({length:125},(_,i)=>String(100001+i)),queryError:7});await h.run();assert.equal(h.saved.length,1);assert.equal(h.saved[0].body.rows.length,100);
+ const h=harness({ids:Array.from({length:245},(_,i)=>String(100001+i)),queryError:7});await h.run();assert.equal(h.saved.length,1);assert.equal(h.saved[0].body.rows.length,200);
  assert.match(h.read().acceleratorError,/原生查询失败/);assert.equal(h.read().acceleratorFinishedAt,undefined);
 });
 test('a later incomplete badge result preserves earlier uploads without filling the missing product as disabled',async()=>{
- const h=harness({ids:Array.from({length:125},(_,i)=>String(100001+i)),missing:'100101'});await h.run();
- assert.equal(h.saved.length,1);assert.equal(h.saved[0].body.rows.length,100);
- assert.equal(h.saved.flatMap(item=>item.body.rows).some(row=>row.spuId==='100101'),false);
+ const h=harness({ids:Array.from({length:245},(_,i)=>String(100001+i)),missing:'100201'});await h.run();
+ assert.equal(h.saved.length,1);assert.equal(h.saved[0].body.rows.length,200);
+ assert.equal(h.saved.flatMap(item=>item.body.rows).some(row=>row.spuId==='100201'),false);
  assert.ok(h.read().acceleratorError);assert.equal(h.read().acceleratorFinishedAt,undefined);
 });
 test('catalog changed while querying invalidates whole-catalog success without deleting observations',async()=>{

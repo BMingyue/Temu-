@@ -11,6 +11,27 @@ WARNING_TEXT = '当前价格低于店铺预设'
 
 
 class ExtensionPackageTests(unittest.TestCase):
+    def test_0310_packages_keep_the_collector_bridges_in_their_own_worlds(self):
+        source = ROOT / 'browser_extension'
+        self.assertGreaterEqual(tuple(map(int, VERSION.split('.'))), (0, 31, 0))
+        for browser, suffix in [('chrome', 'zip'), ('edge', 'zip'), ('firefox', 'xpi')]:
+            with self.subTest(browser=browser), zipfile.ZipFile(
+                    RELEASE / f'Temu-data-collector-{browser}-{VERSION}.{suffix}') as archive:
+                self.assertIsNone(archive.testzip())
+                manifest = json.loads(archive.read('manifest.json'))
+                self.assertEqual(manifest['version'], VERSION)
+                main = next(entry for entry in manifest['content_scripts'] if 'page-bridge.js' in entry['js'])
+                panel = next(entry for entry in manifest['content_scripts'] if 'sidepanel.js' in entry['js'])
+                local_web = next(entry for entry in manifest['content_scripts'] if 'workbench-web-bridge.js' in entry['js'])
+                self.assertEqual(main['world'], 'MAIN')
+                self.assertEqual(main['run_at'], 'document_start')
+                self.assertEqual(panel.get('world', 'ISOLATED'), 'ISOLATED')
+                self.assertIn('collector.css', panel['css'])
+                self.assertEqual(local_web['matches'], ['http://127.0.0.1:5173/*'])
+                for name in ('collector.css', 'flow-gallery.js', 'promotion-audit.js', 'enter-query.js',
+                             'quick-nav.js', 'image-hover-download.js', 'popup.js'):
+                    self.assertEqual(archive.read(name), (source / name).read_bytes())
+
     def test_price_review_content_script_and_bridge_match_in_every_package(self):
         source = ROOT / 'browser_extension'
         for browser, suffix in [('chrome', 'zip'), ('edge', 'zip'), ('firefox', 'xpi')]:

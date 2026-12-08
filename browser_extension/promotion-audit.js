@@ -345,6 +345,6 @@
     return plans;
   }
   const api = {catalogProduct,productIssues,activeActivityIssues,activityFitsAccelerator,qualifyingOnlineActivity,minimumAcceleratorPrice,lowestActivityPrices,flowState,candidates,evaluateMatch,report,groupSpuPlans,acceleratorExecutionPlans};
-  root.TemuPromotionAudit = api;
+  root.MingyuePromotionAudit = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);
