@@ -293,11 +293,12 @@ async function wbWaitForTabReady(tabId,timeout=10000,track){
  while(Date.now()<deadline){
   const tab=await chrome.tabs.get(tabId).catch(()=>null);
   if(!tab)throw Error(`No tab with id: ${tabId}.`);
-  track?.checkCancelled();
+  track?.checkCancelled?.();
   await wbCheckTabAuth(tab);
   if(tab.status!=='loading')return tab;
   await wbTabMessageSleep(250);
  }
+ track?.checkCancelled?.();
  const tab=await chrome.tabs.get(tabId);
  await wbCheckTabAuth(tab);
  return tab;
@@ -477,7 +478,7 @@ async function wbAutoTick(tab,force=false,expectedMall="",onProgress=async()=>{}
   const job='FLOW-'+Date.now()+'-'+mall.slice(-4);
   await wbAutoWrite({job,lastAutoStage:'flow',message:`${shop.name}：正在后台静默采集流量`,startedAt:Date.now()});
   const worker=await wbStageWorker(context,WB_US_SELLER_ORIGIN,'/main/flux-analysis','wb_auto_flow',mall,tab);
-  await wbProductGuard(worker.id,mall,shop.name,{sourceOrigin:new URL(tab.url).origin});
+  await wbProductGuard(worker.id,mall,shop.name,{sourceOrigin:new URL(tab.url).origin,track:context});
   const guardTarget=async()=>{
    const checked=await wbCheckWorker(worker,context);
    const current=new URL(checked?.url||'about:blank');
@@ -656,7 +657,7 @@ async function wbOrdersTick(sourceTab,force=false,expectedMall='',onProgress=asy
    run.orderProgress=data=>({...counts(),items_total:Math.max(expectedRows,savedRows+(data.stage==='orders'?Number(data.rows)||0:0))});
    await progress('待采订单 '+totalDays+' 天，正在验证店铺');
    const worker=await wbStageWorker(run,WB_US_SELLER_ORIGIN,WB_ORDER_PATH,'wb_auto_orders',mall,sourceTab);
-   await wbProductGuard(worker.id,mall,storeName,{sourceOrigin:new URL(sourceTab.url).origin});
+   await wbProductGuard(worker.id,mall,storeName,{sourceOrigin:new URL(sourceTab.url).origin,track:run});
    for(const days of batches){
     const start=days[0],end=days.at(-1);
     await guard(worker);
@@ -1045,10 +1046,43 @@ if(chrome.alarms) {
 let wbControlPolling=false;
 let wbControlPollInFlight=null;
 const WB_FINISH_RECEIPT='workbench.collector.terminal.v2';
+const WB_ACTIVE_COMMAND_KEY='workbench.collector.active.v1';
+let wbRecoveryInFlight=null;
+function wbStorageRemove(key){
+ const storage=chrome.storage.local;
+ return typeof storage.remove==='function' ? storage.remove(key) : storage.set({[key]:null});
+}
 async function wbControlPost(body){
  const r=await wbBridgeFetch(WORKBENCH_CONFIG.api+'/api/bridge/collector-control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({version:chrome.runtime.getManifest().version,...body}),signal:AbortSignal.timeout(5000)});
  if(!r.ok)throw Error('本地采集控制连接失败');return r.json();
 }
+async function wbReportCommandFinish(receipt){
+ try{await wbControlPost(receipt)}
+ catch{await chrome.storage.local.set({[WB_FINISH_RECEIPT]:receipt})}
+}
+async function wbRecoverInterruptedCommand(){
+ if((typeof wbActiveCommand!=='undefined'&&wbActiveCommand)||wbControlPolling||wbAutoRunning)return;
+ if(wbRecoveryInFlight)return wbRecoveryInFlight;
+ wbRecoveryInFlight=(async()=>{
+  const active=(await chrome.storage.local.get(WB_ACTIVE_COMMAND_KEY))[WB_ACTIVE_COMMAND_KEY];
+  if(active?.id){
+   const receipt=(await chrome.storage.local.get(WB_FINISH_RECEIPT))[WB_FINISH_RECEIPT];
+   if(receipt?.finished_id!==active.id){
+    if(receipt?.finished_id){
+     await wbControlPost(receipt);
+     await wbStorageRemove(WB_FINISH_RECEIPT);
+    }
+    await wbReportCommandFinish({...active.context,claim:false,finished_id:active.id,status:'failed',
+     error:'浏览器插件已重启，上次未完成的采集已自动中断，可重新采集'});
+   }
+   await wbStorageRemove(WB_ACTIVE_COMMAND_KEY);
+  }
+  await wbAutoWrite(state=>/^(?:[^：]*：)?(?:正在采集|正在识别|正在后台静默采集|正在静默核对|正在验证)/.test(state.message)
+   ? {message:'插件已重连，静默自动采集已就绪'} : null);
+ })().finally(()=>{wbRecoveryInFlight=null});
+ return wbRecoveryInFlight;
+}
+globalThis.wbRecoverInterruptedCommand=wbRecoverInterruptedCommand;
 const wbAuthStateFields=state=>({
  auth_paused:state.authPaused===true,
  auth_paused_at:Number(state.authPausedAt||0),
@@ -1145,6 +1179,7 @@ async function wbDueStages(group,tab,mall,state){
  return [];
 }
 async function wbControlPoll(tab, backgroundIdentity=null, scheduleGroup=null){
+ await wbRecoverInterruptedCommand().catch(()=>{});
  let status=await wbAutoRead();
  if(!status.authPaused&&globalThis.wbAuthUrl?.(tab?.url)&&!wbProductHelper(tab)){
   await wbTripAuthPause(WB_AUTH_REQUIRED,tab.url);
@@ -1182,7 +1217,7 @@ async function wbControlPoll(tab, backgroundIdentity=null, scheduleGroup=null){
    const receipt=(await chrome.storage.local.get(WB_FINISH_RECEIPT))[WB_FINISH_RECEIPT];
    if(receipt?.finished_id){
     await wbControlPost(receipt);
-    await chrome.storage.local.remove(WB_FINISH_RECEIPT);
+    await wbStorageRemove(WB_FINISH_RECEIPT);
    }
    await globalThis.wbTrafficReady?.catch?.(()=>{});
    let status=await wbAutoRead();
@@ -1202,7 +1237,7 @@ async function wbControlPoll(tab, backgroundIdentity=null, scheduleGroup=null){
    if(status.authPaused){await wbReportAuthPause(status).catch(()=>{});return {pending:false,skipped:true}}
    context={client_id:browser.client_id,browser:browser.browser,mall_id:mall,store_name:name,auto_state};
    const canClaim=!blocked&&!wbAuthPausePending&&/^\d+$/.test(mall);
-   let response=await wbControlPost({...context,claim:canClaim,blocked_reason:blocked,message:blocked||auto_state.product_error||status.error||status.message||'静默自动采集已连接'});
+   let response=await wbControlPost({...context,claim:canClaim,active_command_id:'',blocked_reason:blocked,message:blocked||auto_state.product_error||status.error||status.message||'静默自动采集已连接'});
    const policy=response.auto_policy;
    if(policy&&Number(policy.revision||0)>Number(status.policyRevision||0)){
     await wbApplyAutoPolicy(policy);
@@ -1217,20 +1252,21 @@ async function wbControlPoll(tab, backgroundIdentity=null, scheduleGroup=null){
     if(stages.length){
      scheduleAttempted=true;
      // A manual request received since the previous poll wins this claim too.
-     response=await wbControlPost({...context,claim:true,scheduled_stages:stages});
+     response=await wbControlPost({...context,claim:true,active_command_id:'',scheduled_stages:stages});
     }
    }
    command=response.command;
    let stopped=false;
    if(command){
+    await chrome.storage.local.set({[WB_ACTIVE_COMMAND_KEY]:{id:command.id,context}});
     const result=await wbExecuteCommand(tab,command,context,identity);
     const finalStatus=await wbAutoRead();
     stopped=result.stopped || finalStatus.authPaused;
     const receipt={...context,...result,claim:false,finished_id:command.id,
      auto_state:await wbControlAutoState(finalStatus,mall)};
     // Retry this exact terminal receipt if the local service briefly disconnects.
-    try{await wbControlPost(receipt)}
-    catch{await chrome.storage.local.set({[WB_FINISH_RECEIPT]:receipt})}
+    await wbReportCommandFinish(receipt);
+    await wbStorageRemove(WB_ACTIVE_COMMAND_KEY);
     if(command.kind==='full_sync'&&!stopped&&['finished','partial'].includes(result.status)){
      await globalThis.wbCollectSidebarAlerts?.(tab,identity).catch(()=>{});
     }
@@ -1247,8 +1283,8 @@ async function wbControlPoll(tab, backgroundIdentity=null, scheduleGroup=null){
    if(command&&context){
     const receipt={...context,claim:false,finished_id:command.id,error:message,
      auto_state:{...context.auto_state,...wbAuthStateFields(await wbAutoRead())}};
-    try{await wbControlPost(receipt)}
-    catch{await chrome.storage.local.set({[WB_FINISH_RECEIPT]:receipt})}
+    await wbReportCommandFinish(receipt);
+    await wbStorageRemove(WB_ACTIVE_COMMAND_KEY);
    }
    await wbAutoWrite({controlError:message}).catch(()=>{});
    // A lost response after a schedule claim may already represent a running

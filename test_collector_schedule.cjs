@@ -60,7 +60,12 @@ function scheduledControlHarness({loseClaim=false, terminal}={}){
   acceleratorMallId:'123',acceleratorRetryAt:now+180000,
   scopes:{'agentseller.temu.com:123':{productsUpdatedAt:now,activitiesUpdatedAt:0},
    'https://agentseller-us.temu.com:123':{updatedAt:now},'https://ads.temu.com:123':{adsFinishedAt:now}}};
- const chrome={runtime:{onMessage:{addListener(){}}},storage:{local:{get:async()=>({}),remove:async()=>{}}}};
+ const storage={};
+ const chrome={runtime:{onMessage:{addListener(){}}},storage:{local:{
+  get:async key=>({[key]:storage[key]}),
+  set:async patch=>Object.assign(storage,patch),
+  remove:async key=>{delete storage[key]},
+ }}};
  const context={chrome,Date,URL,AbortController,setInterval,clearInterval,calls,collections,state,
   wbSellerUrl:()=>true,wbProductHelper:()=>false,wbBrowserIdentity:async()=>({client_id:'browser_001',browser:'Chrome'}),
   wbAcceleratorStatusTick:async()=>{throw Error('accelerator is in backoff')},
@@ -100,6 +105,7 @@ test('V2 schedules only due stages through the shared command and progress path'
  await context.collect(tab);
  assert.deepEqual(collections,['activities']);
  assert.deepEqual(calls.filter(call=>call.scheduled_stages).map(call=>call.scheduled_stages),[['activities']]);
+ assert.equal(calls.find(call=>call.scheduled_stages).active_command_id,'');
  const finish=calls.find(call=>call.finished_id);
  assert.equal(finish.status,'finished');
  assert.ok(calls.some(call=>call.progress_id==='cycle' && call.progress_state.stage_key==='activities'));

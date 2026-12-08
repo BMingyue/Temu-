@@ -14,11 +14,12 @@ const wbProductHelper = tab => {
     return ["wb_product_status","wb_auto_flow","wb_auto_ads","wb_auto_orders","wb_accelerator_status","wb_daily_audit","wb_schedule"].some(key=>url.searchParams.has(key));
   } catch { return false; }
 };
-async function wbProductGuard(tabId, mall, name, {sourceOrigin} = {}) {
+async function wbProductGuard(tabId, mall, name, {sourceOrigin, track} = {}) {
   let tab, identity;
   for (let attempt = 0; attempt < 3; attempt++) {
     if (attempt) await new Promise(resolve => setTimeout(resolve,350));
-    tab = await wbWaitForTabReady(tabId,10000);
+    track?.checkCancelled?.();
+    tab = await wbWaitForTabReady(tabId,10000,track);
     if (!wbSellerUrl(tab.url)) throw Error("商品同步页面离开商家后台，已停止");
     identity = await wbCollectionIdentity(tab,false,{allowLoading:true});
     if (identity) break;
@@ -35,7 +36,8 @@ async function wbProductGuard(tabId, mall, name, {sourceOrigin} = {}) {
   const checked = await wbAutoCall(tabId, "VERIFY_SELLER_SHOP", {mallId:mall,name},
     {readyTimeout:tab.status === "loading" ? 0 : 10000});
   if (checked.matches !== true) throw Error("店铺正在切换或身份未确认，本批不保存");
-  const current = await wbWaitForTabReady(tabId,0);
+  track?.checkCancelled?.();
+  const current = await wbWaitForTabReady(tabId,0,track);
   if (current.url !== tab.url || (current.pendingUrl && current.pendingUrl !== tab.url)) {
     throw Error("商品同步页面已变化，本批不保存");
   }
@@ -168,7 +170,7 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
     const worker=await wbStageWorker(context,origin,"/goods/list","wb_product_status",mall,sourceTab);
     const ownTabId=worker.id;
     const urlFor=path=>origin+path+"?wb_product_status="+worker.marker;
-    await wbProductGuard(ownTabId,mall,identity.store_name || "",{sourceOrigin});
+    await wbProductGuard(ownTabId,mall,identity.store_name || "",{sourceOrigin,track:context});
     await wbAutoWrite(status=>({productMallId:mall,
       ...(status.productMallId!==mall&&status.productFinishedAt?{productFinishedAt:0}:{}),
       productStartedAt:Date.now(),lastAutoStage:"products",productError:"",error:""}));
@@ -193,7 +195,8 @@ async function wbProductStatusTick(sourceTab, force=false, expectedMall="", onPr
              /mallid|店铺|权限|访问人数|429|繁忙|验证|取消/i.test(String(error.message)))throw error;
           await wbCheckWorker(worker,context);
           await chrome.tabs.update(ownTabId,{url:urlFor(path),active:false});
-          await wbProductWait(ownTabId,urlFor(path),{sourceOrigin,crossOriginGraceMs:8000});
+          await wbProductWait(ownTabId,urlFor(path),{sourceOrigin,crossOriginGraceMs:8000,
+            checkCancelled:context.checkCancelled});
           readyTab=await wbCheckWorker(worker,context);
           result=await read();
         }
@@ -364,7 +367,7 @@ async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", 
       const worker=await wbStageWorker(context,WB_US_SELLER_ORIGIN,"/main/flux-analysis","wb_accelerator_status",mall,sourceTab);
       ownTabId=worker.id;
       marker=worker.marker;
-      await wbProductGuard(ownTabId,mall,identity.store_name||"",{sourceOrigin:new URL(sourceTab.url).origin});
+      await wbProductGuard(ownTabId,mall,identity.store_name||"",{sourceOrigin:new URL(sourceTab.url).origin,track:context});
     }
     const guard=async()=>{
       context.checkCancelled?.();

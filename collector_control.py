@@ -195,7 +195,8 @@ def command_run(command, state):
         'created_at': command['created'], 'startedAt': command.get('started'), 'endedAt': command.get('finished'),
         'updated_at': command.get('finished') or command.get('updated_at') or command.get('started') or command['created'],
         'status': command['status'], 'message': command.get('message',''), 'progress': progress['percent'],
-        **{key: command[key] for key in ('start_date', 'end_date') if key in command},
+        **{key: command[key] for key in ('start_date', 'end_date', 'cancel_requested_at', 'last_progress_at')
+           if key in command},
         'progress_state': progress, 'cancel_requested': progress['cancel_requested'], 'failed_stages': progress['failed_stages'],
     }
 
@@ -227,9 +228,23 @@ def read(data):
             else:
                 client['online'] = age <= 120
         for command in state['commands']:
-            stamp = command.get('updated_at') if command['status']=='running' else None
-            if command['status'] in LIVE and age_seconds(stamp or command.get('started') or command['created']) > 1800:
-                finish(command, 'failed', '等待或执行超过 30 分钟，请检查插件并重新同步')
+            stamp = command.get('started') or command['created']
+            timeout = 1800
+            timeout_message = '等待或执行超过 30 分钟，请检查插件并重新同步'
+            if command['status'] == 'running':
+                stamp = command.get('updated_at') or stamp
+                if command.get('cancel_requested'):
+                    cancel_stamp = command.get('cancel_requested_at') or stamp
+                    if age_seconds(cancel_stamp) > 20:
+                        finish(command, 'cancelled', '插件未及时响应取消请求，已自动中止采集任务')
+                    continue
+                stamp = command.get('last_progress_at') or stamp
+                claimed_ver = command.get('claimed_version') or state['clients'].get(command.get('claimed_by', ''), {}).get('version')
+                if version_at_least(claimed_ver, (0,24,0)):
+                    timeout = 180
+                    timeout_message = '采集任务超过 3 分钟未收到插件进度更新，已自动中止，请重新采集'
+            if command['status'] in LIVE and age_seconds(stamp) > timeout:
+                finish(command, 'failed', timeout_message)
             if command['status'] == 'queued' and command.get('target_client'):
                 target = state['clients'].get(command['target_client'], {})
                 if not target.get('online') or target.get('mall_id') != command['mall_id']:
@@ -396,7 +411,13 @@ def cancel(data, body):
             if command['status']=='queued':
                 finish(command, 'cancelled', '已取消排队中的采集任务')
             else:
-                command.update(message='已请求取消，正在等待插件停止采集', updated_at=now())
+                command.setdefault('cancel_requested_at', now())
+                if body.get('force') is True:
+                    finish(command, 'cancelled', '已强制停止采集任务')
+                elif not state['clients'].get(command.get('claimed_by', ''), {}).get('online'):
+                    finish(command, 'cancelled', '插件当前离线，已直接取消采集任务')
+                else:
+                    command['message'] = '已请求取消，正在等待插件停止采集'
             write(data, state)
         return {'command_id':command['id'], 'status':command['status'], 'message':command['message'],
                 'cancel_requested':bool(command.get('cancel_requested'))}
@@ -522,6 +543,7 @@ def claim_command(command, identity):
         command['progress_state'] = initial_progress(keys)
         command['stages'] = keys.copy()
     command.update(status='running', started=identity['at'], updated_at=identity['at'],
+                   last_progress_at=identity['at'], claimed_version=identity['version'],
                    claimed_by=identity['client_id'], claimed_browser=identity['browser'],
                    store_name=identity['store_name'],
                    message=f'{identity["browser"] or "浏览器"} 已领取采集任务，正在静默检查 {identity["store_name"] or identity["mall_id"]}'
@@ -546,32 +568,58 @@ def bridge(data, body):
         state['heartbeat'] = identity
         command = None
         cancel_requested = False
+        progress_id = body.get('progress_id')
+        finished_id = body.get('finished_id')
         for item in state['commands']:
-            if item['mall_id']!=mall:
+            if item.get('claimed_by') != client_id:
                 continue
-            if item['status']=='running' and item.get('claimed_by')==client_id:
-                if item['id']==body.get('finished_id'):
+            if item['status'] == 'cancelled' and item['mall_id'] == mall and item['id'] == progress_id:
+                # The worker may still be running when the server forces cancellation.
+                cancel_requested = True
+            if item['status'] != 'running':
+                continue
+            if item['id'] in (progress_id, finished_id):
+                if item['mall_id'] != mall:
+                    continue
+                if item['id'] == finished_id:
                     status = body.get('status')
                     if status not in TERMINAL:
                         status = 'failed' if body.get('error') else 'finished'
                     apply_progress(item, body)
                     finish(item, status, str(body.get('error') or message or '采集完成')[:500])
-                elif item['id']==body.get('progress_id'):
+                else:
                     apply_progress(item, body)
-                    item.update(message=message or item['message'], updated_at=identity['at'])
-                if item['status']=='running':
-                    cancel_requested = bool(item.get('cancel_requested'))
+                    item.update(message=message or item['message'], updated_at=identity['at'],
+                                last_progress_at=identity['at'])
+            else:
+                declared_idle = 'active_command_id' in body and str(body.get('active_command_id') or '') != item['id']
+                legacy_poll = (body.get('claim') is True
+                               and not any(key in body for key in ('active_command_id', 'progress_id', 'finished_id')))
+                stamp = item.get('last_progress_at') or item.get('updated_at') or item.get('started') or item['created']
+                if declared_idle or (legacy_poll and (item.get('cancel_requested') or age_seconds(stamp) >= 15)):
+                    if item.get('cancel_requested'):
+                        finish(item, 'cancelled', '插件已重新连接，已自动取消中断的采集任务')
+                    else:
+                        finish(item, 'failed', '浏览器插件已重启或连接重置，上次未完成的采集已自动中止，可重新采集')
+            if item['status'] == 'running' and item['mall_id'] == mall and item.get('cancel_requested'):
+                cancel_requested = True
+        can_claim = (body.get('claim') and not client['auto_state'].get('auth_paused')
+                     and not any(item['status'] == 'running' and (item['mall_id'] == mall or item.get('claimed_by') == client_id)
+                                 for item in state['commands']))
+        for item in state['commands']:
+            if item['mall_id'] != mall:
+                continue
             if item['status']!='queued' or (item.get('target_client') and item['target_client']!=client_id):
                 continue
             if not compatible(item, identity['version']):
                 continue
             if body.get('blocked_reason') and not body.get('claim'):
                 item.update(message=str(body['blocked_reason'])[:500], updated_at=identity['at'])
-            elif (body.get('claim') and command is None and not client['auto_state'].get('auth_paused')
-                  and not any(other['status']=='running' and other['mall_id']==mall for other in state['commands'])):
+            elif can_claim:
                 claim_command(item, identity)
                 command = item
-        if command is None and body.get('claim') is True and not body.get('blocked_reason') and body.get('scheduled_stages'):
+                break
+        if command is None and can_claim and body.get('claim') is True and not body.get('blocked_reason') and body.get('scheduled_stages'):
             command = scheduled_command(state, identity, client, body['scheduled_stages'])
             if command:
                 claim_command(command, identity)

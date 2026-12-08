@@ -26,13 +26,21 @@ async function wbCleanOrphanHelperTabs() {
     }
   } catch {}
 }
+async function wbRecoverCollectorOnStartup() {
+  await wbCleanOrphanHelperTabs().catch(() => {});
+  globalThis.wbRecoverInterruptedCommand?.().catch(() => {});
+}
 wbReconnectLocalWebBridges().catch(() => {});
-if (globalThis.wbCleanSilentOrphanTabs || globalThis.wbCleanTrafficOrphanTabs || globalThis.wbCleanDelistingOrphanTabs) wbCleanOrphanHelperTabs().catch(() => {});
-chrome.runtime.onStartup?.addListener(() => { wbReconnectLocalWebBridges().catch(() => {}); wbCleanOrphanHelperTabs().catch(() => {}); });
+if (globalThis.wbCleanSilentOrphanTabs || globalThis.wbCleanTrafficOrphanTabs || globalThis.wbCleanDelistingOrphanTabs ||
+    globalThis.wbRecoverInterruptedCommand) void wbRecoverCollectorOnStartup();
+chrome.runtime.onStartup?.addListener(() => {
+  wbReconnectLocalWebBridges().catch(() => {});
+  void wbRecoverCollectorOnStartup();
+});
 
 chrome.runtime.onInstalled.addListener(async () => {
   await wbReconnectLocalWebBridges().catch(() => {});
-  await wbCleanOrphanHelperTabs().catch(() => {});
+  void wbRecoverCollectorOnStartup();
 });
 
 const capturedRequests = new Map();

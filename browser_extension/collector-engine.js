@@ -13,7 +13,12 @@ const wbCommandStages = {
 const wbCollectorTracks = [['products','activities'], ['flow','accelerators'], ['orders'], ['ads'], ['daily_audit']];
 let wbActiveCommand = null;
 
-async function wbExecuteCommand(tab, command, context, identity) {
+function wbExecuteCommand(tab, command, context, identity) {
+  const run = () => wbRunCommand(tab, command, context, identity);
+  return typeof wbWithKeepAlive === 'function' ? wbWithKeepAlive(run) : run();
+}
+
+async function wbRunCommand(tab, command, context, identity) {
   const allowed = wbCommandStages[command.kind];
   const keys = command.stages?.length ? command.stages : allowed;
   if (!allowed || !keys?.length || new Set(keys).size !== keys.length || keys.some(key => !allowed.includes(key)) ||
@@ -84,7 +89,7 @@ async function wbExecuteCommand(tab, command, context, identity) {
     queue = queue.then(async () => {
       pending = false;
       const display = updateClock();
-      const result = await wbControlPost({...context, claim:false, progress_id:command.id,
+      const result = await wbControlPost({...context, claim:false, progress_id:command.id, active_command_id:command.id,
         message:display?.summary, progress_state:state});
       if (result.cancel_requested) abort('用户已取消采集',true);
     }).catch(() => {}); // The next heartbeat sends the latest stage snapshots.
@@ -101,6 +106,7 @@ async function wbExecuteCommand(tab, command, context, identity) {
     return publish();
   }
   const active = {
+    commandId:command.id,
     heartbeat:() => pending ? queue : publish(true),
     abortAuth:() => abort(WB_AUTH_REQUIRED),
     progress(id, data) {

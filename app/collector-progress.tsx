@@ -1,6 +1,6 @@
 'use client';
 
-import {type CSSProperties, useSyncExternalStore, useState} from 'react';
+import {type CSSProperties, useEffect, useSyncExternalStore, useState} from 'react';
 import {Button} from '@/components/ui/button';
 import {MingyueNumber, mingyueToast} from './mingyue-motion';
 
@@ -144,6 +144,9 @@ const duration = (seconds: number) => seconds < 60 ? Math.round(seconds)+' 秒' 
 export default function CollectorProgress({task}: {task:Row}) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [cancelClick, setCancelClick] = useState<{id: string; at: number}>();
+  const [, setCancelClock] = useState(0);
+  const commandId = task.command_id || task.id;
   const progress = task.progress_state || {};
   const percent = collectionPercent(task);
   const stages:Row[] = progress.stages || [];
@@ -152,17 +155,30 @@ export default function CollectorProgress({task}: {task:Row}) {
   const parallel = task.status === 'running' && runningStages.length > 1;
   const running = isCollecting(task);
   const retry = ['partial','failed'].includes(task.status);
-  const cancelling = progress.cancel_requested || task.cancel_requested;
-  async function act(action: 'retry'|'cancel') {
+  const cancelling = task.status === 'running' && Boolean(progress.cancel_requested || task.cancel_requested);
+  useEffect(() => {
+    if (!cancelling) return;
+    const timer = setInterval(() => setCancelClock(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [cancelling, commandId]);
+  const cancelStamp = Date.parse(task.cancel_requested_at) ||
+    (cancelClick && cancelClick.id === commandId ? cancelClick.at : Date.parse(task.updated_at));
+  const canForceStop = cancelling && Date.now() - cancelStamp >= 8000;
+  const awaitingProgress = task.status === 'running' && !cancelling &&
+    Date.now() - Date.parse(task.last_progress_at || task.updated_at) > 45_000;
+  async function act(action: 'retry'|'cancel', force = false) {
     setBusy(true);
     setError('');
+    const clickedAt = Date.now();
     try {
       const response = await fetch('/api/collector/'+action, {method:'POST',
         headers:{'Content-Type':'application/json','X-Workbench':'local'},
-        body:JSON.stringify({command_id:task.command_id || task.id})});
+        body:JSON.stringify({command_id:commandId, ...(force ? {force:true} : {})})});
       const body = await response.json() as Row;
       if (!response.ok) throw Error(body.error || '操作失败');
-      wakeCollector();
+      if (action === 'cancel' && !force && body.status === 'running') setCancelClick({id:commandId, at:clickedAt});
+      await wakeCollector();
+      if (force) mingyueToast({title:body.message || '已强制停止采集任务', tone:'jade', seal:'采'});
     } catch (reason) { setError(reason instanceof Error ? reason.message : '操作失败'); }
     finally { setBusy(false); }
   }
@@ -198,8 +214,10 @@ export default function CollectorProgress({task}: {task:Row}) {
       {running && progress.eta_sec != null && ` · 预计剩余 ${duration(progress.eta_sec)}`}</small>}
     {stages.filter(stage => stage.error || stage.status === 'failed' || progress.failed_stages?.includes(stage.key)).map(stage => <p key={stage.key} role="alert">{stage.label} · {stage.error || stage.summary || '此步骤未完成'}</p>)}
     {task.message && task.message !== progress.stage_label && progress.stage_label && <small>{task.message}</small>}
-    {running && <Button size="sm" variant="outline" disabled={busy || cancelling} onClick={()=>act('cancel')}>
-      {cancelling ? '正在取消…' : '取消任务'}</Button>}
+    {awaitingProgress && <small>暂未收到插件新进度，如已刷新或重载扩展可点「取消任务」</small>}
+    {running && <Button size="sm" variant="outline" disabled={busy || (cancelling && !canForceStop)}
+      onClick={()=>act('cancel', canForceStop)}>
+      {canForceStop ? '强制停止' : cancelling ? '正在取消…' : '取消任务'}</Button>}
     {retry && <Button size="sm" variant="outline" disabled={busy} onClick={()=>act('retry')}>
       {(progress.failed_stages || task.failed_stages)?.length ? '重试失败步骤' : '重试任务'}</Button>}
     {error && <p role="alert">{error}</p>}

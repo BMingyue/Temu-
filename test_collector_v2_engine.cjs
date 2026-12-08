@@ -5,13 +5,16 @@ const vm = require('node:vm');
 const source = ['collector-engine.js','workbench-auto.js'].map(name =>
   fs.readFileSync('./browser_extension/'+name,'utf8')).join('\n');
 
-function harness({stages=['products','activities'], fails, onStage}={}) {
+const activeKey='workbench.collector.active.v1';
+const receiptKey='workbench.collector.terminal.v2';
+const autoKey='workbench.auto.v1';
+
+function harness({stages=['products','activities'], fails, onStage, saved={}, rejectPost}={}) {
   const messages=[], posts=[], calls=[], closed=[], alarms=[], updates=[];
-  const saved={};
   const seller={id:3,url:'https://agentseller.temu.com/goods/list',status:'complete',active:false};
   let now=1700000000000, claimed=false, cancel=false;
   const chrome={
-    runtime:{id:'ext',getManifest:()=>({version:'0.24.0'}),onMessage:{addListener:fn=>messages.push(fn)}},
+    runtime:{id:'ext',getManifest:()=>({version:'0.31.1'}),onMessage:{addListener:fn=>messages.push(fn)}},
     tabs:{query:async()=>[seller],onUpdated:{addListener:fn=>updates.push(fn)}},
     alarms:{create(){},onAlarm:{addListener:fn=>alarms.push(fn)}},
     storage:{local:{get:async key=>({[key]:saved[key]}),set:async value=>Object.assign(saved,value)}},
@@ -24,6 +27,7 @@ function harness({stages=['products','activities'], fails, onStage}={}) {
     wbBridgeFetch:async(url, options)=>{
       const post=JSON.parse(options.body);
       posts.push(post);
+      if(rejectPost?.(post))throw Error('本地服务暂时不可用');
       const command=post.claim && !claimed ? {id:'cmd',mall_id:'123',kind:'full_sync',stages} : null;
       if(command)claimed=true;
       return {ok:true,json:async()=>({command,cancel_requested:cancel})};
@@ -56,6 +60,60 @@ function harness({stages=['products','activities'], fails, onStage}={}) {
 }
 const local={id:'ext',frameId:0,url:'http://127.0.0.1:5173/'};
 const wake={type:'WORKBENCH_WAKE_COLLECTOR'};
+
+test('first poll after a worker restart reports the interrupted product run and claims queued work',async()=>{
+  const saved={
+    [activeKey]:{id:'orphan',context:{client_id:'testclient123',mall_id:'456',browser:'Chrome'}},
+    [autoKey]:{message:'正在采集在售商品，请保持商家后台登录'},
+  };
+  const h=harness({stages:['products'],saved,onStage:()=>{
+    assert.equal(saved[activeKey].id,'cmd');
+    assert.equal(saved[activeKey].context.mall_id,'123');
+  }});
+  const result=await h.sandbox.wbControlPoll(h.seller,{current_mall_id:'123'});
+  assert.equal(result.handled,true);
+  const [interrupted,idle]=h.posts;
+  assert.equal(interrupted.finished_id,'orphan');
+  assert.equal(interrupted.status,'failed');
+  assert.equal(interrupted.mall_id,'456');
+  assert.equal(interrupted.claim,false);
+  assert.match(interrupted.error,/上次未完成的采集已自动中断/);
+  assert.equal(idle.claim,true);
+  assert.equal(idle.active_command_id,'');
+  assert.equal(idle.message,'插件已重连，静默自动采集已就绪');
+  assert.equal(saved[autoKey].message,idle.message);
+  assert.equal(saved[activeKey],null);
+  assert.ok(h.posts.some(post=>post.progress_id==='cmd'&&post.active_command_id==='cmd'));
+  assert.ok(h.posts.some(post=>post.finished_id==='cmd'&&post.status==='finished'));
+});
+
+test('an unreachable service leaves the interruption receipt for a later poll',async()=>{
+  const saved={
+    [activeKey]:{id:'orphan',context:{client_id:'testclient123',mall_id:'123'}},
+    [autoKey]:{message:'正在验证店铺'},
+  };
+  let offline=true;
+  const h=harness({saved,stages:['products'],rejectPost:()=>offline});
+  const identity={current_mall_id:'123'};
+  assert.equal((await h.sandbox.wbControlPoll(h.seller,identity)).unreachable,true);
+  assert.equal(saved[activeKey],null);
+  assert.equal(saved[receiptKey].finished_id,'orphan');
+  offline=false;
+  const before=h.posts.length;
+  assert.equal((await h.sandbox.wbControlPoll(h.seller,identity)).handled,true);
+  assert.equal(h.posts[before].finished_id,'orphan');
+  assert.equal(h.posts[before+1].active_command_id,'');
+  assert.equal(saved[receiptKey],null);
+});
+
+test('upgrading from 0.31.0 clears stale collecting message when idle without active key',async()=>{
+  const saved={[autoKey]:{message:'正在采集在售商品，请保持商家后台登录'}};
+  const h=harness({saved,stages:['products']});
+  await h.sandbox.wbControlPoll(h.seller,{current_mall_id:'123'});
+  assert.equal(h.posts[0].active_command_id,'');
+  assert.equal(h.posts[0].message,'插件已重连，静默自动采集已就绪');
+  assert.equal(saved[autoKey].message,'插件已重连，静默自动采集已就绪');
+});
 
 test('cookie-routed wake can claim while the inactive seller tab is reloading',async()=>{
   const h=harness({stages:['products']});
