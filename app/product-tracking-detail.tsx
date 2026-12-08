@@ -32,12 +32,14 @@ const TEMPLE_ASSETS = {
   complete: '/assets/mingyue/milestones/temple-04-complete.webp',
   incense: '/assets/mingyue/milestones/temple-05-incense.webp',
   radiant: '/assets/mingyue/milestones/temple-06-radiant.webp',
+  phoenix: '/assets/mingyue/milestones/temple-09-phoenix.webp',
+  dragon_phoenix: '/assets/mingyue/milestones/temple-10-dragon-phoenix.webp',
   destroyed: '/assets/mingyue/milestones/temple-07-destroyed.webp',
   moss: '/assets/mingyue/milestones/temple-08-moss.webp',
 } as const;
 
 type TempleKey = keyof typeof TEMPLE_ASSETS;
-type GlowLevel = 'none' | 'soft' | 'warm' | 'radiant' | 'rebirth' | 'danger';
+type GlowLevel = 'none' | 'soft' | 'warm' | 'radiant' | 'phoenix' | 'dragon_phoenix' | 'rebirth' | 'danger';
 
 const milestoneSeals = new Map<string, {tone: string; seal: string; temple: TempleKey; glow: GlowLevel; stageLabel: string}>([
   ['created', {tone: 'ink', seal: '创', temple: 'base', glow: 'none', stageLabel: '奠基初坛'}],
@@ -48,6 +50,8 @@ const milestoneSeals = new Map<string, {tone: string; seal: string; temple: Temp
   ['units_10', {tone: 'gold', seal: '拾', temple: 'incense', glow: 'warm', stageLabel: '香火初旺'}],
   ['units_50', {tone: 'gold', seal: '伍', temple: 'incense', glow: 'radiant', stageLabel: '香火鼎盛'}],
   ['units_100', {tone: 'gold', seal: '百', temple: 'radiant', glow: 'radiant', stageLabel: '万邦朝贺'}],
+  ['daily_50', {tone: 'phoenix', seal: '凤', temple: 'phoenix', glow: 'phoenix', stageLabel: '凤凰飞舞'}],
+  ['daily_100', {tone: 'dragon', seal: '龙', temple: 'dragon_phoenix', glow: 'dragon_phoenix', stageLabel: '龙凤齐鸣'}],
   ['peak_orders', {tone: 'peak', seal: '峰', temple: 'radiant', glow: 'radiant', stageLabel: '瑞光登峰'}],
   ['first_traffic_attention', {tone: 'cinnabar', seal: '警', temple: 'destroyed', glow: 'danger', stageLabel: '天雷震殿'}],
   ['rebirth_first_order', {tone: 'jade', seal: '复', temple: 'scaffolding', glow: 'rebirth', stageLabel: '震后重修'}],
@@ -55,6 +59,8 @@ const milestoneSeals = new Map<string, {tone: string; seal: string; temple: Temp
   ['rebirth_units_10', {tone: 'gold', seal: '拾', temple: 'incense', glow: 'warm', stageLabel: '震后香火'}],
   ['rebirth_units_50', {tone: 'gold', seal: '伍', temple: 'incense', glow: 'radiant', stageLabel: '震后鼎盛'}],
   ['rebirth_units_100', {tone: 'gold', seal: '百', temple: 'radiant', glow: 'radiant', stageLabel: '震后百单'}],
+  ['rebirth_daily_50', {tone: 'phoenix', seal: '凤', temple: 'phoenix', glow: 'phoenix', stageLabel: '凤凰再舞'}],
+  ['rebirth_daily_100', {tone: 'dragon', seal: '龙', temple: 'dragon_phoenix', glow: 'dragon_phoenix', stageLabel: '龙凤重鸣'}],
   ['rebirth_peak_orders', {tone: 'peak', seal: '峰', temple: 'radiant', glow: 'radiant', stageLabel: '震后登峰'}],
   ['decline_warning', {tone: 'moss', seal: '降', temple: 'moss', glow: 'none', stageLabel: '荒殿生苔'}],
   ['delisted', {tone: 'moss', seal: '下', temple: 'moss', glow: 'none', stageLabel: '荒殿消亡'}],
@@ -72,6 +78,10 @@ function milestoneMetricCallout(event: Milestone): string {
     case 'rebirth_units_50': return '震后 50 件';
     case 'units_100': return '累计 100 件';
     case 'rebirth_units_100': return '震后 100 件';
+    case 'daily_50': return '日出 50 单';
+    case 'rebirth_daily_50': return '震后日出 50 单';
+    case 'daily_100': return '日出 100 单';
+    case 'rebirth_daily_100': return '震后日出 100 单';
     case 'peak_orders':
     case 'rebirth_peak_orders': {
       const match = event.label.match(/(\d+)\s*笔/);
@@ -101,6 +111,8 @@ const TEMPLE_LEVEL: Partial<Record<TempleKey, number>> = {
   complete: 4,
   incense: 5,
   radiant: 6,
+  phoenix: 7,
+  dragon_phoenix: 8,
 };
 const LEVEL_TO_TEMPLE: Record<number, TempleKey> = {
   1: 'base',
@@ -109,6 +121,8 @@ const LEVEL_TO_TEMPLE: Record<number, TempleKey> = {
   4: 'complete',
   5: 'incense',
   6: 'radiant',
+  7: 'phoenix',
+  8: 'dragon_phoenix',
 };
 
 function MilestoneChronicle({milestones}: {milestones: Milestone[]}) {
@@ -119,18 +133,36 @@ function MilestoneChronicle({milestones}: {milestones: Milestone[]}) {
   const rendered = events.map(event => {
     const meta = milestoneSeals.get(event.kind) ?? {tone: 'celadon', seal: '记', temple: 'base' as TempleKey, glow: 'none' as GlowLevel, stageLabel: '成长节点'};
     let temple: TempleKey = meta.temple;
+    let glow: GlowLevel = meta.glow;
+    let tone = meta.tone;
+    let stageLabel = meta.stageLabel;
+    if (event.kind === 'peak_orders' || event.kind === 'rebirth_peak_orders') {
+      const peakMatch = event.label.match(/(\d+)\s*笔/);
+      const peakCount = peakMatch ? Number(peakMatch[1]) : 0;
+      if (peakCount >= 100) {
+        temple = 'dragon_phoenix';
+        glow = 'dragon_phoenix';
+        tone = 'dragon';
+        stageLabel = '龙凤登峰';
+      } else if (peakCount >= 50) {
+        temple = 'phoenix';
+        glow = 'phoenix';
+        tone = 'phoenix';
+        stageLabel = '凤舞登峰';
+      }
+    }
     if (temple === 'destroyed') {
       cycleLevel = 0;
     } else if (temple !== 'moss') {
       const targetLevel = TEMPLE_LEVEL[temple] ?? 1;
-      // Preserve architectural progression within the same cycle so late flow tracking or hitting hot after 10 units never regresses the temple.
+      // Preserve architectural progression within the same cycle so hitting hot after 10 units never regresses the temple.
       if ((event.kind === 'first_flow' || event.kind === 'first_hot' || event.kind === 'rebirth_hot') && cycleLevel > targetLevel) {
         temple = LEVEL_TO_TEMPLE[cycleLevel] ?? temple;
       } else {
         cycleLevel = Math.max(cycleLevel, targetLevel);
       }
     }
-    return {event, meta, temple, metric: milestoneMetricCallout(event)};
+    return {event, seal: meta.seal, tone, glow, stageLabel, temple, metric: milestoneMetricCallout(event)};
   });
   return <section className="tracking-detail-section tracking-chronicle">
     <div className="tracking-detail-heading tracking-chronicle-heading">
@@ -140,8 +172,7 @@ function MilestoneChronicle({milestones}: {milestones: Milestone[]}) {
       </p>}
     </div>
     {events.length > 0 ? <ol className="tracking-milestones" tabIndex={0} role="list" aria-labelledby="tracking-chronicle-title">
-      {rendered.map(({event, meta, temple, metric}, index) => {
-        const {tone, seal, glow, stageLabel} = meta;
+      {rendered.map(({event, seal, tone, glow, stageLabel, temple, metric}, index) => {
         const isRebirth = event.kind.startsWith('rebirth_');
         const next = events[index + 1];
         const gap = next ? (calendarTime(next.date) - calendarTime(event.date)) / dayMs : NaN;
@@ -150,13 +181,14 @@ function MilestoneChronicle({milestones}: {milestones: Milestone[]}) {
           '--milestone-axis-start': milestoneAxisColor(index / segments),
           '--milestone-axis-end': milestoneAxisColor(Math.min(index + 1, last) / segments),
         } as CSSProperties;
+        const sparkCount = glow === 'dragon_phoenix' || glow === 'phoenix' ? 7 : 5;
         return <li key={event.kind + event.date} data-milestone-tone={tone} data-milestone-kind={event.kind}
           data-milestone-temple={temple} data-milestone-glow={glow} data-milestone-cycle={isRebirth ? 'rebirth' : 'initial'} style={axis}>
           <div className="tracking-milestone-stage" title={stageLabel}>
             {glow !== 'none' && <span className="tracking-milestone-aura" aria-hidden="true" />}
-            {(glow === 'warm' || glow === 'radiant' || glow === 'rebirth') && (
+            {(glow === 'warm' || glow === 'radiant' || glow === 'phoenix' || glow === 'dragon_phoenix' || glow === 'rebirth') && (
               <span className="tracking-milestone-sparks" aria-hidden="true">
-                <i /><i /><i /><i /><i />
+                {Array.from({length: sparkCount}, (_, i) => <i key={i} />)}
               </span>
             )}
             <img className="tracking-milestone-temple" src={TEMPLE_ASSETS[temple]} alt="" width={108} height={106} loading="eager" decoding="async" />

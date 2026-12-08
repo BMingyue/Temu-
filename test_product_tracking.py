@@ -449,6 +449,64 @@ class ProductTrackingAndInventoryTests(unittest.TestCase):
         self.assertEqual(events["rebirth_units_10"]["date"], "2026-12-02")
         self.assertEqual(events["rebirth_hot"]["date"], "2026-12-02")
 
+    def test_daily_50_100_milestones_and_no_first_flow(self):
+        self._seed_products([
+            {"spuId": "540", "skcId": "5400", "skuId": "54001", "onSale": True,
+             "productCreatedDate": "2026-11-01", "siteJoinDate": "2026-11-02"},
+        ])
+        # Seed daily flow on Nov 18 — should appear in timeline, NOT as a noisy first_flow milestone.
+        self._ingest("flow540", "/api/client/products/accelerators/upload", "2026-11-19T02:00:00+00:00", {
+            "rows": [{
+                "spuId": "540", "skcId": "", "skuId": "", "siteName": "美国站", "status": "enabled",
+                "sourceUrl": collector.US_FLUX_URL, "evidence": "flowGrowStatus=1",
+                "trafficAttention": False, "flowLimitStatus": 0,
+                "trafficAttentionSource": "temu_native_flow_limit_v1",
+                "dailyFlow": {"impressionCount": 3200, "clickCount": 140,
+                              "clickImpressionRate": 0.04375, "clickOrderRatio": 0.12,
+                              "statDate": "2026-11-18"},
+            }],
+            "crawl_result": {"source": "browser_extension", "source_mall_id": self.mall},
+        })
+        rows = []
+        seq = 1
+        for _ in range(52):
+            rows.append(self._order_row(seq, "540", "2026-11-12", 25.0, qty=1))
+            seq += 1
+        for _ in range(108):
+            rows.append(self._order_row(seq, "540", "2026-11-16", 25.0, qty=1))
+            seq += 1
+        # Destruction on Nov 20, followed by rebirth 55 orders (Nov 26) and 105 orders (Dec 02)
+        self._ingest("attention540", "/api/client/products/accelerators/upload", "2026-11-20T04:00:00Z", {
+            "rows": [{"spuId": "540", "siteName": "美国站", "status": "disabled",
+                      "sourceUrl": collector.US_FLUX_URL, "trafficAttention": True, "flowLimitStatus": 2,
+                      "trafficAttentionSource": "temu_native_flow_limit_v1"}],
+        })
+        for _ in range(55):
+            rows.append(self._order_row(seq, "540", "2026-11-26", 24.0, qty=1))
+            seq += 1
+        for _ in range(105):
+            rows.append(self._order_row(seq, "540", "2026-12-02", 24.0, qty=1))
+            seq += 1
+        self._seed_orders(rows, "2026-11-12", "2026-12-05")
+
+        detail = product_tracking.product_detail(self.connect, self.mall, "540", now=self.now)
+        kinds = [m["kind"] for m in detail["milestones"]]
+        self.assertNotIn("first_flow", kinds)
+        events = {m["kind"]: m for m in detail["milestones"]}
+        self.assertEqual(events["daily_50"]["date"], "2026-11-12")
+        self.assertIn("凤凰飞舞", events["daily_50"]["label"])
+        self.assertEqual(events["daily_100"]["date"], "2026-11-16")
+        self.assertIn("龙凤齐鸣", events["daily_100"]["label"])
+        self.assertLess(kinds.index("daily_100"), kinds.index("peak_orders"))
+        self.assertEqual(events["rebirth_daily_50"]["date"], "2026-11-26")
+        self.assertEqual(events["rebirth_daily_50"]["cycle"], 2)
+        self.assertEqual(events["rebirth_daily_100"]["date"], "2026-12-02")
+        self.assertEqual(events["rebirth_daily_100"]["cycle"], 2)
+        self.assertLess(kinds.index("rebirth_daily_100"), kinds.index("rebirth_peak_orders"))
+        # Flow data is still preserved in timeline
+        nov18 = next(row for row in detail["timeline"] if row["date"] == "2026-11-18")
+        self.assertEqual(nov18["flow"]["impressionCount"], 3200)
+
     def test_overview_date_ranges_and_exact_gmv(self):
         # 18:00 UTC has already rolled over to December 5 in Beijing.
         now = datetime(2026, 12, 4, 18, tzinfo=timezone.utc)

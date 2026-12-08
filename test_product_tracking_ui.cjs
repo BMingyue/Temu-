@@ -499,21 +499,25 @@ async function run() {
     milestoneOverride = undefined;
     console.log('通过：单节点、全部同日、空里程碑及未知阶段印记。');
 
-    // Verify full Imperial Temple of Heaven lifecycle including radiant golden light effects, prominent metrics, destruction, rebirth, and mossy decline.
+    // Verify full 10-stage Imperial Temple of Heaven lifecycle including Phoenix (50/day), Dragon & Phoenix (100/day), peak auto-upgrade, destruction, rebirth, and mossy decline.
     milestoneOverride = [
-      {date: day(-40), kind: 'created', label: '商品创建'},
-      {date: day(-36), kind: 'site_join', label: '商品加站'},
-      {date: day(-30), kind: 'first_order', label: '首次观察到出单'},
-      {date: day(-24), kind: 'first_hot', label: '首次达到当前爆品阈值'},
-      {date: day(-20), kind: 'units_10', label: '累计已观察售出 10 件'},
-      {date: day(-16), kind: 'peak_orders', label: '单日出单峰值 18 笔'},
+      {date: day(-44), kind: 'created', label: '商品创建'},
+      {date: day(-40), kind: 'site_join', label: '商品加站'},
+      {date: day(-34), kind: 'first_order', label: '首次观察到出单'},
+      {date: day(-28), kind: 'first_hot', label: '首次达到当前爆品阈值'},
+      {date: day(-24), kind: 'units_10', label: '累计已观察售出 10 件'},
+      {date: day(-20), kind: 'units_100', label: '累计已观察售出 100 件'},
+      {date: day(-17), kind: 'daily_50', label: '首次单日出单突破 50 笔（凤凰飞舞）'},
+      {date: day(-15), kind: 'daily_100', label: '首次单日出单突破 100 笔（龙凤齐鸣）'},
+      {date: day(-14), kind: 'peak_orders', label: '单日出单峰值 128 笔'},
       {date: day(-12), kind: 'first_traffic_attention', label: '首次跳流量待关注（疑似平台调价单）', severity: 'danger'},
       {date: day(-8), kind: 'rebirth_first_order', label: '震后重出首单（已救回）', cycle: 2},
-      {date: day(-4), kind: 'rebirth_hot', label: '震后重回当前爆品阈值', cycle: 2},
+      {date: day(-5), kind: 'rebirth_daily_50', label: '震后单日重破 50 笔（凤凰再舞）', cycle: 2},
+      {date: day(-3), kind: 'rebirth_peak_orders', label: '震后单日出单峰值 61 笔', cycle: 2},
       {date: day(-1), kind: 'decline_warning', label: '单量显著下降（较前7天降 42%）', severity: 'moss'},
     ];
     await button(row('5104'), '全程监控').click();
-    await dialog.getByText('共 10 个成长节点 · 历时 39 天', {exact: true}).waitFor();
+    await dialog.getByText('共 14 个成长节点 · 历时 43 天', {exact: true}).waitFor();
     const templeCheck = await chronicle.locator('li').evaluateAll(nodes => nodes.map(node => {
       const img = node.querySelector('img.tracking-milestone-temple');
       const metric = node.querySelector('.tracking-milestone-metric');
@@ -533,28 +537,33 @@ async function run() {
       ['first_order', 'rising', 'soft', 'initial', '破', '破零首单', true],
       ['first_hot', 'complete', 'warm', 'initial', '爆', '爆品殿成', true],
       ['units_10', 'incense', 'warm', 'initial', '拾', '累计 10 件', true],
-      ['peak_orders', 'radiant', 'radiant', 'initial', '峰', '峰值 18 笔', true],
+      ['units_100', 'radiant', 'radiant', 'initial', '百', '累计 100 件', true],
+      ['daily_50', 'phoenix', 'phoenix', 'initial', '凤', '日出 50 单', true],
+      ['daily_100', 'dragon_phoenix', 'dragon_phoenix', 'initial', '龙', '日出 100 单', true],
+      ['peak_orders', 'dragon_phoenix', 'dragon_phoenix', 'initial', '峰', '峰值 128 笔', true],
       ['first_traffic_attention', 'destroyed', 'danger', 'initial', '警', '疑似调价单', true],
       ['rebirth_first_order', 'scaffolding', 'rebirth', 'rebirth', '复', '震后重出首单', true],
-      ['rebirth_hot', 'complete', 'warm', 'rebirth', '爆', '震后重爆', true],
+      ['rebirth_daily_50', 'phoenix', 'phoenix', 'rebirth', '凤', '震后日出 50 单', true],
+      ['rebirth_peak_orders', 'phoenix', 'phoenix', 'rebirth', '峰', '峰值 61 笔', true],
       ['decline_warning', 'moss', 'none', 'initial', '降', '单量降 42%', true],
     ]);
+    await fullyOpaque(dialog.locator('.tracking-milestone-plaque, .tracking-milestone-seal'));
+    assert.deepEqual(await matte(), []);
     if (process.env.TEMPLE_UI_SCREENSHOT_DIR) {
       await mkdir(process.env.TEMPLE_UI_SCREENSHOT_DIR, {recursive: true});
       const prevPreset = await page.evaluate(() => document.documentElement.dataset.mingyuePreset || '');
       await page.evaluate(() => { document.documentElement.dataset.mingyuePreset = 'ink-night'; });
-      await dialog.locator('.tracking-chronicle').screenshot({path: join(process.env.TEMPLE_UI_SCREENSHOT_DIR, 'temple-dark.png')});
-      await chronicle.evaluate(el => { el.scrollLeft = el.scrollWidth; });
-      await dialog.locator('.tracking-chronicle').screenshot({path: join(process.env.TEMPLE_UI_SCREENSHOT_DIR, 'temple-dark-tail.png')});
+      await chronicle.evaluate(el => { el.scrollLeft = 480; });
+      await dialog.locator('.tracking-chronicle').screenshot({path: join(process.env.TEMPLE_UI_SCREENSHOT_DIR, 'temple-legendary-dark.png')});
       await page.evaluate(() => { document.documentElement.dataset.mingyuePreset = 'parchment-warm'; });
-      await chronicle.evaluate(el => { el.scrollLeft = 0; });
-      await dialog.locator('.tracking-chronicle').screenshot({path: join(process.env.TEMPLE_UI_SCREENSHOT_DIR, 'temple-light.png')});
+      await chronicle.evaluate(el => { el.scrollLeft = 480; });
+      await dialog.locator('.tracking-chronicle').screenshot({path: join(process.env.TEMPLE_UI_SCREENSHOT_DIR, 'temple-legendary-light.png')});
       await page.evaluate(preset => { document.documentElement.dataset.mingyuePreset = preset; }, prevPreset);
     }
     await page.keyboard.press('Escape');
     await dialog.waitFor({state: 'hidden'});
     milestoneOverride = undefined;
-    console.log('通过：皇家祈年殿 8 阶段（奠基→立柱→起殿→成爆→香火→双鹤瑞光→天雷震殿→震后重修→荒殿生苔）与熠熠生辉特效验收。');
+    console.log('通过：皇家祈年殿 10 阶段（含日出50单凤凰飞舞、日出100单龙凤齐鸣、峰值自动升阶、天雷震殿、震后复生）验收。');
 
     await button(nav, '巡店预警').click();
     const stock = page.locator('#patrol-inventory');

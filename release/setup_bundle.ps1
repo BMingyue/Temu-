@@ -13,7 +13,7 @@ $TranscriptStarted = $false
 try {
     Start-Transcript -LiteralPath $LogPath -Force | Out-Null
     $TranscriptStarted = $true
-    Write-Host '织品工作台：正在检查完整压缩包，请稍候……'
+    Write-Host '明月工作台：正在检查完整压缩包，请稍候……'
     $Payload = Join-Path $PSScriptRoot $PayloadName
     if (-not (Test-Path -LiteralPath $Payload -PathType Leaf)) {
         throw '缺少 workbench.zip。请完整解压新安装包，保留 INSTALL.cmd、setup.ps1 和 workbench.zip 在同一文件夹。'

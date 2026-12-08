@@ -42,8 +42,8 @@ def diagnose():
                 info = json.load(response)
             add(label, info.get('service')=='temu-workbench' and info.get('version')==release['version'], info.get('version','版本未知'))
         except Exception:
-            add(label, False, '尚未启动；双击桌面“织品工作台”后重试。')
-    lines = ['织品工作台环境检查（不包含账号、Cookie、商品和任务内容）', '']
+            add(label, False, '尚未启动；双击桌面“明月工作台”后重试。')
+    lines = ['明月工作台环境检查（不包含账号、Cookie、商品和任务内容）', '']
     lines += [('通过' if row['ok'] else '待处理')+'  '+row['item']+('：'+row['detail'] if row['detail'] else '') for row in checks]
     lines += ['', '若文件缺失，请重新完整解压原始安装包并安装。服务尚未启动时先启动桌面入口。']
     output = ROOT/'环境检查结果.txt'

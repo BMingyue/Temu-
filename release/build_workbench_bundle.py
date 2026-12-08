@@ -36,9 +36,13 @@ FIREFOX_EXTENSIONS = Path('local_tools/browser-addons/firefox')
 def traffic_version(extension):
     runner = (Path(extension) / 'traffic/runner.js').read_text(encoding='utf-8')
     versions = re.findall(r"globalThis\.__temuTrafficAssistant\s*=\s*\{version:\s*['\"]([0-9]+(?:\.[0-9]+){2})['\"]", runner)
-    if len(versions) != 1:
-        raise RuntimeError('Cannot identify the bundled traffic assistant version')
-    return versions[0]
+    if len(versions) == 1:
+        return versions[0]
+    if re.search(r"globalThis\.__temuTrafficAssistant\s*=\s*\{version\b", runner):
+        consts = re.findall(r"\bconst\s+version\s*=\s*['\"]([0-9]+(?:\.[0-9]+){2})['\"]", runner)
+        if len(consts) == 1:
+            return consts[0]
+    raise RuntimeError('Cannot identify the bundled traffic assistant version')
 
 
 def validate_production_sources(source, production):
@@ -72,7 +76,7 @@ COLLEAGUE_GUIDE = """明月工作台 · 同事使用指南
 
 第一次安装（Windows 10/11 64位）
 1. 右键收到的安装包，选择“全部解压”。
-2. 双击“安装织品工作台.cmd”或“INSTALL.cmd”，等待文件检查完成。
+2. 双击“安装明月工作台.cmd”或“INSTALL.cmd”，等待文件检查完成。
 3. 首次使用保持推荐位置，点“安装并打开”。程序会创建桌面快捷方式，并自动注册扩展强制重启通道。
 不需要安装 Python、Node、浏览器插件或编程软件，不需要管理员权限。
 

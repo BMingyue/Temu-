@@ -36,7 +36,7 @@ def build(before,after,output,archive=True):
  if any(output==root or output.is_relative_to(root) or root.is_relative_to(output) for root in (before,after)):
   raise RuntimeError('更新输出目录必须与两个发布目录完全分开')
  old_release=delta.read_json(before/'workbench-release.json'); new_release=delta.read_json(after/'workbench-release.json')
- if old_release.get('product')!='temu-workbench' or new_release.get('product')!='temu-workbench': raise RuntimeError('请选择织品工作台干净发布目录')
+ if old_release.get('product')!='temu-workbench' or new_release.get('product')!='temu-workbench': raise RuntimeError('请选择明月工作台干净发布目录')
  if delta.version_tuple(new_release['version'])<=delta.version_tuple(old_release['version']): raise RuntimeError('目标版本必须更新')
  old,new=inventory(before),inventory(after)
  changed={name:sha for name,sha in new.items() if old.get(name)!=sha}
@@ -61,7 +61,7 @@ def build(before,after,output,archive=True):
  script=script.replace('__MANIFEST_SHA256__',delta.digest(output/'delta-manifest.json'))
  (output/'update.ps1').write_text('\ufeff'+script,encoding='utf-8')
  shutil.copy2(ROOT/'release/增量更新.cmd',output/'双击更新工作台.cmd')
- readme=f'''织品工作台 · 保留数据的小更新
+ readme=f'''明月工作台 · 保留数据的小更新
 
 适用原版本：{old_release['version']}
 更新后版本：{new_release['version']}

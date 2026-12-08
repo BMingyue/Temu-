@@ -44,12 +44,12 @@ def main():
     command = ('@echo off\r\nchcp 65001 >nul\r\n'
                'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0setup.ps1" %*\r\n'
                'if errorlevel 1 (\r\n  pause\r\n  exit /b 1\r\n)\r\n')
-    readme = '织品工作台 '+release+''' · 同事安装版
+    readme = '明月工作台 '+release+''' · 同事安装版
 
 只需三步：
 1. 右键本 ZIP，选择“全部解压”。
-2. 双击“安装织品工作台.cmd”，等待文件检查完成。
-3. 首次安装保持推荐位置，点“安装并打开”；以后双击桌面“织品工作台”。
+2. 双击“安装明月工作台.cmd”，等待文件检查完成。
+3. 首次安装保持推荐位置，点“安装并打开”；以后双击桌面“明月工作台”。
 
 不需要编程基础、Python、Node、开发者模式或管理员权限。
 采集和生图有专用浏览器，一键打开并自动装好助手；首次登录自己的 Temu / GPT 账号即可。
@@ -68,7 +68,7 @@ def main():
     readme = readme.replace('__UPLOADER_VERSION__', uploader)
     with zipfile.ZipFile(args.output, "w", compression=zipfile.ZIP_STORED) as bundle:
         bundle.writestr("INSTALL.cmd", command.encode("utf-8"))
-        bundle.writestr("安装织品工作台.cmd", command.encode("utf-8"))
+        bundle.writestr("安装明月工作台.cmd", command.encode("utf-8"))
         bundle.writestr("setup.ps1", ("\ufeff" + script).encode("utf-8"))
         bundle.writestr("请先阅读.txt", readme.encode("utf-8-sig"))
         bundle.write(args.payload, "workbench.zip")

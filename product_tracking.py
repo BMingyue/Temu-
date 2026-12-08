@@ -555,12 +555,13 @@ def overview(connect, mall, now=None, start_date=None, end_date=None):
 MILESTONE_ORDER = {
     "created": 10,
     "site_join": 20,
-    "first_flow": 30,
     "first_order": 40,
     "units_10": 50,
     "units_50": 55,
     "first_hot": 60,
     "units_100": 65,
+    "daily_50": 67,
+    "daily_100": 68,
     "peak_orders": 70,
     "first_traffic_attention": 80,
     "rebirth_first_order": 90,
@@ -568,6 +569,8 @@ MILESTONE_ORDER = {
     "rebirth_units_50": 100,
     "rebirth_hot": 105,
     "rebirth_units_100": 110,
+    "rebirth_daily_50": 112,
+    "rebirth_daily_100": 113,
     "rebirth_peak_orders": 115,
     "decline_warning": 120,
     "delisted": 130,
@@ -593,6 +596,14 @@ def _milestones(product, sales, flow, settings, badge, today):
         if not rebirth or len(ordered) >= 2 or segment_sales[peak].rows >= 2:
             add(peak, f"{prefix}peak_orders",
                 f"{'震后' if rebirth else ''}单日出单峰值 {segment_sales[peak].rows} 笔", **extra)
+        first_daily_50 = next((d for d in ordered if segment_sales[d].rows >= 50), None)
+        if first_daily_50:
+            add(first_daily_50, f"{prefix}daily_50",
+                "震后单日重破 50 笔（凤凰再舞）" if rebirth else "首次单日出单突破 50 笔（凤凰飞舞）", **extra)
+        first_daily_100 = next((d for d in ordered if segment_sales[d].rows >= 100), None)
+        if first_daily_100:
+            add(first_daily_100, f"{prefix}daily_100",
+                "震后单日重破 100 笔（龙凤重鸣）" if rebirth else "首次单日出单突破 100 笔（龙凤齐鸣）", **extra)
         cycle_hot = next((d for d in ordered if _auto_hot(segment_sales, d, settings)), None)
         if cycle_hot:
             add(cycle_hot, "rebirth_hot" if rebirth else "first_hot",
@@ -611,8 +622,6 @@ def _milestones(product, sales, flow, settings, badge, today):
         day = collector.parse_site_join_date(product.get(field))
         if day:
             add(day, kind, label)
-    if flow:
-        add(min(flow), "first_flow", "首次观察到流量指标")
 
     first_attention = collector.parse_site_join_date(product.get("firstTrafficAttentionDate"))
     pre_sales = {d: row for d, row in sales.items() if first_attention and d <= first_attention}

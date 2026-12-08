@@ -11,7 +11,7 @@ $Unpacked = Join-Path $Fixture (('同事下载目录 with spaces-' * 4) + '安�
 New-Item -ItemType Directory -Path $Unpacked | Out-Null
 [IO.Compression.ZipFile]::ExtractToDirectory($Archive,$Unpacked)
 $Script = Join-Path $Unpacked 'setup.ps1'
-$Entry = Join-Path $Unpacked '安装织品工作台.cmd'
+$Entry = Join-Path $Unpacked '安装明月工作台.cmd'
 if (-not (Test-Path -LiteralPath $Entry -PathType Leaf)) { $Entry = Join-Path $Unpacked 'INSTALL.cmd' }
 $Transcript = Join-Path $Fixture 'bootstrap-output.txt'
 $env:TW_VERIFY_ENTRY=$Entry
