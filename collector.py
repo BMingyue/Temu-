@@ -1,7 +1,7 @@
 """Receive normalized output from the user's existing collector, without credentials.
 Unknown time-dimension and currency semantics remain explicit rather than guessed.
 """
-import json,re,math,hashlib
+import json,re,math,hashlib,sqlite3
 from unicodedata import category
 from urllib.parse import urlparse
 from datetime import datetime,timezone,date,timedelta
@@ -21,6 +21,8 @@ PATHS={
 LABELS={'products':'商品目录','activities':'活动价格','orders':'订单明细','returns':'退货退款','shipping':'精准物流费用','ads':'广告日报','flow':'店铺流量','daily':'每日必做巡检','accelerators':'商品加速器状态','shop_alerts':'店铺菜单提醒'}
 SITE_JOIN_FIELDS=('siteJoinDate','siteJoinTime','siteJoinSource')
 SKU_SITE_REVIEW_FIELDS=('sitePriceReviewStatus','skuSiteReviewState','skuSiteJoined','skuSiteReviewSource')
+US_FLUX_URL = 'https://agentseller-us.temu.com/main/flux-analysis'
+BEIJING = timezone(timedelta(hours=8))
 FIELDS={
  'shop_alerts':['kind','status','count','countLowerBound','evidence','source','sourceUrl','targetUrl'],
  'products':['spuId','skcId','skuId','skuCode','title','imageUrl','declaredPrice','skuCategory','properties','specification','lifecycleStatus','priceAdjustable','onSale','saleStatusSource','currency','categoryId','categoryName','categoryPath','categoryIds','categorySource','productCreatedDate','productCreatedTime','availableStock','stockSource',*SITE_JOIN_FIELDS,*SKU_SITE_REVIEW_FIELDS],
@@ -246,7 +248,79 @@ def prune_archive(db, path, mall):
         db.execute(f'DELETE FROM collector_payloads WHERE rowid IN ({query})', params)
 
 
+def init_traffic_attention_events(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS product_traffic_attention_events(
+        mall_id TEXT NOT NULL, spu_id TEXT NOT NULL,
+        first_date TEXT NOT NULL, first_captured TEXT NOT NULL,
+        last_date TEXT NOT NULL, last_captured TEXT NOT NULL,
+        PRIMARY KEY(mall_id, spu_id))""")
+
+
+def _attention_event(mall, row, captured):
+    if (not isinstance(row, dict) or row.get('siteName') != '美国站'
+            or row.get('sourceUrl') != US_FLUX_URL
+            or not (row.get('trafficAttention') is True or row.get('flowLimitStatus') == 2)):
+        return None
+    spu = str(row.get('spuId') or '')
+    if not mall or not re.fullmatch(r'[0-9]{1,40}', spu):
+        return None
+    try:
+        observed = datetime.fromisoformat(timestamp(captured))
+    except ValueError:
+        return None
+    day = observed.astimezone(BEIJING).date().isoformat()
+    return (mall, spu, day, observed.isoformat(), day, observed.isoformat())
+
+
+def _save_attention_events(db, observations):
+    db.executemany("""INSERT INTO product_traffic_attention_events VALUES(?,?,?,?,?,?)
+        ON CONFLICT(mall_id,spu_id) DO UPDATE SET
+            first_date=min(first_date,excluded.first_date),
+            first_captured=min(first_captured,excluded.first_captured),
+            last_date=max(last_date,excluded.last_date),
+            last_captured=max(last_captured,excluded.last_captured)
+        WHERE excluded.first_captured < first_captured OR excluded.last_captured > last_captured""",
+        (event for mall, row, captured in observations if (event := _attention_event(mall, row, captured))))
+
+
+def _backfill_attention_events(db):
+    migration = 'traffic_attention_events_v1'
+    db.execute('CREATE TABLE IF NOT EXISTS collector_migrations(name TEXT PRIMARY KEY)')
+    if db.execute('SELECT 1 FROM collector_migrations WHERE name=?', (migration,)).fetchone():
+        return
+
+    def observations():
+        for mall, payload, captured in db.execute(
+                "SELECT mall_id,payload,captured FROM collector_records WHERE dataset='accelerators'"):
+            try:
+                yield mall, json.loads(payload), captured
+            except (TypeError, ValueError):
+                continue
+
+    try:
+        db.execute('SAVEPOINT traffic_attention_backfill')
+        try:
+            _save_attention_events(db, observations())
+            db.execute('INSERT OR IGNORE INTO collector_migrations VALUES(?)', (migration,))
+        except Exception:
+            db.execute('ROLLBACK TO traffic_attention_backfill')
+            raise
+        finally:
+            db.execute('RELEASE traffic_attention_backfill')
+    except sqlite3.OperationalError as error:
+        if 'readonly' not in str(error).lower():
+            raise
+
+
 def init(db):
+ try:
+  _init(db)
+ except sqlite3.OperationalError as error:
+  if 'readonly' not in str(error).lower():
+   raise
+
+
+def _init(db):
  db.executescript('''CREATE TABLE IF NOT EXISTS collector_records(dataset TEXT,mall_id TEXT,item_key TEXT,payload TEXT,captured TEXT,PRIMARY KEY(dataset,mall_id,item_key));
  CREATE TABLE IF NOT EXISTS collector_receipts(id TEXT PRIMARY KEY,observed_at TEXT,payload TEXT);
  CREATE TABLE IF NOT EXISTS collector_payloads(id TEXT,observed_at TEXT,source_path TEXT,body TEXT,PRIMARY KEY(id,observed_at));
@@ -269,6 +343,8 @@ def init(db):
  db.execute(f'''CREATE INDEX IF NOT EXISTS collector_receipts_shop_dataset_obs
                 ON collector_receipts({RECEIPT_MALL_SQL}, {RECEIPT_DATASET_SQL}, observed_at DESC, id DESC)''')
  bootstrap_current_snapshots(db)
+ init_traffic_attention_events(db)
+ _backfill_attention_events(db)
  import product_tracking
  product_tracking.init(db)
 
@@ -420,6 +496,7 @@ def ingest(envelope,connect):
   db.execute('INSERT OR IGNORE INTO collector_payloads VALUES(?,?,?,?)',(cid,observed,envelope['path'],json.dumps(body,ensure_ascii=False,allow_nan=False)))
   if kind=='accelerators':
    save_product_flows(db,mall,normalized.values(),observed)
+   _save_attention_events(db, ((mall, row, observed) for row in normalized.values()))
    # Missing dates in later badge reads must not erase the latest dated observation.
    db.executemany('''INSERT INTO collector_flux_site_joins VALUES(?,?,?,?,?)
       ON CONFLICT(mall_id,spu_id) DO UPDATE SET join_date=excluded.join_date,

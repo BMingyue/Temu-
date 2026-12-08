@@ -2056,25 +2056,27 @@
     panel.setAttribute('aria-label', '上新核价助手');
     panel.innerHTML = `<style>
       #wbPriceReview{position:fixed;left:16px;top:84px;width:356px;max-width:calc(100vw - 32px);
-        max-height:calc(100vh - 104px);overflow:auto;z-index:2147483647;box-sizing:border-box;background:#fff;
-        color:#25364b;border:1px solid #a0c6c5;border-radius:12px;padding:12px;box-shadow:0 8px 26px #173f4033;
+        max-height:calc(100vh - 16px);overflow:auto;z-index:2147483647;box-sizing:border-box;background:#f8f4ea;
+        color:#1f2c36;border:1px solid #cbb994;border-radius:10px;padding:12px;box-shadow:0 8px 26px #31291b36;
         font:13px/1.5 system-ui,"Microsoft YaHei",sans-serif}
       #wbPriceReview[data-price-review-open="false"],#wbPriceReview [hidden]{display:none}
       #wbPriceReview[data-collapsed="true"]{width:auto;padding:5px}
       #wbPriceReview header,#wbPriceReview .wb-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-      #wbPriceReview header{justify-content:space-between}
-      #wbPriceReview button,#wbPriceReview select{background:#fff;color:#1d5956;border:1px solid #a0c6c5;
+      #wbPriceReview header{justify-content:space-between;min-width:100px;min-height:26px;border-bottom:1px solid #dfd2b7;padding:0 0 5px}
+      #wbPriceReview header strong{font:700 16px KaiTi,STKaiti,"Noto Serif SC",serif}
+      #wbPriceReview[data-collapsed="true"] header{padding-left:16px;border-bottom:0}
+      #wbPriceReview button,#wbPriceReview select{background:#fffaf0;color:#304951;border:1px solid #cbb994;
         padding:4px 8px;border-radius:6px;font:inherit}
       #wbPriceReview button:not(:disabled){cursor:pointer}#wbPriceReview button:disabled{opacity:.5}
-      #wbPriceReview [data-fill]:not(:disabled){background:#087b71;color:#fff}
+      #wbPriceReview [data-fill]:not(:disabled){background:#426a5c;color:#fff8e7}
       #wbPriceReview ol{padding:0;margin:8px 0;list-style:none}
-      #wbPriceReview li{border-left:4px solid #8795a2;background:#f2f6f7;padding:5px 8px;margin:5px 0;overflow-wrap:anywhere}
+      #wbPriceReview li{border-left:4px solid #8795a2;background:#f1eadc;padding:5px 8px;margin:5px 0;overflow-wrap:anywhere}
       #wbPriceReview li[data-tier="activity"]{border-color:#16805b}#wbPriceReview li[data-tier="bare"]{border-color:#457fb0}
       #wbPriceReview li[data-tier="renegotiating"]{border-color:#b57618}#wbPriceReview li[data-tier="abandoned"]{border-color:#a84242}
       #wbPriceReview small,#wbPriceReview output{display:block}#wbPriceReview output:not(:empty){padding:5px;margin:5px 0}
       #wbPriceReview [data-tone="warning"]{background:#fff5d8;color:#754900}
       #wbPriceReview [data-tone="ok"]{color:#116643}
-      #wbPriceReview [data-batch-bar]{min-width:210px;background:#eef9f7;border-radius:6px;margin:6px 0;padding:7px}
+      #wbPriceReview [data-batch-bar]{min-width:210px;background:#e8ecdf;border-radius:6px;margin:6px 0;padding:7px}
       #wbPriceReview [data-batch-status]{margin:3px 0 6px}
     </style>
     <header><strong>上新核价助手</strong><button type="button" data-collapse aria-expanded="true">收起</button></header>
@@ -2132,10 +2134,16 @@
     });
     bindBatchControls(panel);
     document.documentElement.appendChild(panel);
+    globalThis.WorkbenchPanelDrag?.bind(panel, {
+      handle: panel.querySelector('header'), key: 'workbench.priceReview.panel.position.v1',
+    });
     renderBatch();
   }
 
   let fab = null;
+  function alignCard() {
+    if (fab) globalThis.WorkbenchPanelDrag?.alignCard(fab.querySelector('.pr-fab'), fab.querySelector('.pr-card'), {side: true});
+  }
   let openedTriggers = new WeakSet();
   function listReviewTriggers() {
     if (location.pathname !== PATH) return [];
@@ -2178,19 +2186,25 @@
       fab.id = 'wbPriceReviewFab';
       fab.setAttribute('aria-label', '上新核价快捷入口');
       fab.innerHTML = `<style>
-        #wbPriceReviewFab{position:fixed;right:18px;bottom:132px;z-index:2147483647;font:12px/1.4 system-ui,"Microsoft YaHei",sans-serif;color:#173d3b}
+        #wbPriceReviewFab{position:fixed;right:18px;bottom:132px;z-index:2147483647;font:12px/1.4 system-ui,"Microsoft YaHei",sans-serif;color:#1f2c36}
         #wbPriceReviewFab[hidden]{display:none}
-        #wbPriceReviewFab .pr-fab{width:48px;height:48px;border:0;border-radius:50%;background:#087b71;color:#fff;font-weight:750;cursor:pointer;box-shadow:0 8px 22px rgba(8,123,113,.38)}
-        #wbPriceReviewFab .pr-card{position:absolute;right:56px;bottom:0;width:308px;max-width:calc(100vw - 112px);max-height:calc(100vh - 158px);overflow:auto;padding:10px 12px;border-radius:12px;background:#fff;border:1px solid #9bc9c5;box-shadow:0 12px 32px rgba(18,42,57,.24)}
+        #wbPriceReviewFab .pr-fab{box-sizing:border-box;width:48px;height:48px;border:1px solid #c8a86b;border-radius:50%;
+          background:linear-gradient(145deg,#413434,#211e25);color:#f3e3bd;font:700 14px KaiTi,STKaiti,"Noto Serif SC",serif;
+          cursor:grab;user-select:none;box-shadow:inset 0 0 0 3px #683c38,inset 0 0 0 4px #c8a86b,0 5px 14px #2c23254d;
+          transition:filter 160ms,box-shadow 160ms}
+        #wbPriceReviewFab .pr-fab:hover,#wbPriceReviewFab .pr-fab[data-wb-dragging]{filter:brightness(1.16)}
+        #wbPriceReviewFab .pr-card{position:absolute;right:56px;bottom:0;box-sizing:border-box;width:334px;
+          max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);overflow:auto;padding:10px 12px;border-radius:10px;
+          background:#f8f4ea;border:1px solid #cbb994;box-shadow:0 10px 28px #31291b36}
         #wbPriceReviewFab [hidden]{display:none}
-        #wbPriceReviewFab .pr-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-weight:700;font-size:13px}
-        #wbPriceReviewFab .pr-close{border:0;background:transparent;font-size:16px;cursor:pointer;color:#60717f}
+        #wbPriceReviewFab .pr-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font:700 16px KaiTi,STKaiti,"Noto Serif SC",serif}
+        #wbPriceReviewFab .pr-close{border:0;background:transparent;font-size:16px;cursor:pointer;color:#863932}
         #wbPriceReviewFab .pr-meta{margin:0 0 8px;color:#4a6361;font-size:12px}
         #wbPriceReviewFab .pr-btns{display:flex;flex-direction:column;gap:6px}
-        #wbPriceReviewFab button:not(.pr-fab,.pr-close),#wbPriceReviewFab select{border:1px solid #9bc9c5;border-radius:7px;padding:5px 7px;background:#f7ffff;color:#087b71;font:inherit}
+        #wbPriceReviewFab button:not(.pr-fab,.pr-close),#wbPriceReviewFab select{border:1px solid #cbb994;border-radius:7px;padding:5px 7px;background:#fffaf0;color:#304951;font:inherit}
         #wbPriceReviewFab button:not(:disabled){cursor:pointer}
         #wbPriceReviewFab button:disabled{opacity:.5}
-        #wbPriceReviewFab button.pr-primary{background:#087b71;border-color:#087b71;color:#fff;font-weight:700}
+        #wbPriceReviewFab button.pr-primary{background:#426a5c;border-color:#426a5c;color:#fff8e7;font-weight:700}
         #wbPriceReviewFab label{display:grid;grid-template-columns:44px minmax(0,1fr);align-items:center;margin:5px 0}
         #wbPriceReviewFab .pr-actions{display:flex;gap:6px;margin:7px 0}
         #wbPriceReviewFab .pr-msg,#wbPriceReviewFab [data-batch-status]{margin:6px 0;color:#754900;overflow-wrap:anywhere}
@@ -2198,7 +2212,7 @@
         #wbPriceReviewFab details{margin-top:8px}
         #wbPriceReviewFab summary{cursor:pointer;margin-bottom:4px}
         #wbPriceReviewFab ul{list-style:none;padding:0;margin:0}
-        #wbPriceReviewFab li{background:#f2f6f7;padding:6px;margin:5px 0;border-radius:6px;overflow-wrap:anywhere}
+        #wbPriceReviewFab li{background:#f1eadc;padding:6px;margin:5px 0;border-radius:6px;overflow-wrap:anywhere}
         #wbPriceReviewFab li p{margin:4px 0}
       </style>
       <div class="pr-card" hidden>
@@ -2222,10 +2236,11 @@
         </div></details>
         <p class="pr-msg" data-pr-msg aria-live="polite"></p>
       </div>
-      <button type="button" class="pr-fab" title="上新核价助手">核价</button>`;
+      <button type="button" class="pr-fab" title="上新核价助手 · 可拖动，双击恢复默认位置">核价</button>`;
       const card = fab.querySelector('.pr-card');
       const msg = fab.querySelector('[data-pr-msg]');
-      fab.querySelector('.pr-fab').addEventListener('click', () => {
+      const trigger = fab.querySelector('.pr-fab');
+      function toggleCard() {
         if (active && panel) {
           panel.dataset.priceReviewOpen = 'true';
           panel.style.removeProperty('display');
@@ -2236,7 +2251,7 @@
           updateFab();
           if (!batchInProgress()) void loadBatchPresetOptions();
         }
-      });
+      }
       fab.querySelector('.pr-close').addEventListener('click', () => { card.hidden = true; });
       bindBatchControls(fab);
       fab.querySelector('[data-batch-start]').addEventListener('click', startBatch);
@@ -2275,10 +2290,20 @@
         }
       });
       document.documentElement.appendChild(fab);
+      if (globalThis.WorkbenchPanelDrag) {
+        globalThis.WorkbenchPanelDrag.bind(fab, {
+          handle: trigger, buttonHandle: trigger, key: 'workbench.priceReview.fab.position.v1',
+          onClick: toggleCard, onPosition: alignCard, onReset: () => { card.hidden = true; },
+        });
+        new ResizeObserver(alignCard).observe(card);
+      } else {
+        trigger.addEventListener('click', toggleCard);
+      }
       renderBatch();
     }
     fab.hidden = false;
     if (!fab.querySelector('.pr-card').hidden) {
+      alignCard();
       const count = listReviewTriggers().length;
       const meta = fab.querySelector('[data-pr-meta]');
       const label = `当前页可核价 ${count} 件`;

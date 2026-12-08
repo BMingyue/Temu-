@@ -21,7 +21,7 @@ class ExtensionPackageTests(unittest.TestCase):
                 self.assertEqual(len(scripts), 1)
                 for host in ('agentseller.temu.com', 'agentseller-us.temu.com'):
                     self.assertIn(f'https://{host}/*', scripts[0]['matches'])
-                for name in ('price-review.js', 'workbench-sync.js', 'workbench-panel-manager.js', 'page-bridge.js'):
+                for name in ('price-review.js', 'workbench-sync.js', 'workbench-panel-drag.js', 'workbench-panel-manager.js', 'page-bridge.js'):
                     self.assertEqual(archive.read(name), (source / name).read_bytes())
 
     def test_chrome_and_edge_packages_use_service_worker_and_contain_fix(self):
@@ -31,13 +31,16 @@ class ExtensionPackageTests(unittest.TestCase):
             with zipfile.ZipFile(path) as archive:
                 manifest = json.loads(archive.read('manifest.json'))
                 script = archive.read('price-window.js').decode('utf-8')
+                drag = archive.read('workbench-panel-drag.js').decode('utf-8')
+                manager = archive.read('workbench-panel-manager.js').decode('utf-8')
+                review = archive.read('price-review.js').decode('utf-8')
             self.assertEqual(manifest['version'], VERSION)
             self.assertEqual(manifest['background']['service_worker'], 'service-worker.js')
             self.assertIn(WARNING_TEXT, script)
-            with zipfile.ZipFile(path) as archive:
-                manager = archive.read('workbench-panel-manager.js').decode('utf-8')
-            self.assertIn("addEventListener('pointermove'", manager)
+            self.assertIn("addEventListener('pointermove'", drag)
+            self.assertIn('WorkbenchPanelDrag.bind', manager)
             self.assertIn('workbench.panel.fab.position.v1', manager)
+            self.assertIn('workbench.priceReview.fab.position.v1', review)
 
     def test_product_status_scripts_match_source_in_every_package(self):
         scripts = ['collector-engine.js', 'sidebar-alerts.js', 'accelerator-query.js', 'content.js', 'sidepanel.js', 'service-worker.js', 'workbench-daily.js', 'page-bridge.js', 'workbench-auto.js', 'product-status-sync.js', 'product-state-evidence.js', 'extension-features.js', 'traffic-background.js', 'workbench-web-bridge.js', 'traffic/adapter.js', 'traffic/scan-only.js', 'traffic/runner.js', 'traffic/rules.js', 'traffic/identity-reader.js', 'traffic/records-transfer.js', 'traffic/default-rules.json']
@@ -64,14 +67,17 @@ class ExtensionPackageTests(unittest.TestCase):
         with zipfile.ZipFile(path) as archive:
             manifest = json.loads(archive.read('manifest.json'))
             script = archive.read('price-window.js').decode('utf-8')
+            drag = archive.read('workbench-panel-drag.js').decode('utf-8')
+            manager = archive.read('workbench-panel-manager.js').decode('utf-8')
+            review = archive.read('price-review.js').decode('utf-8')
         self.assertEqual(manifest['version'], VERSION)
         self.assertNotIn('service_worker', manifest['background'])
         self.assertIn('service-worker.js', manifest['background']['scripts'])
         self.assertIn(WARNING_TEXT, script)
-        with zipfile.ZipFile(path) as archive:
-            manager = archive.read('workbench-panel-manager.js').decode('utf-8')
-        self.assertIn("addEventListener('pointermove'", manager)
+        self.assertIn("addEventListener('pointermove'", drag)
+        self.assertIn('WorkbenchPanelDrag.bind', manager)
         self.assertIn('workbench.panel.fab.position.v1', manager)
+        self.assertIn('workbench.priceReview.fab.position.v1', review)
 
 
 if __name__ == '__main__':

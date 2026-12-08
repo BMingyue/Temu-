@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const {readFile, mkdir} = require('node:fs/promises');
 const {join} = require('node:path');
 const {chromium} = require(process.env.WORKBENCH_TEST_PLAYWRIGHT || './local_tools/dxm-uploader/_internal/playwright/driver/package');
+const {workbenchAssets,portable} = require('./traffic-workbench-test-fixture.cjs');
 
 const base = new URL(process.env.WORKBENCH_TEST_BASE_URL || 'http://127.0.0.1:5290/');
 const mall = '111';
@@ -18,7 +19,8 @@ const products = Array.from({length: 22}, (_, i) => {
   const hasLowStock = i === 2;
   const hasLowActivityStock = i === 1 || i === 2;
   const skcId = String(6201 + i);
-  return {spuId: String(5101 + i), skcIds: [skcId], title: '测试单品 ' + (i + 1), categoryName: i === 1 ? '毛毯' : '地垫',
+  return {spuId: String(5101 + i), skcIds: [skcId], skuIds: [String(17001 + i)], skuCodes: ['SKU-MY-' + (17001 + i)],
+    title: '测试单品 ' + (i + 1), categoryName: i === 1 ? '毛毯' : '地垫',
     images: [], skus: [{...sku, skcId}], skuCount: 1, activityNames: [], accelerators: [], saleStatusLabel: '在售',
     siteJoinDate: day(i < 2 ? -10 : -50), productAgeDate: day(i < 2 ? -10 : -50), productAgeSource: 'site_join', productAgeDays: i < 2 ? 10 : 50,
     stockThreshold: 10, minAvailableStock: hasLowStock ? 0 : 15, hasLowStock, hasLowActivityStock,
@@ -102,7 +104,7 @@ async function mock(route) {
     return route.abort('blockedbyclient');
   }
   const path = url.pathname;
-  if (!path.startsWith('/api/')) return route.continue();
+  if (!path.startsWith('/api/')) return workbenchAssets(route);
   const shop = url.searchParams.get('mall_id');
   const json = body => route.fulfill({json: body});
   if (req.method() === 'POST') {
@@ -182,7 +184,7 @@ async function mock(route) {
 
 async function run() {
   assert.equal(base.hostname, '127.0.0.1');
-  assert.ok(base.port && !['5173', '18769'].includes(base.port));
+  assert.ok(base.port && !['5173', '18769'].includes(base.port) || portable);
   const browser = await chromium.launch({
     executablePath: process.env.WORKBENCH_TEST_CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe',
     headless: true,
@@ -380,6 +382,10 @@ async function run() {
     assert.equal(await tracking.locator('.tracking-row').count(), 22);
     await tracking.getByRole('searchbox').fill('6202');
     assert.equal(await tracking.locator('.tracking-row').count(), 1);
+    await tracking.getByRole('searchbox').fill('17001 SKU-MY-17004');
+    await tracking.getByText('已识别 2 个批量编码',{exact:true}).waitFor();
+    assert.deepEqual(await tracking.locator('.tracking-row').evaluateAll(rows => rows.map(row => row.dataset.spu).sort()),
+      ['5101','5104']);
     await tracking.getByRole('searchbox').fill('');
     const pages = tracking.getByLabel('单品追踪每页条数');
     assert.deepEqual(await pages.locator('option').evaluateAll(opts => opts.map(opt => opt.value)), ['20', '50', '100', '200', '0']);

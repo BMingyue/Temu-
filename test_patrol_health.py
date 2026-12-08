@@ -73,6 +73,52 @@ class PatrolHealthTests(unittest.TestCase):
         self.product['acceleratorStatus'] = 'disabled'
         self.assertEqual(patrol.health_anomalies(self.connect, '123'), [])
 
+    def test_hot_alerts_sort_merge_and_reappear_after_recovery(self):
+        baseline = {**self.product, 'acceleratorStatus': 'disabled', 'isHot': True,
+                    'trafficAttentionStatus': 'clear', 'trafficAttentionFreshness': {'stale': False},
+                    'stockThreshold': 10, 'minAvailableStock': 50}
+        declining = {'warning': True, 'recentAvg': 2, 'baselineAvg': 5, 'dropPct': 60}
+        stock = [{'skcId': '71', 'skuId': '701', 'remainingStock': 4}]
+        critical = {**baseline, 'spuId': '5', 'trafficAttentionStatus': 'attention',
+                    'decline': declining, 'hasLowActivityStock': True, 'lowActivityStockSkus': stock}
+        loss = {**baseline, 'spuId': '8', 'decline': declining, 'activityStatus': 'enrolled'}
+        activity = {**baseline, 'spuId': '3', 'hasLowActivityStock': True, 'lowActivityStockSkus': stock}
+        normal_traffic = {**baseline, 'spuId': '9', 'isHot': False, 'trafficAttentionStatus': 'attention'}
+        normal = {**baseline, 'spuId': '1', 'isHot': False, 'activityStatus': 'enrolled'}
+        products = [normal, normal_traffic, activity, loss, critical]
+
+        with patch('product_operations.state', return_value={'mallId': '123', 'products': products}):
+            snapshot = patrol.snapshot(self.connect, '123')
+            warnings = snapshot['health']['items']
+            self.assertEqual([row['spuId'] for row in warnings], ['5', '8', '3', '1'])
+            self.assertEqual(snapshot['health']['hotUnclearedCount'], 3)
+            self.assertEqual(warnings[0]['hotReasons'], list(patrol.HOT_REASON_ORDER))
+            self.assertIn('疑似平台调价单', warnings[0]['hotAlertSummary'])
+            self.assertIn('近3天日均 2.0 笔，较前7天日均 5.0 笔下降 60%', warnings[0]['hotDeclineText'])
+            self.assertIn('1 个规格，最低剩 4 件', warnings[0]['hotActivityStockText'])
+            self.assertEqual(warnings[1]['reasons'], ['爆品单量下降', '有活动无加速器'])
+            self.assertEqual(warnings[-1]['priority'], 'normal')
+            self.assertEqual([(item['spuId'], item['isHot']) for item in snapshot['trafficAttention']['items']],
+                             [('5', True), ('9', False)])
+            self.assertEqual(snapshot['pending'], 5)
+            self.assertTrue(snapshot['warnModal'])
+            self.assertEqual(snapshot['inventoryMonitoring']['hotActivityPendingCount'], 2)
+            self.assertEqual(snapshot['inventoryMonitoring']['activityPendingCount'], 2)
+            self.assertEqual(snapshot['inventoryMonitoring']['hotPendingCount'], 2)
+
+            alert_key = warnings[0]['alertKey']
+            patrol.clear_alert({'mall_id': '123', 'kind': 'health', 'spu_id': '5', 'alert_key': alert_key},
+                               self.connect)
+            self.assertEqual(patrol.snapshot(self.connect, '123')['health']['hotUnclearedCount'], 2)
+            critical.update(trafficAttentionStatus='clear', decline={'warning': False},
+                            hasLowActivityStock=False, lowActivityStockSkus=[])
+            self.assertNotIn('5', [row['spuId'] for row in patrol.health_anomalies(self.connect, '123')])
+            critical.update(trafficAttentionStatus='attention', decline=declining,
+                            hasLowActivityStock=True, lowActivityStockSkus=stock)
+            first = patrol.health_anomalies(self.connect, '123')[0]
+            self.assertEqual(first['alertKey'], alert_key)
+            self.assertFalse(first['cleared'])
+
     def test_enrolled_requires_enabled(self):
         self.product['activityStatus'] = 'enrolled'
         for boost in ['disabled', 'eligible', 'max_eligible']:

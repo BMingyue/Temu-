@@ -1,4 +1,5 @@
 'use client';
+import {batchSearchHint, batchSearchPlaceholder, handleBatchSearchPaste, matchesBatchSearch, parseBatchSearchQuery, skuSearchFields} from './batch-search';
 import {useCallback,useEffect,useMemo,useState} from 'react';
 import {AlertCircle,CheckCircle2,Clock3,Zap} from 'lucide-react';
 import {Button} from '@/components/ui/button';
@@ -144,21 +145,21 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
  },[data,mall]);
  useEffect(()=>{if(data?.mallId===mall&&category&&!categories.some(item=>item.name===category))setCategory('')},[data,mall,category,categories]);
  useEffect(()=>{if(data?.mallId===mall&&platformCategory&&!platformCategories.some(item=>item.key===platformCategory))setPlatformCategory('')},[data,mall,platformCategory,platformCategories]);
+ const searchQuery=useMemo(()=>parseBatchSearchQuery(query),[query]);
  const candidates=useMemo(()=>{
   if(!data||data.mallId!==mall)return [];
   const source:Row[]=pool==='on_sale'?data.products:pool==='not_on_sale'?data.trash:data.pending;
-  const term=query.trim().toLowerCase();
   return (source||[]).filter(row=>{
    if(pool==='not_on_sale'&&trashFilter!=='all'&&trashTypeOf(row)!==trashFilter)return false;
-   if(term&&![row.spuId,row.categoryName,platformLabel(row),row.platformCategoryId,...skcIdsOf(row),
-    ...(row.skus||[]).flatMap((sku:Row)=>[sku.skuId,sku.skcId,sku.skuCode,sku.specification]),
-    ...(row.activityNames||[])].join(' ').toLowerCase().includes(term))return false;
+   if(!matchesBatchSearch(searchQuery,[row.spuId,row.title,row.categoryName,row.matchedPresetName,
+    platformLabel(row),row.platformCategoryId,...skcIdsOf(row),...skuSearchFields(row),
+    ...(row.activityNames||[]),...(row.tags||[])]))return false;
    return pool!=='on_sale'||(!category||(row.categoryName||'未分类')===category)
     &&(!onlyHot||row.isHot)&&(!onlyLowStock||hasStockAlert(row))
     &&(!platformCategory||platformLeaf(row).key===platformCategory)
     &&(activity==='all'||row.activityStatus===activity)&&(boost==='all'||row.acceleratorSwitchStatus===boost);
   });
- },[data,mall,pool,trashFilter,category,platformCategory,query,activity,boost,onlyHot,onlyLowStock]);
+ },[data,mall,pool,trashFilter,category,platformCategory,searchQuery,activity,boost,onlyHot,onlyLowStock]);
  const {joinNodes,missingJoins}=useMemo(()=>{
   const counts=new Map<string,number>();
   let missingJoins=0;
@@ -348,7 +349,7 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
     <Button variant={pool==='on_sale'?'default':'outline'} onClick={()=>setPool('on_sale')}>在售 {data?.counts.onSale??'—'}</Button>
     <Button variant={pool==='not_on_sale'?'default':'outline'} onClick={()=>setPool('not_on_sale')}>垃圾堆 · 不在售 {data?.counts.notOnSale??'—'}</Button>
     {!!data?.counts.unknown&&<Button variant={pool==='unknown'?'default':'outline'} onClick={()=>setPool('unknown')}>状态待确认 {data.counts.unknown}</Button>}
-    <input aria-label="搜索商品状态" style={{width:240,maxWidth:'100%'}} placeholder="搜索类目、SPU、SKC、SKU、货号或活动" value={query} onChange={event=>setQuery(event.target.value)}/>
+    <input aria-label="搜索商品状态" style={{width:240,maxWidth:'100%'}} placeholder={batchSearchPlaceholder} value={query} onChange={event=>setQuery(event.target.value)} onPaste={event => handleBatchSearchPaste(event, query, setQuery)}/>{batchSearchHint(searchQuery) && <small className="panelnote" role="status">{batchSearchHint(searchQuery)}</small>}
     {pool==='on_sale'&&<>
      <button type="button" className="site-join-chip" aria-pressed={onlyHot} onClick={()=>setOnlyHot(!onlyHot)}>
       仅看爆品（{data?.counts.hotProducts ?? 0}）

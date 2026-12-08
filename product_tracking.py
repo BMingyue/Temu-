@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import sqlite3
 from collections import Counter, defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -31,6 +32,7 @@ SPU_SQL = "CAST(json_extract(payload,'$.productSpuId') AS TEXT)"
 
 
 def init(db):
+    collector.init_traffic_attention_events(db)
     db.execute("""CREATE TABLE IF NOT EXISTS product_tracking_marks(
         mall_id TEXT NOT NULL, spu_id TEXT NOT NULL, tag_mode TEXT NOT NULL DEFAULT 'auto',
         custom_label TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', pinned INTEGER NOT NULL DEFAULT 0,
@@ -430,7 +432,23 @@ def _catalog(db, mall, now, spu=None):
     return {p["spuId"]: p for group in ("products", "trash", "pending") for p in state[group]}
 
 
-def _identity(product):
+def _first_attention_dates(db, mall, spu=None):
+    query = "SELECT spu_id,first_date FROM product_traffic_attention_events WHERE mall_id=?"
+    try:
+        if spu is not None:
+            return dict(db.execute(query + " AND spu_id=?", (mall, spu)))
+        return dict(db.execute(query, (mall,)))
+    except sqlite3.OperationalError as error:
+        if "no such table" not in str(error).lower():
+            raise
+        return {}
+
+
+def _identity(product, first_attention, today):
+    if not first_attention and product.get("trafficAttentionStatus") == "attention":
+        captured = product_operations._time((product.get("trafficAttentionFreshness") or {}).get("captured"))
+        first_attention = (captured.astimezone(BEIJING).date() if captured else today).isoformat()
+    skus = product.get("skus") or []
     return {key: product.get(key) for key in (
         "spuId", "title", "images", "skcIds", "saleStatus", "saleStatusLabel",
         "categoryName", "matchedPresetName", "platformCategoryName",
@@ -438,7 +456,11 @@ def _identity(product):
         "minDeclaredPrice", "maxDeclaredPrice", "minAvailableStock", "totalAvailableStock",
         "hasLowStock", "hasLowActivityStock", "stockThreshold",
         "activityStatus", "activityStatusLabel", "acceleratorStatus", "acceleratorStatusLabel",
-        "trafficAttentionStatus", "trafficAttentionLabel")}
+        "trafficAttentionStatus", "trafficAttentionLabel")} | {
+        "skuIds": sorted({str(sku["skuId"]) for sku in skus if sku.get("skuId")}),
+        "skuCodes": sorted({str(sku["skuCode"]) for sku in skus if sku.get("skuCode")}),
+        "firstTrafficAttentionDate": first_attention,
+    }
 
 
 def _sparkline(sales, flow, today, length=14):
@@ -490,10 +512,11 @@ def overview(connect, mall, now=None, start_date=None, end_date=None):
         sales, store, active = _load_orders(db, mall, today, store=True)
         settings, marks, complete = get_settings(db, mall), _marks(db, mall), _complete_days(db, mall, today)
         flow_by_spu = _load_flow(db, mall, today)
+        first_attention = _first_attention_dates(db, mall)
         series, summary = _store_prices(store, active, _load_ads(db, mall, today), today)
     products = []
     relevant = ({spu for spu, item in catalog.items() if item.get("saleStatus") == "on_sale"}
-                | sales.keys() | marks.keys() | flow_by_spu.keys())
+                | sales.keys() | marks.keys() | flow_by_spu.keys() | first_attention.keys())
     for spu in relevant:
         product = catalog.get(spu, {"spuId": spu})
         spu_sales = sales.get(spu, {})
@@ -507,7 +530,7 @@ def overview(connect, mall, now=None, start_date=None, end_date=None):
             priced_units=sum(row.priced_units for row in selected),
             amount=sum((row.amount for row in selected), Decimal(0)),
         )
-        products.append({**_identity(product), **badge,
+        products.append({**_identity(product, first_attention.get(spu), today), **badge,
                          "rangeOrders": range_sales.rows, "rangeUnits": range_sales.units,
                          "rangeGmv": _money(range_sales.amount), "rangePricedOrders": range_sales.priced_rows,
                          "rangeAvgOrderPrice": range_sales.average(),
@@ -529,10 +552,12 @@ def overview(connect, mall, now=None, start_date=None, end_date=None):
             "storeDailyPriceSeries": series, "storePriceSummary": summary, "dateRange": date_range}
 
 
-def _milestones(product, sales, flow, settings):
+def _milestones(product, sales, flow, settings, badge, today):
     events = []
-    def add(day, kind, label):
-        events.append({"date": day.isoformat(), "kind": kind, "label": label})
+    first_hot = None
+
+    def add(day, kind, label, **metadata):
+        events.append({"date": day.isoformat(), "kind": kind, "label": label, **metadata})
 
     for field, kind, label in (("productCreatedDate", "created", "商品创建"), ("siteJoinDate", "site_join", "商品加站")):
         day = collector.parse_site_join_date(product.get(field))
@@ -555,6 +580,17 @@ def _milestones(product, sales, flow, settings):
             for target in (10, 50, 100):
                 if previous < target <= cumulative:
                     add(day, f"units_{target}", f"累计已观察售出 {target} 件")
+    first_attention = collector.parse_site_join_date(product.get("firstTrafficAttentionDate"))
+    if first_attention:
+        add(first_attention, "first_traffic_attention", "首次跳流量待关注（疑似平台调价单）",
+            severity="danger", wasHot=bool(first_hot or badge["isHot"]))
+    decline = badge["decline"]
+    if decline["warning"]:
+        add(today - DAY, "decline_warning", f"单量显著下降（较前7天降 {round(decline['dropPct'])}%）",
+            severity="moss")
+    if product.get("saleStatus") == "not_on_sale":
+        add(max(sales.keys() | flow.keys(), default=today), "delisted",
+            product.get("saleStatusLabel") or "已不在售", severity="moss")
     return sorted(events, key=lambda e: e["date"])
 
 
@@ -568,12 +604,14 @@ def product_detail(connect, mall, spu, now=None):
         catalog = _catalog(db, mall, now, spu)
         sales = _load_orders(db, mall, today, spu=spu)[0].get(spu, {})
         flow = _load_flow(db, mall, today, spu=spu).get(spu, {})
+        first_attention = _first_attention_dates(db, mall, spu).get(spu)
         settings, marks, complete = get_settings(db, mall), _marks(db, mall, spu), _complete_days(db, mall, today)
-    if spu not in catalog and not sales and not flow and spu not in marks:
+    if spu not in catalog and not sales and not flow and spu not in marks and not first_attention:
         raise ValueError("当前店铺没有该商品的追踪记录")
     product = catalog.get(spu, {"spuId": spu})
     badge = _badge(product, sales, complete, today, settings, marks.get(spu, EMPTY_MARK))
-    milestones = _milestones(product, sales, flow, settings)
+    identity = _identity(product, first_attention, today)
+    milestones = _milestones(identity, sales, flow, settings, badge, today)
     days = sales.keys() | flow.keys() | {date.fromisoformat(e["date"]) for e in milestones}
     first = min(days, default=today)
     timeline = []
@@ -595,7 +633,7 @@ def product_detail(connect, mall, spu, now=None):
                                      "skuSiteJoined", "skuSiteReviewState", "skuSiteReviewLabel")}
             for sku in product.get("skus") or []]
     return {"success": True, "mallId": mall, "spuId": spu, "generatedAt": now.isoformat(), "settings": settings,
-            "product": {**_identity(product), **badge, "skus": skus,
+            "product": {**identity, **badge, "skus": skus,
                         "lowStockSkus": product.get("lowStockSkus") or [],
                         "lowActivityStockSkus": product.get("lowActivityStockSkus") or []},
             "timeline": timeline, "milestones": milestones,

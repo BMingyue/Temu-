@@ -252,7 +252,9 @@ class ProductTrackingAndInventoryTests(unittest.TestCase):
             {"spuId": "402", "skcId": "4020", "skuId": "40201", "onSale": True, "siteJoinDate": "2026-11-27",
              "availableStock": 20, "stockSource": "temu_catalog_sku_stock_v1"},
             {"spuId": "403", "skcId": "4030", "skuId": "40301", "onSale": True, "siteJoinDate": "2026-11-10",
-             "availableStock": 50, "stockSource": "temu_catalog_sku_stock_v1"},
+             "skuCode": "P-403", "availableStock": 50, "stockSource": "temu_catalog_sku_stock_v1"},
+            {"spuId": "403", "skcId": "4030", "skuId": "40300", "onSale": True, "siteJoinDate": "2026-11-10",
+             "skuCode": "P-403", "availableStock": 45, "stockSource": "temu_catalog_sku_stock_v1"},
             {"spuId": "404", "skcId": "4040", "skuId": "40401", "onSale": True, "siteJoinDate": "2026-10-15",
              "availableStock": 3, "stockSource": "temu_catalog_sku_stock_v1"},
         ], batch_id="p_life")
@@ -315,6 +317,9 @@ class ProductTrackingAndInventoryTests(unittest.TestCase):
         self.assertEqual(by_spu["403"]["trackingStage"], "hot")
         self.assertTrue(by_spu["403"]["isHot"])
         self.assertEqual(by_spu["403"]["hotSource"], "auto")
+        self.assertEqual(by_spu["403"]["skuIds"], ["40300", "40301"])
+        self.assertEqual(by_spu["403"]["skuCodes"], ["P-403"])
+        self.assertEqual(by_spu["404"]["firstTrafficAttentionDate"], "2026-12-05")
         self.assertEqual(by_spu["404"]["trackingStage"], "declining")
         self.assertTrue(by_spu["404"]["decline"]["warning"])
         self.assertAlmostEqual(by_spu["404"]["decline"]["dropPct"], 83.33, places=2)
@@ -346,6 +351,16 @@ class ProductTrackingAndInventoryTests(unittest.TestCase):
         self.assertIn("price_increase", clue_kinds)
         self.assertTrue(any(m["kind"] == "first_order" for m in detail["milestones"]))
         self.assertTrue(any(m["kind"] == "peak_orders" for m in detail["milestones"]))
+        events = {event["kind"]: event for event in detail["milestones"]}
+        self.assertEqual(events["first_traffic_attention"],
+                         {"date": "2026-12-05", "kind": "first_traffic_attention",
+                          "label": "首次跳流量待关注（疑似平台调价单）", "severity": "danger", "wasHot": True})
+        self.assertEqual(events["decline_warning"],
+                         {"date": "2026-12-04", "kind": "decline_warning",
+                          "label": "单量显著下降（较前7天降 83%）", "severity": "moss"})
+        healthy = product_tracking.product_detail(self.connect, self.mall, "403", now=self.now)
+        self.assertFalse({"first_traffic_attention", "decline_warning", "delisted"}
+                         & {event["kind"] for event in healthy["milestones"]})
         self.assertTrue(any(row["date"] == "2026-12-04" and row["avgOrderPrice"] == 24.0 for row in detail["timeline"]))
 
         # Manual exclude_hot overrides auto hot; reset back to auto cleans table
@@ -361,6 +376,39 @@ class ProductTrackingAndInventoryTests(unittest.TestCase):
         with self.connect() as db:
             self.assertEqual(product_tracking.get_settings(db, self.mall)["low_stock_threshold"], 15)
             self.assertEqual(product_tracking.get_settings(db, self.other_mall)["low_stock_threshold"], 10)
+
+    def test_delist_milestone_and_legacy_readonly_attention_fallback(self):
+        self._seed_products([
+            {"spuId": "510", "skcId": "5100", "skuId": "51001", "onSale": False},
+            {"spuId": "520", "skcId": "5200", "skuId": "52001", "onSale": True},
+        ])
+        self._seed_orders([self._order_row(1, "510", "2026-12-03", 25)], "2026-12-03", "2026-12-03")
+        self._ingest("attention520", "/api/client/products/accelerators/upload", "2026-12-04T18:00:00Z", {
+            "rows": [{"spuId": "520", "siteName": "美国站", "status": "disabled",
+                      "sourceUrl": collector.US_FLUX_URL, "trafficAttention": True, "flowLimitStatus": 2,
+                      "trafficAttentionSource": "temu_native_flow_limit_v1"}],
+        })
+        delisted = product_tracking.product_detail(self.connect, self.mall, "510", now=self.now)
+        self.assertIn({"date": "2026-12-03", "kind": "delisted", "label": delisted["product"]["saleStatusLabel"],
+                       "severity": "moss"}, delisted["milestones"])
+        with self.connect() as db:
+            db.execute("DROP TABLE product_traffic_attention_events")
+
+        @contextmanager
+        def readonly():
+            db = sqlite3.connect(self.db_path.as_uri() + "?mode=ro", uri=True)
+            db.row_factory = sqlite3.Row
+            try:
+                yield db
+            finally:
+                db.close()
+
+        detail = product_tracking.product_detail(readonly, self.mall, "520", now=self.now)
+        self.assertEqual(detail["product"]["firstTrafficAttentionDate"], "2026-12-05")
+        self.assertIn("first_traffic_attention", {event["kind"] for event in detail["milestones"]})
+        overview = product_tracking.overview(readonly, self.mall, self.now)
+        self.assertEqual(next(p for p in overview["products"] if p["spuId"] == "520")["firstTrafficAttentionDate"],
+                         "2026-12-05")
 
     def test_overview_date_ranges_and_exact_gmv(self):
         # 18:00 UTC has already rolled over to December 5 in Beijing.

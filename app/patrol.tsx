@@ -38,7 +38,8 @@ type StrategyCategory = keyof typeof strategyLabels;
 const strategyCategories = Object.keys(strategyLabels) as StrategyCategory[];
 type Alert = {
   alertKey: string; spuId: string; kind: string; reasons: string[]; tags?: string[]; cleared: boolean;
-  title?: string; skcIds?: string[];
+  title?: string; skcIds?: string[]; skuIds?: string[]; skuCodes?: string[];
+  isHot?: boolean; priority?: 'hot' | 'normal'; hotAlertSummary?: string;
   imageUrl?: string; images?: string[]; activityNames?: string[];
   activityStatus?: string; activityStatusLabel?: string;
   acceleratorStatus?: string; acceleratorResolved?: string; acceleratorStatusLabel?: string;
@@ -57,6 +58,7 @@ type InventoryAlert = Alert & {
 };
 type InventoryMonitoring = {
   items: InventoryAlert[]; unclearedCount: number; warehousePendingCount: number; gap?: string;
+  activityPendingCount?: number; hotPendingCount?: number; hotActivityPendingCount?: number;
   stockCoverage: {observedSkus: number; missingSkus: number; totalSkus: number};
 };
 
@@ -138,7 +140,8 @@ type State = {
   mallId: string;
   generatedAt?: string;
   sources?: Sources;
-  health: {items: Alert[]; unclearedCount: number};
+  health: {items: Alert[]; unclearedCount: number; hotUnclearedCount?: number};
+  pending?: number;
   trafficAttention: {items: Alert[]; available: boolean; gap?: string; unclearedCount?: number; coverage?: TrafficCoverage};
   shopAttention?: {items: ShopAlert[]; unclearedCount: number; unknownCount: number; freshnessMinutes: number};
   strategyMonitoring?: {items: Alert[]; unclearedCount: number; counts: Record<StrategyCategory, number>; dualBoostHealthyCount: number};
@@ -507,11 +510,13 @@ export default function Patrol({
     : '';
   // Non-blocking warn: any uncleared alerts. Dismiss lasts until remount/refresh or alert set changes.
   const healthUncleared = current?.health.unclearedCount ?? 0;
+  const hotUncleared = current?.health.hotUnclearedCount ?? 0;
   const trafficUncleared = current?.trafficAttention.unclearedCount ?? current?.trafficAttention.items.filter((item) => !item.cleared).length ?? 0;
   const shopUncleared = current?.shopAttention?.unclearedCount ?? 0;
   const inventory = current?.inventoryMonitoring;
   const warehousePending = inventory?.warehousePendingCount ?? 0;
-  const pendingTotal = healthUncleared + trafficUncleared + shopUncleared + warehousePending;
+  const hotActivityPending = inventory?.hotActivityPendingCount ?? 0;
+  const pendingTotal = current?.pending ?? (healthUncleared + trafficUncleared + shopUncleared + warehousePending);
   const shouldWarn = !!current && (current.warnModal ?? current.forceModal) && pendingTotal > 0;
   const showWarn = shouldWarn && handled !== signature;
 
@@ -636,6 +641,7 @@ export default function Patrol({
   function alerts(items: Alert[],batch:typeof healthBatch,label:string) {
     return items.map(item => {
       const category = alertCategory(item);
+      const hot = item.priority === 'hot' || item.isHot;
       return <article key={item.alertKey} className="patrol-alert-item" data-guide-key={item.alertKey} tabIndex={-1}>
         <div className="patrol-alert-thumb">
           {item.imageUrl
@@ -648,7 +654,9 @@ export default function Patrol({
             <label className="batch-row-check" style={{marginBottom:0}}><input type="checkbox" aria-label={'选择'+label+' SPU '+item.spuId} checked={batch.isSelected(item)} onChange={e=>batch.toggle(item,e.target.checked)}/>选择</label>
           </div>
           {!!item.skcIds?.length && <small className="panelnote" style={{overflowWrap:'anywhere'}}>SKC {item.skcIds.join(' / ')}</small>}
-          <div style={{display:'flex',gap:6,flexWrap:'wrap',marginTop:6}}>{item.reasons.map((reason) =>
+          <div style={{display:'flex',gap:6,flexWrap:'wrap',marginTop:6}}>
+            {hot && <span className="tag red">{item.kind === 'traffic_attention' ? '爆品 · 疑似调价单' : '爆品高危'}</span>}
+            {item.reasons.map((reason) =>
             <span key={reason} className={item.kind === 'strategy' ? 'tag patrol-strategy-reason' : 'tag red'}>{reason}</span>)}</div>
           <p className="panelnote" style={{marginTop:8}}>
             {[item.saleStatusLabel || '在售',
@@ -660,9 +668,11 @@ export default function Patrol({
             ].filter(Boolean).join(' · ')}
           </p>
           {item.strategySummary && <p className="panelnote patrol-strategy-summary">{item.strategySummary}</p>}
+          {item.hotAlertSummary && <p className="panelnote">{item.hotAlertSummary}</p>}
           {item.cleared
             ? <span className="tag green" style={{marginTop:8}}>已消警</span>
             : <div className="buttons" style={{marginTop:10}}>
+                {hot && <Button variant="outline" size="sm" onClick={() => onTrackSpu(item.spuId)}>查看全程追踪</Button>}
                 <input className="patrol-alert-note" aria-label={'消警备注 ' + item.spuId} placeholder="处理备注（选填）" value={notes[item.alertKey] || ''} onChange={(event) => setNotes({...notes, [item.alertKey]: event.target.value})} />
                 <Button size="sm" disabled={busy || refreshing} onClick={() => clear(item)}>确认已处理并消警</Button>
               </div>}
@@ -672,7 +682,8 @@ export default function Patrol({
   }
 
   const pendingText = `健康预警 ${healthUncleared} 条、流量待关注 ${trafficUncleared} 条、客服与订单提醒 ${shopUncleared} 项`
-    + (warehousePending ? `、店铺库存补货 ${warehousePending} 件商品` : '') + '未处理';
+    + (warehousePending ? `、店铺库存补货 ${warehousePending} 件商品` : '') + '未处理'
+    + (hotUncleared ? `，其中爆品高危 ${hotUncleared} 件` : '');
   const shopItems: ShopAlert[] = current?.shopAttention?.items || [
     ['customer_service', '客服中心 / 消费者咨询'], ['cancellations', '取消订单'], ['refunds', '退货 / 退款'],
   ].map(([badgeKind, label]) => ({alertKey:badgeKind, badgeKind, label, kind:'shop_attention', spuId:'',
@@ -695,7 +706,8 @@ export default function Patrol({
         const title = item.title || spuTitles.get(item.spuId);
         entries.push({detail, key: item.alertKey, label: `SPU ${item.spuId}${title ? ` · ${title}` : ''}`,
           description: `${label} · ${item.reasons.join(' · ') || '待处理'}`,
-          keywords: [...item.reasons, ...(item.tags || []), ...(item.activityNames || []), ...(item.skcIds || [])]});
+          keywords: [item.spuId, ...item.reasons, ...(item.tags || []), ...(item.activityNames || []),
+            ...(item.skcIds || []), ...(item.skuIds || []), ...(item.skuCodes || [])]});
       }
     }
     for (const item of current.shopAttention?.items || []) {
@@ -1008,11 +1020,13 @@ export default function Patrol({
         {current && (
           <div className="patrol-pulse-deck" aria-label="巡店健康概览">
             {([
-              {detail: 'health', label: '健康预警', count: healthUncleared},
+              {detail: 'health', label: '健康预警', count: healthUncleared, sub: hotUncleared ? `含爆品高危 ${hotUncleared} 件` : ''},
               {detail: 'traffic', label: '流量待关注', count: trafficUncleared, sub: !trafficComplete ? '采集待确认' : ''},
               {detail: 'shop', label: '客服与订单提醒', count: shopUncleared, sub: shopUnknown ? `待核对 ${shopUnknown} 项` : ''},
-              ...(inventory ? [{detail: 'inventory' as const, label: '店铺库存补货', count: warehousePending,
-                sub: inventory.gap ? '可售库存待同步' : ''}] : []),
+              ...(inventory ? [{detail: 'inventory' as const, label: '店铺库存补货', count: warehousePending || hotActivityPending,
+                sub: hotActivityPending
+                  ? warehousePending ? `含爆品活动库存 ${hotActivityPending} 件` : `店铺库存待补 0 · 爆品活动库存不足 ${hotActivityPending} 件`
+                  : inventory.gap ? '可售库存待同步' : ''}] : []),
             ] as const).map(card => (
               <button type="button" className="patrol-pulse-card" key={card.detail}
                 data-pulse-tone={card.count ? card.detail === 'traffic' ? 'amber' : 'cinnabar' : 'jade'}

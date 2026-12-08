@@ -20,7 +20,7 @@ async function wbDailyMount(){
  }
  if(document.getElementById('wbDailyBar'))return;
  const box=document.createElement('div');box.id='wbDailyBar';
- box.style.cssText='position:fixed;bottom:12px;left:270px;z-index:2147483000;padding:10px 14px;background:#fff8ee;border:1px solid #deab72;border-radius:10px;box-shadow:0 3px 15px #0002;font:13px sans-serif;color:#493c31;max-width:850px';
+ box.style.cssText='position:fixed;bottom:12px;left:270px;z-index:2147483000;padding:10px 14px;background:#fff8ee;border:1px solid #deab72;border-radius:10px;box-shadow:0 3px 15px #0002;font:13px sans-serif;color:#493c31;box-sizing:border-box;max-width:min(850px,calc(100vw - 16px));max-height:calc(100vh - 16px);overflow:auto';
  const title=document.createElement('strong');title.textContent='每日数据更新 · 静默自动采集';box.append(title);
  const status=document.createElement('div');status.style.margin='6px 0';box.append(status);
  async function check(){try{const s=await chrome.runtime.sendMessage({type:'WORKBENCH_RETRY'});status.textContent=`待补传 ${s.pending??'未知'} 批 · 最近本地同步：${s.last_success?new Date(s.last_success).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}):'尚未成功'}。`;if(s.last_error)status.textContent+=' '+s.last_error;}catch{status.textContent='连接中断；请启动本地工作台后重试。'}}
@@ -42,7 +42,9 @@ async function wbDailyMount(){
  }
  const retry=document.createElement('button');retry.textContent='检查 / 补传';retry.onclick=check;box.append(retry);
  const hide=document.createElement('button');hide.textContent='收起';hide.style.marginLeft='8px';hide.onclick=()=>{box.hidden=true};box.append(hide);
- document.body.append(box);await check();
+ document.body.append(box);
+ globalThis.WorkbenchPanelDrag?.bind(box, {handle:title,key:'workbench.daily.panel.position.v1'});
+ await check();
  setTimeout(tick,10000);
  setInterval(tick,60000);
  setInterval(autoCheck,15000);

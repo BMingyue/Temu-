@@ -614,10 +614,16 @@
   Object.assign(button.style, {
     position:"fixed", right:"22px", bottom:"82px", zIndex:"2147483646",
     border:"1px solid #d85f2c", borderRadius:"8px", background:"#fff7f0",
-    color:"#a7441e", padding:"10px 14px", maxWidth:"520px", whiteSpace:"normal", fontSize:"13px", boxShadow:"0 4px 18px rgba(0,0,0,.12)", cursor:"pointer",
+    color:"#a7441e", padding:"10px 14px", boxSizing:"border-box", maxWidth:"min(520px, calc(100vw - 16px))", maxHeight:"calc(100vh - 16px)", overflow:"auto", whiteSpace:"normal", fontSize:"13px", boxShadow:"0 4px 18px rgba(0,0,0,.12)", cursor:"pointer",
   });
-  button.addEventListener("click", capture);
   document.documentElement.appendChild(button);
+  if (globalThis.WorkbenchPanelDrag) {
+    globalThis.WorkbenchPanelDrag.bind(button, {
+      buttonHandle: button, key: "workbench.activityEvidence.fab.position.v1", onClick: () => capture(),
+    });
+  } else {
+    button.addEventListener("click", capture);
+  }
   // One safe, read-only refresh per activity-page load. This keeps enrollment
   // evidence fresh without asking the operator to find the floating button.
   if (typeof setTimeout === "function") setTimeout(() => {

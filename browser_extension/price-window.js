@@ -132,12 +132,25 @@
  const all=(root,selector)=>[...root.querySelectorAll(selector)].filter(visible);
  const exact=(root,selector,text)=>all(root,selector).filter(e=>clean(e.innerText)===text);
  const panel=document.createElement('section');panel.id='wbPriceWindow';
- panel.style.cssText='position:fixed;left:16px;bottom:16px;right:auto;top:auto;z-index:2147483646;background:#fff;border:1px solid #faad80;border-radius:10px;padding:12px;width:340px;max-width:calc(100vw - 32px);box-shadow:0 4px 20px #0002;color:#24364b;font:13px/1.6 sans-serif;max-height:70vh;overflow:auto';
- panel.innerHTML='<div style="display:flex;align-items:center;justify-content:space-between;gap:12px"><strong>工作台 · 当前窗口调价</strong><button type="button" data-collapse aria-expanded="true">收起</button></div><div data-panel-body><div>先核对当前店铺预设。活动资格自动调价仍需活动证据；下面两个预设调价按钮不要求活动资格或参考申报价。仅下调，不上调；调价原因沿用页面当前选择。</div><button type="button" data-load>加载当前店铺预设</button><div data-preset>预设尚未加载</div><button type="button" data-quick style="display:block;width:100%;margin:9px 0;background:#d9480f;color:white;font-weight:700">按活动资格自动调价</button><button type="button" data-preset-target style="width:49%">按预设调活动标价</button> <button type="button" data-preset-floor style="width:49%">按预设调裸跑价</button><div style="margin-top:8px"><select aria-label="调价档位"><option value="auto">按活动资格自动判断</option><option value="preset_target_daily">按预设：活动标价</option><option value="preset_floor">按预设：裸跑价</option></select> <button type="button" data-read>分步读取</button></div><pre style="white-space:pre-wrap"></pre><button type="button" data-fill disabled>分步填入</button> <button type="button" data-submit disabled>分步提交</button></div>';
+ panel.style.cssText='position:fixed;left:var(--wb-dock-left,16px);bottom:var(--wb-dock-bottom,16px);right:var(--wb-dock-right,auto);top:var(--wb-dock-top,auto);box-sizing:border-box;z-index:2147483646;background:#fff;border:1px solid #faad80;border-radius:10px;padding:12px;width:340px;max-width:calc(100vw - 32px);box-shadow:0 4px 20px #0002;color:#24364b;font:13px/1.6 sans-serif;max-height:70vh;overflow:auto';
+ panel.innerHTML='<div data-drag-handle style="display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:24px"><strong>工作台 · 当前窗口调价</strong><button type="button" data-collapse aria-expanded="true">收起</button></div><div data-panel-body><div>先核对当前店铺预设。活动资格自动调价仍需活动证据；下面两个预设调价按钮不要求活动资格或参考申报价。仅下调，不上调；调价原因沿用页面当前选择。</div><button type="button" data-load>加载当前店铺预设</button><div data-preset>预设尚未加载</div><button type="button" data-quick style="display:block;width:100%;margin:9px 0;background:#d9480f;color:white;font-weight:700">按活动资格自动调价</button><button type="button" data-preset-target style="width:49%">按预设调活动标价</button> <button type="button" data-preset-floor style="width:49%">按预设调裸跑价</button><div style="margin-top:8px"><select aria-label="调价档位"><option value="auto">按活动资格自动判断</option><option value="preset_target_daily">按预设：活动标价</option><option value="preset_floor">按预设：裸跑价</option></select> <button type="button" data-read>分步读取</button></div><pre style="white-space:pre-wrap"></pre><button type="button" data-fill disabled>分步填入</button> <button type="button" data-submit disabled>分步提交</button></div>';
  document.documentElement.appendChild(panel);
  const output=panel.querySelector('pre'),read=panel.querySelector('[data-read]'),fill=panel.querySelector('[data-fill]'),submit=panel.querySelector('[data-submit]'),quick=panel.querySelector('[data-quick]'),presetTarget=panel.querySelector('[data-preset-target]'),presetFloor=panel.querySelector('[data-preset-floor]'),load=panel.querySelector('[data-load]'),preset=panel.querySelector('[data-preset]'),mode=panel.querySelector('select'),collapse=panel.querySelector('[data-collapse]'),heading=panel.querySelector('strong'),panelBody=panel.querySelector('[data-panel-body]');
+ const drag = globalThis.WorkbenchPanelDrag?.bind(panel, {
+  handle:panel.querySelector('[data-drag-handle]'),key:'workbench.priceWindow.panel.position.v1',
+ });
  let prepared=null,busy=false;
- function showCollapsed(value){const state=panelView(Boolean(value));panelBody.hidden=Boolean(value);heading.hidden=state.headingHidden;collapse.textContent=state.label;collapse.setAttribute('aria-expanded',String(!value));panel.style.width=state.width;panel.style.padding=state.padding;panel.style.left=state.left;panel.style.bottom=state.bottom;panel.style.right=state.right;panel.style.top=state.top}
+ function showCollapsed(value){
+  const state=panelView(Boolean(value));
+  panelBody.hidden=Boolean(value);
+  heading.hidden=state.headingHidden;
+  collapse.textContent=state.label;
+  collapse.setAttribute('aria-expanded',String(!value));
+  panel.style.width=state.width;
+  panel.style.padding=state.padding;
+  for (const side of ['left','bottom','right','top']) panel.style.setProperty('--wb-dock-'+side,state[side]);
+  drag?.reclamp();
+ }
  collapse.addEventListener('click',async()=>{const collapsed=!panelBody.hidden;showCollapsed(collapsed);await chrome.storage.local.set({'workbench.price.panel.collapsed':collapsed})});
  chrome.storage.local.get('workbench.price.panel.collapsed').then(saved=>showCollapsed(Boolean(saved['workbench.price.panel.collapsed']))).catch(()=>{});
  function drawerShell(){

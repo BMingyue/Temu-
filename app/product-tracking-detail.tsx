@@ -34,6 +34,9 @@ const milestoneSeals = new Map([
   ['units_50', {tone: 'gold', seal: '伍'}],
   ['units_100', {tone: 'gold', seal: '百'}],
   ['first_hot', {tone: 'cinnabar', seal: '爆'}],
+  ['first_traffic_attention', {tone: 'cinnabar', seal: '警'}],
+  ['decline_warning', {tone: 'ink', seal: '降'}],
+  ['delisted', {tone: 'ink', seal: '下'}],
   ['peak_orders', {tone: 'peak', seal: '峰'}],
 ]);
 

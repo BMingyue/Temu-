@@ -1,6 +1,7 @@
 'use client';
 
-import {Command, defaultFilter} from 'cmdk';
+import {batchSearchHint, batchSearchPlaceholder, handleBatchSearchPaste, matchesBatchSearch, parseBatchSearchQuery} from './batch-search';
+import {Command} from 'cmdk';
 import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {MingyuePresetId} from './mingyue-theme-sync';
 import type {SnowDensity} from './mingyue-snowfall';
@@ -129,6 +130,7 @@ export function RabbitGuide({open, onOpenChange, summary, storeName, authPaused,
   const dialog = useMingyueDialog(open);
   const searchInput = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState('');
+  const parsedQuery = parseBatchSearchQuery(query);
   const [feedback, setFeedback] = useState('');
   const feedbackTimer = useRef<number>(undefined);
   const commandRun = useRef(0);
@@ -189,9 +191,9 @@ export function RabbitGuide({open, onOpenChange, summary, storeName, authPaused,
           <button type="button" className="rabbit-dialog-close" onClick={close}>关闭</button>
         </div>
         <Command label="玉兔向导快捷搜索" loop vimBindings={false}
-          filter={(_id, search, keywords) => defaultFilter('', search, keywords)}>
+          filter={(_id, search, keywords) => Number(matchesBatchSearch(search === query ? parsedQuery : search, keywords || []))}>
           <Command.Input ref={searchInput} value={query} onValueChange={setQuery} aria-label="搜索 SPU、工具与设置"
-            placeholder="搜索店铺、浏览器、SPU 或工具…" />
+            placeholder={batchSearchPlaceholder}  onPaste={event => handleBatchSearchPaste(event, query, setQuery)}/>{batchSearchHint(parsedQuery) && <small className="panelnote" role="status">{batchSearchHint(parsedQuery)}</small>}
           <Command.List label="向导条目">
             <Command.Empty>没有找到匹配的 SPU、待办或工具。</Command.Empty>
             <Command.Group heading="常用设置与采集">

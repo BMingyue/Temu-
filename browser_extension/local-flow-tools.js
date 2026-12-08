@@ -9,14 +9,35 @@
  function range(min,max){const lo=String(min||'').trim()===''?null:Number(min),hi=String(max||'').trim()===''?null:Number(max);if((lo!==null&&!Number.isFinite(lo))||(hi!==null&&!Number.isFinite(hi))||(lo!==null&&hi!==null&&lo>hi))throw new Error('价格范围无效');return {lo,hi}}
  function inRange(value,{lo,hi}){if(lo===null&&hi===null)return true;const number=Number(value);return Number.isFinite(number)&&(lo===null||number>=lo)&&(hi===null||number<=hi)}
  const host=document.createElement('div');host.id='workbench-flow-tools';const root=host.attachShadow({mode:'open'});
- root.innerHTML=`<style>:host{position:fixed;right:22px;top:78px;z-index:2147483000;font:13px/1.5 system-ui;color:#18364a}.bar{display:flex;gap:6px;padding:7px;border:1px solid #b7d7d4;border-radius:11px;background:#f8ffff;box-shadow:0 8px 25px #14243224}button{cursor:pointer;border:1px solid #a9ceca;border-radius:7px;padding:7px 10px;background:#fff;color:#087e76;font:inherit;font-weight:700}button.primary{background:#078b80;color:#fff}button.active{background:#e2f7f4}.panel{position:absolute;right:0;top:48px;width:min(720px,calc(100vw - 40px));max-height:78vh;overflow:auto;background:#fff;border:1px solid #b7d7d4;border-radius:12px;padding:16px;box-shadow:0 18px 48px #122a3944}.panel[hidden]{display:none}.head{display:flex;justify-content:space-between;gap:12px}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:12px 0}.grid label{display:grid;gap:4px;color:#536b78}.grid input{min-width:0;padding:8px;border:1px solid #c8d7dc;border-radius:6px}.actions{display:flex;gap:8px;flex-wrap:wrap}.status{padding:10px;margin:10px 0;background:#f1f6f8;border-radius:7px;color:#536b78}.error{background:#fff0ef;color:#9f2f36}table{border-collapse:collapse;width:100%;font-size:12px}th,td{border-bottom:1px solid #e4ecef;padding:8px;text-align:left;vertical-align:top}img{width:46px;height:46px;object-fit:cover;border-radius:5px}.candidate{padding:9px;border-top:1px solid #e4ecef}.muted{color:#6f828d;font-size:12px}@media(max-width:780px){.grid{grid-template-columns:1fr 1fr}.bar{flex-wrap:wrap}}</style>
- <div class="bar"><button id="price">¥ 本地价格筛选</button><button id="inactive">隐藏已下架</button><button id="zero">零销量候选</button><button id="audit">加速器资格预览</button></div>
+ root.innerHTML=`<style>*{box-sizing:border-box}:host{position:fixed;right:22px;top:78px;z-index:2147483000;font:13px/1.5 system-ui;color:#18364a}.bar{display:flex;gap:6px;padding:7px;border:1px solid #b7d7d4;border-radius:11px;background:#f8ffff;box-shadow:0 8px 25px #14243224}button{cursor:pointer;border:1px solid #a9ceca;border-radius:7px;padding:7px 10px;background:#fff;color:#087e76;font:inherit;font-weight:700}button.primary{background:#078b80;color:#fff}button.active{background:#e2f7f4}.panel{position:fixed;left:var(--wb-dock-left,8px);top:var(--wb-dock-top,126px);width:min(720px,calc(100vw - 16px));max-height:78vh;overflow:auto;background:#fff;border:1px solid #b7d7d4;border-radius:12px;padding:16px;box-shadow:0 18px 48px #122a3944}.panel[hidden]{display:none}.head{display:flex;justify-content:space-between;gap:12px}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:12px 0}.grid label{display:grid;gap:4px;color:#536b78}.grid input{min-width:0;padding:8px;border:1px solid #c8d7dc;border-radius:6px}.actions{display:flex;gap:8px;flex-wrap:wrap}.status{padding:10px;margin:10px 0;background:#f1f6f8;border-radius:7px;color:#536b78}.error{background:#fff0ef;color:#9f2f36}table{border-collapse:collapse;width:100%;font-size:12px}th,td{border-bottom:1px solid #e4ecef;padding:8px;text-align:left;vertical-align:top}img{width:46px;height:46px;object-fit:cover;border-radius:5px}.candidate{padding:9px;border-top:1px solid #e4ecef}.muted{color:#6f828d;font-size:12px}@media(max-width:780px){.grid{grid-template-columns:1fr 1fr}.bar{flex-wrap:wrap}}</style>
+ <div class="bar"><span class="flow-grip" aria-hidden="true" style="padding:6px 3px">⠿</span><button id="price">¥ 本地价格筛选</button><button id="inactive">隐藏已下架</button><button id="zero">零销量候选</button><button id="audit">加速器资格预览</button></div>
  <section class="panel" id="pricePanel" hidden><div class="head"><h3>本地价格筛选</h3><button data-close>关闭</button></div><p class="muted">申报价和实际售价必须由同一 SKU 同时满足。结果来自本机工作台，不连接外部 Online。</p><div class="grid"><label>申报价最低<input id="declaredMin" type="number" min="0" step="0.01"></label><label>申报价最高<input id="declaredMax" type="number" min="0" step="0.01"></label><label>实售价最低<input id="actualMin" type="number" min="0" step="0.01"></label><label>实售价最高<input id="actualMax" type="number" min="0" step="0.01"></label></div><div class="actions"><button id="apply" class="primary">筛选并展示</button><button id="clear">清除筛选</button></div><p id="priceStatus" class="status">等待设置</p></section>
  <section class="panel" id="zeroPanel" hidden><div class="head"><h3>零销量 SKC 候选（只读）</h3><button data-close>关闭</button></div><p class="muted">候选仅用于复核，不会自动下架。订单范围不完整时工具拒绝生成候选。</p><div class="grid"><label>本机首次保存开始<input id="firstStart" type="date"></label><label>本机首次保存结束<input id="firstEnd" type="date"></label><label>订单开始<input id="orderStart" type="date"></label><label>订单结束<input id="orderEnd" type="date"></label></div><button id="queryZero" class="primary">读取候选</button><p id="zeroStatus" class="status">等待查询</p><div id="zeroRows"></div></section>
  <section class="panel" id="auditPanel" hidden><div class="head"><h3>活动与超级加速器资格预览</h3><button data-close>关闭</button></div><p class="muted">只计算活动价 + ¥0.01。这里不会打开、填写或提交加速器。</p><button id="queryAudit" class="primary">重新计算</button><p id="auditStatus" class="status">等待计算</p><div id="auditRows"></div></section>`;
  document.documentElement.append(host);
  const $=id=>root.getElementById(id),panels=['pricePanel','zeroPanel','auditPanel'];let catalog=null,hideInactive=false,filtered=null;
- function show(id){for(const panel of panels)$(panel).hidden=panel!==id}
+ const drag = globalThis.WorkbenchPanelDrag;
+ const panelDrags = new Map();
+ function alignPanels() {
+  for (const id of panels) {
+   if (!panelDrags.get(id)?.positioned) drag?.alignCard(host,$(id),{fixed:true});
+  }
+ }
+ if (drag) {
+  drag.bind(host,{handle:root.querySelector('.flow-grip'),key:'workbench.localFlow.bar.position.v1',onPosition:alignPanels});
+  for (const id of panels) {
+   const panel=$(id);
+   panelDrags.set(id,drag.bind(panel,{
+    handle:panel.querySelector('.head'),key:'workbench.localFlow.'+id+'.position.v1',onReset:alignPanels,
+   }));
+   new ResizeObserver(alignPanels).observe(panel);
+  }
+ }
+ function show(id){
+  for(const panel of panels)$(panel).hidden=panel!==id;
+  alignPanels();
+ }
+
  for(const button of root.querySelectorAll('[data-close]'))button.onclick=()=>show('');
  $('price').onclick=()=>show('pricePanel');$('zero').onclick=()=>show('zeroPanel');$('audit').onclick=()=>show('auditPanel');
  async function loadCatalog(){catalog=await api('/api/features/catalog');return catalog}

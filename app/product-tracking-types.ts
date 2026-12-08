@@ -38,6 +38,10 @@ export interface TrackingProduct {
   title: string | null;
   images: string[] | null;
   skcIds: string[] | null;
+  skuIds?: string[];
+  skuCodes?: string[];
+  skus?: TrackingSku[];
+  firstTrafficAttentionDate?: string | null;
   categoryName: string | null;
   matchedPresetName: string | null;
   platformCategoryName: string | null;

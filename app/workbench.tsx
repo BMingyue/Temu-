@@ -1,4 +1,5 @@
 'use client';
+import {batchSearchHint, batchSearchPlaceholder, handleBatchSearchPaste, matchesBatchSearch, parseBatchSearchQuery, skuSearchFields} from './batch-search';
 import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, type CSSProperties } from 'react';
 import {
   PackageCheck,
@@ -696,9 +697,10 @@ function WorkbenchContent() {
     }
     return titles;
   }, [state?.products, scopeMall, storeName]);
-  const shown = products.filter((r) =>
-    `${r.title} ${r.product_id}`.toLowerCase().includes(search.toLowerCase()),
-  );
+  const csvQuery = parseBatchSearchQuery(search);
+  const shown = products.filter(r => matchesBatchSearch(csvQuery, [
+    r.title, r.product_id, r.spuId, r.skc, r.sku, ...(r.skcIds || []), ...skuSearchFields(r),
+  ]));
   const csvSelection = useBatchSelection<Row>(shown, JSON.stringify([scopeMall, filters, search]), r=>[r.shop,r.site,r.currency,r.level,r.product_id].join('|'));
   const currencies = [...new Set(products.map((r) => r.currency))],
     levels = [...new Set(products.map((r) => r.level))];
@@ -1183,10 +1185,10 @@ function WorkbenchContent() {
               <div className="tabletools">
                 <Input
                   aria-label="搜索商品"
-                  placeholder="搜索商品标题或 ID"
+                  placeholder={batchSearchPlaceholder}
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                />
+                 onPaste={event => handleBatchSearchPaste(event, search, setSearch)}/>{batchSearchHint(csvQuery) && <small className="panelnote" role="status">{batchSearchHint(csvQuery)}</small>}
               </div>
               <BatchSelectionTools selection={csvSelection} total={shown.length} label="CSV商品复盘" copyFields={[{label:'商品ID',value:r=>r.product_id},{label:'SKC',value:r=>r.skcIds||[]}]} columns={[{label:'商品ID',value:r=>r.product_id},{label:'标题',value:r=>r.title},{label:'店铺',value:r=>r.shop},{label:'曝光',value:r=>r.impressions},{label:'订单',value:r=>r.orders},{label:'观察结果',value:r=>r.reason},{label:'SKC',value:r=>(r.skcIds||[]).join('；')}]} />
               {shown.length ? (

@@ -28,7 +28,8 @@
  const editable=e=>fieldInput(e)&&!e.disabled;
  const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
  const setInput=(input,value)=>{const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;if(!setter)throw Error('浏览器输入适配不可用');setter.call(input,value);input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true}));input.blur()};
- const panel=document.createElement('section');panel.id='wbEnrollmentStatus';panel.style.cssText='position:fixed;right:20px;bottom:132px;z-index:2147483645;background:#fff;border:1px solid #ee6b2f;border-radius:9px;padding:10px 12px;width:330px;box-shadow:0 4px 18px #0002;color:#27384d;font:13px/1.55 sans-serif';panel.innerHTML='<strong>自动报名连接中</strong><div data-message>等待工作台的已确认批次</div>';document.documentElement.appendChild(panel);
+ const panel=document.createElement('section');panel.id='wbEnrollmentStatus';panel.style.cssText='position:fixed;right:20px;bottom:132px;z-index:2147483645;background:#fff;border:1px solid #ee6b2f;border-radius:9px;padding:10px 12px;width:330px;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);box-sizing:border-box;overflow:auto;box-shadow:0 4px 18px #0002;color:#27384d;font:13px/1.55 sans-serif';panel.innerHTML='<strong>自动报名连接中</strong><div data-message>等待工作台的已确认批次</div>';document.documentElement.appendChild(panel);
+ globalThis.WorkbenchPanelDrag?.bind(panel, {key:'workbench.activityEnrollment.panel.position.v1'});
  const message=panel.querySelector('[data-message]');
  function tableContract(){
   const matches=[];

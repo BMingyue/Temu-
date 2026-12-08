@@ -15,7 +15,7 @@ let health=[alert(101,'health')],traffic=[alert(201,'traffic_attention',{traffic
 let strategy=[];
 let inventoryMonitoring;
 const result={at:now,mode:'isolated headless browser; API reads and clear writes mocked; platform requests blocked',sourceSha256:crypto.createHash('sha256').update(fs.readFileSync(path.join(__dirname,'app/patrol.tsx'))).digest('hex'),checks:[],writes:[],errors:[],externalRequests:[]};
-const snapshot=mall=>({mallId:mall,generatedAt:now,inventoryMonitoring,health:{items:health,unclearedCount:health.filter(row=>!row.cleared).length},trafficAttention:{items:traffic,available,gap,unclearedCount:traffic.filter(row=>!row.cleared).length,coverage:cov},
+const snapshot=mall=>({mallId:mall,generatedAt:now,inventoryMonitoring,health:{items:health,unclearedCount:health.filter(row=>!row.cleared).length,hotUnclearedCount:health.filter(row=>!row.cleared&&row.priority==='hot').length},trafficAttention:{items:traffic,available,gap,unclearedCount:traffic.filter(row=>!row.cleared).length,coverage:cov},
  strategyMonitoring:{items:strategy,unclearedCount:strategy.filter(row=>!row.cleared).length,dualBoostHealthyCount:228,
   counts:{eligible_not_enrolled:strategy.filter(row=>row.categories.includes('eligible_not_enrolled')).length,
    needs_price_adjustment:strategy.filter(row=>row.categories.includes('needs_price_adjustment')).length}},
@@ -349,6 +349,33 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,inventoryMonitoring,health:{i
   assert.equal(inventoryCsv[0],'"SPU","SKC","类目","爆品标记","缺货明细","状态"');
   assert.match(inventoryCsv[1],/"9021","90221","毛毯",".*","混合色 \/ L · 货号 W-21 · SKU 90121 · 限时活动 · 活动剩 6 件","待处理"/);
   result.checks.push('库存玉兔定位自动解除库存类型、类目及仅看所选并跳至正确页展开 SKU；导出只含选中行、货号与库存明细');
+  // Hot-product high-priority alerts & activity stock highlight (warehouse=0, hotActivity=4 must turn cinnabar, never green 0).
+  health=[alert(8801,'health',{
+   priority:'hot',isHot:true,
+   reasons:['爆品流量待关注（疑似平台调价单）','爆品单量下降'],
+   hotAlertSummary:'流量待关注，疑似平台调价单；近3天日均 2.0 笔，较前7天日均 5.0 笔下降 60%',
+  })];
+  traffic=[alert(8801,'traffic_attention',{isHot:true,hotAlertSummary:'流量待关注，疑似平台调价单'})];
+  inventoryMonitoring={
+   items:[{...inventoryRows[0],spuId:'8802',isHot:true,stockTypes:['activity'],lowStockSkus:[],
+    lowActivityStockSkus:[{skuId:'88021',skcId:'88020',skuCode:'HOT-1',specification:'M',remainingStock:4,activityName:'限时活动'}],
+    reasons:['活动剩余库存不足 10 件（1 个规格）'],stockSummary:'活动剩余库存不足 10 件（1 个规格）'}],
+   unclearedCount:1,warehousePendingCount:0,activityPendingCount:1,hotPendingCount:1,hotActivityPendingCount:1,gap:'',
+   stockCoverage:{observedSkus:10,totalSkus:10,missingSkus:0},
+  };
+  await refresh();await dismiss();
+  const invPulse=page.locator('.patrol-pulse-card[aria-controls="patrol-inventory"]');
+  assert.equal(await invPulse.getAttribute('data-pulse-tone'),'cinnabar','hot activity low stock turns inventory pulse card cinnabar');
+  assert((await invPulse.innerText()).includes('店铺库存待补 0 · 爆品活动库存不足 1 件'));
+  const healthPulse=page.locator('.patrol-pulse-card[aria-controls="patrol-health"]');
+  assert((await healthPulse.innerText()).includes('含爆品高危 1 件'));
+  const hotHealthPanel=section('健康预警 · 待处理 1');
+  assert((await hotHealthPanel.innerText()).includes('爆品高危'));
+  assert((await hotHealthPanel.innerText()).includes('爆品流量待关注（疑似平台调价单）'));
+  assert((await hotHealthPanel.innerText()).includes('较前7天日均 5.0 笔下降 60%'));
+  assert.equal(await hotHealthPanel.getByRole('button',{name:'查看全程追踪',exact:true}).count(),1);
+  assert((await section('商品流量待关注 · 待处理 1').innerText()).includes('爆品 · 疑似调价单'));
+  result.checks.push('爆品高危预警置顶展示、库存总览卡突出爆品活动库存不足且提供查看全程追踪入口');
   const filterLayoutFits=()=>page.locator('#patrol-health,#patrol-traffic,#patrol-strategy,#patrol-inventory').evaluateAll(panels=>
    panels.every(panel=>panel.scrollWidth<=panel.clientWidth&&Array.from(panel.querySelectorAll('.patrol-filters'))
     .every(group=>group.scrollWidth<=group.clientWidth)));

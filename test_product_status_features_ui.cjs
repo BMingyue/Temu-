@@ -226,6 +226,34 @@ async function openPage(t, {rejectFirstExport = false, statusFixtures = {}, auto
   return {page, errors, writes, presetReads};
 }
 
+test('product search accepts pasted mixed IDs, space-separated SPUs and a full title', async t => {
+  const rows = products.map((row, index) => ({
+    ...row, title: index === 0 ? 'Unisex T-Shirt' : index === 1 ? 'Unisex Joggers' : '地垫',
+  }));
+  const {page, errors} = await openPage(t,{trafficBridge:true,statusFixtures:{[mall]:{products:rows}}});
+  const search = page.getByLabel('搜索商品状态',{exact:true});
+  const visibleIds = () => page.getByLabel(/^选择商品状态 SPU /).evaluateAll(inputs =>
+    inputs.map(input => input.getAttribute('aria-label').split(' ').at(-1)).sort());
+  await search.fill('11103 11104 11105');
+  await page.getByText('已识别 3 个批量编码',{exact:true}).waitFor();
+  assert.deepEqual(await visibleIds(), ['11103','11104','11105']);
+  await search.fill('11101，201,'+skuC);
+  assert.deepEqual(await visibleIds(), ['11101','11102','11103']);
+  await search.fill('old');
+  await search.evaluate((input, text) => {
+    input.select();
+    const data = new DataTransfer();
+    data.setData('text/plain', text);
+    input.dispatchEvent(new ClipboardEvent('paste', {clipboardData:data, bubbles:true, cancelable:true}));
+  }, '11101\r\n202\t303');
+  assert.equal(await search.inputValue(), '11101 202 303');
+  assert.deepEqual(await visibleIds(), ['11101','11104','11105']);
+  await search.fill('Unisex T-Shirt');
+  assert.deepEqual(await visibleIds(), ['11101']);
+  assert.equal(await page.getByText(/个批量编码/).count(), 0);
+  assert.deepEqual(errors, []);
+});
+
 test('in-sale traffic action follows selected SPUs, otherwise the filtered enrollment and switch states', async t => {
   const rows = [
     {...products[0],activityStatus:'enrolled',activityStatusLabel:'已报名'},

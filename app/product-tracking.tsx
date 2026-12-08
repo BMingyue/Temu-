@@ -1,5 +1,6 @@
 'use client';
 
+import {batchSearchHint, batchSearchPlaceholder, handleBatchSearchPaste, matchesBatchSearch, parseBatchSearchQuery, skuSearchFields} from './batch-search';
 import {useCallback, useEffect, useMemo, useRef, useState, type FormEvent} from 'react';
 import {Button} from '@/components/ui/button';
 import {BatchSelectionTools, useBatchSelection} from './batch-selection';
@@ -306,14 +307,15 @@ function TrackingList({overview, pending, onDates, open, onMark}: {
   const [sort, setSort] = useState<keyof typeof sortOptions>('orders');
   const [search, setSearch] = useState('');
   const categories = useMemo(() => [...new Set(overview.products.map(categoryOf))].sort((a, b) => a.localeCompare(b, 'zh')), [overview.products]);
+  const query = useMemo(() => parseBatchSearchQuery(search), [search]);
   const rows = useMemo(() => {
-    const query = search.trim().toLocaleLowerCase();
     return overview.products.filter(p => {
       if (view === 'hot' && !p.isHot || view === 'new' && !p.isNew || view === 'declining' && !p.decline.warning) return false;
       if (view === 'marked' && p.mark.tag_mode === 'auto' && !p.mark.pinned && !p.mark.note && !p.mark.custom_label) return false;
       if (stage && p.trackingStage !== stage || category && categoryOf(p) !== category) return false;
       if (lowOnly && !p.hasLowStock && !p.hasLowActivityStock) return false;
-      return !query || [p.spuId, ...(p.skcIds || []), p.title, p.mark.note, p.mark.custom_label].some(value => value?.toLocaleLowerCase().includes(query));
+      return matchesBatchSearch(query,[p.spuId,...(p.skcIds||[]),...skuSearchFields(p),p.title,
+        p.categoryName,p.platformCategoryName,p.matchedPresetName,p.mark.note,p.mark.custom_label]);
     }).sort((a, b) => {
       let difference = 0;
       switch (sort) {
@@ -324,7 +326,7 @@ function TrackingList({overview, pending, onDates, open, onMark}: {
       }
       return difference || a.spuId.localeCompare(b.spuId);
     });
-  }, [overview.products, view, stage, category, lowOnly, sort, search]);
+  }, [overview.products, view, stage, category, lowOnly, sort, query]);
   const selection = useBatchSelection(rows, JSON.stringify([
     overview.mallId, overview.dateRange?.startDate, overview.dateRange?.endDate, view, stage, category, lowOnly, sort, search,
   ]), rowKey);
@@ -344,7 +346,7 @@ function TrackingList({overview, pending, onDates, open, onMark}: {
         {Object.entries(stages).map(([key, label]) => <option value={key} key={key}>{label}</option>)}</select></label>
       <label>类目<select value={category} onChange={e => setCategory(e.target.value)}><option value="">全部类目</option>
         {categories.map(label => <option key={label}>{label}</option>)}</select></label>
-      <label className="tracking-search">搜索<input type="search" value={search} onChange={e => setSearch(e.target.value)} placeholder="SPU / SKC / 标题 / 备注"/></label>
+      <label className="tracking-search">搜索<input type="search" value={search} onChange={e => setSearch(e.target.value)} placeholder={batchSearchPlaceholder} onPaste={event => handleBatchSearchPaste(event, search, setSearch)}/></label>{batchSearchHint(query) && <small className="panelnote" role="status">{batchSearchHint(query)}</small>}
       <Button size="sm" variant={lowOnly ? 'default' : 'outline'} aria-pressed={lowOnly} onClick={() => setLowOnly(!lowOnly)}>仅看低库存（&lt; {overview.settings.low_stock_threshold}）</Button>
     </div>
     <BatchSelectionTools selection={selection} total={rows.length} label="单品追踪" columns={columns} copyFields={copyFields}/>

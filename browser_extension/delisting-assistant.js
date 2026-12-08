@@ -7,8 +7,6 @@
   const workerMode = params.has('wb_delist_worker') || params.has('wb_delist_run');
   const ROOT_ID = workerMode ? '__batch_delisting_assistant_worker__' : '__batch_delisting_assistant_root__';
   const STORAGE_KEY = '__batch_delisting_assistant_v1__';
-  const FAB_MARGIN = 10;
-  const FAB_DRAG_THRESHOLD = 5;
 
   if (document.getElementById(ROOT_ID)) {
     document.getElementById(ROOT_ID).querySelector('.bda-panel')?.classList.remove('bda-hidden');
@@ -55,7 +53,7 @@
     <style>
       #${ROOT_ID}, #${ROOT_ID} * { box-sizing: border-box; }
       #${ROOT_ID} { font-family: system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif; color: #172033; }
-      #${ROOT_ID} .bda-panel { position: fixed; right: 18px; bottom: 18px; z-index: 2147483647; width: 390px; max-height: calc(100vh - 36px); overflow: auto; border: 1px solid #cfd7e6; border-radius: 14px; background: #fff; box-shadow: 0 16px 50px rgba(24,39,75,.22); }
+      #${ROOT_ID} .bda-panel { position: fixed; right: 18px; bottom: 18px; z-index: 2147483647; width: 390px; max-width: calc(100vw - 16px); max-height: calc(100vh - 36px); overflow: auto; border: 1px solid #cfd7e6; border-radius: 14px; background: #fff; box-shadow: 0 16px 50px rgba(24,39,75,.22); }
       #${ROOT_ID} .bda-hidden { display: none; }
       #${ROOT_ID} .bda-head { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; justify-content: space-between; padding: 13px 15px; color: #fff; background: linear-gradient(135deg,#2468f2,#5b3ee4); }
       #${ROOT_ID} .bda-title { font-size: 16px; font-weight: 750; }
@@ -86,12 +84,12 @@
       #${ROOT_ID} .bda-log { max-height: 126px; margin-top: 9px; overflow: auto; border: 1px solid #e0e5ed; border-radius: 7px; padding: 7px 8px; color: #5d687a; background: #fafbfc; font: 11px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace; white-space: pre-wrap; }
       #${ROOT_ID} .bda-note { margin-top: 9px; color: #7a8495; font-size: 11px; line-height: 1.45; }
       #${ROOT_ID} .bda-fab { position: fixed; right: 18px; bottom: 18px; z-index: 2147483647; display: none; width: 48px; height: 48px; border: 0; border-radius: 50%; color: #fff; background: #2468f2; box-shadow: 0 9px 25px rgba(36,104,242,.35); font-size: 12px; font-weight: 750; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
-      #${ROOT_ID} .bda-fab.bda-dragging { cursor: grabbing; box-shadow: 0 12px 30px rgba(36,104,242,.45); }
+      #${ROOT_ID} .bda-fab[data-wb-dragging] { cursor: grabbing; box-shadow: 0 12px 30px rgba(36,104,242,.45); }
       #${ROOT_ID} .bda-hidden + .bda-fab { display: block; }
     </style>
     <section class="bda-panel bda-hidden" aria-label="商品批量下架助手">
       <header class="bda-head">
-        <div><span class="bda-title">商品批量下架助手</span><span class="bda-version">工作台版 0.30.0</span></div>
+        <div><span class="bda-title">商品批量下架助手</span><span class="bda-version">工作台版 0.30.1</span></div>
         <button class="bda-icon-btn" data-act="hide" title="收起" type="button">−</button>
       </header>
       <div class="bda-body">
@@ -230,37 +228,35 @@
     runWorker().catch(error => updateStatus(error.message));
   } else {
     hydrateSettings();
-    restoreFabPosition();
     updateHistoryInfo();
     bindEvents();
     refreshHistory().catch(error => log(`读取共享历史失败：${error.message}`));
   }
 
   function bindEvents() {
-    bindFabDrag();
+    const showPanel = () => els.panel.classList.remove('bda-hidden');
+    if (globalThis.WorkbenchPanelDrag) {
+      globalThis.WorkbenchPanelDrag.bind(els.panel, {
+        handle: els.panel.querySelector('.bda-head'), key: 'workbench.delisting.panel.position.v1',
+      });
+      globalThis.WorkbenchPanelDrag.bind(els.fab, {
+        buttonHandle: els.fab, key: 'workbench.delisting.fab.position.v1',
+        onClick: showPanel, legacyPosition: persisted.fabPosition,
+        onReset: () => {
+          const saved = loadPersisted();
+          delete saved.fabPosition;
+          savePersisted(saved);
+        },
+      });
+    } else {
+      els.fab.addEventListener('click', showPanel);
+    }
 
-    let fabClickTimer = null;
     root.addEventListener('click', async (event) => {
       const button = event.target.closest('[data-act]');
       if (!button) return;
       const action = button.dataset.act;
       if (action === 'hide') els.panel.classList.add('bda-hidden');
-      if (action === 'show') {
-        event.preventDefault();
-        if (els.fab.dataset.suppressClick === 'true') return;
-        if (event.detail > 1) {
-          if (fabClickTimer) clearTimeout(fabClickTimer);
-          fabClickTimer = null;
-          resetFabPosition();
-          return;
-        }
-        if (fabClickTimer) clearTimeout(fabClickTimer);
-        fabClickTimer = setTimeout(() => {
-          fabClickTimer = null;
-          els.panel.classList.remove('bda-hidden');
-        }, 220);
-        return;
-      }
       if (action === 'clear' && !state.running) {
         els.ids.value = '';
         updateStatus('已清空');
@@ -282,109 +278,6 @@
     for (const control of [els.idType, els.reason, els.delay, els.retry, els.dryRun, els.concurrency, els.windowMode]) {
       control.addEventListener('change', saveSettings);
     }
-  }
-
-  function bindFabDrag() {
-    let drag = null;
-
-    els.fab.addEventListener('pointerdown', (event) => {
-      if (event.button !== 0) return;
-      const rect = els.fab.getBoundingClientRect();
-      drag = {
-        pointerId: event.pointerId,
-        startX: event.clientX,
-        startY: event.clientY,
-        left: rect.left,
-        top: rect.top,
-        moved: false
-      };
-      els.fab.dataset.suppressClick = 'false';
-      els.fab.setPointerCapture?.(event.pointerId);
-      event.preventDefault();
-    });
-
-    els.fab.addEventListener('pointermove', (event) => {
-      if (!drag || event.pointerId !== drag.pointerId) return;
-      const dx = event.clientX - drag.startX;
-      const dy = event.clientY - drag.startY;
-      if (!drag.moved && Math.hypot(dx, dy) < FAB_DRAG_THRESHOLD) return;
-      if (!drag.moved) {
-        drag.moved = true;
-        els.fab.classList.add('bda-dragging');
-      }
-      setFabPosition(drag.left + dx, drag.top + dy);
-      event.preventDefault();
-    });
-
-    const finishDrag = (event) => {
-      if (!drag || event.pointerId !== drag.pointerId) return;
-      const moved = drag.moved;
-      drag = null;
-      els.fab.classList.remove('bda-dragging');
-      try { els.fab.releasePointerCapture?.(event.pointerId); } catch (_) { /* capture may already be gone */ }
-      if (!moved) return;
-      els.fab.dataset.suppressClick = 'true';
-      const rect = els.fab.getBoundingClientRect();
-      const position = setFabPosition(rect.left, rect.top);
-      persistFabPosition(position);
-      setTimeout(() => { els.fab.dataset.suppressClick = 'false'; }, 250);
-      event.preventDefault();
-    };
-
-    els.fab.addEventListener('pointerup', finishDrag);
-    els.fab.addEventListener('pointercancel', finishDrag);
-    els.fab.addEventListener('dblclick', (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      resetFabPosition();
-    });
-
-    window.addEventListener('resize', () => {
-      if (!hasCustomFabPosition()) return;
-      const rect = els.fab.getBoundingClientRect();
-      persistFabPosition(setFabPosition(rect.left, rect.top));
-    });
-  }
-
-  function setFabPosition(left, top) {
-    const width = els.fab.offsetWidth || 48;
-    const height = els.fab.offsetHeight || 48;
-    const maxLeft = Math.max(FAB_MARGIN, window.innerWidth - width - FAB_MARGIN);
-    const maxTop = Math.max(FAB_MARGIN, window.innerHeight - height - FAB_MARGIN);
-    const position = {
-      left: Math.round(clampNumber(left, FAB_MARGIN, maxLeft, FAB_MARGIN)),
-      top: Math.round(clampNumber(top, FAB_MARGIN, maxTop, FAB_MARGIN))
-    };
-    els.fab.style.left = `${position.left}px`;
-    els.fab.style.top = `${position.top}px`;
-    els.fab.style.right = 'auto';
-    els.fab.style.bottom = 'auto';
-    return position;
-  }
-
-  function hasCustomFabPosition() {
-    const position = loadPersisted().fabPosition;
-    return Number.isFinite(Number(position?.left)) && Number.isFinite(Number(position?.top));
-  }
-
-  function restoreFabPosition() {
-    const position = persisted.fabPosition;
-    if (!Number.isFinite(Number(position?.left)) || !Number.isFinite(Number(position?.top))) return;
-    setFabPosition(Number(position.left), Number(position.top));
-  }
-
-  function persistFabPosition(position) {
-    savePersisted({ ...loadPersisted(), fabPosition: position });
-  }
-
-  function resetFabPosition() {
-    els.fab.style.removeProperty('left');
-    els.fab.style.removeProperty('top');
-    els.fab.style.removeProperty('right');
-    els.fab.style.removeProperty('bottom');
-    const next = loadPersisted();
-    delete next.fabPosition;
-    savePersisted(next);
   }
 
   async function readClipboard() {

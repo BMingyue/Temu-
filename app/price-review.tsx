@@ -1,5 +1,6 @@
 'use client';
 
+import {batchSearchHint, batchSearchPlaceholder, handleBatchSearchPaste, matchesBatchSearch, parseBatchSearchQuery} from './batch-search';
 import {useEffect, useState} from 'react';
 import {Button} from '@/components/ui/button';
 import {BatchSelectionTools, useBatchSelection} from './batch-selection';
@@ -130,13 +131,14 @@ function PriceReviewScope({preferredMall}:{preferredMall:string}) {
     JSON.stringify([record.category,record.preset_name]),
     [record.category && record.category !== record.preset_name ? record.category : '', record.preset_name].filter(Boolean).join(' · '),
   ]));
-  const query = search.trim().toLowerCase();
+  const query = parseBatchSearchQuery(search);
   const results = groups.filter(product => (!classification || product.classification === classification) &&
     (!followUp || product.follow_up === followUp) &&
     (!category || product.records.some(record => JSON.stringify([record.category,record.preset_name]) === category)) &&
-    (!query || [product.title,product.spu_id,...product.records.flatMap(record => [
-      record.skc_id, ...record.rows.flatMap(sku => [sku.sku_id,sku.spec,sku.site]),
-    ])].some(value => value.toLowerCase().includes(query))));
+    matchesBatchSearch(query,[product.title,product.spu_id,...product.records.flatMap(record => [
+      record.skc_id,record.title,record.category,record.preset_name,
+      ...record.rows.flatMap(sku => [sku.sku_id,sku.spec,sku.site]),
+    ])]));
   const batch = useBatchSelection(results, JSON.stringify([mall,classification,followUp,category,query]), product => product.key);
 
   async function changeRecord(record:Review, remove = false) {
@@ -230,7 +232,7 @@ function PriceReviewScope({preferredMall}:{preferredMall:string}) {
           <label className="field"><span>跟进状态</span><select value={followUp} onChange={event => setFollowUp(event.target.value as FollowUp|'')}>
             <option value="">全部跟进状态</option><option value="pending">待处理</option><option value="done">已处理</option>
           </select></label>
-          <label className="field"><span>搜索核价记录</span><input value={search} onChange={event => setSearch(event.target.value)} placeholder="标题、SPU、SKC、SKU 或规格"/></label>
+          <label className="field"><span>搜索核价记录</span><input value={search} onChange={event => setSearch(event.target.value)} placeholder={batchSearchPlaceholder} onPaste={event => handleBatchSearchPaste(event, search, setSearch)}/></label>{batchSearchHint(query) && <small className="panelnote" role="status">{batchSearchHint(query)}</small>}
         </div>
         <BatchSelectionTools selection={batch} total={results.length} label="上新核价"
           copyFields={[

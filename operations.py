@@ -14,17 +14,22 @@ def moment(value):
   return d.replace(tzinfo=CHINA) if not d.tzinfo else d
  except ValueError:return None
 
-def shop_skc_ids(db, catalog):
- by_product=defaultdict(set)
+def shop_product_codes(db, catalog):
+ by_product=defaultdict(lambda: {'skcIds':set(), 'skuIds':set(), 'skuCodes':set()})
 
- def add(shop, spu, skc):
+ def add(shop, spu, skc=None, sku=None, code=None):
   spu=str(spu or '').strip()
-  skc=str(skc or '').strip()
-  if shop and spu not in ('','-','—') and skc not in ('','-','—'):
-   by_product[shop,spu].add(skc)
+  if not shop or spu in ('','-','—'):
+   return
+  for field,value in (('skcIds',skc),('skuIds',sku),('skuCodes',code)):
+   value=str(value or '').strip()
+   if value not in ('','-','—'):
+    by_product[shop,spu][field].add(value)
 
  for row in catalog:
   add(row['shop'], row['spu'], row.get('skc'))
+  for variant in row.get('variants') or []:
+   add(row['shop'], row['spu'], variant.get('skc'), variant.get('sku'), variant.get('skuCode') or variant.get('code'))
  tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('collector_shops','collector_records')")}
  if tables == {'collector_shops','collector_records'}:
   # Historical rows only name the shop. A name must resolve to exactly one mall.
@@ -33,8 +38,11 @@ def shop_skc_ids(db, catalog):
             GROUP BY name HAVING COUNT(DISTINCT mall_id)=1) shops
       JOIN collector_records records ON records.mall_id=shops.mall_id AND records.dataset='products'"""):
    record=json.loads(payload)
-   add(name, record.get('spuId'), record.get('skcId'))
- return {key:sorted(ids) for key,ids in by_product.items()}
+   add(name, record.get('spuId'), record.get('skcId'), record.get('skuId'), record.get('skuCode'))
+ return {key:{field:sorted(values) for field,values in codes.items()} for key,codes in by_product.items()}
+
+def shop_skc_ids(db, catalog):
+ return {key:codes['skcIds'] for key,codes in shop_product_codes(db,catalog).items() if codes['skcIds']}
 
 def snapshot(connect,now=None):
  now=now or datetime.now(CHINA);today=now.astimezone(CHINA).date()

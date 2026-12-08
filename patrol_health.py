@@ -83,6 +83,11 @@ def _product_skc_ids(product):
     }))
 
 
+def _product_sku_fields(product):
+    return {field: sorted({str(sku[key]) for sku in (product.get('skus') or []) if sku.get(key)})
+            for field, key in (('skuIds', 'skuId'), ('skuCodes', 'skuCode'))}
+
+
 def _product_category_fields(product):
     matched_preset = str(product.get('matchedPresetName') or '').strip()
     category_name = str(product.get('categoryName') or '').strip()
@@ -102,6 +107,7 @@ def _product_alert_details(product, boost, from_stale):
         'spuId', 'tags', 'activityStatus', 'acceleratorStatus', 'saleStatus', 'priceTier', 'priceTierLabel',
         'minDeclaredPrice', 'maxDeclaredPrice')} | _product_category_fields(product) | {
         'skcIds': _product_skc_ids(product),
+        **_product_sku_fields(product),
         'acceleratorResolved': boost, 'acceleratorFromStale': from_stale,
         'imageUrl': images[0] if images else '', 'images': images[:3],
         'activityNames': product.get('activityNames') or [],
@@ -135,6 +141,37 @@ def _prune_resolved_clears(connect, mall, kind, active_keys_by_spu, resolved_spu
         pass
 
 
+HOT_TRAFFIC = '爆品流量待关注（疑似平台调价单）'
+HOT_DECLINE = '爆品单量下降'
+HOT_ACTIVITY_STOCK = '爆品活动库存不足'
+HOT_REASON_ORDER = (HOT_TRAFFIC, HOT_DECLINE, HOT_ACTIVITY_STOCK)
+
+
+def _hot_alert(product, attention):
+    reasons, summary, details = [], [], {}
+    if attention:
+        reasons.append(HOT_TRAFFIC)
+        summary.append('流量待关注，疑似平台调价单')
+    decline = product.get('decline') or {}
+    if decline.get('warning') is True:
+        reasons.append(HOT_DECLINE)
+        recent, baseline, drop = (decline.get(key) for key in ('recentAvg', 'baselineAvg', 'dropPct'))
+        text = f'近3天日均 {recent:.1f} 笔，较前7天日均 {baseline:.1f} 笔下降 {round(drop)}%' if (
+            recent is not None and baseline is not None and drop is not None) else HOT_DECLINE
+        details['hotDeclineText'] = text
+        summary.append(text)
+    if product.get('hasLowActivityStock') is True:
+        reasons.append(HOT_ACTIVITY_STOCK)
+        rows = product.get('lowActivityStockSkus') or []
+        lowest = min((row['remainingStock'] for row in rows if row.get('remainingStock') is not None), default=None)
+        text = f"活动剩余库存不足 {product.get('stockThreshold', 10)} 件"
+        if lowest is not None:
+            text += f'（{len(rows)} 个规格，最低剩 {lowest} 件）'
+        details['hotActivityStockText'] = text
+        summary.append(text)
+    return reasons, details | {'hotAlertSummary': '；'.join(summary)}
+
+
 def health_anomalies(connect, mall_id, data=None):
     mall = _mall(mall_id)
     data = data if data is not None else product_operations.state(connect, mall)
@@ -146,13 +183,16 @@ def health_anomalies(connect, mall_id, data=None):
             continue
         # The explicit official badge has its own queue, including after a
         # manual clear. Unknown evidence must not hide ordinary health alerts.
-        if resolve_traffic_attention(product)[0] == 'attention':
+        attention = resolve_traffic_attention(product)[0] == 'attention'
+        is_hot = product.get('isHot') is True
+        if attention and not is_hot:
             continue
         activity = product.get('activityStatus')
         boost, from_stale = product_operations.resolve_effective_accelerator(product)
         strategy = product.get('strategy') or {}
-        reasons = []
-        if activity == 'enrolled':
+        hot_reasons, hot_details = _hot_alert(product, attention) if is_hot else ([], {})
+        reasons = list(hot_reasons)
+        if activity == 'enrolled' and not attention:
             if product.get('fluxNewProductPending') is not True:
                 if boost == 'unknown':
                     reasons.append('加速器状态无法确认')
@@ -171,7 +211,7 @@ def health_anomalies(connect, mall_id, data=None):
                         reasons.append('加速器申报价异常（低于活动价或底线）')
                     elif strategy.get('hasBoostPriceSpreadTooWide'):
                         reasons.append('加速器未压价到位')
-        elif activity == 'none' and boost == 'enabled':
+        elif not attention and activity == 'none' and boost == 'enabled':
             reasons.append('无活动却有加速器')
         if not reasons:
             if (activity in {'none', 'enrolled'}
@@ -182,13 +222,24 @@ def health_anomalies(connect, mall_id, data=None):
         identity = [product['spuId'], activity, boost, from_stale, reasons]
         key = 'health:' + hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
         active_keys_by_spu.setdefault(product['spuId'], set()).add(key)
-        raw_items.append((key, _product_alert_details(product, boost, from_stale) | {
-            'alertKey': key, 'kind': 'health', 'reasons': reasons, 'adsStatus': 'not_available'}))
+        hot_fields = {'isHot': True, 'hotReasons': hot_reasons, **hot_details} if hot_reasons else {}
+        raw_items.append((key, _product_alert_details(product, boost, from_stale) | hot_fields | {
+            'alertKey': key, 'kind': 'health', 'reasons': reasons, 'adsStatus': 'not_available',
+            'priority': 'hot' if hot_reasons else 'normal'}))
     _prune_resolved_clears(connect, mall, 'health', active_keys_by_spu, resolved_spus)
     with connect() as db:
         cleared = {row[0] for row in db.execute(
             "SELECT alert_key FROM patrol_alert_clears WHERE mall_id=? AND kind='health'", (mall,))}
-    return [item | {'cleared': key in cleared} for key, item in raw_items]
+    items = [item | {'cleared': key in cleared} for key, item in raw_items]
+
+    def priority(item):
+        if item['priority'] == 'normal':
+            return (1, 0, '')
+        if item['cleared']:
+            return (2, 0, '')
+        return (0, HOT_REASON_ORDER.index(item['hotReasons'][0]), item['spuId'])
+
+    return sorted(items, key=priority)
 
 
 def strategy_monitoring(connect, mall_id, data=None):
@@ -277,6 +328,7 @@ def inventory_alerts(connect, mall_id, data=None):
         images = [url for url in product.get('images', []) if isinstance(url, str) and url.startswith('https://')]
         raw_items.append((key, {
             'spuId': product['spuId'], 'skcIds': _product_skc_ids(product), **_product_category_fields(product),
+            **_product_sku_fields(product),
             'kind': 'inventory', 'alertKey': key, 'stockTypes': types,
             'lowStockSkus': warehouse, 'lowActivityStockSkus': activity,
             'minAvailableStock': product.get('minAvailableStock'),
@@ -300,6 +352,9 @@ def inventory_alerts(connect, mall_id, data=None):
     return {'items': items, 'stockCoverage': coverage,
             'unclearedCount': sum(not item['cleared'] for item in items),
             'warehousePendingCount': sum(not item['cleared'] and 'warehouse' in item['stockTypes'] for item in items),
+            'activityPendingCount': sum(not item['cleared'] and 'activity' in item['stockTypes'] for item in items),
+            'hotPendingCount': sum(not item['cleared'] and item['isHot'] for item in items),
+            'hotActivityPendingCount': sum(not item['cleared'] and item['isHot'] and 'activity' in item['stockTypes'] for item in items),
             'gap': '尚未采集到店铺可售库存（请重载 0.29.0 扩展并同步在售商品）；当前已先监控活动剩余库存'
             if on_sale and not coverage['observedSkus'] else ''}
 
@@ -333,6 +388,9 @@ def traffic_attention(connect, mall_id, data=None):
                      | _product_category_fields(product) | {
             'alertKey': key, 'kind': 'traffic_attention', 'reasons': ['商品流量待关注'],
             'skcIds': _product_skc_ids(product),
+            **_product_sku_fields(product),
+            'isHot': bool(product.get('isHot')),
+            'hotAlertSummary': '流量待关注，疑似平台调价单' if product.get('isHot') else '',
             'imageUrl': images[0] if images else '', 'images': images[:3],
             'activityNames': product.get('activityNames') or [], 'acceleratorResolved': boost,
             'acceleratorFromStale': from_stale,
@@ -348,6 +406,7 @@ def traffic_attention(connect, mall_id, data=None):
         cleared = {row[0] for row in db.execute(
             'SELECT alert_key FROM patrol_alert_clears WHERE mall_id=? AND kind=?', (mall, 'traffic_attention'))}
     items = [item | {'cleared': key in cleared} for key, item in raw_items]
+    items.sort(key=lambda item: not item['isHot'])
     unknown = len(products) - known
     gap = (f'还有 {unknown} 件在售商品的官方流量标记待确认，请更新加速器状态以补采'
            if unknown else '')
@@ -457,13 +516,16 @@ def snapshot(connect, mall_id, now=None):
     strategy = strategy_monitoring(connect, mall, data=ops)
     inventory = inventory_alerts(connect, mall, data=ops)
     window = windows_for(now)
-    pending = sum(not item['cleared'] for item in health)
-    pending += traffic['unclearedCount']
+    uncleared_health = [item for item in health if not item['cleared']]
+    hot_traffic = {item['spuId'] for item in uncleared_health if HOT_TRAFFIC in item.get('hotReasons', [])}
+    pending = len(uncleared_health)
+    pending += sum(not item['cleared'] and item['spuId'] not in hot_traffic for item in traffic['items'])
     pending += shop['unclearedCount']
     pending += inventory['warehousePendingCount']
     return {'success': True, 'mallId': mall, 'generatedAt': ops.get('generatedAt') or window['now'],
             'sources': sources,
-            'health': {'items': health, 'unclearedCount': sum(not i['cleared'] for i in health)},
+            'health': {'items': health, 'unclearedCount': len(uncleared_health),
+                       'hotUnclearedCount': sum(item['priority'] == 'hot' for item in uncleared_health)},
             'trafficAttention': traffic, 'shopAttention':shop, 'strategyMonitoring': strategy, 'window': window,
             'inventoryMonitoring': inventory, 'pending': pending,
             # warnModal: any uncleared alerts (dismissible UI). forceModal kept as alias for older clients.
