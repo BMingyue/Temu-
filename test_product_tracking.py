@@ -410,6 +410,45 @@ class ProductTrackingAndInventoryTests(unittest.TestCase):
         self.assertEqual(next(p for p in overview["products"] if p["spuId"] == "520")["firstTrafficAttentionDate"],
                          "2026-12-05")
 
+    def test_post_destruction_recovery_milestones(self):
+        self._seed_products([
+            {"spuId": "530", "skcId": "5300", "skuId": "53001", "onSale": True,
+             "productCreatedDate": "2026-11-01", "siteJoinDate": "2026-11-02"},
+        ])
+        rows = []
+        seq = 1
+        # Phase 1: pre-destruction hot run (Nov 5..Nov 10 -> reaches 10 units & peak >= 10 -> first_hot)
+        for _ in range(10):
+            rows.append(self._order_row(seq, "530", "2026-11-10", 25.0, qty=1))
+            seq += 1
+        # Destruction event on Nov 20 (first_traffic_attention)
+        self._ingest("attention530", "/api/client/products/accelerators/upload", "2026-11-20T04:00:00Z", {
+            "rows": [{"spuId": "530", "siteName": "美国站", "status": "disabled",
+                      "sourceUrl": collector.US_FLUX_URL, "trafficAttention": True, "flowLimitStatus": 2,
+                      "trafficAttentionSource": "temu_native_flow_limit_v1"}],
+        })
+        # Phase 2: rescued after Nov 20! Orders resume Nov 25..Dec 02 and hit 10+ units & hot threshold again
+        rows.append(self._order_row(seq, "530", "2026-11-25", 24.0, qty=2))
+        seq += 1
+        for _ in range(10):
+            rows.append(self._order_row(seq, "530", "2026-12-02", 24.0, qty=1))
+            seq += 1
+        self._seed_orders(rows, "2026-11-05", "2026-12-05")
+
+        detail = product_tracking.product_detail(self.connect, self.mall, "530", now=self.now)
+        kinds = [m["kind"] for m in detail["milestones"]]
+        self.assertLess(kinds.index("first_hot"), kinds.index("first_traffic_attention"))
+        self.assertLess(kinds.index("first_traffic_attention"), kinds.index("rebirth_first_order"))
+        self.assertLess(kinds.index("rebirth_first_order"), kinds.index("rebirth_units_10"))
+        self.assertLess(kinds.index("rebirth_first_order"), kinds.index("rebirth_hot"))
+        self.assertIn("rebirth_peak_orders", kinds)
+        events = {m["kind"]: m for m in detail["milestones"]}
+        self.assertEqual(events["first_traffic_attention"]["date"], "2026-11-20")
+        self.assertEqual(events["rebirth_first_order"]["date"], "2026-11-25")
+        self.assertEqual(events["rebirth_first_order"]["cycle"], 2)
+        self.assertEqual(events["rebirth_units_10"]["date"], "2026-12-02")
+        self.assertEqual(events["rebirth_hot"]["date"], "2026-12-02")
+
     def test_overview_date_ranges_and_exact_gmv(self):
         # 18:00 UTC has already rolled over to December 5 in Beijing.
         now = datetime(2026, 12, 4, 18, tzinfo=timezone.utc)

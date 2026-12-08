@@ -69,12 +69,14 @@
   font-variant-numeric: tabular-nums;
 }
 .tracking-milestones {
-  --seal-size: 2.25rem;
-  --seal-offset: 1.65rem;
+  --obelisk-width: 5.5rem;
+  --obelisk-height: 6.2rem;
+  --seal-size: 1.35rem;
+  --seal-offset: 1.55rem;
   display: flex;
   max-width: 100%;
-  margin: .55rem 0 0;
-  padding: 0 .35rem .6rem;
+  margin: .45rem 0 0;
+  padding: 0 .35rem .65rem;
   list-style: none;
   overflow-x: auto;
   overscroll-behavior-inline: contain;
@@ -85,18 +87,18 @@
   --seal-ink: var(--celadon-deep);
   --seal-wash: var(--moon-celadon-paper);
   position: relative;
-  flex: 1 0 7.9rem;
+  flex: 1 0 8.6rem;
   display: grid;
   align-content: start;
   justify-items: center;
-  gap: .55rem;
-  padding: var(--seal-offset) .25rem .25rem;
+  gap: .45rem;
+  padding: var(--seal-offset) .28rem .25rem;
 }
 .tracking-milestones > li:only-child { flex-grow: 0; }
 .tracking-milestones > li:not(:last-child)::after {
   content: '';
   position: absolute;
-  inset: calc(var(--seal-offset) + var(--seal-size) / 2 - 1px) auto auto 50%;
+  inset: calc(var(--seal-offset) + var(--obelisk-height) - 4px) auto auto 50%;
   width: 100%;
   height: 2px;
   background: linear-gradient(90deg, var(--milestone-axis-start), var(--milestone-axis-end));
@@ -118,32 +120,56 @@
   --seal-ink: var(--cinnabar);
   --seal-wash: var(--moon-cinnabar-paper);
 }
-.tracking-milestone-seal {
+.tracking-milestones [data-milestone-tone="moss"] {
+  --seal-ink: #5d7b5c;
+  --seal-wash: var(--moon-jade-paper);
+}
+.tracking-milestone-stage {
+  position: relative;
   z-index: 1;
+  display: grid;
+  place-items: end center;
+  width: var(--obelisk-width);
+  height: var(--obelisk-height);
+  transition: transform var(--dur-micro) var(--ease-out-quart);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .tracking-milestones > li:hover .tracking-milestone-stage { transform: translateY(-2px); }
+}
+.tracking-milestone-obelisk {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  object-position: center bottom;
+  user-select: none;
+  pointer-events: none;
+}
+.tracking-milestone-seal {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  z-index: 2;
   display: grid;
   place-items: center;
   width: var(--seal-size);
   height: var(--seal-size);
   border: 1px solid var(--seal-ink);
-  border-radius: 50%;
+  border-radius: 4px;
   color: var(--seal-ink);
   background: var(--seal-wash);
-  font: 700 1.12rem/1 var(--font-display);
+  font: 700 .76rem/1 var(--font-display);
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--ink-deep) 16%, transparent);
 }
-[data-milestone-kind="site_join"] .tracking-milestone-seal { border-radius: 36%; }
-[data-milestone-kind="first_hot"] .tracking-milestone-seal {
-  border-radius: 5px;
+[data-milestone-kind="first_hot"] .tracking-milestone-seal,
+[data-milestone-kind="rebirth_hot"] .tracking-milestone-seal,
+[data-milestone-kind="first_traffic_attention"] .tracking-milestone-seal {
   outline: 1px solid currentColor;
-  outline-offset: -4px;
-  box-shadow: 0 0 12px color-mix(in srgb, var(--cinnabar) 27%, transparent);
+  outline-offset: -3px;
 }
-[data-milestone-kind="units_100"] .tracking-milestone-seal {
-  outline: 1px solid currentColor;
-  outline-offset: -4px;
-}
-[data-milestone-kind="peak_orders"] .tracking-milestone-seal {
-  border-radius: 45% 45% 28% 28%;
-  box-shadow: inset 0 0 0 2px var(--moon-porcelain), inset 0 0 0 3px var(--cinnabar);
+[data-milestone-kind="peak_orders"] .tracking-milestone-seal,
+[data-milestone-kind="rebirth_peak_orders"] .tracking-milestone-seal {
+  border-radius: 50%;
 }
 .tracking-milestone-plaque {
   justify-self: stretch;
@@ -152,9 +178,9 @@
   align-content: start;
   gap: .15rem;
   min-width: 0;
-  padding: .45rem .32rem .55rem;
+  padding: .45rem .36rem .52rem;
   text-align: center;
-  font-size: .84rem;
+  font-size: .82rem;
   color: var(--ink-deep);
   background: var(--moon-paper-grain) var(--moon-porcelain-soft);
   border-block: 1px solid var(--moon-hairline);
@@ -166,12 +192,17 @@
   .tracking-milestone-plaque:hover { translate: 0 -2px; }
 }
 :is([data-milestone-kind="first_order"], [data-milestone-kind="first_hot"],
-  [data-milestone-kind="units_100"], [data-milestone-kind="peak_orders"]) .tracking-milestone-plaque {
+  [data-milestone-kind="units_100"], [data-milestone-kind="peak_orders"],
+  [data-milestone-kind="first_traffic_attention"], [data-milestone-cycle="rebirth"],
+  [data-milestone-tone="moss"]) .tracking-milestone-plaque {
   border-block-start-color: var(--seal-ink);
+}
+[data-milestone-kind="first_traffic_attention"] .tracking-milestone-plaque {
+  background: var(--moon-paper-grain) var(--moon-cinnabar-paper);
 }
 .tracking-milestone-gap {
   position: absolute;
-  z-index: 1;
+  z-index: 2;
   inset: .12rem auto auto 100%;
   translate: -50% 0;
   padding: .04rem .37rem;
@@ -248,22 +279,30 @@
 .tracking-price-cards strong { font: 700 1.65rem/1.2 var(--font-display); color: var(--celadon-deep); font-variant-numeric: tabular-nums; }
 .tracking-price-cards span { color: var(--ink-secondary); font-size: .88rem; }
 @media (max-width: 640px) {
-  .tracking-milestones { flex-direction: column; padding: .3rem 0 .2rem; overflow: visible; }
+  .tracking-milestones {
+    --obelisk-width: 3.6rem;
+    --obelisk-height: 4.05rem;
+    --seal-size: 1.15rem;
+    flex-direction: column;
+    padding: .3rem 0 .2rem;
+    overflow: visible;
+  }
   .tracking-milestones > li {
     flex: none;
-    grid-template-columns: var(--seal-size) minmax(0, 1fr);
-    align-items: start;
+    grid-template-columns: var(--obelisk-width) minmax(0, 1fr);
+    align-items: center;
+    justify-items: start;
     gap: .2rem .75rem;
-    padding: 0 0 .2rem;
+    padding: 0 0 .35rem;
   }
   .tracking-milestones > li:last-child { padding-bottom: 0; }
   .tracking-milestones > li:not(:last-child)::after {
-    inset: calc(var(--seal-size) / 2) auto auto calc(var(--seal-size) / 2 - 1px);
+    inset: calc(var(--obelisk-height) / 2) auto auto calc(var(--obelisk-width) / 2 - 1px);
     width: 2px;
     height: 100%;
     background: linear-gradient(var(--milestone-axis-start), var(--milestone-axis-end));
   }
-  .tracking-milestone-plaque { padding: .32rem .6rem .42rem; text-align: start; }
+  .tracking-milestone-plaque { padding: .36rem .6rem .44rem; text-align: start; }
   .tracking-milestone-gap { position: static; grid-column: 2; justify-self: start; translate: none; }
 }
 @media (max-width: 520px) {

@@ -490,6 +490,60 @@ async function run() {
     milestoneOverride = undefined;
     console.log('通过：单节点、全部同日、空里程碑及未知阶段印记。');
 
+    // Verify full obelisk lifecycle including lightning destruction, rebirth recovery, and mossy decline + image loading.
+    milestoneOverride = [
+      {date: day(-40), kind: 'created', label: '商品创建'},
+      {date: day(-36), kind: 'site_join', label: '商品加站'},
+      {date: day(-30), kind: 'first_order', label: '首次观察到出单'},
+      {date: day(-24), kind: 'first_hot', label: '首次达到当前爆品阈值'},
+      {date: day(-20), kind: 'units_10', label: '累计已观察售出 10 件'},
+      {date: day(-16), kind: 'peak_orders', label: '单日出单峰值 18 笔'},
+      {date: day(-12), kind: 'first_traffic_attention', label: '首次跳流量待关注（疑似平台调价单）', severity: 'danger'},
+      {date: day(-8), kind: 'rebirth_first_order', label: '震后重出首单（已救回）', cycle: 2},
+      {date: day(-4), kind: 'rebirth_hot', label: '震后重回当前爆品阈值', cycle: 2},
+      {date: day(-1), kind: 'decline_warning', label: '单量显著下降（较前7天降 42%）', severity: 'moss'},
+    ];
+    await button(row('5104'), '全程监控').click();
+    await dialog.getByText('共 10 个成长节点 · 历时 39 天', {exact: true}).waitFor();
+    const obeliskCheck = await chronicle.locator('li').evaluateAll(nodes => nodes.map(node => {
+      const img = node.querySelector('img.tracking-milestone-obelisk');
+      return {
+        kind: node.dataset.milestoneKind,
+        obelisk: node.dataset.milestoneObelisk,
+        cycle: node.dataset.milestoneCycle,
+        seal: node.querySelector('.tracking-milestone-seal').textContent,
+        loaded: Boolean(img && img.complete && img.naturalWidth > 0),
+      };
+    }));
+    assert.deepEqual(obeliskCheck.map(x => [x.kind, x.obelisk, x.cycle, x.seal, x.loaded]), [
+      ['created', 'base', 'initial', '创', true],
+      ['site_join', 'scaffolding', 'initial', '站', true],
+      ['first_order', 'rising', 'initial', '破', true],
+      ['first_hot', 'complete', 'initial', '爆', true],
+      ['units_10', 'medal', 'initial', '拾', true],
+      ['peak_orders', 'peak', 'initial', '峰', true],
+      ['first_traffic_attention', 'destroyed', 'initial', '警', true],
+      ['rebirth_first_order', 'scaffolding', 'rebirth', '复', true],
+      ['rebirth_hot', 'complete', 'rebirth', '爆', true],
+      ['decline_warning', 'moss', 'initial', '降', true],
+    ]);
+    if (process.env.OBELISK_UI_SCREENSHOT_DIR) {
+      await mkdir(process.env.OBELISK_UI_SCREENSHOT_DIR, {recursive: true});
+      const prevPreset = await page.evaluate(() => document.documentElement.dataset.mingyuePreset || '');
+      await page.evaluate(() => { document.documentElement.dataset.mingyuePreset = 'ink-night'; });
+      await dialog.locator('.tracking-chronicle').screenshot({path: join(process.env.OBELISK_UI_SCREENSHOT_DIR, 'obelisk-dark.png')});
+      await chronicle.evaluate(el => { el.scrollLeft = el.scrollWidth; });
+      await dialog.locator('.tracking-chronicle').screenshot({path: join(process.env.OBELISK_UI_SCREENSHOT_DIR, 'obelisk-dark-tail.png')});
+      await page.evaluate(() => { document.documentElement.dataset.mingyuePreset = 'parchment-warm'; });
+      await chronicle.evaluate(el => { el.scrollLeft = 0; });
+      await dialog.locator('.tracking-chronicle').screenshot({path: join(process.env.OBELISK_UI_SCREENSHOT_DIR, 'obelisk-light.png')});
+      await page.evaluate(preset => { document.documentElement.dataset.mingyuePreset = preset; }, prevPreset);
+    }
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({state: 'hidden'});
+    milestoneOverride = undefined;
+    console.log('通过：宋式方尖碑 8 阶段（建造→成爆→勋章→登峰→雷劫摧毁→震后重建→荒碑生苔）实绘与加载验收。');
+
     await button(nav, '巡店预警').click();
     const stock = page.locator('#patrol-inventory');
     const stockType = stock.getByRole('group', {name: '库存补货提醒类型筛选'});

@@ -25,19 +25,38 @@ const money = (value?: Metric) => value == null ? '—' : '¥' + value.toFixed(2
 const percent = (value?: Metric) => value == null ? '—' : (value * 100).toFixed(2) + '%';
 const dayMs = 86400000;
 const calendarTime = (date: string) => Date.parse(date + 'T00:00:00Z');
-const milestoneSeals = new Map([
-  ['created', {tone: 'ink', seal: '创'}],
-  ['site_join', {tone: 'celadon', seal: '站'}],
-  ['first_flow', {tone: 'celadon', seal: '流'}],
-  ['first_order', {tone: 'jade', seal: '破'}],
-  ['units_10', {tone: 'gold', seal: '拾'}],
-  ['units_50', {tone: 'gold', seal: '伍'}],
-  ['units_100', {tone: 'gold', seal: '百'}],
-  ['first_hot', {tone: 'cinnabar', seal: '爆'}],
-  ['first_traffic_attention', {tone: 'cinnabar', seal: '警'}],
-  ['decline_warning', {tone: 'ink', seal: '降'}],
-  ['delisted', {tone: 'ink', seal: '下'}],
-  ['peak_orders', {tone: 'peak', seal: '峰'}],
+const OBELISK_ASSETS = {
+  base: '/assets/mingyue/milestones/obelisk-01-base.webp',
+  scaffolding: '/assets/mingyue/milestones/obelisk-02-scaffolding.webp',
+  rising: '/assets/mingyue/milestones/obelisk-03-rising.webp',
+  complete: '/assets/mingyue/milestones/obelisk-04-complete.webp',
+  medal: '/assets/mingyue/milestones/obelisk-05-medal.webp',
+  peak: '/assets/mingyue/milestones/obelisk-06-peak.webp',
+  destroyed: '/assets/mingyue/milestones/obelisk-07-destroyed.webp',
+  moss: '/assets/mingyue/milestones/obelisk-08-moss.webp',
+} as const;
+
+type ObeliskKey = keyof typeof OBELISK_ASSETS;
+
+const milestoneSeals = new Map<string, {tone: string; seal: string; obelisk: ObeliskKey; stageLabel: string}>([
+  ['created', {tone: 'ink', seal: '创', obelisk: 'base', stageLabel: '底座初立'}],
+  ['site_join', {tone: 'celadon', seal: '站', obelisk: 'scaffolding', stageLabel: '初筑施工'}],
+  ['first_flow', {tone: 'celadon', seal: '流', obelisk: 'scaffolding', stageLabel: '初筑引流'}],
+  ['first_order', {tone: 'jade', seal: '破', obelisk: 'rising', stageLabel: '碑身渐成'}],
+  ['units_10', {tone: 'gold', seal: '拾', obelisk: 'medal', stageLabel: '十单徽印'}],
+  ['units_50', {tone: 'gold', seal: '伍', obelisk: 'medal', stageLabel: '五十徽印'}],
+  ['units_100', {tone: 'gold', seal: '百', obelisk: 'peak', stageLabel: '百单登峰'}],
+  ['first_hot', {tone: 'cinnabar', seal: '爆', obelisk: 'complete', stageLabel: '金顶成爆'}],
+  ['peak_orders', {tone: 'peak', seal: '峰', obelisk: 'peak', stageLabel: '登峰极盛'}],
+  ['first_traffic_attention', {tone: 'cinnabar', seal: '警', obelisk: 'destroyed', stageLabel: '雷劫摧毁'}],
+  ['rebirth_first_order', {tone: 'jade', seal: '复', obelisk: 'scaffolding', stageLabel: '震后重建'}],
+  ['rebirth_units_10', {tone: 'gold', seal: '拾', obelisk: 'medal', stageLabel: '震后十单'}],
+  ['rebirth_units_50', {tone: 'gold', seal: '伍', obelisk: 'medal', stageLabel: '震后五十'}],
+  ['rebirth_hot', {tone: 'cinnabar', seal: '爆', obelisk: 'complete', stageLabel: '震后重爆'}],
+  ['rebirth_units_100', {tone: 'gold', seal: '百', obelisk: 'peak', stageLabel: '震后百单'}],
+  ['rebirth_peak_orders', {tone: 'peak', seal: '峰', obelisk: 'peak', stageLabel: '震后登峰'}],
+  ['decline_warning', {tone: 'moss', seal: '降', obelisk: 'moss', stageLabel: '荒碑生苔'}],
+  ['delisted', {tone: 'moss', seal: '下', obelisk: 'moss', stageLabel: '荒碑消亡'}],
 ]);
 
 function milestoneAxisColor(position: number) {
@@ -48,10 +67,45 @@ function milestoneAxisColor(position: number) {
   return `color-mix(in srgb, var(${end}) ${Math.min(100, blend * 100)}%, var(${start}))`;
 }
 
+const OBELISK_LEVEL: Partial<Record<ObeliskKey, number>> = {
+  base: 1,
+  scaffolding: 2,
+  rising: 3,
+  complete: 4,
+  medal: 5,
+  peak: 6,
+};
+const LEVEL_TO_OBELISK: Record<number, ObeliskKey> = {
+  1: 'base',
+  2: 'scaffolding',
+  3: 'rising',
+  4: 'complete',
+  5: 'medal',
+  6: 'peak',
+};
+
 function MilestoneChronicle({milestones}: {milestones: Milestone[]}) {
   const events = [...milestones].sort((a, b) => a.date.localeCompare(b.date));
   const last = events.length - 1;
   const span = last > 0 ? (calendarTime(events[last].date) - calendarTime(events[0].date)) / dayMs : 0;
+  let cycleLevel = 0;
+  const rendered = events.map(event => {
+    const meta = milestoneSeals.get(event.kind) ?? {tone: 'celadon', seal: '记', obelisk: 'base' as ObeliskKey, stageLabel: '成长节点'};
+    let obelisk: ObeliskKey = meta.obelisk;
+    if (obelisk === 'destroyed') {
+      cycleLevel = 0;
+    } else if (obelisk !== 'moss') {
+      const targetLevel = OBELISK_LEVEL[obelisk] ?? 1;
+      // Preserve architectural progression within the same cycle (e.g. late-started flow tracking won't regress a built obelisk to scaffolding),
+      // while letting exact milestone badges (complete/medal/peak) show their distinctive emblem.
+      if (event.kind === 'first_flow' && cycleLevel > targetLevel) {
+        obelisk = LEVEL_TO_OBELISK[cycleLevel] ?? obelisk;
+      } else {
+        cycleLevel = Math.max(cycleLevel, targetLevel);
+      }
+    }
+    return {event, meta, obelisk};
+  });
   return <section className="tracking-detail-section tracking-chronicle">
     <div className="tracking-detail-heading tracking-chronicle-heading">
       <h3 id="tracking-chronicle-title">全生命周期里程碑</h3>
@@ -60,8 +114,9 @@ function MilestoneChronicle({milestones}: {milestones: Milestone[]}) {
       </p>}
     </div>
     {events.length > 0 ? <ol className="tracking-milestones" tabIndex={0} role="list" aria-labelledby="tracking-chronicle-title">
-      {events.map((event, index) => {
-        const {tone, seal} = milestoneSeals.get(event.kind) ?? {tone: 'celadon', seal: '记'};
+      {rendered.map(({event, meta, obelisk}, index) => {
+        const {tone, seal, stageLabel} = meta;
+        const isRebirth = event.kind.startsWith('rebirth_');
         const next = events[index + 1];
         const gap = next ? (calendarTime(next.date) - calendarTime(event.date)) / dayMs : NaN;
         const segments = Math.max(last, 1);
@@ -69,8 +124,12 @@ function MilestoneChronicle({milestones}: {milestones: Milestone[]}) {
           '--milestone-axis-start': milestoneAxisColor(index / segments),
           '--milestone-axis-end': milestoneAxisColor(Math.min(index + 1, last) / segments),
         } as CSSProperties;
-        return <li key={event.kind + event.date} data-milestone-tone={tone} data-milestone-kind={event.kind} style={axis}>
-          <span className="tracking-milestone-seal" aria-hidden="true">{seal}</span>
+        return <li key={event.kind + event.date} data-milestone-tone={tone} data-milestone-kind={event.kind}
+          data-milestone-obelisk={obelisk} data-milestone-cycle={isRebirth ? 'rebirth' : 'initial'} style={axis}>
+          <div className="tracking-milestone-stage" title={stageLabel}>
+            <img className="tracking-milestone-obelisk" src={OBELISK_ASSETS[obelisk]} alt="" width={88} height={99} loading="eager" decoding="async" />
+            <span className="tracking-milestone-seal" aria-hidden="true">{seal}</span>
+          </div>
           <div className="tracking-milestone-plaque">
             <time dateTime={event.date}>{event.date}</time>
             <strong>{event.label}</strong>

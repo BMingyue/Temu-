@@ -552,6 +552,28 @@ def overview(connect, mall, now=None, start_date=None, end_date=None):
             "storeDailyPriceSeries": series, "storePriceSummary": summary, "dateRange": date_range}
 
 
+MILESTONE_ORDER = {
+    "created": 10,
+    "site_join": 20,
+    "first_flow": 30,
+    "first_order": 40,
+    "units_10": 50,
+    "units_50": 55,
+    "first_hot": 60,
+    "units_100": 65,
+    "peak_orders": 70,
+    "first_traffic_attention": 80,
+    "rebirth_first_order": 90,
+    "rebirth_units_10": 95,
+    "rebirth_units_50": 100,
+    "rebirth_hot": 105,
+    "rebirth_units_100": 110,
+    "rebirth_peak_orders": 115,
+    "decline_warning": 120,
+    "delisted": 130,
+}
+
+
 def _milestones(product, sales, flow, settings, badge, today):
     events = []
     first_hot = None
@@ -559,31 +581,55 @@ def _milestones(product, sales, flow, settings, badge, today):
     def add(day, kind, label, **metadata):
         events.append({"date": day.isoformat(), "kind": kind, "label": label, **metadata})
 
+    def add_sales_cycle(segment_sales, *, rebirth=False):
+        if not segment_sales:
+            return None
+        ordered = sorted(segment_sales)
+        prefix = "rebirth_" if rebirth else ""
+        extra = {"cycle": 2} if rebirth else {}
+        add(ordered[0], f"{prefix}first_order",
+            "震后重出首单（已救回）" if rebirth else "首次观察到出单", **extra)
+        peak = max(ordered, key=lambda d: segment_sales[d].rows)
+        if not rebirth or len(ordered) >= 2 or segment_sales[peak].rows >= 2:
+            add(peak, f"{prefix}peak_orders",
+                f"{'震后' if rebirth else ''}单日出单峰值 {segment_sales[peak].rows} 笔", **extra)
+        cycle_hot = next((d for d in ordered if _auto_hot(segment_sales, d, settings)), None)
+        if cycle_hot:
+            add(cycle_hot, "rebirth_hot" if rebirth else "first_hot",
+                "震后重回当前爆品阈值" if rebirth else "首次达到当前爆品阈值", **extra)
+        cumulative = 0
+        for day in ordered:
+            previous = cumulative
+            cumulative += segment_sales[day].units
+            for target in (10, 50, 100):
+                if previous < target <= cumulative:
+                    add(day, f"{prefix}units_{target}",
+                        f"{'震后累计重售' if rebirth else '累计已观察售出'} {target} 件", **extra)
+        return cycle_hot
+
     for field, kind, label in (("productCreatedDate", "created", "商品创建"), ("siteJoinDate", "site_join", "商品加站")):
         day = collector.parse_site_join_date(product.get(field))
         if day:
             add(day, kind, label)
     if flow:
         add(min(flow), "first_flow", "首次观察到流量指标")
-    if sales:
-        ordered = sorted(sales)
-        add(ordered[0], "first_order", "首次观察到出单")
-        peak = max(ordered, key=lambda d: sales[d].rows)
-        add(peak, "peak_orders", f"单日出单峰值 {sales[peak].rows} 笔")
-        first_hot = next((d for d in ordered if _auto_hot(sales, d, settings)), None)
-        if first_hot:
-            add(first_hot, "first_hot", "首次达到当前爆品阈值")
-        cumulative = 0
-        for day in ordered:
-            previous = cumulative
-            cumulative += sales[day].units
-            for target in (10, 50, 100):
-                if previous < target <= cumulative:
-                    add(day, f"units_{target}", f"累计已观察售出 {target} 件")
+
     first_attention = collector.parse_site_join_date(product.get("firstTrafficAttentionDate"))
-    if first_attention:
+    pre_sales = {d: row for d, row in sales.items() if first_attention and d <= first_attention}
+    post_sales = {d: row for d, row in sales.items() if first_attention and d > first_attention}
+
+    if first_attention and pre_sales and post_sales:
+        first_hot = add_sales_cycle(pre_sales, rebirth=False)
         add(first_attention, "first_traffic_attention", "首次跳流量待关注（疑似平台调价单）",
             severity="danger", wasHot=bool(first_hot or badge["isHot"]))
+        add_sales_cycle(post_sales, rebirth=True)
+    else:
+        if sales:
+            first_hot = add_sales_cycle(sales, rebirth=False)
+        if first_attention:
+            add(first_attention, "first_traffic_attention", "首次跳流量待关注（疑似平台调价单）",
+                severity="danger", wasHot=bool(first_hot or badge["isHot"]))
+
     decline = badge["decline"]
     if decline["warning"]:
         add(today - DAY, "decline_warning", f"单量显著下降（较前7天降 {round(decline['dropPct'])}%）",
@@ -591,7 +637,7 @@ def _milestones(product, sales, flow, settings, badge, today):
     if product.get("saleStatus") == "not_on_sale":
         add(max(sales.keys() | flow.keys(), default=today), "delisted",
             product.get("saleStatusLabel") or "已不在售", severity="moss")
-    return sorted(events, key=lambda e: e["date"])
+    return sorted(events, key=lambda e: (e["date"], MILESTONE_ORDER.get(e["kind"], 50)))
 
 
 def product_detail(connect, mall, spu, now=None):
