@@ -28,7 +28,7 @@ const STATE_ROOT = require.main === module ? writableStateRoot() : PRIMARY_STATE
 const USING_FALLBACK_STATE = STATE_ROOT !== PRIMARY_STATE_ROOT;
 
 const CONFIG = Object.freeze({
-  version: '2.4.0',
+  version: '2.4.1',
   defaultConcurrency: 2,
   photoRetryMs: 10000,
   pageUrl: 'https://agentseller.temu.com/govern/upload-qualifications',
@@ -142,12 +142,25 @@ function browserUnpublishedSelected() {
   const field = document.querySelector('#goodsStatusList')?.closest('.rocket-form-field-item');
   const selector = document.querySelector('#goodsStatusList')?.closest('.rocket-select')
     ?.querySelector('.rocket-select-selector');
+  const clean = (value) => String(value || '').replace(/[\s×✕✖]+/g, '');
   const items = selector ? [...selector.querySelectorAll('.rocket-select-selection-item')]
-    .map((el) => String(el.getAttribute('title') || el.innerText || '').replace(/[\s×✕✖]+/g, ''))
+    .map((el) => clean(
+      el.querySelector('.rocket-select-selection-item-content')?.innerText
+      || el.getAttribute('title')
+      || el.innerText,
+    ))
     .filter(Boolean) : [];
   if (items.length) return items.length === 1 && items[0] === '未发布到站点';
-  const text = String((selector || field)?.innerText || '').replace(/[\s×✕✖]+/g, '');
-  return text === '未发布到站点' || (Boolean(field) && !selector && text.includes('未发布到站点'));
+  if (selector) {
+    const placeholder = clean(selector.querySelector('.rocket-select-selection-placeholder')?.innerText);
+    let text = clean(selector.innerText);
+    if (placeholder && text.endsWith(placeholder) && text !== placeholder) {
+      text = text.slice(0, -placeholder.length);
+    }
+    return text === '未发布到站点';
+  }
+  const text = clean(field?.innerText);
+  return Boolean(field) && text.includes('未发布到站点');
 }
 
 function browserWarningState(text) {
@@ -444,27 +457,86 @@ const PAGE = Object.freeze({
     const selector = document.querySelector('#goodsStatusList')?.closest('.rocket-select')
       ?.querySelector('.rocket-select-selector');
     if (!selector) return { ready: false, selected: false };
+    selector.scrollIntoView({ block: 'center', inline: 'nearest' });
     const rect = selector.getBoundingClientRect();
+    const clean = (value) => String(value || '').replace(/[\s×✕✖]+/g, '');
+    const tagNodes = [...selector.querySelectorAll('.rocket-select-selection-item')];
+    const items = tagNodes
+      .map((el) => clean(
+        el.querySelector('.rocket-select-selection-item-content')?.innerText
+        || el.getAttribute('title')
+        || el.innerText,
+      ))
+      .filter(Boolean);
+    let strayRemovePoint = null;
+    for (const el of tagNodes) {
+      const label = clean(
+        el.querySelector('.rocket-select-selection-item-content')?.innerText
+        || el.getAttribute('title')
+        || el.innerText,
+      );
+      if (!label || label === '未发布到站点') continue;
+      const remove = el.querySelector('.rocket-select-selection-item-remove, [aria-label="close"], [class*="remove"]');
+      if (remove && browserRendered(remove)) {
+        const removeRect = remove.getBoundingClientRect();
+        strayRemovePoint = {
+          x: removeRect.left + removeRect.width / 2,
+          y: removeRect.top + removeRect.height / 2,
+        };
+        break;
+      }
+    }
+    const dropdownOpen = [...document.querySelectorAll('.rocket-select-item-option')]
+      .some((el) => browserRendered(el));
     return {
       ready: true,
       selected: browserUnpublishedSelected(),
+      items,
+      hasUnpublished: items.includes('未发布到站点'),
+      strayRemovePoint,
+      dropdownOpen,
+      selectorText: clean(selector.innerText).slice(0, 60),
       point: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 },
     };
   },
 
   unpublishedOptionPoint() {
-    const option = [...document.querySelectorAll('.rocket-select-item-option')]
-      .find((el) => el.title === '未发布到站点' && el.getClientRects().length > 0);
+    const compact = (value) => String(value || '').replace(/\s+/g, '');
+    const options = [...document.querySelectorAll('.rocket-select-item-option')]
+      .filter((el) => browserRendered(el)
+        && (compact(el.getAttribute('title')) === '未发布到站点' || compact(el.innerText) === '未发布到站点'));
+    const option = options[options.length - 1];
     if (!option) return null;
+    option.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     const rect = option.getBoundingClientRect();
-    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    if (rect.width < 1 || rect.height < 1) return null;
+    const alreadySelected = option.getAttribute('aria-selected') === 'true'
+      || String(option.className || '').includes('rocket-select-item-option-selected');
+    return {
+      x: rect.left + rect.width / 2,
+      y: rect.top + rect.height / 2,
+      alreadySelected,
+    };
+  },
+
+  clickUnpublishedOption() {
+    const compact = (value) => String(value || '').replace(/\s+/g, '');
+    const options = [...document.querySelectorAll('.rocket-select-item-option')]
+      .filter((el) => browserRendered(el)
+        && (compact(el.getAttribute('title')) === '未发布到站点' || compact(el.innerText) === '未发布到站点'));
+    const option = options[options.length - 1];
+    if (!option) return false;
+    option.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    option.click();
+    return true;
   },
 
   queryButtonPoint() {
     const compact = (value) => String(value || '').replace(/\s+/g, '');
     const button = [...document.querySelectorAll('button')]
-      .find((el) => compact(el.innerText) === '查询' && !el.disabled);
+      .find((el) => browserRendered(el) && compact(el.innerText) === '查询' && !el.disabled);
     if (!button) return null;
+    button.scrollIntoView({ block: 'center', inline: 'nearest' });
     const rect = button.getBoundingClientRect();
     return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
   },
@@ -1439,6 +1511,7 @@ async function trySelectLargerPageSize(client) {
     const point = await evaluate(client, browserPageSizeInfo, 'open');
     if (!point) return null;
     await clickGuardedPoint(client, point);
+    await delay(250);
     const option = await pollUntil(() => evaluate(client, browserPageSizeInfo, 'largest'), 750, 150);
     if (!option?.point) {
       await pressKey(client, 'Escape', 27);
@@ -1542,17 +1615,70 @@ async function waitForProductList(client, page) {
 async function ensureUnpublishedFilter(client) {
   const signatureBefore = await evaluate(client, PAGE.pageSignature);
   await withWorkerUi(client, async () => {
-    const state = await waitUntil(async () => {
+    let state = await waitUntil(async () => {
       const current = await evaluate(client, PAGE.statusFilterState);
       return current?.ready && current?.point ? current : null;
     }, 90000, '商品状态筛选器', 150);
-    if (!state.selected) {
-      await clickGuardedPoint(client, state.point);
-      const optionPoint = await waitUntil(() => evaluate(client, PAGE.unpublishedOptionPoint), 10000,
-        '“未发布到站点”选项', 150);
-      await clickGuardedPoint(client, optionPoint);
-      await waitUntil(async () => (await evaluate(client, PAGE.statusFilterState))?.selected,
-        10000, '商品状态选择生效', 150);
+
+    // Clear any pre-selected stray statuses in multi-select #goodsStatusList first.
+    for (let removed = 0; !state.selected && state.strayRemovePoint && removed < 8; removed += 1) {
+      const beforeCount = state.items?.length || 0;
+      await clickGuardedPoint(client, state.strayRemovePoint);
+      await pollUntil(async () => {
+        const current = await evaluate(client, PAGE.statusFilterState);
+        return current && (current.selected || (current.items?.length || 0) < beforeCount) ? current : null;
+      }, 2000, 100);
+      state = await evaluate(client, PAGE.statusFilterState);
+    }
+
+    let lastState = state;
+    for (let attempt = 1; !lastState?.selected && attempt <= 3; attempt += 1) {
+      if (!lastState?.dropdownOpen) {
+        await clickGuardedPoint(client, lastState.point);
+        // Rocket Select plays an expand animation; clicking immediately can be swallowed.
+        await delay(350);
+      }
+      const option = await pollUntil(() => evaluate(client, PAGE.unpublishedOptionPoint), 3500, 150);
+      if (!option) {
+        await pressKey(client, 'Escape', 27);
+        await delay(200);
+        lastState = await evaluate(client, PAGE.statusFilterState);
+        continue;
+      }
+      if (!option.alreadySelected) {
+        if (attempt < 3) await clickGuardedPoint(client, option);
+        else await mutatePage(client, PAGE.clickUnpublishedOption);
+      }
+      const settled = await pollUntil(async () => {
+        const current = await evaluate(client, PAGE.statusFilterState);
+        return current?.selected ? current : null;
+      }, 3500, 150);
+      if (settled) {
+        lastState = settled;
+        break;
+      }
+      lastState = await evaluate(client, PAGE.statusFilterState);
+      if (lastState?.strayRemovePoint) {
+        await clickGuardedPoint(client, lastState.strayRemovePoint);
+        await delay(200);
+        lastState = await evaluate(client, PAGE.statusFilterState);
+      } else if (attempt < 3) {
+        await pressKey(client, 'Escape', 27);
+        await delay(250);
+        lastState = await evaluate(client, PAGE.statusFilterState);
+      }
+    }
+
+    if (!lastState?.selected) {
+      const detail = lastState
+        ? `（当前筛选：${lastState.selectorText || '空'}；已选：${(lastState.items || []).join('/') || '无'}）`
+        : '';
+      throw new WaitTimeout('等待商品状态选择生效超时' + detail);
+    }
+
+    if (lastState.dropdownOpen) {
+      await pressKey(client, 'Escape', 27);
+      await delay(150);
     }
     const queryPoint = await waitUntil(() => evaluate(client, PAGE.queryButtonPoint), 10000, '查询按钮', 150);
     await clickGuardedPoint(client, queryPoint);
@@ -2321,7 +2447,7 @@ if (require.main === module) {
 } else {
   module.exports = {
     CONFIG, PAGE, COMPLIANCE_PAGE, parseConcurrency, createCoordinator,
-    evaluate, processNestedPhotos, processQualificationOne, processComplianceOne,
+    evaluate, ensureUnpublishedFilter, processNestedPhotos, processQualificationOne, processComplianceOne,
     navigateToPage, trySelectLargerPageSize, runConcurrentQualification, runConcurrentCompliance, runWithWorkerTabs,
   };
 }

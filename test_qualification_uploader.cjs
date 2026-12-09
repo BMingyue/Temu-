@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
 const {
-  PAGE, COMPLIANCE_PAGE, parseConcurrency, createCoordinator, evaluate,
+  PAGE, COMPLIANCE_PAGE, parseConcurrency, createCoordinator, evaluate, ensureUnpublishedFilter,
   processQualificationOne, processNestedPhotos, navigateToPage, trySelectLargerPageSize,
   runConcurrentQualification, runConcurrentCompliance,
 } = require('./local_tools/qualification/temu-local-uploader.js');
@@ -659,4 +659,123 @@ test('the browser lifecycle closes only tabs created by the run on success and s
     assert.deepEqual(closed, failToOpenSecond ? ['worker-1'] : ['worker-1', 'worker-2']);
     assert.ok(main.commands.every(({ method }) => method !== 'Page.close'));
   }
+});
+
+function statusDropdownFixture({ initial = [], swallowClicks = 0, hiddenStaleOption = false } = {}) {
+  const body = el('body', '商品资质');
+  const cd = new MockCdp('/govern/upload-qualifications', body);
+  const selected = new Set(initial);
+  let optionClicks = 0;
+  let queryClicks = 0;
+  let dropdown = null;
+  let escapePressed = false;
+
+  const input = new FakeInput({ id: 'goodsStatusList' });
+  const selector = el('div', '', { class: 'rocket-select-selector' });
+  const renderTags = () => {
+    for (const child of [...selector.children]) child.remove();
+    if (!selected.size) {
+      selector.append(el('span', '请选择', { class: 'rocket-select-selection-placeholder' }));
+      return;
+    }
+    for (const label of selected) {
+      const remove = el('span', '×', { class: 'rocket-select-selection-item-remove', 'aria-label': 'close' });
+      remove.onClick = () => {
+        selected.delete(label);
+        renderTags();
+      };
+      const tag = el('span', '', { class: 'rocket-select-selection-item', title: label }).append(
+        el('span', label, { class: 'rocket-select-selection-item-content' }),
+        remove,
+      );
+      selector.append(tag);
+    }
+  };
+  const closeDropdown = () => {
+    dropdown?.remove();
+    dropdown = null;
+  };
+  input.onKey = (key) => {
+    if (key === 'Escape') {
+      escapePressed = true;
+      closeDropdown();
+    }
+  };
+  selector.onClick = () => {
+    input.focus();
+    if (dropdown) return;
+    if (hiddenStaleOption) {
+      const stale = el('div', '未发布到站点', { class: 'rocket-select-item-option', title: '未发布到站点' });
+      stale.opacity = '0';
+      body.append(el('div', '', { class: 'rocket-select-dropdown' }).append(stale));
+    }
+    const unpublished = el('div', '未发布到站点', {
+      class: 'rocket-select-item-option' + (selected.has('未发布到站点') ? ' rocket-select-item-option-selected' : ''),
+      title: '未发布到站点',
+      'aria-selected': String(selected.has('未发布到站点')),
+    });
+    unpublished.onClick = () => {
+      optionClicks += 1;
+      if (optionClicks <= swallowClicks) return;
+      if (selected.has('未发布到站点')) selected.delete('未发布到站点');
+      else selected.add('未发布到站点');
+      unpublished.setAttribute('aria-selected', String(selected.has('未发布到站点')));
+      unpublished.setAttribute('class', 'rocket-select-item-option' + (selected.has('未发布到站点') ? ' rocket-select-item-option-selected' : ''));
+      renderTags();
+    };
+    dropdown = el('div', '', { class: 'rocket-select-dropdown' }).append(
+      el('div', '已发布到站点', { class: 'rocket-select-item-option', title: '已发布到站点' }),
+      unpublished,
+    );
+    body.append(dropdown);
+  };
+  renderTags();
+  const filter = el('div', '', { class: 'rocket-form-field-item' }).append(
+    el('div', '', { class: 'rocket-select' }).append(selector, input),
+  );
+  const query = el('button', '查询');
+  query.onClick = () => { queryClicks += 1; };
+  const table = el('table').append(el('tr', 'SPU 900001 地垫 GCC 16 CFR part 1631 待上传').append(el('button', '上传资质')));
+  body.append(filter, query, table);
+  return {
+    cd,
+    selected,
+    stats: () => ({ optionClicks, queryClicks, dropdownOpen: Boolean(dropdown), escapePressed }),
+  };
+}
+
+test('ensureUnpublishedFilter retries swallowed animation clicks, ignores hidden stale options, and closes dropdown', async () => {
+  const fixture = statusDropdownFixture({ swallowClicks: 1, hiddenStaleOption: true });
+  const list = await ensureUnpublishedFilter(fixture.cd);
+  assert.equal(list.selectedUnpublished, true);
+  assert.deepEqual([...fixture.selected], ['未发布到站点']);
+  assert.equal(fixture.stats().optionClicks, 2);
+  assert.equal(fixture.stats().queryClicks, 1);
+  assert.equal(fixture.stats().dropdownOpen, false);
+  assert.equal(fixture.stats().escapePressed, true);
+});
+
+test('ensureUnpublishedFilter clears pre-selected stray statuses without toggling off 未发布到站点', async () => {
+  const both = statusDropdownFixture({ initial: ['已发布到站点', '未发布到站点'] });
+  const listBoth = await ensureUnpublishedFilter(both.cd);
+  assert.equal(listBoth.selectedUnpublished, true);
+  assert.deepEqual([...both.selected], ['未发布到站点']);
+  assert.equal(both.stats().optionClicks, 0, 'never clicks 未发布到站点 when it is already selected');
+  assert.equal(both.stats().queryClicks, 1);
+
+  const otherOnly = statusDropdownFixture({ initial: ['已发布到站点'] });
+  const listOther = await ensureUnpublishedFilter(otherOnly.cd);
+  assert.equal(listOther.selectedUnpublished, true);
+  assert.deepEqual([...otherOnly.selected], ['未发布到站点']);
+  assert.equal(otherOnly.stats().optionClicks, 1);
+  assert.equal(otherOnly.stats().queryClicks, 1);
+});
+
+test('ensureUnpublishedFilter falls back to direct option click on the 3rd attempt when coordinate clicks are swallowed', async () => {
+  const fixture = statusDropdownFixture({ swallowClicks: 2 });
+  const list = await ensureUnpublishedFilter(fixture.cd);
+  assert.equal(list.selectedUnpublished, true);
+  assert.deepEqual([...fixture.selected], ['未发布到站点']);
+  assert.equal(fixture.stats().optionClicks, 3);
+  assert.equal(fixture.stats().queryClicks, 1);
 });
