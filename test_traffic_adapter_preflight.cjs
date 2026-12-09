@@ -158,20 +158,26 @@ const trafficOrigin = 'https://agentseller-us.temu.com';
 const trafficPath = '/main/flux-analysis';
 const listPath = '/api/flow/analysis/list';
 const submitPath = '/api/flow/accelerator/fixture-submit';
+const submitApi = '/api/kiana/marvel-mms/cyborg/increase/flow/submitIncreaseFlowPriceInfo';
 const spuId = '1001';
 const product = {id:spuId, goodsId:'2001'};
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-async function outcomeFixture({submit = {success:true}, list = {success:true, result:{pageItems:[]}}} = {}) {
+async function outcomeFixture({
+  submit = {success:true}, list = {success:true, result:{pageItems:[]}}, earlyObserver = false
+} = {}) {
   const context = await browser.newContext();
   const requests = [];
+  const initialPath = earlyObserver ? '/main/other' : trafficPath;
   try {
+    if (earlyObserver) await context.addInitScript({content:identityReader});
     await context.route('**/*', async route => {
       const request = route.request();
       const url = new URL(request.url());
       if (url.origin !== trafficOrigin) return route.abort();
-      if (url.pathname === trafficPath && request.method() === 'GET') {
+      if (url.pathname === initialPath && request.method() === 'GET') {
         return route.fulfill({contentType:'text/html', body:`<!doctype html><meta charset="utf-8">
+          <script>const cachedFetch = window.fetch; const observerAtStartup = window.__mingyueTrafficObserverV1;</script>
           <section id="drawer" role="dialog"><h2>流量加速器</h2><div>SPU ID：1001</div><button>立即加速</button></section>
           <div id="confirmation" role="dialog"><h2>确认选择?</h2><button>确认</button></div>
           <div id="toasts"></div><table><tbody id="rows"></tbody></table>`});
@@ -179,14 +185,14 @@ async function outcomeFixture({submit = {success:true}, list = {success:true, re
       if (request.method() !== 'POST') return route.abort();
       const seen = {path:url.pathname, body:request.postData(), headers:request.headers()};
       requests.push(seen);
-      if (url.pathname === listPath) return route.fulfill({json:list});
-      if (url.pathname !== submitPath) return route.fulfill({json:{success:true}});
+      if (url.pathname === listPath) return route.fulfill({json:typeof list === 'function' ? await list() : list});
+      if (![submitPath, submitApi].includes(url.pathname)) return route.fulfill({json:{success:true}});
       if (url.searchParams.has('offline')) return route.abort('failed');
       if (url.searchParams.has('status')) return route.fulfill({status:Number(url.searchParams.get('status'))});
-      return route.fulfill({json:submit});
+      return route.fulfill({json:typeof submit === 'function' ? submit(url) : submit});
     });
     const page = await context.newPage();
-    await page.goto(trafficOrigin + trafficPath);
+    await page.goto(trafficOrigin + initialPath);
     await page.evaluate(() => {
       document.cookie = 'mallid=1234; path=/';
       window.events = {submissions:[], verify:[], verification:[]};
@@ -203,13 +209,13 @@ async function outcomeFixture({submit = {success:true}, list = {success:true, re
       };
       window.closeWindows = () => document.querySelectorAll('#drawer,#confirmation').forEach(el => el.remove());
     });
-    await page.addScriptTag({content:identityReader});
+    if (!earlyObserver) await page.addScriptTag({content:identityReader});
     await page.addScriptTag({content:rules});
     await page.addScriptTag({content:adapter});
-    const start = (item = product) => page.evaluate(item => {
-      window.tracker = TrafficDOM.outcomeTracker(item);
+    const start = (item = product, options) => page.evaluate(({item, options}) => {
+      window.tracker = TrafficDOM.outcomeTracker(item, options);
       tracker.arm();
-    }, item);
+    }, {item, options});
     const read = () => page.evaluate(() => tracker.read());
     return {page, requests, start, read, close:() => context.close()};
   } catch (error) {
@@ -485,4 +491,89 @@ test('matching 429, 5xx and network errors remain fatal after submission', async
       await h.page.evaluate(() => tracker.close());
     }
   } finally { await h.close(); }
+});
+
+test('document_start cached fetch works across SPA navigation and submitIncreaseFlowPriceInfo edge cases', async () => {
+  const h = await outcomeFixture({
+    earlyObserver:true,
+    submit:url => {
+      const kind = url.searchParams.get('case');
+      if (kind === 'nestedFail') return {success:true, errorCode:1000000, result:{success:false, errorMsg:'调价冲突'}};
+      if (kind === 'okMsg') return {success:true, errorCode:1000000, errorMsg:'成功', result:{errorMsg:'ok'}};
+      return {success:true, errorCode:1000000};
+    }
+  });
+  try {
+    assert.equal(await h.page.evaluate(() => observerAtStartup), true);
+    await h.page.evaluate(() => history.pushState({}, '', '/main/flux-analysis'));
+    await h.start(product, {skuIds:['9001', '9002']});
+    await h.page.evaluate(async api => {
+      const readOnly = [
+        '/api/kiana/marvel-mms/cyborg/increase/flow/queryIncreaseFlowPriceInfo',
+        '/api/kiana/marvel-mms/cyborg/increase/flow/batchQueryIncreaseFlowPriceInfo',
+        '/api/kiana/marvel-mms/cyborg/increase/flow/queryFlowPredByPrice',
+        '/api/flow/analysis/goods/detail'
+      ];
+      for (const path of readOnly) await cachedFetch(path, {method:'POST', body:'{"productId":1001,"skuId":9001}'});
+      await cachedFetch(api, {method:'POST', body:'{"productId":99999,"skuId":9001}'});
+    }, submitApi);
+    assert.deepEqual(await h.page.evaluate(() => events.submissions), []);
+
+    await h.page.evaluate(async api => {
+      await cachedFetch(api + '?case=nestedFail', {method:'POST', body:'{"skuPriceList":[{"skuId":9001}]}'});
+    }, submitApi);
+    await h.page.waitForFunction(() => tracker.read()?.kind === 'failed');
+    assert.deepEqual(await h.read(), {kind:'failed', message:'调价冲突'});
+    await h.page.evaluate(() => { tracker.close(); events.submissions.length = 0; });
+
+    await h.start(product, {skuIds:['9001', '9002']});
+    await h.page.evaluate(async api => {
+      await cachedFetch(api + '?case=okMsg', {method:'POST', body:'{"skuPriceList":[{"skuId":9001}]}'});
+      closeWindows();
+    }, submitApi);
+    await h.page.waitForFunction(() => tracker.read()?.kind === 'success');
+    assert.deepEqual(await h.read(), {kind:'success', message:'流量加速成功（接口已确认）'});
+    const debug = await h.page.evaluate(() => TrafficDOM.diagnostics().lastOutcomeDebug);
+    assert.equal(debug.networkKind, 'success');
+    assert.equal(debug.networkPath, submitApi);
+    assert.equal(debug.windowsClosed, true);
+    await h.page.evaluate(() => tracker.close());
+  } finally { await h.close(); }
+});
+
+test('delayed analytics indexing confirms on the 3rd single-SPU read-only verification', async () => {
+  let calls = 0;
+  const h = await outcomeFixture({
+    list:() => {
+      calls++;
+      if (calls < 3) return {success:true, result:{total:0, pageItems:[]}};
+      return {success:true, result:{total:1, pageItems:[{productId:1001, flowGrowStatus:1, siteId:100, siteName:'美国站'}]}};
+    }
+  });
+  try {
+    await h.start();
+    await h.page.evaluate(() => { closeWindows(); tracker.read(); });
+    await h.page.waitForFunction(() => tracker.read()?.kind === 'success', null, {timeout:16000});
+    assert.equal(calls, 3);
+    assert.deepEqual(await h.read(), {kind:'success', message:'流量加速成功（列表已确认开启中）'});
+    await h.page.evaluate(() => tracker.close());
+  } finally { await h.close(); }
+});
+
+test('searchControls accepts both 用 and 请 placeholder variants', async () => {
+  for (const placeholder of ['多个查询用空格或逗号依次输入', '多个查询请空格或逗号依次输入']) {
+    const h = await fixture();
+    try {
+      const found = await h.page.evaluate(ph => {
+        const box = document.createElement('div');
+        box.className = 'filters';
+        box.innerHTML = '<span>商品ID查询</span><select><option value="spu" selected>SPU</option><option value="skc">SKC</option></select><input /><button>查询</button>';
+        box.querySelector('input').placeholder = ph;
+        document.body.append(box);
+        const c = TrafficDOM.searchControls();
+        return {ph:c.input.placeholder, btn:c.button.textContent.trim(), type:c.type.value};
+      }, placeholder);
+      assert.deepEqual(found, {ph:placeholder, btn:'查询', type:'spu'});
+    } finally { await h.close(); }
+  }
 });

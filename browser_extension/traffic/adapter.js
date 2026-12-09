@@ -16,6 +16,7 @@
     await new Promise(resolve => setTimeout(resolve, ms));
   }
   let identitySnapshot = null;
+  let lastOutcomeDebug = null;
   async function refreshIdentities() {
     const rows = rowCandidates();
     const beast = rows.some(row => row.getAttribute('data-testid') === 'beast-core-table-body-tr');
@@ -370,15 +371,21 @@
     }
     return false;
   }
-  function outcomeTracker(product) {
+  const verificationDelays = [2500, 6500, 11500, 17500, 24500, 32500, 41500, 51500];
+  const knownSubmitPath = '/api/kiana/marvel-mms/cyborg/increase/flow/submitIncreaseFlowPriceInfo';
+  function outcomeTracker(product, options = {}) {
     const spuId = String(product?.id ?? '');
     const requestId = /^\d+$/.test(spuId) ? crypto.randomUUID() : '';
+    const skuIds = options.skuIds ?? product?.skuIds;
     const listSuccess = {kind:'success', message:'流量加速成功（列表已确认开启中）'};
     const old = new Map();
-    const verifyIds = new Set();
+    const debug = lastOutcomeDebug = {
+      armed:false, windowsClosed:false, domSuccess:false, domFailure:false,
+      networkKind:null, networkPath:null, verifyCount:0, verifiedActive:false
+    };
     let armed = false, closed = false, lastScan = -Infinity, initialWindows = [], initialMall;
     let domSuccess, domFailure, domFailureAt, networkSuccessAt, networkFailure, serverError;
-    let closedSince = null, lastVerify = -Infinity, verifyCount = 0, verifiedActive = false;
+    let closedSince = null, lastVerify = -Infinity, verification = null;
 
     function dispatch(type, detail) {
       const shared = typeof cloneInto === 'function' ? cloneInto(detail, window) : detail;
@@ -411,6 +418,8 @@
           domFailureAt = performance.now();
         }
       }
+      debug.domSuccess = Boolean(domSuccess);
+      debug.domFailure = Boolean(domFailure);
     }
     function onSubmit(event) {
       const detail = event.detail;
@@ -418,10 +427,16 @@
       if (detail.kind === 'success') networkSuccessAt ??= performance.now();
       else if (detail.kind === 'failed') networkFailure ??= {kind:'failed', message:detail.message};
       else if (detail.kind === 'server_error') serverError ??= {kind:'fatalServer', message:detail.message};
+      else return;
+      debug.networkKind = detail.kind;
+      // Only the fixed endpoint is safe to export. Other paths may contain business identifiers.
+      debug.networkPath = detail.path === knownSubmitPath ? knownSubmitPath : null;
     }
     function onVerify(event) {
       const detail = event.detail;
-      if (verifyIds.delete(detail?.requestId) && detail.active === true) verifiedActive = true;
+      if (!verification || detail?.requestId !== verification.id) return;
+      if (closedSince === verification.closedSince && detail.active === true && windowsClosed()) debug.verifiedActive = true;
+      verification = null;
     }
     function windowsClosed() {
       // During submission the controls can be disabled while their windows are still visible.
@@ -434,6 +449,11 @@
       if (!armed) return null;
       if (requestId && currentMall() !== initialMall) return null;
       check(observer.takeRecords());
+      debug.windowsClosed = windowsClosed();
+      if (!debug.windowsClosed) {
+        closedSince = null;
+        debug.verifiedActive = false;
+      }
       if (serverError) return serverError;
       if (networkSuccessAt != null && domFailure) return {kind:'ambiguous', message:'接口成功但页面出现失败提示'};
       if (domSuccess && domFailure) return {kind:'ambiguous', message:'同时出现新的成功与失败提示'};
@@ -443,22 +463,20 @@
       const now = performance.now();
       if (domFailure) return !requestId || now - domFailureAt >= 250 ? domFailure : null;
       if (!requestId) return null;
-      if (!windowsClosed()) {
-        closedSince = null;
-        verifiedActive = false;
-        verifyIds.clear();
-        return null;
-      }
+      if (!debug.windowsClosed) return null;
       closedSince ??= now;
       if (networkSuccessAt != null) {
         return now - Math.max(closedSince, networkSuccessAt) >= 250 ? {kind:'success', message:'流量加速成功（接口已确认）'} : null;
       }
-      if (now - closedSince < 2500 || !allowedPage() || serverProblem()) return null;
-      if (verifiedActive || activeListRow(spuId)) return listSuccess;
-      if (verifyCount < 2 && now - lastVerify >= 4000) {
+      const elapsed = now - closedSince;
+      if (elapsed < verificationDelays[0] || !allowedPage() || serverProblem()) return null;
+      if (debug.verifiedActive || activeListRow(spuId)) return listSuccess;
+      if (verification && now - verification.startedAt > 10000) verification = null;
+      const delay = verificationDelays[debug.verifyCount];
+      if (!verification && delay !== undefined && elapsed >= delay && now - lastVerify >= 4000) {
         const verifyId = crypto.randomUUID();
-        verifyIds.add(verifyId);
-        verifyCount++;
+        verification = {id:verifyId, closedSince, startedAt:now};
+        debug.verifyCount++;
         lastVerify = now;
         dispatch('traffic-verify-active-v1', {requestId:verifyId, spuId});
       }
@@ -474,21 +492,22 @@
           initialMall = currentMall();
         }
         for (const entry of noticeEntries()) old.set(entry.el, entry);
-        armed = true;
+        debug.armed = armed = true;
+        debug.windowsClosed = windowsClosed();
         lastScan = performance.now();
         observer.observe(document.documentElement, {subtree:true, childList:true, characterData:true, characterDataOldValue:true, attributes:true});
         document.addEventListener('transitionend', onTransitionEnd, true);
         if (requestId) {
           document.addEventListener('traffic-submit-result-v1', onSubmit);
           document.addEventListener('traffic-verify-active-response-v1', onVerify);
-          dispatch('traffic-submit-arm-v1', {requestId, spuId, goodsId:String(product.goodsId ?? '')});
+          dispatch('traffic-submit-arm-v1', {requestId, spuId, goodsId:String(product.goodsId ?? ''), skuIds});
         }
       },
       read,
       close() {
         if (closed) return;
         closed = true;
-        armed = false;
+        debug.armed = armed = false;
         observer.disconnect();
         document.removeEventListener('transitionend', onTransitionEnd, true);
         if (requestId) {
@@ -597,7 +616,7 @@
   const searchError = message => Object.assign(new Error(message), {searchUnsupported:true});
   function searchControls() {
     const inputs = [...document.querySelectorAll('input[placeholder]')]
-      .filter(el => visible(el) && compact(el.placeholder) === '多个查询用空格或逗号依次输入' && !el.closest(OVERLAYS));
+      .filter(el => visible(el) && /^多个查询[用请]空格或逗号依次输入$/.test(compact(el.placeholder)) && !el.closest(OVERLAYS));
     if (inputs.length !== 1) throw searchError('未唯一识别商品ID查询输入框');
     const input = inputs[0];
     const selectSelector = 'select,[role="combobox"],[aria-haspopup="listbox"],[data-testid="beast-core-select"],[data-testid="beast-core-select-selector"],[class*="SEL_selector"],[class*="Select_selector"]';
@@ -777,6 +796,7 @@
     let stagedText = null;
     try { const current = drawer(); if (current) stagedText = [...current.querySelectorAll('[class*="flux-shift-table_skuItem__"]')].map(row => ({displayed:text(row).trim(), raw:(row.textContent || '').slice(0,1500)})); } catch {}
     return {version, page: location.origin + location.pathname, time: new Date().toISOString(), pageStats, stagedText,
+      lastOutcomeDebug: lastOutcomeDebug && {...lastOutcomeDebug},
       products: rows.map(p => ({id: p.id, goodsId:p.goodsId, key:p.key, category: p.category, tags: p.tags, opportunity: p.opportunity, html: clean(p.element)})), pagination: pager, dialog: modal ? clean(modal) : null};
   }
   root.TrafficDOM = {version,visible, disabled, text, exact, control, click, allowedPage, refreshIdentities, products, drawer, priceDialog, confirmation, verifyIdentity, select14, is14Selected, getMore, readPriceRows, setValue, verifyValues, verifyStagedPrices, outcomeTracker, notices, pageInfo, firstPage, pauseUpdater, restoreUpdater, scrollArea, revealRows, fingerprint, loading, serverProblem, drawerCloseControl, closeDrawer, diagnostics,sleep,searchControls,searchBySpuIds};

@@ -469,7 +469,7 @@
       if (!D.is14Selected(drawer)) throw new Error('最终确认前持续14天未选中');
       D.verifyStagedPrices(drawer, finalPlan);
       if (D.confirmation() !== confirmation) throw new Error('目标二次确认窗口已变化');
-      tracker = D.outcomeTracker(product);
+      tracker = D.outcomeTracker(product, {skuIds:finalPlan.map(item => item.matchedSkuId)});
       tracker.arm();
       D.click(D.control(confirmation, ['确认', '确定']));
       phase('已提交，等待明确结果');

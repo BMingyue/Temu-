@@ -28,6 +28,13 @@ class ExtensionPackageTests(unittest.TestCase):
                 self.assertEqual(panel.get('world', 'ISOLATED'), 'ISOLATED')
                 self.assertIn('collector.css', panel['css'])
                 self.assertEqual(local_web['matches'], ['http://127.0.0.1:5173/*'])
+                traffic = [entry for entry in manifest['content_scripts'] if 'traffic/identity-reader.js' in entry['js']]
+                self.assertEqual(traffic, [{
+                    'matches': ['https://agentseller-us.temu.com/*'],
+                    'js': ['traffic/identity-reader.js'],
+                    'run_at': 'document_start',
+                    'world': 'MAIN',
+                }])
                 for name in ('collector.css', 'flow-gallery.js', 'promotion-audit.js', 'enter-query.js',
                              'quick-nav.js', 'image-hover-download.js', 'popup.js'):
                     self.assertEqual(archive.read(name), (source / name).read_bytes())

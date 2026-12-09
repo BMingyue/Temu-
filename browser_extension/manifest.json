@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "明月工作台",
-  "version": "0.31.2",
+  "version": "0.31.3",
   "description": "明月工作台助手：工作台版本与打开/强制重启、护眼色调实时调试、静默经营数据同步与红点巡检。",
   "icons": {
     "48": "icon-48.png",
@@ -71,6 +71,12 @@
         "accelerator-query.js",
         "page-bridge.js"
       ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://agentseller-us.temu.com/*"],
+      "js": ["traffic/identity-reader.js"],
       "run_at": "document_start",
       "world": "MAIN"
     },
