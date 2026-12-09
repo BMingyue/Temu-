@@ -302,51 +302,202 @@
       used.add(price);
     }
   }
-  function notices() {
-    const candidates = [...document.querySelectorAll('[role="alert"],[role="status"],[aria-live="polite"],[aria-live="assertive"],[data-testid*="toast" i],[data-testid*="message" i],[data-testid*="notification" i],[class*="toast" i],[class*="message" i],[class*="notification" i]')];
+  const noticeSuccess = /流量加速成功|开启流量加速成功|流量加速器开启成功|(?:^|[✓✔√\s])(?:开启成功|加速成功)(?:[，,。！!：:\s]|$)/;
+  const noticeFailure = /加速失败|开启失败|操作失败|系统繁忙|请求失败|稍后重试|不符合|价格.*(?:错误|无效)|校验失败|已在调价中|请勿重复操作|已开启流量加速/;
+  function noticeVisible(el) {
+    if (!visible(el)) return false;
+    for (let node = el, depth = 0; node && depth <= 6; node = node.parentElement, depth++) {
+      if (!(Number.parseFloat(getComputedStyle(node).opacity || '1') > 0.01)) return false;
+    }
+    return true;
+  }
+  function noticeEntries() {
+    const candidates = new Set(document.querySelectorAll('[role="alert"],[role="status"],[aria-live="polite"],[aria-live="assertive"],[data-testid*="toast" i],[data-testid*="message" i],[data-testid*="notification" i],[class*="toast" i],[class*="message" i],[class*="notification" i]'));
     // Beast popup implementations may have neither alert semantics nor a toast class.
-    // Find the exact result text only inside a visible notification/floating layer.
-    const resultText = /^(?:[✓✔√]\s*)?(?:流量加速成功|流量加速失败|加速失败|开启失败|操作失败|系统繁忙|请求失败)(?:[，,。！!：:\s]|$)/;
+    const resultText = /^(?:[✓✔√]\s*)?(?:流量加速失败|加速失败|开启失败|操作失败|系统繁忙|请求失败)(?:[，,。！!：:\s]|$)|已在调价中|请勿重复操作|已开启流量加速/;
     const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_TEXT);
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
       const value = node.textContent.trim(), parent = node.parentElement;
-      if (!parent || value.length > 500 || !resultText.test(value) || parent.closest('style,script,template,noscript,[data-traffic-assistant]') || !visible(parent)) continue;
-      let floating = false;
+      if (!parent || value.length > 500 || (!noticeSuccess.test(value) && !resultText.test(value)) || parent.closest('style,script,template,noscript,[data-traffic-assistant]') || !noticeVisible(parent)) continue;
       for (let container = parent, depth = 0; container && container !== document.body && container !== document.documentElement && depth < 8; container = container.parentElement, depth++) {
         const marker = container.getAttribute('data-testid') || '';
         const style = getComputedStyle(container);
-        if (/(?:toast|message|notification|popup)/i.test(marker) || ((style.position === 'fixed' || style.position === 'absolute') && Number.parseInt(style.zIndex, 10) >= 10)) { floating = true; break; }
-      }
-      if (floating) candidates.push(parent);
-    }
-    const values = unique(candidates);
-    return values.filter(visible).filter(el => /流量加速成功|加速失败|开启失败|操作失败|系统繁忙|请求失败|稍后重试|不符合|价格.*(?:错误|无效)|校验失败/.test(text(el))).filter(el => !values.some(child => child !== el && visible(child) && el.contains(child) && text(child) === text(el)));
-  }
-  function outcomeTracker() {
-    const old = new Map(notices().map(el => [el, text(el)]));
-    let result = null, armed = false, dirty = true, lastScan = 0;
-    function check() {
-      if (!armed || result || (!dirty && Date.now() - lastScan < 240)) return;
-      dirty = false;
-      lastScan = Date.now();
-      for (const el of old.keys()) if (!el.isConnected || !visible(el)) old.delete(el);
-      let next;
-      for (const el of notices()) {
-        const value = text(el).trim();
-        if (old.get(el) === value) continue;
-        const kind = /流量加速成功/.test(value) ? 'success' : 'failed';
-        if (next && next.kind !== kind) {
-          result = {kind:'ambiguous',message:'同时出现新的成功与失败提示'};
-          return;
+        if (candidates.has(container) || /(?:toast|message|notification|popup)/i.test(marker) || ((style.position === 'fixed' || style.position === 'absolute') && Number.parseInt(style.zIndex, 10) >= 10)) {
+          candidates.add(parent);
+          break;
         }
-        next = {kind,message:value};
-        Object.defineProperty(next,'element',{value:el});
       }
-      if (next) result = next;
     }
-    const observer = new MutationObserver(() => { dirty = true; });
-    observer.observe(document.documentElement, {subtree: true, childList: true, characterData: true, attributes: true});
-    return {arm() { armed = true; check(); }, read() { if (observer.takeRecords().length) dirty = true; check(); return result; }, close() { observer.disconnect(); }};
+    const entries = [];
+    for (const el of candidates) {
+      const displayed = text(el).trim();
+      if ((!noticeSuccess.test(displayed) && !noticeFailure.test(displayed)) || !noticeVisible(el)) continue;
+      const nodes = new Map();
+      const parts = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let hasHiddenText = false;
+      for (let node = parts.nextNode(); node; node = parts.nextNode()) {
+        if (!node.textContent.trim()) continue;
+        if (node.parentElement.closest('style,script,template,noscript') || !noticeVisible(node.parentElement)) {
+          hasHiddenText = true;
+          continue;
+        }
+        nodes.set(node, node.textContent);
+      }
+      const value = hasHiddenText ? [...nodes.values()].join('').trim() : displayed;
+      const success = noticeSuccess.test(value), failed = noticeFailure.test(value);
+      if (!success && !failed) continue;
+      const matching = [...nodes].filter(([, content]) => noticeSuccess.test(content.trim()) || noticeFailure.test(content.trim()));
+      const hasCompoundText = (success && !matching.some(([, content]) => noticeSuccess.test(content.trim()))) ||
+        (failed && !matching.some(([, content]) => noticeFailure.test(content.trim())));
+      entries.push({el, value, nodes:hasCompoundText ? nodes : new Map(matching), success, failed});
+    }
+    return entries.filter(entry => ![...entry.nodes.keys()].every(node => entries.some(child =>
+      child !== entry && entry.el.contains(child.el) && child.nodes.has(node))));
+  }
+  function notices() { return noticeEntries().map(entry => entry.el); }
+  function activeListRow(spuId) {
+    const rows = rowCandidates().filter(row => [...(row.textContent || '').matchAll(/SPU\s*ID\s*[:：]\s*(\d+)/gi)]
+      .some(match => match[1] === spuId));
+    if (rows.length !== 1) return false;
+    const row = rows[0];
+    const ids = unique([...(row.textContent || '').matchAll(/SPU\s*ID\s*[:：]\s*(\d+)/gi)].map(match => match[1]));
+    if (ids.length !== 1 || row.closest(OVERLAYS) || !noticeVisible(row) ||
+        clickTargets(row, ['立即开启'], {includeDisabled:true}).length) return false;
+    const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (compact(node.textContent) === '流量加速中' && noticeVisible(node.parentElement) &&
+          !node.parentElement.closest('style,script,template,noscript')) return true;
+    }
+    return false;
+  }
+  function outcomeTracker(product) {
+    const spuId = String(product?.id ?? '');
+    const requestId = /^\d+$/.test(spuId) ? crypto.randomUUID() : '';
+    const listSuccess = {kind:'success', message:'流量加速成功（列表已确认开启中）'};
+    const old = new Map();
+    const verifyIds = new Set();
+    let armed = false, closed = false, lastScan = -Infinity, initialWindows = [], initialMall;
+    let domSuccess, domFailure, domFailureAt, networkSuccessAt, networkFailure, serverError;
+    let closedSince = null, lastVerify = -Infinity, verifyCount = 0, verifiedActive = false;
+
+    function dispatch(type, detail) {
+      const shared = typeof cloneInto === 'function' ? cloneInto(detail, window) : detail;
+      document.dispatchEvent(new CustomEvent(type, {detail:shared}));
+    }
+    function check(records = [], force = false) {
+      if (!armed) return;
+      const changes = records.filter(record => {
+        const target = record.target instanceof Element ? record.target : record.target.parentElement;
+        return !target?.closest('[data-traffic-assistant]');
+      });
+      if (!force && !changes.length && performance.now() - lastScan < 240) return;
+      lastScan = performance.now();
+      for (const el of old.keys()) if (!el.isConnected || !noticeVisible(el)) old.delete(el);
+      const added = changes.flatMap(record => [...record.addedNodes]);
+      const edited = new Set(changes.filter(record => record.type === 'characterData' && record.oldValue !== record.target.textContent)
+        .map(record => record.target));
+      for (const {el, value, nodes, success, failed} of noticeEntries()) {
+        const previous = old.get(el);
+        // Only new result text can refresh an otherwise identical toast. Changes to its icon or wrapper cannot.
+        const hasNewText = pattern => {
+          if (!previous) return true;
+          const matching = [...nodes].filter(([, content]) => pattern.test(content.trim()));
+          return (matching.length ? matching : [...nodes]).some(([node, content]) =>
+            previous.nodes.get(node) !== content || edited.has(node) || added.some(parent => parent.contains(node)));
+        };
+        if (!domSuccess && success && hasNewText(noticeSuccess)) domSuccess = {kind:'success', message:value};
+        if (!domFailure && failed && hasNewText(noticeFailure)) {
+          domFailure = {kind:'failed', message:value};
+          domFailureAt = performance.now();
+        }
+      }
+    }
+    function onSubmit(event) {
+      const detail = event.detail;
+      if (detail?.requestId !== requestId) return;
+      if (detail.kind === 'success') networkSuccessAt ??= performance.now();
+      else if (detail.kind === 'failed') networkFailure ??= {kind:'failed', message:detail.message};
+      else if (detail.kind === 'server_error') serverError ??= {kind:'fatalServer', message:detail.message};
+    }
+    function onVerify(event) {
+      const detail = event.detail;
+      if (verifyIds.delete(detail?.requestId) && detail.active === true) verifiedActive = true;
+    }
+    function windowsClosed() {
+      // During submission the controls can be disabled while their windows are still visible.
+      if (initialWindows.some(visible)) return false;
+      try { return !confirmation() && !drawer(); }
+      catch { return false; }
+    }
+    const currentMall = () => document.cookie.match(/(?:^|;\s*)mallid=(\d+)(?:;|$)/)?.[1];
+    function read() {
+      if (!armed) return null;
+      if (requestId && currentMall() !== initialMall) return null;
+      check(observer.takeRecords());
+      if (serverError) return serverError;
+      if (networkSuccessAt != null && domFailure) return {kind:'ambiguous', message:'接口成功但页面出现失败提示'};
+      if (domSuccess && domFailure) return {kind:'ambiguous', message:'同时出现新的成功与失败提示'};
+      if (networkFailure && (domSuccess || networkSuccessAt != null)) return {kind:'ambiguous', message:'接口失败但同时收到成功凭证'};
+      if (networkFailure) return networkFailure;
+      if (domSuccess) return domSuccess;
+      const now = performance.now();
+      if (domFailure) return !requestId || now - domFailureAt >= 250 ? domFailure : null;
+      if (!requestId) return null;
+      if (!windowsClosed()) {
+        closedSince = null;
+        verifiedActive = false;
+        verifyIds.clear();
+        return null;
+      }
+      closedSince ??= now;
+      if (networkSuccessAt != null) {
+        return now - Math.max(closedSince, networkSuccessAt) >= 250 ? {kind:'success', message:'流量加速成功（接口已确认）'} : null;
+      }
+      if (now - closedSince < 2500 || !allowedPage() || serverProblem()) return null;
+      if (verifiedActive || activeListRow(spuId)) return listSuccess;
+      if (verifyCount < 2 && now - lastVerify >= 4000) {
+        const verifyId = crypto.randomUUID();
+        verifyIds.add(verifyId);
+        verifyCount++;
+        lastVerify = now;
+        dispatch('traffic-verify-active-v1', {requestId:verifyId, spuId});
+      }
+      return null;
+    }
+    const observer = new MutationObserver(records => check(records));
+    const onTransitionEnd = () => check([], true);
+    return {
+      arm() {
+        if (armed || closed) return;
+        if (requestId) {
+          initialWindows = [confirmation(), drawer()].filter(Boolean);
+          initialMall = currentMall();
+        }
+        for (const entry of noticeEntries()) old.set(entry.el, entry);
+        armed = true;
+        lastScan = performance.now();
+        observer.observe(document.documentElement, {subtree:true, childList:true, characterData:true, characterDataOldValue:true, attributes:true});
+        document.addEventListener('transitionend', onTransitionEnd, true);
+        if (requestId) {
+          document.addEventListener('traffic-submit-result-v1', onSubmit);
+          document.addEventListener('traffic-verify-active-response-v1', onVerify);
+          dispatch('traffic-submit-arm-v1', {requestId, spuId, goodsId:String(product.goodsId ?? '')});
+        }
+      },
+      read,
+      close() {
+        if (closed) return;
+        closed = true;
+        armed = false;
+        observer.disconnect();
+        document.removeEventListener('transitionend', onTransitionEnd, true);
+        if (requestId) {
+          document.removeEventListener('traffic-submit-result-v1', onSubmit);
+          document.removeEventListener('traffic-verify-active-response-v1', onVerify);
+          dispatch('traffic-submit-disarm-v1', {requestId});
+        }
+      }
+    };
   }
   function pagination() {
     const candidates = [...document.querySelectorAll('[class*="pagination"],[class*="Pagination"],[role="navigation"][aria-label*="分页"]')].filter(el => visible(el) && !el.closest(OVERLAYS));

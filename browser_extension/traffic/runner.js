@@ -329,7 +329,7 @@
       state.workerNumber = registered.workerNumber;
       activeConfig = R.validate(registered.config);
       if (!registered.mallId || activeConfig.plan?.mallId !== registered.mallId) throw new Error('并发活动价计划与店铺不一致');
-      try { await waitFor(D.searchControls,'商品ID查询控件',{timeout:Math.min(activeConfig.timeoutMs,10000)}); }
+      try { await waitFor(D.searchControls,'商品ID查询控件',{timeout:Math.min(activeConfig.timeoutMs,20000)}); }
       catch (error) {
         if (!error.searchUnsupported) throw error;
         await trafficMessage('TRAFFIC_WORKER_READY',{searchUnsupported:true,reason:error.message});
@@ -469,7 +469,7 @@
       if (!D.is14Selected(drawer)) throw new Error('最终确认前持续14天未选中');
       D.verifyStagedPrices(drawer, finalPlan);
       if (D.confirmation() !== confirmation) throw new Error('目标二次确认窗口已变化');
-      tracker = D.outcomeTracker();
+      tracker = D.outcomeTracker(product);
       tracker.arm();
       D.click(D.control(confirmation, ['确认', '确定']));
       phase('已提交，等待明确结果');
@@ -477,7 +477,7 @@
       try {
         outcome = await waitFor(() => {
           const verdict = tracker.read();
-          if (verdict?.kind === 'success') return verdict;
+          if (['success', 'ambiguous', 'fatalServer'].includes(verdict?.kind)) return verdict;
           const problem = D.serverProblem() || (/(?:稍后重试|网络异常|请求超时)/.test(verdict?.message || '') ? verdict.message : '');
           return problem ? {kind:'fatalServer',message:problem} : verdict;
         }, '加速结果', {observeOnly:true,timeout:activeConfig.resultTimeoutMs});

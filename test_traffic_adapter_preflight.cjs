@@ -6,6 +6,7 @@ const path=require('node:path');
 const {chromium}=require('./local_tools/dxm-uploader/_internal/playwright/driver/package');
 const rules=fs.readFileSync('./browser_extension/traffic/rules.js','utf8');
 const adapter=fs.readFileSync('./browser_extension/traffic/adapter.js','utf8');
+const identityReader=fs.readFileSync('./browser_extension/traffic/identity-reader.js','utf8');
 const legacyRevision=spawnSync('git',['show','d44082a:browser_extension/traffic/adapter.js'],
   {cwd:__dirname,encoding:'utf8',windowsHide:true});
 let browser;
@@ -151,4 +152,337 @@ test('overlay occlusion does not alter visibility guards or permit hidden, disab
     assert.equal(result.covered,true);assert.equal(result.visible,true);assert.equal(result.clicks,1);
     assert.equal(result.errors.length,4);assert.ok(result.errors.every(error=>error==='目标控件已消失或不可用'));
   }finally{await h.close();}
+});
+
+const trafficOrigin = 'https://agentseller-us.temu.com';
+const trafficPath = '/main/flux-analysis';
+const listPath = '/api/flow/analysis/list';
+const submitPath = '/api/flow/accelerator/fixture-submit';
+const spuId = '1001';
+const product = {id:spuId, goodsId:'2001'};
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function outcomeFixture({submit = {success:true}, list = {success:true, result:{pageItems:[]}}} = {}) {
+  const context = await browser.newContext();
+  const requests = [];
+  try {
+    await context.route('**/*', async route => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (url.origin !== trafficOrigin) return route.abort();
+      if (url.pathname === trafficPath && request.method() === 'GET') {
+        return route.fulfill({contentType:'text/html', body:`<!doctype html><meta charset="utf-8">
+          <section id="drawer" role="dialog"><h2>流量加速器</h2><div>SPU ID：1001</div><button>立即加速</button></section>
+          <div id="confirmation" role="dialog"><h2>确认选择?</h2><button>确认</button></div>
+          <div id="toasts"></div><table><tbody id="rows"></tbody></table>`});
+      }
+      if (request.method() !== 'POST') return route.abort();
+      const seen = {path:url.pathname, body:request.postData(), headers:request.headers()};
+      requests.push(seen);
+      if (url.pathname === listPath) return route.fulfill({json:list});
+      if (url.pathname !== submitPath) return route.fulfill({json:{success:true}});
+      if (url.searchParams.has('offline')) return route.abort('failed');
+      if (url.searchParams.has('status')) return route.fulfill({status:Number(url.searchParams.get('status'))});
+      return route.fulfill({json:submit});
+    });
+    const page = await context.newPage();
+    await page.goto(trafficOrigin + trafficPath);
+    await page.evaluate(() => {
+      document.cookie = 'mallid=1234; path=/';
+      window.events = {submissions:[], verify:[], verification:[]};
+      document.addEventListener('traffic-submit-result-v1', event => events.submissions.push(event.detail));
+      document.addEventListener('traffic-verify-active-v1', event => events.verify.push(event.detail));
+      document.addEventListener('traffic-verify-active-response-v1', event => events.verification.push(event.detail));
+      window.toast = (message, {hidden = false} = {}) => {
+        const el = document.createElement('div');
+        el.className = 'toast';
+        el.style.opacity = hidden ? '0' : '1';
+        el.innerHTML = `<span>${message}</span>`;
+        document.querySelector('#toasts').append(el);
+        return el;
+      };
+      window.closeWindows = () => document.querySelectorAll('#drawer,#confirmation').forEach(el => el.remove());
+    });
+    await page.addScriptTag({content:identityReader});
+    await page.addScriptTag({content:rules});
+    await page.addScriptTag({content:adapter});
+    const start = (item = product) => page.evaluate(item => {
+      window.tracker = TrafficDOM.outcomeTracker(item);
+      tracker.arm();
+    }, item);
+    const read = () => page.evaluate(() => tracker.read());
+    return {page, requests, start, read, close:() => context.close()};
+  } catch (error) {
+    await context.close();
+    throw error;
+  }
+}
+
+test('reused Toast captures new success text while a visible or faded prior Toast contributes no evidence', async () => {
+  const h = await outcomeFixture();
+  try {
+    for (const hidden of [false, true]) {
+      await h.page.evaluate(hidden => { window.reused = toast('流量加速成功', {hidden}); }, hidden);
+      await h.start();
+      assert.equal(await h.read(), null);
+      await h.page.evaluate(() => {
+        const icon = document.createElement('i');
+        icon.textContent = 'ico';
+        reused.append(icon);
+      });
+      assert.equal(await h.read(), null, 'incidental content cannot refresh a stale success');
+      await h.page.evaluate(() => {
+        reused.firstElementChild.replaceChildren(document.createTextNode('流量加速成功'));
+        reused.style.opacity = '1';
+      });
+      assert.deepEqual(await h.read(), {kind:'success', message:'流量加速成功'});
+      await h.page.evaluate(() => { tracker.close(); reused.remove(); });
+    }
+    await h.page.evaluate(() => { window.reused = toast('流量加速成功'); });
+    await h.start();
+    await h.page.evaluate(() => { reused.style.opacity = '0'; });
+    await h.page.evaluate(() => { reused.style.opacity = '1'; });
+    assert.equal((await h.read()).kind, 'success', 'the same Toast can reappear after fading out');
+  } finally { await h.close(); }
+});
+
+test('a 20ms Toast is captured by the observer without polling', async () => {
+  const h = await outcomeFixture();
+  try {
+    await h.start(null);
+    await h.page.evaluate(async () => {
+      const el = toast('✔ 开启成功！');
+      await new Promise(resolve => setTimeout(resolve, 20));
+      el.remove();
+    });
+    assert.deepEqual(await h.read(), {kind:'success', message:'✔ 开启成功！'});
+  } finally { await h.close(); }
+});
+
+test('the real duplicate-price warning in an unmarked floating layer is a failed result', async () => {
+  const h = await outcomeFixture();
+  try {
+    await h.page.evaluate(() => toast('流量加速成功'));
+    await h.start();
+    await h.page.evaluate(() => {
+      const el = document.createElement('aside');
+      el.style.cssText = 'position:fixed;top:0;z-index:100';
+      el.textContent = 'SPU已在调价中，请勿重复操作';
+      document.body.append(el);
+    });
+    await h.page.waitForFunction(() => tracker.read()?.kind === 'failed');
+    assert.deepEqual(await h.read(), {kind:'failed', message:'SPU已在调价中，请勿重复操作'});
+  } finally { await h.close(); }
+});
+
+test('a matching page fetch confirms success after both windows close and the failure grace period ends', async () => {
+  const h = await outcomeFixture({submit:{success:true, errorCode:null, errorMsg:null}});
+  try {
+    await h.start();
+    const payload = await h.page.evaluate(async path => {
+      const request = new Request(path, {method:'POST', body:JSON.stringify({spuId:1001})});
+      return (await fetch(request)).json();
+    }, submitPath);
+    assert.deepEqual(payload, {success:true, errorCode:null, errorMsg:null}, 'the page can still read the original response');
+    await h.page.waitForFunction(() => events.submissions.length === 1);
+    assert.equal(await h.read(), null);
+    await h.page.evaluate(() => document.querySelectorAll('[role="dialog"] button').forEach(button => { button.disabled = true; }));
+    assert.equal(await h.read(), null, 'disabled controls do not count as closed windows');
+    await h.page.evaluate(() => document.querySelector('#confirmation').remove());
+    await wait(280);
+    assert.equal(await h.read(), null, 'closing only the confirmation is insufficient');
+    await h.page.evaluate(() => document.querySelector('#drawer').remove());
+    assert.equal(await h.read(), null, 'wait for a possible delayed failure');
+    await h.page.waitForFunction(() => tracker.read()?.kind === 'success');
+    assert.deepEqual(await h.read(), {kind:'success', message:'流量加速成功（接口已确认）'});
+    assert.equal(h.requests.length, 1);
+  } finally { await h.close(); }
+});
+
+test('closing without a receipt and two negative single-SPU checks leaves the outcome unresolved', async () => {
+  const h = await outcomeFixture({list:{success:true, result:{pageItems:[
+    {productId:11001, flowGrowStatus:1, siteId:100, siteName:'美国站'},
+    {productId:1001, flowGrowStatus:0, siteId:100, siteName:'美国站'},
+    {productId:1001, flowGrowStatus:1, siteId:200, siteName:'加拿大站'},
+    {productId:1001, status:1, siteId:100, siteName:'美国站'}
+  ]}}});
+  try {
+    await h.start();
+    await h.page.evaluate(() => { closeWindows(); tracker.read(); });
+    assert.equal(await h.read(), null);
+    await h.page.waitForFunction(() => { tracker.read(); return events.verification.length === 2; }, null, {timeout:12000});
+    assert.equal(await h.read(), null);
+    assert.deepEqual(await h.page.evaluate(() => events.verification.map(result => result.active)), [false, false]);
+    assert.equal(h.requests.length, 2);
+    for (const request of h.requests) {
+      assert.equal(request.path, listPath);
+      assert.equal(request.headers.mallid, '1234');
+      assert.equal(request.headers['content-type'], 'application/json;charset=UTF-8');
+      assert.deepEqual(JSON.parse(request.body), {pageSize:20, pageNumber:1, timeDimension:1, productIdList:[1001], siteIdList:[100], flowGrowStatus:1});
+    }
+    assert.deepEqual(await h.page.evaluate(() => events.submissions), []);
+    await h.page.evaluate(() => tracker.close());
+  } finally { await h.close(); }
+});
+
+test('an exact active SPU in the read-only response attributes success to the list', async () => {
+  const h = await outcomeFixture({list:{success:true, result:{total:1, pageItems:[{productId:1001, flowGrowStatus:1, siteId:100, siteName:'美国站'}]}}});
+  try {
+    await h.start();
+    await h.page.evaluate(() => {
+      const base = document.createElement('base');
+      base.href = 'https://fixture.example/';
+      document.head.append(base);
+      closeWindows();
+      tracker.read();
+    });
+    assert.equal(await h.read(), null);
+    await h.page.waitForFunction(() => tracker.read()?.kind === 'success', null, {timeout:6000});
+    assert.deepEqual(await h.read(), {kind:'success', message:'流量加速成功（列表已确认开启中）'});
+    assert.deepEqual(h.requests.map(request => request.path), [listPath]);
+  } finally { await h.close(); }
+});
+
+test('a visible and unique active product row without an enable button resolves before a status request', async () => {
+  const h = await outcomeFixture();
+  try {
+    await h.start();
+    await h.page.evaluate(() => {
+      closeWindows();
+      tracker.read();
+      document.querySelector('#rows').innerHTML = '<tr><td>SPU ID：1001</td><td><span>流量加速中</span><button disabled>立即开启</button></td></tr>' +
+        '<tr><td>SPU ID：1001</td><td>流量加速中</td></tr><tr><td>SPU ID：11001</td><td>流量加速中</td></tr>';
+    });
+    await wait(2550);
+    assert.equal(await h.read(), null, 'duplicate SPU rows cannot confirm success');
+    await h.page.evaluate(() => document.querySelector('#rows tr:nth-child(2)').remove());
+    assert.equal(await h.read(), null, 'an existing enable control blocks confirmation even when disabled');
+    await h.page.evaluate(() => document.querySelector('#rows button').remove());
+    assert.deepEqual(await h.read(), {kind:'success', message:'流量加速成功（列表已确认开启中）'});
+    assert.ok(h.requests.length <= 1, 'a settled DOM row does not issue another status request');
+  } finally { await h.close(); }
+});
+
+test('a failure Toast after a successful interface receipt stays ambiguous', async () => {
+  const h = await outcomeFixture();
+  try {
+    await h.start();
+    await h.page.evaluate(async path => { await fetch(path, {method:'POST', body:'{"goodsId":2001}'}); closeWindows(); }, submitPath);
+    await h.page.waitForFunction(() => events.submissions.length === 1);
+    assert.equal(await h.read(), null);
+    await h.page.evaluate(() => toast('开启失败，请勿重复操作'));
+    assert.deepEqual(await h.read(), {kind:'ambiguous', message:'接口成功但页面出现失败提示'});
+  } finally { await h.close(); }
+});
+
+test('XHR classifies errors and the observer ignores requests outside the current submission', async () => {
+  const h = await outcomeFixture({submit:{success:false, error_msg:'  平台拒绝开启  '}});
+  try {
+    await h.page.evaluate(() => {
+      window.fetchObserver = fetch;
+      window.xhrObserver = XMLHttpRequest.prototype.send;
+    });
+    await h.page.addScriptTag({content:identityReader});
+    assert.equal(await h.page.evaluate(() => fetchObserver === fetch && xhrObserver === XMLHttpRequest.prototype.send), true);
+    await h.page.evaluate(async path => { await fetch(path, {method:'POST', body:'{"spuId":1001}'}); }, submitPath);
+    await h.start();
+    await h.page.evaluate(async ({submitPath, listPath}) => {
+      await Promise.all([
+        fetch(listPath, {method:'POST', body:'{"spuId":1001}'}),
+        fetch(submitPath, {method:'POST', body:'{"spuId":110010}'}),
+        fetch(submitPath + '?id=1001'),
+        fetch('https://agentseller.temu.com' + submitPath, {method:'POST', body:'{"spuId":1001}'})
+      ].map(request => request.catch(() => {})));
+    }, {submitPath, listPath});
+    assert.deepEqual(await h.page.evaluate(() => events.submissions), []);
+    const response = await h.page.evaluate(path => new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', path);
+      xhr.responseType = 'json';
+      xhr.onload = () => resolve(xhr.response);
+      xhr.onerror = reject;
+      xhr.send(new URLSearchParams({goodsId:'2001'}));
+    }), submitPath);
+    assert.deepEqual(response, {success:false, error_msg:'  平台拒绝开启  '});
+    await h.page.waitForFunction(() => events.submissions.length === 1);
+    assert.deepEqual(await h.read(), {kind:'failed', message:'平台拒绝开启'});
+    await h.page.evaluate(() => tracker.close());
+    await h.page.evaluate(async path => { await fetch(path, {method:'POST', body:'{"spuId":1001}'}); }, submitPath);
+    assert.equal(await h.page.evaluate(() => events.submissions.length), 1);
+  } finally { await h.close(); }
+});
+
+test('isolated-world arming works with the collector and another fetch/XHR wrapper in either order', async () => {
+  const pageBridge = fs.readFileSync('./browser_extension/page-bridge.js', 'utf8');
+  for (const collectorFirst of [true, false]) {
+    const h = await outcomeFixture({submit:{success:true, error_code:1000000, error_msg:'  '}});
+    try {
+      // A reload clears the fixture's initial observer so the wrappers can be installed in both orders.
+      await h.page.reload();
+      await h.page.evaluate(() => {
+        window.calls = {fetch:0, open:0, send:0};
+        const count = (owner, method, label = method) => {
+          const below = owner[method];
+          owner[method] = function (...args) {
+            calls[label]++;
+            return Reflect.apply(below, this, args);
+          };
+        };
+        count(window, 'fetch');
+        count(XMLHttpRequest.prototype, 'open');
+        count(XMLHttpRequest.prototype, 'send');
+      });
+      if (collectorFirst) await h.page.addScriptTag({content:pageBridge});
+      await h.page.addScriptTag({content:identityReader});
+      if (!collectorFirst) await h.page.addScriptTag({content:pageBridge});
+
+      const cdp = await h.page.context().newCDPSession(h.page);
+      const {frameTree} = await cdp.send('Page.getFrameTree');
+      const {executionContextId} = await cdp.send('Page.createIsolatedWorld', {frameId:frameTree.frame.id, worldName:'traffic-test'});
+      const isolated = async expression => {
+        const reply = await cdp.send('Runtime.evaluate', {expression, contextId:executionContextId, returnByValue:true, awaitPromise:true});
+        assert.equal(reply.exceptionDetails, undefined, reply.result.description);
+        return reply.result.value;
+      };
+      await isolated(`${rules}\n${adapter}\nwindow.tracker = TrafficDOM.outcomeTracker(${JSON.stringify(product)}); tracker.arm();`);
+      await h.page.evaluate(async path => {
+        window.receipts = [];
+        document.addEventListener('traffic-submit-result-v1', event => receipts.push(event.detail.kind));
+        const body = '{"spuId":1001}';
+        await Promise.all([
+          fetch(path, {method:'POST', body}).then(response => response.json()),
+          new Promise((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('POST', path);
+            xhr.onload = () => resolve(JSON.parse(xhr.responseText));
+            xhr.onerror = reject;
+            xhr.send(body);
+          })
+        ]);
+        document.querySelectorAll('#drawer,#confirmation').forEach(el => el.remove());
+      }, submitPath);
+      await h.page.waitForFunction(() => receipts.length === 2);
+      assert.deepEqual(await h.page.evaluate(() => receipts), ['success', 'success']);
+      assert.deepEqual(await h.page.evaluate(() => calls), {fetch:1, open:1, send:1});
+      assert.equal(await isolated('tracker.read()'), null);
+      await wait(280);
+      assert.deepEqual(await isolated('tracker.read()'), {kind:'success', message:'流量加速成功（接口已确认）'});
+      await isolated('tracker.close()');
+    } finally { await h.close(); }
+  }
+});
+
+test('matching 429, 5xx and network errors remain fatal after submission', async () => {
+  const h = await outcomeFixture();
+  try {
+    for (const [query, status] of [['status=429', 429], ['status=502', 502], ['offline=1', 0]]) {
+      await h.start();
+      await h.page.evaluate(async path => {
+        try { await fetch(path, {method:'POST', body:'{"spuId":1001}'}); } catch {}
+      }, `${submitPath}?${query}`);
+      await h.page.waitForFunction(() => tracker.read()?.kind === 'fatalServer');
+      assert.deepEqual(await h.read(), {kind:'fatalServer', message:'HTTP ' + status});
+      await h.page.evaluate(() => tracker.close());
+    }
+  } finally { await h.close(); }
 });
