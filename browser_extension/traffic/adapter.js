@@ -41,6 +41,11 @@
     const style = getComputedStyle(el);
     return style.display !== 'none' && style.visibility !== 'hidden' && el.getClientRects().length > 0;
   }
+  function overlayOpen(el) {
+    if (!el?.isConnected || !noticeVisible(el)) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
   function disabled(el) {
     if (el?.closest('[disabled],[aria-disabled="true"]')) return true;
     for (let node = el; node && node !== document.body; node = node.parentElement) {
@@ -131,7 +136,8 @@
     });
   }
   function overlay(title, predicate) {
-    const qualifies = el => visible(el) && exact(el, [title]).length > 0 && predicate(el);
+    const qualifies = el => overlayOpen(el) && exact(el, [title]).some(heading =>
+      noticeVisible(heading)) && predicate(el);
     let candidates = [...document.querySelectorAll(OVERLAYS)].filter(qualifies);
     candidates = candidates.filter(el => !candidates.some(child => child !== el && el.contains(child)));
     if (candidates.length === 1) return candidates[0];
@@ -139,6 +145,7 @@
     // Some component libraries render no dialog semantics. Locate the smallest complete ancestor.
     const fallback = [];
     for (const heading of exact(document, [title])) {
+      if (!noticeVisible(heading)) continue;
       for (let el = heading.parentElement; el && el !== document.body; el = el.parentElement) {
         if (qualifies(el)) { fallback.push(el); break; }
       }
@@ -307,7 +314,7 @@
   const noticeFailure = /加速失败|开启失败|操作失败|系统繁忙|请求失败|稍后重试|不符合|价格.*(?:错误|无效)|校验失败|已在调价中|请勿重复操作|已开启流量加速/;
   function noticeVisible(el) {
     if (!visible(el)) return false;
-    for (let node = el, depth = 0; node && depth <= 6; node = node.parentElement, depth++) {
+    for (let node = el; node; node = node.parentElement) {
       if (!(Number.parseFloat(getComputedStyle(node).opacity || '1') > 0.01)) return false;
     }
     return true;
@@ -356,6 +363,7 @@
       child !== entry && entry.el.contains(child.el) && child.nodes.has(node))));
   }
   function notices() { return noticeEntries().map(entry => entry.el); }
+  function hasVisibleSuccessNotice() { return noticeEntries().some(entry => entry.success); }
   function activeListRow(spuId) {
     const rows = rowCandidates().filter(row => [...(row.textContent || '').matchAll(/SPU\s*ID\s*[:：]\s*(\d+)/gi)]
       .some(match => match[1] === spuId));
@@ -381,7 +389,10 @@
     const old = new Map();
     const debug = lastOutcomeDebug = {
       armed:false, windowsClosed:false, domSuccess:false, domFailure:false,
-      networkKind:null, networkPath:null, verifyCount:0, verifiedActive:false
+      networkKind:null, networkPath:null, verifyCount:0, verifiedActive:false,
+      observerAck:false, seenPostCount:0, matchedSubmitCount:0, lastStatus:null, lastPathKind:null,
+      lastBodyMatched:null, lastDropReason:'none', lastResKeys:[], lastResSuccess:'missing',
+      lastResCode:'missing', lastResHasMsg:false
     };
     let armed = false, closed = false, lastScan = -Infinity, initialWindows = [], initialMall;
     let domSuccess, domFailure, domFailureAt, networkSuccessAt, networkFailure, serverError;
@@ -421,6 +432,14 @@
       debug.domSuccess = Boolean(domSuccess);
       debug.domFailure = Boolean(domFailure);
     }
+    function onDebug(event) {
+      if (event.detail?.requestId !== requestId) return;
+      const snapshot = R.sanitizeOutcomeDebug(event.detail);
+      for (const key of ['observerAck','seenPostCount','matchedSubmitCount','lastStatus','lastPathKind',
+        'lastBodyMatched','lastDropReason','lastResKeys','lastResSuccess','lastResCode','lastResHasMsg']) {
+        debug[key] = snapshot[key];
+      }
+    }
     function onSubmit(event) {
       const detail = event.detail;
       if (detail?.requestId !== requestId) return;
@@ -435,13 +454,21 @@
     function onVerify(event) {
       const detail = event.detail;
       if (!verification || detail?.requestId !== verification.id) return;
+      const status = detail.serverStatus;
+      if (currentMall() === initialMall && (status === 0 || status === 200 || status === 429 ||
+          (Number.isInteger(status) && status >= 500 && status <= 599))) {
+        serverError = {kind:'fatalServer', message:status === 200 ? '平台返回服务或网络异常' : 'HTTP ' + status};
+        debug.networkKind = 'server_error';
+        debug.lastStatus = status;
+        debug.lastDropReason = status === 200 ? 'msg_mismatch' : 'non_200';
+      }
       if (closedSince === verification.closedSince && detail.active === true && windowsClosed()) debug.verifiedActive = true;
       verification = null;
     }
     function windowsClosed() {
       // During submission the controls can be disabled while their windows are still visible.
-      if (initialWindows.some(visible)) return false;
-      try { return !confirmation() && !drawer(); }
+      if (initialWindows.some(overlayOpen)) return false;
+      try { return !overlayOpen(confirmation()) && !overlayOpen(drawer()); }
       catch { return false; }
     }
     const currentMall = () => document.cookie.match(/(?:^|;\s*)mallid=(\d+)(?:;|$)/)?.[1];
@@ -498,12 +525,14 @@
         observer.observe(document.documentElement, {subtree:true, childList:true, characterData:true, characterDataOldValue:true, attributes:true});
         document.addEventListener('transitionend', onTransitionEnd, true);
         if (requestId) {
+          document.addEventListener('traffic-submit-debug-v1', onDebug);
           document.addEventListener('traffic-submit-result-v1', onSubmit);
           document.addEventListener('traffic-verify-active-response-v1', onVerify);
           dispatch('traffic-submit-arm-v1', {requestId, spuId, goodsId:String(product.goodsId ?? ''), skuIds});
         }
       },
       read,
+      debug:() => R.sanitizeOutcomeDebug(debug),
       close() {
         if (closed) return;
         closed = true;
@@ -511,6 +540,7 @@
         observer.disconnect();
         document.removeEventListener('transitionend', onTransitionEnd, true);
         if (requestId) {
+          document.removeEventListener('traffic-submit-debug-v1', onDebug);
           document.removeEventListener('traffic-submit-result-v1', onSubmit);
           document.removeEventListener('traffic-verify-active-response-v1', onVerify);
           dispatch('traffic-submit-disarm-v1', {requestId});
@@ -777,27 +807,17 @@
   }
   function closeDrawer(el) { click(drawerCloseControl(el)); }
   function diagnostics() {
-    const clean = el => {
-      const copy = el.cloneNode(true);
-      copy.querySelectorAll('script,style,iframe,img,svg').forEach(x => x.remove());
-      copy.querySelectorAll('*').forEach(x => [...x.attributes].forEach(a => {
-        if (!['class', 'role', 'title', 'aria-label', 'aria-checked', 'aria-current', 'aria-disabled', 'type', 'disabled', 'data-row-key'].includes(a.name)) x.removeAttribute(a.name);
-      }));
-      copy.querySelectorAll('input').forEach(x => x.removeAttribute('value'));
-      return copy.outerHTML.slice(0, 65000);
-    };
-    let rows = [], pager = null;
-    try { rows = products().slice(0, 3); } catch {}
-    try { pager = clean(pagination()); } catch {}
-    let modal = null;
-    try { modal = priceDialog() || drawer(); } catch {}
-    let pageStats = null;
-    try { const info = pageInfo(); pageStats = {current:info.current, total:info.total, pageSize:info.pageSize, expected:info.expected}; } catch {}
-    let stagedText = null;
-    try { const current = drawer(); if (current) stagedText = [...current.querySelectorAll('[class*="flux-shift-table_skuItem__"]')].map(row => ({displayed:text(row).trim(), raw:(row.textContent || '').slice(0,1500)})); } catch {}
-    return {version, page: location.origin + location.pathname, time: new Date().toISOString(), pageStats, stagedText,
-      lastOutcomeDebug: lastOutcomeDebug && {...lastOutcomeDebug},
-      products: rows.map(p => ({id: p.id, goodsId:p.goodsId, key:p.key, category: p.category, tags: p.tags, opportunity: p.opportunity, html: clean(p.element)})), pagination: pager, dialog: modal ? clean(modal) : null};
+    let pageStats = null, drawerOpen = false, priceDialogOpen = false, confirmationOpen = false;
+    try {
+      const {current, total, pageSize, expected} = pageInfo();
+      pageStats = {current, total, pageSize, expected};
+    } catch {}
+    try { drawerOpen = overlayOpen(drawer()); } catch {}
+    try { priceDialogOpen = overlayOpen(priceDialog()); } catch {}
+    try { confirmationOpen = overlayOpen(confirmation()); } catch {}
+    return {version, trafficPage:allowedPage(), time:new Date().toISOString(), pageStats,
+      rowCount:rowCandidates().length, drawerOpen, priceDialogOpen, confirmationOpen,
+      lastOutcomeDebug:lastOutcomeDebug && R.sanitizeOutcomeDebug(lastOutcomeDebug)};
   }
-  root.TrafficDOM = {version,visible, disabled, text, exact, control, click, allowedPage, refreshIdentities, products, drawer, priceDialog, confirmation, verifyIdentity, select14, is14Selected, getMore, readPriceRows, setValue, verifyValues, verifyStagedPrices, outcomeTracker, notices, pageInfo, firstPage, pauseUpdater, restoreUpdater, scrollArea, revealRows, fingerprint, loading, serverProblem, drawerCloseControl, closeDrawer, diagnostics,sleep,searchControls,searchBySpuIds};
+  root.TrafficDOM = {version,visible, overlayOpen, disabled, text, exact, control, click, allowedPage, refreshIdentities, products, drawer, priceDialog, confirmation, verifyIdentity, select14, is14Selected, getMore, readPriceRows, setValue, verifyValues, verifyStagedPrices, outcomeTracker, notices, hasVisibleSuccessNotice, pageInfo, firstPage, pauseUpdater, restoreUpdater, scrollArea, revealRows, fingerprint, loading, serverProblem, drawerCloseControl, closeDrawer, diagnostics,sleep,searchControls,searchBySpuIds};
 })(globalThis);

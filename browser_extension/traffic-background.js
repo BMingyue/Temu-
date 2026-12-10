@@ -154,10 +154,6 @@
       }
     });
   };
-  const pendingEntries = saved => [saved.trafficPending,...(saved.trafficPendingQueue || [])].filter(Boolean);
-  function pendingPatch(entries) {
-    return {trafficPending:entries[0] || null,trafficPendingQueue:entries.slice(1)};
-  }
   function successEntries(saved, pending, source) {
     const now = Date.now();
     const entries = (saved.trafficConfirmedSuccess || []).filter(item => Date.parse(item.expiresAt) > now && item.key !== pending.key && item.id !== pending.id);
@@ -192,6 +188,19 @@
     const {id,goodsId,key,title,category,tags,page} = candidate;
     run.records.push({runId:run.runId,page,id,goodsId,key,title,category,tags:tags.join(' / '),result,reason,prices,
       workerNumber:worker.workerNumber,time:new Date().toISOString()});
+    if (result === 'unknown') {
+      run.unknownCount++;
+      run.consecutiveUnknown++;
+    } else if (result === 'success') {
+      run.consecutiveUnknown = 0;
+    }
+  }
+  function stopDispatch(run, reason) {
+    if (run.phase === 'stopping') return;
+    run.reason = reason;
+    run.stopped = true;
+    run.phase = 'stopping';
+    workerSignal(run);
   }
   async function progressRun(run) {
     if (terminal(run)) return;
@@ -199,8 +208,7 @@
       if (worker.prepared && Date.now() >= worker.prepared.deadline) {
         addRecord(run,worker,worker.assigned.get(worker.prepared.pending.key),'unknown','提交窗口未返回结果，请人工核实',worker.prepared.pending.prices);
         worker.prepared = null;
-        run.phase = 'stopping';
-        run.reason = '并发窗口提交结果待核实';
+        stopDispatch(run,'并发窗口提交后未及时回报，已停止派发，请人工核实');
       }
     }
     if (run.phase === 'stopping') {
@@ -217,10 +225,7 @@
   }
   async function halt(run, reason) {
     if (terminal(run)) return;
-    if (run.phase !== 'stopping') run.reason = reason;
-    run.stopped = true;
-    run.phase = 'stopping';
-    workerSignal(run);
+    stopDispatch(run,reason);
     await progressRun(run);
   }
   async function loseWorker(run, worker, reason) {
@@ -308,6 +313,7 @@
   }
   function snapshot(run) {
     return {phase:run.phase,reason:run.reason,stopped:!!run.stopped,fatalServer:!!run.fatalServer,records:run.records,total:run.candidates.length,
+      unknownCount:run.unknownCount,consecutiveUnknown:run.consecutiveUnknown,lastOutcomeDebug:run.lastOutcomeDebug,
       workers:run.workers.map(worker => ({workerNumber:worker.workerNumber,phase:worker.closed ? 'closed' : worker.prepared ? 'observing' : worker.assigned.size ? 'working' : worker.ready ? 'idle' : 'starting',
         productId:worker.prepared?.pending.id || worker.assigned.values().next().value?.id || ''}))};
   }
@@ -322,7 +328,7 @@
     if (!Number.isInteger(concurrency) || concurrency < 2 || concurrency > 4 || !['tiled','tabs'].includes(windowMode) || !config ||
         config.concurrency !== concurrency || config.windowMode !== windowMode) throw Error('并发配置无效');
     const saved = await chrome.storage.local.get(protectionKeys);
-    if (pendingEntries(saved).length) throw Error('存在待核实的提交，请核实后再运行');
+    if (TrafficRules.pendingEntries(saved).length) throw Error('存在待核实的提交，请核实后再运行');
     const candidates = candidateList(message.candidates,saved);
     if (candidates.length < 2) return {ok:true,status:{phase:'fallback',reason:'去重后不足两件，继续在主页面处理',records:[],workers:[]}};
     const sourceTab = await chrome.tabs.get(tab.id);
@@ -332,7 +338,8 @@
     if (config.mode !== 'workbench' || config.plan?.mallId !== mallId || !Number.isSafeInteger(config.markupCents) ||
         config.markupCents < 0 || config.markupCents > 100000) throw Error('并发活动价计划与店铺或加价设置不一致');
     await verifyPanelShop(sourceTab,mallId,allowed,true);
-    const run = {runId:message.runId,tabId:tab.id,mallId,config,candidates,windowMode,next:0,phase:'starting',reason:'',records:[],workers:[]};
+    const run = {runId:message.runId,tabId:tab.id,mallId,config,candidates,windowMode,next:0,phase:'starting',reason:'',records:[],workers:[],
+      unknownCount:0,consecutiveUnknown:0,lastOutcomeDebug:null};
     for (let index = 0; index < Math.min(concurrency,candidates.length); index++) run.workers.push({workerNumber:index+1,assigned:new Map()});
     parallel = run;
     await updateLease(run);
@@ -359,12 +366,17 @@
       await halt(run,'提交前店铺或页面已变化');
       return {ok:false,state:'stopping',message:run.reason};
     }
-    const saved = await chrome.storage.local.get(protectionKeys);
-    const entries = pendingEntries(saved);
-    if (entries.some(item => item.key === candidate.key || item.id === candidate.id) ||
-        (saved.trafficConfirmedSuccess || []).some(item => (item.key === candidate.key || item.id === candidate.id) && Date.parse(item.expiresAt) > Date.now())) throw Error('该商品已有成功或待核实记录');
     const pending = {id:candidate.id,goodsId:candidate.goodsId,key:candidate.key,prices:input.prices,runId:run.runId,mallId:run.mallId,time:new Date().toISOString()};
-    await chrome.storage.local.set(pendingPatch([...entries,pending]));
+    try {
+      const saved = await chrome.storage.local.get(protectionKeys);
+      const entries = TrafficRules.pendingEntries(saved);
+      if (entries.some(item => item.key === candidate.key || item.id === candidate.id) ||
+          (saved.trafficConfirmedSuccess || []).some(item => (item.key === candidate.key || item.id === candidate.id) && Date.parse(item.expiresAt) > Date.now())) throw Error('该商品已有成功或待核实记录');
+      await chrome.storage.local.set(TrafficRules.pendingPatch([...entries,pending]));
+    } catch (error) {
+      await halt(run,'提交前无法核对或保存本机保护记录：' + error.message);
+      return {ok:false,continueRun:false,state:run.phase,message:run.reason};
+    }
     worker.prepared = {pending,deadline:Date.now() + Math.min(120000,Number(run.config.resultTimeoutMs) || 20000) + 5000};
     await progressRun(run);
     return {ok:true,state:'running'};
@@ -372,40 +384,58 @@
   async function reportWorker(run, worker, message) {
     const candidate = worker.assigned.get(message.key || message.record?.key);
     const reason = String(message.reason || message.record?.reason || '').slice(0,1000);
-    let result = message.result || message.record?.result;
-    if (!['success','failed','unknown','fatalServer','skipped','stopped'].includes(result)) throw Error('处理结果无效');
-    if (result === 'fatalServer') run.fatalServer = true;
+    const reported = message.result || message.record?.result;
+    if (!['success','failed','unknown','fatalServer','skipped','stopped'].includes(reported)) throw Error('处理结果无效');
+    const serverError = reported === 'fatalServer' || message.fatalServer === true;
+    if (serverError) run.fatalServer = true;
     if (!candidate) {
-      if (result === 'fatalServer' || result === 'unknown' || result === 'stopped') {
-        if (worker.prepared) return loseWorker(run,worker,reason || '并发窗口异常停止').then(() => ({ok:true}));
-        await halt(run,reason || '并发窗口异常停止');
-        return {ok:true};
+      if (serverError || reported === 'unknown' || reported === 'stopped') {
+        await loseWorker(run,worker,reason || '并发窗口异常停止');
+        return {ok:true,continueRun:false,state:run.phase};
       }
       throw Error('处理结果不属于当前窗口');
     }
     const prepared = worker.prepared?.pending.key === candidate.key ? worker.prepared.pending : null;
-    const fatal = result === 'fatalServer' || result === 'unknown' || result === 'stopped';
-    if (result === 'success' && !prepared) throw Error('提交尚未持久化，不能登记成功');
-    if (message.notSubmitted === true && result === 'unknown') result = 'skipped';
-    if (prepared && fatal && message.notSubmitted !== true) result = 'unknown';
-    else if (result === 'fatalServer') result = 'failed';
-    else if (result === 'stopped') result = 'skipped';
+    if (worker.prepared && !prepared) throw Error('并发回报与当前提交的商品不一致');
+    if (reported === 'success' && !prepared) throw Error('提交尚未持久化，不能登记成功');
+    if (message.record && ((message.record.key && message.record.key !== candidate.key) ||
+        (message.record.id && message.record.id !== candidate.id))) throw Error('并发回报的商品标识不一致');
+    if (message.notSubmitted === true && reported === 'success') throw Error('商品未提交，不能登记成功');
+    if (message.outcomeTimeout === true && (reported !== 'unknown' || message.notSubmitted === true)) {
+      throw Error('提交超时回报与商品结果不一致');
+    }
+    const cleanupFailed = message.cleanupFailed === true;
+    const recoverable = run.phase === 'running' && prepared && reported === 'unknown' && message.outcomeTimeout === true && !serverError && !cleanupFailed;
+    const urgent = serverError || reported === 'stopped' || (reported === 'unknown' && !recoverable);
+    let result = reported;
+    if (message.notSubmitted === true && reported === 'unknown') result = 'skipped';
+    else if (prepared && urgent && message.notSubmitted !== true) result = 'unknown';
+    else if (serverError) result = 'failed';
+    else if (reported === 'stopped') result = 'skipped';
     if (prepared) {
-      if (result !== 'unknown' || message.notSubmitted === true) {
-        const saved = await chrome.storage.local.get(protectionKeys);
-        const entries = pendingEntries(saved);
-        if (!entries.some(item => item.runId === run.runId && item.key === candidate.key)) throw Error('提交记录已变化，请人工核实');
-        const patch = pendingPatch(entries.filter(item => item.runId !== run.runId || item.key !== candidate.key));
+      const saved = await chrome.storage.local.get(protectionKeys);
+      const entries = TrafficRules.pendingEntries(saved);
+      const sameSubmission = item => item.runId === run.runId && item.key === candidate.key && item.id === candidate.id;
+      if (!entries.some(sameSubmission)) throw Error('提交记录已变化，请人工核实');
+      if (result !== 'unknown') {
+        const patch = TrafficRules.pendingPatch(entries.filter(item => !sameSubmission(item)));
         if (result === 'success') patch.trafficConfirmedSuccess = successEntries(saved,prepared,'success-message');
         await chrome.storage.local.set(patch);
       }
       worker.prepared = null;
     }
+    if (result === 'unknown' || !run.unknownCount) {
+      const debug = TrafficRules.sanitizeOutcomeDebug(message.outcomeDebug ?? message.lastOutcomeDebug);
+      if (debug) run.lastOutcomeDebug = debug;
+    }
     worker.assigned.delete(candidate.key);
     addRecord(run,worker,candidate,result,reason,prepared?.prices || message.record?.prices || []);
-    if (fatal) await halt(run,reason || '平台异常或提交结果待核实');
-    else await progressRun(run);
-    return {ok:true};
+    if (cleanupFailed) await halt(run,'并发窗口未能关闭商品操作界面，已停止派发');
+    else if (urgent) await halt(run,reason || '平台异常或提交结果待核实');
+    else if (recoverable && TrafficRules.unknownLimitReached(run.consecutiveUnknown,run.unknownCount)) {
+      await halt(run,TrafficRules.unknownLimitMessage);
+    } else await progressRun(run);
+    return {ok:true,continueRun:!run.stopped,state:run.phase};
   }
   async function handleWorker(message, sender) {
     const run = parallel, worker = run?.runId === message.runId && findWorker(run,sender);
@@ -441,9 +471,18 @@
         return {ok:true,state:'claimed',candidates};
       }
       case 'TRAFFIC_WORKER_PREPARE': return prepareWorker(run,worker,message.pending);
-      case 'TRAFFIC_WORKER_REPORT': return reportWorker(run,worker,message);
+      case 'TRAFFIC_WORKER_REPORT': {
+        // A suspended service worker may receive a message before its overdue timer runs.
+        await progressRun(run);
+        if (worker.closed) return {ok:true,continueRun:false,state:run.phase};
+        try { return await reportWorker(run,worker,message); }
+        catch (error) {
+          await loseWorker(run,worker,error.message);
+          return {ok:false,continueRun:false,state:run.phase,message:error.message,error:error.message};
+        }
+      }
       case 'TRAFFIC_WORKER_EXIT':
-        if (!terminal(run) && run.phase !== 'stopping' && (!worker.ready || worker.assigned.size || run.next < run.candidates.length)) {
+        if (!terminal(run) && (worker.prepared || (run.phase !== 'stopping' && (!worker.ready || worker.assigned.size || run.next < run.candidates.length)))) {
           await loseWorker(run,worker,'并发窗口提前退出，已停止派发');
         }
         return {ok:true};
@@ -455,7 +494,7 @@
     if (message.type === 'TRAFFIC_PENDING_RESOLVE') {
       if (lease) throw Error('请先停止流量任务，再人工核实');
       const saved = await chrome.storage.local.get(protectionKeys);
-      const entries = pendingEntries(saved);
+      const entries = TrafficRules.pendingEntries(saved);
       const match = item => item.runId === message.pending?.runId && item.id === message.pending?.id && item.key === message.pending?.key;
       const pending = entries.find(match);
       if (!pending || typeof message.success !== 'boolean') throw Error('待核实记录已变化，请重新打开面板');
@@ -463,7 +502,7 @@
       const mallId = pending.mallId || (await wbSellerIdentity(tab,{verifiedOnly:true})).current_mall_id;
       if (!validId(mallId)) throw Error('无法核对当前登录店铺');
       await verifyPanelShop(tab,mallId,allowed,true);
-      const patch = pendingPatch(entries.filter(item => !match(item)));
+      const patch = TrafficRules.pendingPatch(entries.filter(item => !match(item)));
       if (message.success) patch.trafficConfirmedSuccess = successEntries(saved,{...pending,mallId,key:pending.key || pending.goodsId || 'spu:' + pending.id},'user-confirmed');
       await chrome.storage.local.set(patch);
       return {ok:true};

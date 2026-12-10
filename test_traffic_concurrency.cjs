@@ -69,7 +69,7 @@ function harness(options = {}) {
     }
   };
   const context = vm.createContext({
-    chrome: extension, URL, Date, setTimeout: (fn, ms) => setTimeout(fn, ms).unref(), clearTimeout,
+    chrome: extension, URL, Date: options.Date || Date, setTimeout: (fn, ms) => setTimeout(fn, ms).unref(), clearTimeout,
     wbSellerIdentity: async (tab) => {
       if (options.transientEmptyWorkerTab && tab.id !== 1 && !options._retriedTabs?.has(tab.id)) {
         (options._retriedTabs ||= new Set()).add(tab.id);
@@ -80,6 +80,7 @@ function harness(options = {}) {
     wbSellerMallCookie: async () => mallId,
     wbAutoCall: async (id, command, payload) => ({ matches: command === 'VERIFY_SELLER_SHOP' && payload.mallId === mallId })
   });
+  vm.runInContext(traffic('rules.js'), context);
   vm.runInContext(background, context);
   function send(message, tab = tabs.get(1)) {
     return new Promise(resolve => {
@@ -91,7 +92,7 @@ function harness(options = {}) {
   const status = () => send({ type: 'TRAFFIC_PARALLEL_STATUS' });
   async function start(input = candidates, windowMode = config.windowMode) {
     assert.equal((await send({ trafficLock: 'acquire', mode: 'apply' })).mallId, '123');
-    const requested = { ...config, windowMode };
+    const requested = { ...config, ...options.config, windowMode };
     const result = await send({ type: 'TRAFFIC_PARALLEL_START', config: requested, candidates: input,
       concurrency: requested.concurrency, windowMode: requested.windowMode, mallId: '123' });
     assert.equal(result.ok, true, result.message);
@@ -120,6 +121,9 @@ const pending = candidate => ({ id: candidate.id, key: candidate.key, prices: [{
 const claim = (h, tab) => h.worker(tab, 'CLAIM');
 const prepare = (h, tab, candidate) => h.worker(tab, 'PREPARE', { pending: pending(candidate) });
 const report = (h, tab, candidate, result, reason = result) => h.worker(tab, 'REPORT', { key: candidate.key, result, reason });
+const reportTimeout = (h, tab, candidate, extra = {}) => h.worker(tab, 'REPORT', {
+  key:candidate.key, result:'unknown', outcomeTimeout:true, reason:'观察期内未收到明确结果', ...extra
+});
 
 test('new defaults and boundaries apply to existing rules and historical backup configurations', () => {
   const context = vm.createContext({ TextEncoder });
@@ -167,6 +171,171 @@ test('parallel launch rejects a foreign plan before opening worker tabs', async 
     concurrency:2,windowMode:'tiled',mallId:'123',candidates});
   assert.match(result.error,/活动价计划与店铺/);
   assert.deepEqual(h.opened,[]);
+});
+
+test('record transfer allows twenty distinct pending products including archived unknowns and rejects the twenty-first', () => {
+  const context = vm.createContext({ TextEncoder });
+  vm.runInContext(traffic('rules.js') + '\n' + traffic('records-transfer.js'), context);
+  const time = new Date().toISOString();
+  const items = Array.from({length:21}, (_, index) => {
+    const id = String(1001 + index);
+    return {id, key:'spu:' + id, time, runId, mallId:'123'};
+  });
+  const parse = storage => context.TrafficRecordsTransfer.parse(JSON.stringify({
+    format:'temu-traffic-records',schemaVersion:1,origin:new URL(target).origin,mallId:'123',exportedAt:time,storage
+  })).storage;
+  const backup = {trafficPending:items[0],trafficPendingQueue:items.slice(1,20)};
+  assert.deepEqual(structuredClone(parse(backup).trafficPendingQueue),items.slice(1,20));
+  backup.trafficLastRun = {records:[{...items[0],result:'unknown'}]};
+  assert.equal(parse(backup).trafficPendingQueue.length,19);
+  backup.trafficLastRun.records.push({...items[20],result:'unknown'});
+  assert.throws(() => parse(backup),/待核实/);
+  assert.throws(() => parse({trafficPending:items[0],trafficPendingQueue:items.slice(1)}),/待核实/);
+});
+
+test('a reported observation timeout keeps only the affected pending entry and subsequent work finishes normally', async () => {
+  const h = harness();
+  const [one,two] = await begin(h,candidates.slice(0,2));
+  const {candidates:[first]} = await claim(h,one);
+  const {candidates:[second]} = await claim(h,two);
+  await Promise.all([prepare(h,one,first),prepare(h,two,second)]);
+  const firstReport = await reportTimeout(h,one,first,{outcomeDebug:{
+    armed:true,observerAck:true,seenPostCount:2,token:'private-token',requestBody:'private-body'
+  }});
+  assert.deepEqual(firstReport,{ok:true,continueRun:true,state:'running'});
+  assert.equal((await prepare(h,one,first)).ok,false);
+  await h.worker(two,'REPORT',{key:second.key,result:'success',outcomeDebug:{seenPostCount:9}});
+  const state = (await h.status()).status;
+  assert.equal(state.phase,'finished');
+  assert.equal(state.stopped,false);
+  assert.equal(state.reason,'');
+  assert.equal(state.unknownCount,1);
+  assert.equal(state.consecutiveUnknown,0);
+  assert.equal(state.lastOutcomeDebug.observerAck,true);
+  assert.equal(state.lastOutcomeDebug.seenPostCount,2);
+  assert.doesNotMatch(JSON.stringify(state.lastOutcomeDebug),/private-|requestBody|token/);
+  assert.deepEqual(state.records.map(({id,result}) => [id,result]),[[first.id,'unknown'],[second.id,'success']]);
+  assert.equal(h.local.trafficPending.id,first.id);
+  assert.deepEqual(h.local.trafficPendingQueue,[]);
+  assert.deepEqual(h.local.trafficConfirmedSuccess.map(item => item.id),[second.id]);
+  await h.send({trafficLock:'release'});
+  const fresh = harness({local:h.local});
+  assert.equal((await fresh.send({trafficLock:'acquire',mode:'apply'})).ok,true);
+  const retry = await fresh.send({type:'TRAFFIC_PARALLEL_START',config,candidates,
+    concurrency:config.concurrency,windowMode:config.windowMode,mallId:'123'});
+  assert.match(retry.message,/待核实/);
+  assert.deepEqual(fresh.opened,[]);
+});
+
+test('the third consecutive unknown across workers stops dispatch, drains already prepared work and keeps all pending', async () => {
+  const h = harness();
+  const [one,two] = await begin(h,candidates);
+  const {candidates:[a,b,c,d]} = await claim(h,one);
+  const {candidates:[x,y]} = await claim(h,two);
+  await Promise.all([prepare(h,one,a),prepare(h,two,x)]);
+  const reports = await Promise.all([reportTimeout(h,one,a),reportTimeout(h,two,x)]);
+  assert.ok(reports.every(reply => reply.continueRun));
+  await report(h,one,b,'skipped');
+  await report(h,one,c,'failed');
+  await Promise.all([prepare(h,one,d),prepare(h,two,y)]);
+  assert.deepEqual(await reportTimeout(h,one,d),{ok:true,continueRun:false,state:'stopping'});
+  assert.equal((await claim(h,two)).state,'done');
+  assert.equal((await report(h,two,y,'success')).continueRun,false);
+  const state = (await h.status()).status;
+  assert.equal(state.phase,'finished');
+  assert.equal(state.stopped,true);
+  assert.equal(state.fatalServer,false);
+  assert.equal(state.unknownCount,3);
+  assert.match(state.reason,/核实/);
+  assert.deepEqual([h.local.trafficPending,...h.local.trafficPendingQueue].map(item => item.id),[a.id,x.id,d.id]);
+});
+
+test('ten accumulated unknowns stop the batch even when successes keep resetting the consecutive count', async () => {
+  const h = harness();
+  const workers = await begin(h,candidates);
+  const batches = await Promise.all(workers.map(tab => claim(h,tab)));
+  for (let index = 0; index < 10; index++) {
+    const uncertain = batches[0].candidates[index];
+    await prepare(h,workers[0],uncertain);
+    const response = await reportTimeout(h,workers[0],uncertain);
+    assert.equal(response.continueRun,index < 9);
+    if (index < 9) {
+      const success = batches[1].candidates[index];
+      await prepare(h,workers[1],success);
+      await report(h,workers[1],success,'success');
+    }
+  }
+  const state = (await h.status()).status;
+  assert.equal(state.phase,'finished');
+  assert.equal(state.stopped,true);
+  assert.equal(state.unknownCount,10);
+  assert.equal(state.consecutiveUnknown,1);
+  assert.equal(h.local.trafficPendingQueue.length,9);
+  assert.equal(h.local.trafficConfirmedSuccess.length,9);
+});
+
+test('a late report after the 65 second coordinator deadline cannot convert a missing worker into a recoverable timeout', async () => {
+  let now = Date.now();
+  const h = harness({Date:class extends Date { static now() { return now; } },config:{resultTimeoutMs:60000}});
+  const [worker] = await begin(h,candidates);
+  const {candidates:[item]} = await claim(h,worker);
+  await prepare(h,worker,item);
+  now += 64999;
+  assert.equal((await h.status()).status.phase,'running');
+  now++;
+  assert.deepEqual(await reportTimeout(h,worker,item),{ok:true,continueRun:false,state:'finished'});
+  const state = (await h.status()).status;
+  assert.equal(state.stopped,true);
+  assert.equal(state.unknownCount,1);
+  assert.equal(state.records.length,1);
+  assert.equal(h.local.trafficPending.id,item.id);
+  assert.match(state.reason,/未及时回报/);
+});
+
+test('a timeout flag without a prepared submission stops dispatch immediately', async () => {
+  const h = harness();
+  const [worker] = await begin(h,candidates);
+  const {candidates:[item]} = await claim(h,worker);
+  const reply = await reportTimeout(h,worker,item);
+  assert.deepEqual(reply,{ok:true,continueRun:false,state:'finished'});
+  assert.equal((await h.status()).status.stopped,true);
+  assert.equal(h.local.trafficPending,undefined);
+  assert.equal(h.local.trafficConfirmedSuccess,undefined);
+});
+
+test('a timeout reported during a pause stops dispatch and preserves the first stop reason when another worker disappears', async () => {
+  const h = harness();
+  const [one,two] = await begin(h,candidates);
+  const {candidates:[first]} = await claim(h,one);
+  const {candidates:[second]} = await claim(h,two);
+  await Promise.all([prepare(h,one,first),prepare(h,two,second)]);
+  assert.equal((await h.send({type:'TRAFFIC_PARALLEL_CONTROL',action:'pause'})).status.phase,'paused');
+  const reason = '已暂停，未收到提交结果';
+  assert.deepEqual(await reportTimeout(h,one,first,{reason}),{ok:true,continueRun:false,state:'stopping'});
+  await h.remove(two.id);
+  const state = (await h.status()).status;
+  assert.equal(state.phase,'finished');
+  assert.equal(state.stopped,true);
+  assert.equal(state.reason,reason);
+  assert.equal(state.unknownCount,2);
+  assert.deepEqual([h.local.trafficPending,...h.local.trafficPendingQueue].map(item => item.id),[first.id,second.id]);
+});
+
+test('after a server halt an observing worker that exits early keeps its pending record and releases its window', async () => {
+  const h = harness();
+  const [one,two] = await begin(h,candidates);
+  const {candidates:[first]} = await claim(h,one);
+  const {candidates:[second]} = await claim(h,two);
+  await Promise.all([prepare(h,one,first),prepare(h,two,second)]);
+  const stopped = await reportTimeout(h,one,first,{fatalServer:true,reason:'网络异常'});
+  assert.deepEqual(stopped,{ok:true,continueRun:false,state:'stopping'});
+  await h.worker(two,'EXIT');
+  const state = (await h.status()).status;
+  assert.equal(state.phase,'finished');
+  assert.equal(state.stopped,true);
+  assert.equal(state.fatalServer,true);
+  assert.deepEqual(state.records.map(({id,result}) => [id,result]),[[first.id,'unknown'],[second.id,'unknown']]);
+  assert.deepEqual([h.local.trafficPending,...h.local.trafficPendingQueue].map(item => item.id),[first.id,second.id]);
 });
 
 test('worker preflight barrier, atomic claim, pending promotion and serialized concurrent success writes', async () => {
@@ -433,7 +602,7 @@ test('workbench prefill waits for panel setup, queries a paginated SPU batch and
   });
 });
 
-async function priceFixture(page, {mismatch=false,parallel=false,cap=9500}={}) {
+async function priceFixture(page, {mismatch=false,parallel=false,cap=9500,beforeStart}={}) {
   await page.evaluate(({specs,mismatch,parallel,cap}) => {
     const panel = document.querySelector('#overlays');
     const opts = {concurrency:parallel ? 2 : 1,delayMs:1000,timeoutMs:500,resultTimeoutMs:500};
@@ -512,6 +681,7 @@ async function priceFixture(page, {mismatch=false,parallel=false,cap=9500}={}) {
       };
     };
   },{specs:skuSpecs,mismatch,parallel,cap});
+  if (beforeStart) await beforeStart(page);
   await page.addScriptTag({content:traffic('runner.js')});
   await page.getByRole('button',{name:'一键开启'}).click();
   await page.waitForFunction(() => !__temuTrafficAssistant.state.starting);
@@ -562,5 +732,82 @@ test('browser fixture refuses a wrong staged price and falls back to the main pa
     assert.deepEqual(result.submitted,[]);
     assert.equal(result.valueChecks,2,JSON.stringify(result.records));
     assert.ok(result.records.every(item => item.result === 'failed' && /申报价不一致/.test(item.reason)));
+  });
+});
+
+test('two submissions succeed when the platform suppresses duplicate text and reuses the same toast element', async () => {
+  await withTrafficPage(async page => {
+    const result = await priceFixture(page, {parallel:true,beforeStart:page => page.evaluate(() => {
+      Object.assign(fixtureStorage.trafficConfig, {delayMs:80, timeoutMs:6000});
+      const toast = document.querySelector('#old-toast');
+      toast.hidden = true;
+      toast.textContent = '流量加速成功，可在“查看详情-近期流量加速效果”中查看明细';
+      fixture.toastAlreadyShowing = [];
+      document.addEventListener('click', event => {
+        const confirmation = event.target.closest('#overlays [role="dialog"]');
+        if (event.target.textContent !== '确认' || confirmation?.querySelector('h3')?.textContent !== '确认选择？') return;
+        event.stopImmediatePropagation();
+        document.querySelector('#overlays').replaceChildren();
+        fixture.toastAlreadyShowing.push(!toast.hidden);
+        if (!toast.hidden) return;
+        toast.hidden = false;
+        setTimeout(() => { toast.hidden = true; }, 1800);
+      }, true);
+    })});
+    assert.deepEqual(result.toastAlreadyShowing, [false,false]);
+    assert.deepEqual(result.records.map(({id,result}) => [id,result]), [['1001','success'],['1002','success']]);
+    assert.equal(await page.locator('#old-toast').count(), 1);
+  });
+});
+
+test('main panel finishes with an isolated pending item, exports safe worker diagnostics and supports manual resolution', async () => {
+  await withTrafficPage(async page => {
+    await priceFixture(page, {parallel:true, beforeStart:page => page.evaluate(() => {
+      const original = chrome.runtime.sendMessage;
+      let records;
+      chrome.runtime.sendMessage = async message => {
+        if (message.type === 'TRAFFIC_PARALLEL_START') {
+          records = message.candidates.map((candidate, index) => ({
+            ...candidate, runId:message.runId, time:new Date().toISOString(),
+            result:index ? 'success' : 'unknown', reason:'fixture-private-shop',
+            prices:[{spec:'fixture-private-spec', price:'19.73'}]
+          }));
+          fixtureStorage.trafficPending = {...records[0], mallId:'123'};
+          return {ok:true,status:{phase:'running'}};
+        }
+        if (message.type === 'TRAFFIC_PARALLEL_STATUS') return {ok:true,status:{
+          phase:'finished', total:records.length, records, workers:[], stopped:false, fatalServer:false,
+          lastOutcomeDebug:{observerAck:true, seenPostCount:3, matchedSubmitCount:1, lastBodyMatched:false,
+            lastDropReason:'body_mismatch', lastResKeys:['success','fixture-private-cookie'], raw:'fixture-private-body'}
+        }};
+        if (message.type === 'TRAFFIC_PENDING_RESOLVE') {
+          fixture.resolved = {id:message.pending.id, success:message.success};
+          fixtureStorage.trafficPending = null;
+          return {ok:true};
+        }
+        return original(message);
+      };
+    })});
+
+    const status = page.locator('[data-traffic-assistant] #status');
+    assert.match(await status.textContent(), /处理完成.*成功1件，失败0件，待核实1件/);
+    const notice = page.locator('[data-traffic-assistant] #pending');
+    assert.match(await notice.textContent(), /待人工核实 1 条.*SPU 1001/);
+    const ready = page.waitForEvent('download');
+    await page.getByRole('button',{name:'导出页面诊断'}).click();
+    const contents = readFileSync(await (await ready).path(),'utf8');
+    const {run} = JSON.parse(contents);
+    assert.equal(run.lastOutcomeDebug.observerAck, true);
+    assert.equal(run.lastOutcomeDebug.lastDropReason, 'body_mismatch');
+    assert.deepEqual(run.lastOutcomeDebug.lastResKeys, ['success']);
+    assert.doesNotMatch(contents, /fixture-private|19\.73/);
+
+    await notice.getByRole('button',{name:'已核实未开启'}).click();
+    await notice.waitFor({state:'detached'});
+    const resolved = await page.evaluate(() => ({
+      confirmation:fixture.resolved, unknown:fixtureStorage.trafficLastRun.counts.unknown,
+      failed:fixtureStorage.trafficLastRun.counts.failed, pending:fixtureStorage.trafficPending
+    }));
+    assert.deepEqual(resolved, {confirmation:{id:'1001', success:false}, unknown:0, failed:1, pending:null});
   });
 });

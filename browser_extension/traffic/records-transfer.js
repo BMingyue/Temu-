@@ -2,6 +2,7 @@
 (() => {
   'use strict';
   const LIMIT = 5 * 1024 * 1024;
+  const MAX_PENDING = 20;
   const KEYS = ['trafficConfig','trafficLastRun','trafficConfirmedSuccess','trafficPending','trafficPendingQueue','trafficImportedRuns'];
   const str = (value,max=300) => typeof value === 'string' && value.length <= max;
   const id = value => typeof value === 'string' && /^\d{1,30}$/.test(value);
@@ -28,7 +29,7 @@
       product(item);
       if (!validDate(item.confirmedAt) || !validDate(item.expiresAt) || Date.parse(item.expiresAt) < Date.parse(item.confirmedAt) || Date.parse(item.expiresAt) - Date.parse(item.confirmedAt) > 15 * 86400000 || Date.parse(item.confirmedAt) > Date.now() + 300000) throw Error('成功保护期限无效');
     }
-    if (value.trafficPendingQueue !== undefined && (!Array.isArray(value.trafficPendingQueue) || value.trafficPendingQueue.length > 4)) throw Error('待核实记录队列无效');
+    if (value.trafficPendingQueue !== undefined && (!Array.isArray(value.trafficPendingQueue) || value.trafficPendingQueue.length > MAX_PENDING)) throw Error('待核实记录队列无效');
     const pending = pendingRecords(value);
     for (const item of pending) {
       product(item);
@@ -50,7 +51,7 @@
       if (!validDate(item.time) || !item.runId) throw Error('待核实结果缺少时间或任务标识');
       if (!unresolved.has(pendingKey(item))) unresolved.set(pendingKey(item),item);
     }
-    if (unresolved.size > 4) throw Error('备份待核实结果超过4条，请先人工核实');
+    if (unresolved.size > MAX_PENDING) throw Error('备份待核实结果超过' + MAX_PENDING + '条，请先人工核实');
     const [firstPending,...trafficPendingQueue] = [...unresolved.values()];
     const config = value.trafficConfig ? settings(value.trafficConfig) : undefined;
     return {mallId:data.mallId,storage:{trafficConfig:config,trafficConfirmedSuccess:entries,trafficPending:firstPending,trafficPendingQueue,trafficLastRun:runs.get(value.trafficLastRun),trafficImportedRuns:(value.trafficImportedRuns || []).filter(Boolean).map(run => runs.get(run))}};

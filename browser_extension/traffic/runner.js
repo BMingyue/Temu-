@@ -62,13 +62,13 @@
   }
   function persist() {
     const {plan, ...config} = activeConfig || loadedConfig;
-    const snapshot = JSON.parse(JSON.stringify({config, runId, records: state.records, logs: state.logs, counts: state.counts, coverage:state.coverage, scanScope:state.scanScope, step:state.step, lastError:state.lastError, status: $('status').textContent, time: new Date().toISOString()}));
+    const snapshot = JSON.parse(JSON.stringify({config, runId, records: state.records, logs: state.logs, counts: state.counts, coverage:state.coverage, scanScope:state.scanScope, step:state.step, lastError:state.lastError, lastOutcomeDebug:state.lastOutcomeDebug, status: $('status').textContent, time: new Date().toISOString()}));
     persistQueue = persistQueue.catch(() => {}).then(() => chrome.storage.local.set({trafficLastRun: snapshot}));
     return persistQueue;
   }
-  function record(product, result, reason, prices = [], save = true, workerResult = result) {
+  function record(product, result, reason, prices = [], save = true, workerResult = result, report = {}) {
     const entry = {runId, page:state.page, id:product.id, goodsId:product.goodsId || '', key:product.key, title:product.title, category:product.category, tags:product.tags.join(' / '), result, reason, prices, time:new Date().toISOString()};
-    if (state.worker) return trafficMessage('TRAFFIC_WORKER_REPORT', {key:product.key,result:workerResult,reason,record:entry});
+    if (state.worker) return trafficMessage('TRAFFIC_WORKER_REPORT', {key:product.key,result:workerResult,reason,record:entry,...report});
     state.records.push(entry);
     if (result === 'success') { state.counts.success++; state.successful.add(product.key); }
     if (result === 'failed') state.counts.failed++;
@@ -76,13 +76,27 @@
     refreshCounts();
     if (save) return persist();
   }
-  async function rememberSuccess(product, prices, source) {
-    const {trafficConfirmedSuccess=[]} = await chrome.storage.local.get('trafficConfirmedSuccess');
+  async function updateSinglePending(pending, action) {
+    const saved = await chrome.storage.local.get(['trafficPending','trafficPendingQueue','trafficConfirmedSuccess']);
+    const entries = R.pendingEntries(saved);
+    const current = item => item.runId === pending.runId && item.key === pending.key;
     const now = Date.now();
-    const entries = trafficConfirmedSuccess.filter(item => Date.parse(item.expiresAt) > now && item.key !== product.key);
-    entries.push({id:product.id, goodsId:product.goodsId, key:product.key, prices, runId, source, confirmedAt:new Date(now).toISOString(), expiresAt:new Date(now + 14 * 86400000).toISOString()});
-    await chrome.storage.local.set({trafficConfirmedSuccess:entries});
-    state.successful.add(product.key);
+    const successes = (saved.trafficConfirmedSuccess || []).filter(item => Date.parse(item.expiresAt) > now);
+    const sameProduct = item => item.id === pending.id || item.key === pending.key;
+    if (action === 'append') {
+      if (entries.some(sameProduct) || successes.some(sameProduct)) throw new Error('该商品已有成功或待核实记录');
+      await chrome.storage.local.set(R.pendingPatch([...entries,pending]));
+      return;
+    }
+    if (!entries.some(current)) throw new Error('本次提交记录已变化，请人工核实');
+    const patch = R.pendingPatch(entries.filter(item => !current(item)));
+    if (action === 'success') {
+      patch.trafficConfirmedSuccess = [...successes.filter(item => !sameProduct(item)), {
+        ...pending, source:'success-message', confirmedAt:new Date(now).toISOString(),
+        expiresAt:new Date(now + 14 * 86400000).toISOString()
+      }];
+    }
+    await chrome.storage.local.set(patch);
   }
   function populate(config) {
     const {plan, ...settings} = R.validate(config);
@@ -170,8 +184,7 @@
     return response;
   }
   async function gate() {
-    if (!D.allowedPage()) throw new Error('页面已离开流量分析，任务停止');
-    if (state.worker && new URL(location.href).searchParams.get('wb_traffic_run') !== runId) throw new Error('并发窗口已离开本轮任务');
+    checkSubmissionContext(state.mode === 'apply' || state.worker);
     if (state.stop) throw new Error('用户已停止');
     const problem = D.serverProblem();
     if (problem) throw Object.assign(new Error('服务器或网络异常，停止后续操作，未自动重试：' + problem), {fatalServer: true});
@@ -185,15 +198,27 @@
     }
     if (state.stop) throw new Error('用户已停止');
   }
+  function checkSubmissionContext(verifyShop = true) {
+    if (!D.allowedPage()) throw Object.assign(new Error('页面已离开流量分析，任务停止'),{terminal:true});
+    if (state.worker && new URL(location.href).searchParams.get('wb_traffic_run') !== runId) {
+      throw Object.assign(new Error('并发窗口已离开本轮任务'),{terminal:true});
+    }
+    if (verifyShop && state.mallId && document.cookie.match(/(?:^|;\s*)mallid=([^;]+)/)?.[1] !== state.mallId) {
+      throw Object.assign(new Error('当前店铺已变化，请停止并核实'),{terminal:true});
+    }
+  }
   async function waitFor(fn, description, options = {}) {
     let deadline = Date.now() + (options.timeout || activeConfig.timeoutMs);
     let lastError;
     while (Date.now() < deadline) {
       if (!options.observeOnly) { const before = Date.now(); await gate(); deadline += Date.now() - before; }
-      try { const value = fn(); if (value) return value; } catch (error) { lastError = error; }
+      try { const value = fn(); if (value) return value; } catch (error) {
+        if (options.failOnError) throw error;
+        lastError = error;
+      }
       await D.sleep(60);
     }
-    throw Object.assign(new Error(description + '等待超时' + (lastError ? '：' + lastError.message : '')), {priceCheck:lastError?.priceCheck,searchUnsupported:lastError?.searchUnsupported});
+    throw Object.assign(new Error(description + '等待超时' + (lastError ? '：' + lastError.message : '')), {waitTimeout:!lastError,priceCheck:lastError?.priceCheck,searchUnsupported:lastError?.searchUnsupported});
   }
   async function settle(ms = activeConfig.delayMs) {
     await gate(); if (ms > 0) await D.sleep(ms); await gate();
@@ -252,7 +277,7 @@
     }
     if (remaining.size) {
       await globalThis.TrafficScanOnly.run(activeConfig,{
-        gate,allowCompletedRemoval:true,completedCount:()=>state.counts.success,
+        gate,allowCompletedRemoval:true,completedCount:()=>state.counts.success + state.isolatedTimeouts,
         stopWhen:()=>remaining.size === 0,
         onPage:async ({page,products}) => {
           state.page = page.current;
@@ -279,6 +304,10 @@
       for (;;) {
         const {status} = await trafficMessage('TRAFFIC_PARALLEL_STATUS');
         if (!status || !Array.isArray(status.records)) throw new Error('未收到并发运行状态');
+        if (status.lastOutcomeDebug) {
+          state.lastOutcomeDebug = R.sanitizeOutcomeDebug(status.lastOutcomeDebug);
+          state.lastError = {...state.lastError, outcomeDebug:state.lastOutcomeDebug};
+        }
         const changes = status.records.slice(applied);
         for (const entry of changes) {
           state.page = entry.page;
@@ -298,7 +327,7 @@
         if (status.phase === 'fallback') { log(status.reason || '未识别商品ID查询，回到当前页单路处理'); return false; }
         if (status.phase === 'finished') {
           if (status.reason) log(status.reason,state.counts.unknown ? 'unknown' : 'info');
-          if (status.reason && (state.counts.unknown || status.stopped || status.fatalServer)) throw new Error(status.reason);
+          if (status.stopped || status.fatalServer) throw new Error(status.reason || '并发任务已停止');
           return true;
         }
         await D.sleep(250);
@@ -329,6 +358,7 @@
       state.workerNumber = registered.workerNumber;
       activeConfig = R.validate(registered.config);
       if (!registered.mallId || activeConfig.plan?.mallId !== registered.mallId) throw new Error('并发活动价计划与店铺不一致');
+      state.mallId = registered.mallId;
       try { await waitFor(D.searchControls,'商品ID查询控件',{timeout:Math.min(activeConfig.timeoutMs,20000)}); }
       catch (error) {
         if (!error.searchUnsupported) throw error;
@@ -367,12 +397,13 @@
       setStatus('处理结束');
     } catch (error) {
       setStatus(error.message);
+      if (error.reported) return;
       const recorded = error.unknown || error.outcomeRecorded;
       if (!state.stop && !recorded) {
         const uncertain = state.committed && candidate;
         try {
           await trafficMessage('TRAFFIC_WORKER_REPORT',{
-            ...(uncertain ? {key:candidate.key,result:'unknown'} : {result:'fatalServer'}),
+            ...(uncertain ? {key:candidate.key,result:'unknown',outcomeTimeout:false,outcomeDebug:error.outcomeDebug} : {result:'fatalServer',outcomeTimeout:false}),
             reason:error.message
           });
         } catch {}
@@ -386,8 +417,16 @@
     }
   }
   async function processProduct(product) {
-    let prices = [], tracker = null, outcomeRecorded = false;
+    let prices = [], tracker = null, outcomeRecorded = false, dispatched = false;
+    let submittedOverlays = [];
     state.committed = false;
+    let outcomeDebug = null;
+    const closeTracker = () => {
+      if (!tracker) return;
+      try { outcomeDebug = R.sanitizeOutcomeDebug(tracker.debug()); }
+      finally { tracker.close(); tracker = null; }
+      state.lastOutcomeDebug = outcomeDebug;
+    };
     const phase = message => { state.step = message; setStatus((state.worker ? '处理中 SPU ' : 'SPU ') + product.id + ' · ' + message); };
     try {
       phase('重新核对商品');
@@ -434,6 +473,15 @@
       await act(D.control(drawer, ['立即加速']));
       phase('核对加速二次确认');
       const confirmation = await waitFor(D.confirmation, '加速二次确认窗口');
+      if (D.hasVisibleSuccessNotice?.()) {
+        phase('等待上一件成功提示消失');
+        try {
+          await waitFor(() => !D.hasVisibleSuccessNotice(), '成功提示消失', {timeout:Math.min(6000,activeConfig.timeoutMs / 2),failOnError:true});
+        } catch (error) {
+          // A persistent banner is captured as pre-existing when the tracker is armed.
+          if (!error.waitTimeout) throw error;
+        }
+      }
       // Recheck behind the confirmation as the seller page can reset duration after price editing.
       drawer = D.drawer(); D.verifyIdentity(drawer, product, activeConfig);
       if (!D.is14Selected(drawer)) throw new Error('二次确认前持续14天未选中');
@@ -449,62 +497,115 @@
         }
       } else {
         if (state.mallId) pending.mallId = state.mallId;
-        await chrome.storage.local.set({trafficPending:pending});
+        try { await updateSinglePending(pending,'append'); }
+        catch (error) { throw Object.assign(error,{terminal:true}); }
         try {
           do {
             await gate();
             if (state.mallId) await trafficMessage('TRAFFIC_SOURCE_VERIFY');
           } while (state.paused && !state.stop);
         } catch (error) {
-          if (state.stop) await chrome.storage.local.remove('trafficPending');
+          if (state.stop) await updateSinglePending(pending,'remove');
           throw Object.assign(error,{terminal:true});
         }
-        if (state.stop) { await chrome.storage.local.remove('trafficPending'); throw new Error('用户已停止'); }
+        if (state.stop) { await updateSinglePending(pending,'remove'); throw new Error('用户已停止'); }
       }
       state.committed = true;
-      if (state.mallId && (document.cookie.match(/(?:^|;\s*)mallid=([^;]+)/) || [])[1] !== state.mallId) {
-        throw new Error('最终确认前店铺已变化，请停止并核实');
-      }
+      checkSubmissionContext();
+      if (D.serverProblem()) throw Object.assign(new Error('提交前出现平台或网络异常'),{fatalServer:true});
       drawer = D.drawer(); D.verifyIdentity(drawer, product, activeConfig);
       if (!D.is14Selected(drawer)) throw new Error('最终确认前持续14天未选中');
       D.verifyStagedPrices(drawer, finalPlan);
       if (D.confirmation() !== confirmation) throw new Error('目标二次确认窗口已变化');
+      submittedOverlays = [drawer,confirmation];
       tracker = D.outcomeTracker(product, {skuIds:finalPlan.map(item => item.matchedSkuId)});
       tracker.arm();
       D.click(D.control(confirmation, ['确认', '确定']));
+      dispatched = true;
       phase('已提交，等待明确结果');
+      const readOutcome = () => {
+        checkSubmissionContext();
+        const verdict = tracker.read();
+        const problem = D.serverProblem() || (/(?:稍后重试|网络异常|请求超时)/.test(verdict?.message || '') ? verdict.message : '');
+        return problem ? {kind:'fatalServer',message:problem} : verdict;
+      };
       let outcome;
       try {
-        outcome = await waitFor(() => {
-          const verdict = tracker.read();
-          if (['success', 'ambiguous', 'fatalServer'].includes(verdict?.kind)) return verdict;
-          const problem = D.serverProblem() || (/(?:稍后重试|网络异常|请求超时)/.test(verdict?.message || '') ? verdict.message : '');
-          return problem ? {kind:'fatalServer',message:problem} : verdict;
-        }, '加速结果', {observeOnly:true,timeout:activeConfig.resultTimeoutMs});
+        outcome = await waitFor(readOutcome, '加速结果', {observeOnly:true,timeout:activeConfig.resultTimeoutMs,failOnError:true});
       }
-      catch { throw Object.assign(new Error('已提交，但未检测到明确结果。请人工核实此SPU后再继续。'), {unknown: true}); }
-      tracker.close(); tracker = null;
+      catch (error) {
+        if (!error.waitTimeout) throw Object.assign(error,{unknown:true});
+        // Take one final sample so a last-moment server or conflicting receipt cannot become a timeout.
+        try { outcome = readOutcome(); }
+        catch (readError) { throw Object.assign(readError,{unknown:true}); }
+        if (!outcome) throw Object.assign(new Error('已提交，但等待结果超时，请人工核实此SPU。'), {unknown:true,outcomeTimeout:true});
+      }
+      closeTracker();
       if (outcome.kind === 'fatalServer') throw Object.assign(new Error('提交后出现平台异常，请人工核实：' + outcome.message), {unknown:true,fatalServer:true});
       if (outcome.kind === 'ambiguous') throw Object.assign(new Error('提交后结果不一致，请人工核实：' + outcome.message), {unknown:true});
-      if (outcome.kind !== 'success') {
-        await record(product, 'failed', outcome.message, prices);
-        if (!state.worker) await chrome.storage.local.remove('trafficPending');
-        log(outcome.message + '，已跳过', 'failed', product.id);
-      } else {
-        if (!state.worker) await rememberSuccess(product, prices, 'success-message');
-        await record(product, 'success', outcome.message, prices);
-        if (!state.worker) await chrome.storage.local.remove('trafficPending');
-        log('流量加速成功 · 持续14天', 'success', product.id);
+      const result = outcome.kind === 'success' ? 'success' : 'failed';
+      let cleanupError;
+      try {
+        await cleanup();
+        if (submittedOverlays.some(el => D.overlayOpen(el))) throw new Error('提交窗口仍未关闭，任务停止');
+      } catch (error) { cleanupError = error; }
+      const reason = cleanupError ? outcome.message + '；关闭窗口失败，任务停止：' + cleanupError.message : outcome.message;
+      const response = await record(product,result,reason,prices,true,result,{outcomeDebug,cleanupFailed:!!cleanupError});
+      if (!state.worker) {
+        await updateSinglePending(pending,result === 'success' ? 'success' : 'remove');
+        if (result === 'success') state.consecutiveUnknown = 0;
       }
       outcomeRecorded = true;
       state.committed = false;
-      await cleanup();
+      log(reason,result,product.id);
+      if (cleanupError) throw Object.assign(cleanupError,{reported:state.worker});
+      if (state.worker && response.continueRun === false) {
+        state.stop = true;
+        throw Object.assign(new Error('并发协调器已停止派发'),{reported:true});
+      }
     } catch (error) {
-      tracker?.close();
-      state.lastError = {id:product.id, step:state.step, message:error.message, priceCheck:error.priceCheck, time:new Date().toISOString()};
+      closeTracker();
+      error.outcomeDebug = outcomeDebug;
+      state.lastError = {id:product.id, step:state.step, message:error.message, priceCheck:error.priceCheck, outcomeDebug, time:new Date().toISOString()};
       if (error.unknown) {
-        await record(product,'unknown',error.message,prices,true,error.fatalServer ? 'fatalServer' : 'unknown');
-        log(error.message,'unknown',product.id); throw error;
+        let isolated = false;
+        if (dispatched && error.outcomeTimeout && !state.stop) {
+          try {
+            checkSubmissionContext();
+            if (D.serverProblem()) throw Object.assign(new Error('等待提交结果时出现平台或网络异常'),{fatalServer:true});
+            const remainingDrawer = D.drawer();
+            if (remainingDrawer) D.verifyIdentity(remainingDrawer,product,activeConfig);
+            await cleanup();
+            if (submittedOverlays.some(el => D.overlayOpen(el))) throw new Error('提交窗口仍未关闭，任务停止');
+            checkSubmissionContext();
+            if (D.serverProblem()) throw Object.assign(new Error('关闭窗口时出现平台或网络异常'),{fatalServer:true});
+            if (!state.worker && state.mallId) await trafficMessage('TRAFFIC_SOURCE_VERIFY');
+            checkSubmissionContext();
+            isolated = !state.stop && !D.serverProblem();
+          } catch (cleanupError) {
+            error.message += ' ' + cleanupError.message;
+            error.fatalServer = cleanupError.fatalServer;
+            state.lastError.message = error.message;
+          }
+        }
+        if (isolated) {
+          error.message = '等待结果超时，已加入待人工核实队列，本轮跳过此商品';
+          state.lastError.message = error.message;
+        }
+        const report = await record(product,'unknown',error.message,prices,true,error.fatalServer ? 'fatalServer' : 'unknown',{outcomeTimeout:isolated,outcomeDebug});
+        log(error.message,'unknown',product.id);
+        if (!isolated) throw error;
+        state.committed = false;
+        if (state.worker) {
+          if (report.continueRun !== true) { state.stop = true; throw error; }
+        } else {
+          state.isolatedTimeouts++;
+          state.consecutiveUnknown++;
+          if (R.unknownLimitReached(state.consecutiveUnknown,state.counts.unknown)) {
+            throw Object.assign(new Error(R.unknownLimitMessage),{terminal:true});
+          }
+        }
+        return;
       }
       if (error.fatalServer || error.terminal) throw error;
       if (state.committed || outcomeRecorded) {
@@ -539,6 +640,10 @@
       const plan = await refreshPlan(lock.mallId);
       activeConfig = {...settings, plan};
       state.mallId = plan.mallId;
+      state.mode = mode;
+      state.consecutiveUnknown = 0;
+      state.isolatedTimeouts = 0;
+      state.lastOutcomeDebug = null;
       state.successful = new Set(trafficConfirmedSuccess.filter(item => Date.parse(item.expiresAt) > Date.now()).map(item => item.key));
       state.successfulSpus = new Set(trafficConfirmedSuccess.filter(item => Date.parse(item.expiresAt) > Date.now()).map(item => item.id));
       state.attempted = new Set();
@@ -557,7 +662,7 @@
       log(mode === 'scan' ? '仅扫描开始，不打开商品窗口' : '批量开启开始 · 生效活动价 + ¥' + R.money(activeConfig.markupCents) + ' · 持续14天');
       const collectCandidates = mode === 'apply' && activeConfig.concurrency >= 2;
       const candidates = [], candidateSpus = new Set();
-      const summary = await globalThis.TrafficScanOnly.run(activeConfig, {gate,prefilledSpus,allowCompletedRemoval:mode==='apply'&&!collectCandidates,completedCount:()=>state.counts.success,
+      const summary = await globalThis.TrafficScanOnly.run(activeConfig, {gate,prefilledSpus,allowCompletedRemoval:mode==='apply'&&!collectCandidates,completedCount:()=>state.counts.success + state.isolatedTimeouts,
         onLoading: ({message}) => { state.step=message;setStatus(message+' · 等待页面，无额外请求'); },
         onScope: scope => { state.scanScope = scope; log('本轮范围：共' + scope.total + '条，每页' + scope.pageSize + '条，预计' + scope.pageCount + '页；末页' + scope.lastPageExpected + '条'); },
         onProgress: ({page, expected, observed, percent}) => { state.step = '读取第' + page + '页'; setStatus('正在读取第' + page + '页 · 已识别' + observed + '/' + expected + '条' + (percent === undefined ? '' : ' · 滚动' + percent + '%')); },
@@ -617,19 +722,18 @@
   }
   async function pendingNotice() {
     shadow.getElementById('pending')?.remove();
-    const {trafficPending:primary,trafficPendingQueue=[]} = await chrome.storage.local.get(['trafficPending','trafficPendingQueue']);
-    const trafficPending = primary || trafficPendingQueue[0];
-    if (!trafficPending) return;
+    const entries = R.pendingEntries(await chrome.storage.local.get(['trafficPending','trafficPendingQueue']));
+    if (!entries.length) return;
     const box = document.createElement('div'); box.id = 'pending'; box.className = 'status';
     const message = document.createElement('p');
-    message.textContent = '待人工核实 ' + ((primary ? 1 : 0) + trafficPendingQueue.length) + ' 条。请先在原店铺核对 SPU ' + trafficPending.id + ' 的实际状态，再选择对应结果。';
-    const resolvePending = async success => {
+    message.textContent = '待人工核实 ' + entries.length + ' 条。请在原店铺核对每个 SPU 的实际状态。';
+    box.append(message);
+    const resolvePending = async (current, success) => {
       if (state.running || state.starting || state.resolvingPending) return;
       state.resolvingPending = true;
-      successButton.disabled = true; failedButton.disabled = true;
+      for (const button of box.querySelectorAll('button')) button.disabled = true;
       try {
-        await trafficMessage('TRAFFIC_PENDING_RESOLVE',{runId:trafficPending.runId,pending:trafficPending,success});
-        const current = trafficPending;
+        await trafficMessage('TRAFFIC_PENDING_RESOLVE',{runId:current.runId,pending:current,success});
         const key = current.key || current.goodsId || 'spu:' + current.id;
         let item = state.records.find(record => record.runId === current.runId && record.id === current.id && record.key === key);
         if (!item) { item = {runId:current.runId,id:current.id,goodsId:current.goodsId,key,prices:current.prices || [],title:'',category:'',tags:'',time:new Date().toISOString()}; state.records.push(item); }
@@ -643,13 +747,24 @@
         log(item.reason,success ? 'success' : 'info',current.id);
         await persist(); $('errors').textContent = '';
         await pendingNotice();
-      } finally { state.resolvingPending = false; successButton.disabled = false; failedButton.disabled = false; }
+      } finally {
+        state.resolvingPending = false;
+        for (const button of box.querySelectorAll('button')) button.disabled = false;
+      }
     };
-    const successButton = document.createElement('button'); successButton.textContent = '已核实开启成功'; successButton.className = 'tiny';
-    const failedButton = document.createElement('button'); failedButton.textContent = '已核实未开启'; failedButton.className = 'tiny';
-    successButton.onclick = () => resolvePending(true).catch(error => { $('errors').textContent = error.message; });
-    failedButton.onclick = () => resolvePending(false).catch(error => { $('errors').textContent = error.message; });
-    box.append(message, successButton, failedButton); $('status').after(box);
+    for (const entry of entries) {
+      const row = document.createElement('div');
+      row.textContent = 'SPU ' + entry.id + ' ';
+      for (const success of [true,false]) {
+        const button = document.createElement('button');
+        button.textContent = success ? '已核实开启成功' : '已核实未开启';
+        button.className = 'tiny';
+        button.onclick = () => resolvePending(entry,success).catch(error => { $('errors').textContent = error.message; });
+        row.append(button);
+      }
+      box.append(row);
+    }
+    $('status').after(box);
   }
   globalThis.__temuTrafficAssistant = {version,show() {
     host.style.display = '';
@@ -717,7 +832,23 @@
     }
     download('temu-加速结果-' + stamp() + '.csv', '\uFEFF' + rows.map(row => row.map(csvCell).join(',')).join('\r\n'), 'text/csv;charset=utf-8');
   };
-  $('diagnose').onclick = () => { try { download('temu-页面诊断-' + stamp() + '.json', JSON.stringify({...D.diagnostics(), run:{step:state.step, lastError:state.lastError, scanScope:state.scanScope, coverage:state.coverage, counts:state.counts, status:$('status').textContent}}, null, 2), 'application/json'); } catch (e) { $('errors').textContent = e.message; } };
+  $('diagnose').onclick = () => {
+    try {
+      const page = D.diagnostics();
+      const lastOutcomeDebug = R.sanitizeOutcomeDebug(state.lastOutcomeDebug || page.lastOutcomeDebug);
+      const stage = state.lastError?.trafficStage;
+      const counts = {};
+      for (const key of ['read','matched','seen','success','failed','unknown']) {
+        if (Number.isSafeInteger(state.counts[key]) && state.counts[key] >= 0) counts[key] = state.counts[key];
+      }
+      const lastError = state.lastError && {
+        trafficStage:['pause_auto_updates','scan_list','restore_auto_updates'].includes(stage) ? stage : null,
+        outcomeDebug:R.sanitizeOutcomeDebug(state.lastError.outcomeDebug)
+      };
+      const run = {running:state.running, paused:state.paused, stopped:state.stop, counts, lastError, lastOutcomeDebug};
+      download('temu-页面诊断-' + stamp() + '.json', JSON.stringify({...page,lastOutcomeDebug,run}, null, 2), 'application/json');
+    } catch (error) { $('errors').textContent = error.message; }
+  };
   populate(R.defaults);
   $('start').disabled = true; $('scan').disabled = true;
   const panelReady = chrome.storage.local.get(['trafficConfig', 'trafficLastRun', 'trafficConfirmedSuccess']).then(async data => {
@@ -733,6 +864,7 @@
       state.counts.failed = state.records.filter(record => record.result === 'failed').length;
       state.counts.unknown = state.records.filter(record => record.result === 'unknown').length;
       runId = data.trafficLastRun.runId; activeConfig = loadedConfig;
+      state.lastOutcomeDebug = R.sanitizeOutcomeDebug(data.trafficLastRun.lastOutcomeDebug);
       refreshCounts();
       state.coverage = data.trafficLastRun.coverage || []; state.scanScope = data.trafficLastRun.scanScope || null; state.lastError = data.trafficLastRun.lastError || null; state.step = data.trafficLastRun.step || '';
       log('已恢复上一次处理记录；刷新页面后任务不会自动继续');

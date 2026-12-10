@@ -164,7 +164,7 @@ const product = {id:spuId, goodsId:'2001'};
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function outcomeFixture({
-  submit = {success:true}, list = {success:true, result:{pageItems:[]}}, earlyObserver = false
+  submit = {success:true}, list = {success:true, result:{pageItems:[]}}, earlyObserver = false, listStatus
 } = {}) {
   const context = await browser.newContext();
   const requests = [];
@@ -185,9 +185,13 @@ async function outcomeFixture({
       if (request.method() !== 'POST') return route.abort();
       const seen = {path:url.pathname, body:request.postData(), headers:request.headers()};
       requests.push(seen);
-      if (url.pathname === listPath) return route.fulfill({json:typeof list === 'function' ? await list() : list});
+      if (url.pathname === listPath) {
+        if (listStatus === 0) return route.abort();
+        return route.fulfill({status:listStatus ?? 200, json:typeof list === 'function' ? await list() : list});
+      }
       if (![submitPath, submitApi].includes(url.pathname)) return route.fulfill({json:{success:true}});
       if (url.searchParams.has('offline')) return route.abort('failed');
+      if (url.searchParams.has('badJson')) return route.fulfill({contentType:'application/json', body:'{'});
       if (url.searchParams.has('status')) return route.fulfill({status:Number(url.searchParams.get('status'))});
       return route.fulfill({json:typeof submit === 'function' ? submit(url) : submit});
     });
@@ -576,4 +580,180 @@ test('searchControls accepts both 用 and 请 placeholder variants', async () =>
       assert.deepEqual(found, {ph:placeholder, btn:'查询', type:'spu'});
     } finally { await h.close(); }
   }
+});
+
+test('old success notices and retained closed windows use the actual visibility of their layers', async () => {
+  const h = await outcomeFixture();
+  try {
+    const before = await h.page.evaluate(() => {
+      toast('开启失败，请勿重复操作');
+      const none = TrafficDOM.hasVisibleSuccessNotice();
+      window.oldNotice = toast('流量加速成功');
+      return [none, TrafficDOM.hasVisibleSuccessNotice()];
+    });
+    assert.deepEqual(before, [false, true]);
+    await h.start();
+    const result = await h.page.evaluate(() => {
+      oldNotice.style.opacity = '0';
+      document.querySelector('#drawer').style.transform = 'translateX(120vw)';
+      const confirm = document.querySelector('#confirmation');
+      confirm.querySelector('button').disabled = true;
+      tracker.read();
+      const disabledOpen = !tracker.debug().windowsClosed;
+      confirm.setAttribute('aria-hidden','true');
+      const offscreenOpen = TrafficDOM.overlayOpen(document.querySelector('#drawer')) && TrafficDOM.overlayOpen(confirm);
+      document.querySelector('#drawer').style.opacity = '0';
+      confirm.style.opacity = '0';
+      const outcome = tracker.read();
+      return {disabledOpen, offscreenOpen, closed:tracker.debug().windowsClosed, notice:TrafficDOM.hasVisibleSuccessNotice(),
+        outcome, drawer:!!TrafficDOM.drawer(), confirmation:!!TrafficDOM.confirmation()};
+    });
+    assert.deepEqual(result, {disabledOpen:true,offscreenOpen:true,closed:true,notice:false,outcome:null,drawer:false,confirmation:false});
+  } finally { await h.close(); }
+});
+
+test('request counts, safe response fields and form, binary and nested product correlation', async () => {
+  const h = await outcomeFixture({submit:{success:true, code:200, message:'操作成功', customerPrivateField:'secret-shop'}});
+  try {
+    await h.start(product,{skuIds:['9001']});
+    const initial = await h.page.evaluate(() => tracker.debug());
+    assert.equal(initial.observerAck, true);
+    assert.equal(initial.lastBodyMatched, null);
+    const traces = await h.page.evaluate(async api => {
+      const samples = [];
+      async function post(url, body, options = {}) {
+        const count = events.submissions.length;
+        await fetch(url, {method:'POST', body, ...options}).then(response => response.text());
+        await new Promise(resolve => setTimeout(resolve, 20));
+        samples.push({count:events.submissions.length - count, debug:tracker.debug()});
+      }
+      await post('/api/flow/analysis/list', '{"productId":1001}');
+      const relative = '..' + api;
+      const binary = new TextEncoder().encode('{"details":[{"product_id":"1001","productSkuId":"9001"}]}');
+      await post(new URL(relative, location.href), binary.buffer);
+      const form = new FormData();
+      form.append('details[0][skuId]','9001');
+      await post(api, form);
+      await post(api, new URLSearchParams({payload:'{"nested":[{"goodsId":2001}]}'}));
+      await post(api, new Blob(['{"skuIds":["9001"]}']));
+      for (const body of ['{}','{"amount":1001}','{"goodsId":"1001"}','{"productId":1001,"skuId":9002}',
+        '{"details":[{"productId":"1001"},{"productId":"1002"}]}','{"payload":"{\"spuId\":11001}"}']) {
+        await post(api, body);
+      }
+      await post(api, '{"productId":1001}', {headers:{mallid:'9999'}});
+      return samples;
+    }, submitApi);
+    assert.equal(traces[0].debug.seenPostCount, 1);
+    assert.equal(traces[0].debug.matchedSubmitCount, 0);
+    for (const trace of traces.slice(1,5)) {
+      assert.equal(trace.count, 1);
+      assert.equal(trace.debug.lastBodyMatched, true);
+      assert.equal(trace.debug.lastPathKind, 'knownSubmitPath');
+      assert.deepEqual(trace.debug.lastResKeys,['success','code','message']);
+      assert.equal(trace.debug.lastResSuccess,true);
+      assert.equal(trace.debug.lastResCode,'200');
+      assert.equal(trace.debug.lastResHasMsg,true);
+    }
+    for (const trace of traces.slice(5,-1)) {
+      assert.equal(trace.count, 0);
+      assert.equal(trace.debug.lastDropReason, 'body_mismatch');
+    }
+    assert.equal(traces.at(-1).count, 0);
+    assert.equal(traces.at(-1).debug.lastDropReason, 'mall_mismatch');
+    assert.equal(traces.at(-1).debug.matchedSubmitCount, traces.length - 1);
+    assert.doesNotMatch(JSON.stringify(traces), /secret-shop|customerPrivateField|操作成功|9001/);
+  } finally { await h.close(); }
+});
+
+test('known receipt requires true success, approved codes and messages, and no nested failure', async () => {
+  const responses = [
+    [{success:true, errorCode:'200', msg:'  提交成功  '},'none','success'],
+    [{success:true, code:'', message:'流量加速成功，可在“查看详情-近期流量加速效果”中查看明细'},'none','success'],
+    [{success:false, errorCode:200},'success_false','failed'],
+    [{success:'true', code:200},'success_false',null],
+    [{code:200},'success_false',null],
+    [{success:true, code:'secret-code', errorCode:0},'code_mismatch',null],
+    [{success:true, message:'提交成功，但处理失败'},'msg_mismatch',null],
+    [{success:true, errorCode:200, result:{success:false}},'nested_fail','failed'],
+    [{success:true, result:{data:[{failedList:[{}]}]}},'nested_fail','failed'],
+    [{success:true, result:{failCount:1}},'nested_fail','failed'],
+    [{success:true, data:{productId:1002}},'body_mismatch',null],
+    [{success:true, result:{mallId:'9999'}},'mall_mismatch',null],
+    [{success:true, errorCode:500, message:'系统繁忙，请稍后再试'},'msg_mismatch','server_error'],
+    [{success:true, errorCode:1000000, errorMsg:'请求成功', result:{productId:null, goodsId:'', mallId:null, label:'[美国站] 流量加速'}},'none','success']
+  ];
+  const h = await outcomeFixture({submit:url => responses[Number(url.searchParams.get('i'))][0]});
+  try {
+    for (const [i,[,reason,kind]] of responses.entries()) {
+      await h.start();
+      const actual = await h.page.evaluate(async ({api,i}) => {
+        events.submissions.length = 0;
+        await fetch(new Request(api + '?i=' + i,{method:'POST',body:'{"spuId":"1001"}'})).then(r => r.text());
+        await new Promise(resolve => setTimeout(resolve, 30));
+        const result = {debug:tracker.debug(), kind:events.submissions[0]?.kind || null};
+        tracker.close();
+        return result;
+      }, {api:submitApi,i});
+      assert.equal(actual.kind,kind, 'response ' + i);
+      assert.equal(actual.debug.lastDropReason,reason, 'response ' + i);
+      assert.equal(actual.debug.lastStatus,200);
+    }
+    await h.start();
+    await h.page.evaluate(async api => {
+      await fetch(api + '?i=9',{method:'POST',body:'{"spuId":1001}'}).then(r => r.text());
+      toast('流量加速成功');
+    }, submitApi);
+    await h.page.waitForFunction(() => tracker.read()?.kind === 'ambiguous');
+  } finally { await h.close(); }
+});
+
+test('invalid JSON and a non-success HTTP status remain unresolved and identify the filter in diagnostics', async () => {
+  const h = await outcomeFixture();
+  try {
+    for (const [query,reason,status] of [['badJson=1','json_parse',200],['status=403','non_200',403]]) {
+      await h.start();
+      await h.page.evaluate(async api => {
+        await fetch(api,{method:'POST',body:'{"spuId":1001}'}).then(r => r.text());
+      }, submitApi + '?' + query);
+      await h.page.waitForFunction(reason => tracker.debug().lastDropReason === reason, reason);
+      assert.equal(await h.read(), null);
+      assert.equal(await h.page.evaluate(() => tracker.debug().lastStatus), status);
+      await h.page.evaluate(() => tracker.close());
+    }
+  } finally { await h.close(); }
+});
+
+test('same-origin flow query and single-SPU verification failures surface as service errors', async () => {
+  await Promise.all([[429,false], [503,true], [0,true]].map(async ([status,verify]) => {
+    const h = await outcomeFixture({listStatus:status});
+    try {
+      await h.start();
+      if (verify) await h.page.evaluate(() => { closeWindows(); tracker.read(); });
+      else await h.page.evaluate(async path => { await fetch(path,{method:'POST',body:'{"productId":1002}'}); }, listPath);
+      await h.page.waitForFunction(() => tracker.read()?.kind === 'fatalServer', null, {timeout:6500});
+      assert.equal((await h.read()).message, 'HTTP ' + status);
+      assert.deepEqual(h.requests.map(req => req.path),[listPath]);
+      const debug = await h.page.evaluate(() => tracker.debug());
+      assert.equal(debug.lastStatus,status);
+      assert.equal(debug.networkKind,'server_error');
+    } finally { await h.close(); }
+  }));
+});
+
+test('diagnostic export contains only structural counts and whitelisted receipt classifications', async () => {
+  const h = await outcomeFixture();
+  try {
+    await h.start();
+    const output = await h.page.evaluate(() => {
+      const price = document.createElement('section');
+      price.innerHTML='<div class="flux-shift-table_skuItem__test">秘密规格 $128.99</div>';
+      document.querySelector('#drawer').append(price);
+      document.querySelector('#rows').innerHTML='<tr data-row-key="秘密店名"><td>SPU ID：87654321</td><td>秘密店名</td></tr>';
+      const report = TrafficDOM.diagnostics();
+      return {report,receipt:tracker.debug()};
+    });
+    assert.equal(output.report.rowCount,1);
+    assert.deepEqual(output.report.lastOutcomeDebug,output.receipt);
+    assert.doesNotMatch(JSON.stringify(output),/秘密|128\.99|87654321|<tr|<div|mallid/i);
+  } finally { await h.close(); }
 });

@@ -111,7 +111,55 @@
       return {...sku, target, price: money(target), activityPrice: money(activity), matchedSkuId};
     });
   }
-  const api = {normalize, spec, cents, money, defaults, validate, matchSkuToPlan, matchProduct, pricePlan};
+  const MAX_CONSECUTIVE_UNKNOWN = 3;
+  const MAX_TOTAL_UNKNOWN = 10;
+  const unknownLimitMessage = '连续/累计多件提交未检测到明确结果，已安全暂停，请先核实再继续';
+  function unknownLimitReached(consecutive, total) {
+    return consecutive >= MAX_CONSECUTIVE_UNKNOWN || total >= MAX_TOTAL_UNKNOWN;
+  }
+  function pendingEntries(saved) {
+    return [saved.trafficPending, ...(saved.trafficPendingQueue || [])].filter(Boolean);
+  }
+  function pendingPatch(entries) {
+    return {trafficPending: entries[0] || null, trafficPendingQueue: entries.slice(1)};
+  }
+
+  // Page events and worker messages can contain arbitrary data. Export only these
+  // finite classifications, bounded counters and known protocol field names.
+  const submitPath = '/api/kiana/marvel-mms/cyborg/increase/flow/submitIncreaseFlowPriceInfo';
+  const responseKeys = new Set(['success', 'code', 'errorCode', 'error_code', 'errorMsg', 'error_msg', 'msg', 'message', 'result', 'data']);
+  const dropReasons = new Set(['none', 'body_mismatch', 'non_200', 'json_parse', 'success_false',
+    'code_mismatch', 'msg_mismatch', 'nested_fail', 'mall_mismatch', 'origin_mismatch']);
+  function sanitizeOutcomeDebug(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const count = number => Number.isSafeInteger(number) && number >= 0 ? Math.min(number, 1000000) : 0;
+    const code = value.lastResCode;
+    const numericCode = (typeof code === 'string' || Number.isSafeInteger(code)) && /^\d{1,8}$/.test(String(code));
+    return {
+      armed: value.armed === true,
+      windowsClosed: value.windowsClosed === true,
+      domSuccess: value.domSuccess === true,
+      domFailure: value.domFailure === true,
+      networkKind: ['success', 'failed', 'server_error'].includes(value.networkKind) ? value.networkKind : null,
+      networkPath: value.networkPath === submitPath ? submitPath : null,
+      verifyCount: count(value.verifyCount),
+      verifiedActive: value.verifiedActive === true,
+      observerAck: value.observerAck === true,
+      seenPostCount: count(value.seenPostCount),
+      matchedSubmitCount: count(value.matchedSubmitCount),
+      lastStatus: Number.isInteger(value.lastStatus) && (value.lastStatus === 0 ||
+        value.lastStatus >= 100 && value.lastStatus <= 599) ? value.lastStatus : null,
+      lastPathKind: ['knownSubmitPath', 'candidate'].includes(value.lastPathKind) ? value.lastPathKind : null,
+      lastBodyMatched: typeof value.lastBodyMatched === 'boolean' ? value.lastBodyMatched : null,
+      lastDropReason: dropReasons.has(value.lastDropReason) ? value.lastDropReason : 'none',
+      lastResKeys: Array.isArray(value.lastResKeys) ? [...new Set(value.lastResKeys.filter(key => responseKeys.has(key)))].slice(0, 12) : [],
+      lastResSuccess: [true, false, 'other'].includes(value.lastResSuccess) ? value.lastResSuccess : 'missing',
+      lastResCode: code == null ? null : numericCode ? String(code) : ['missing', 'null', 'empty'].includes(code) ? code : 'other',
+      lastResHasMsg: value.lastResHasMsg === true
+    };
+  }
+  const api = {normalize, spec, cents, money, defaults, validate, matchSkuToPlan, matchProduct, pricePlan,
+    pendingEntries, pendingPatch, unknownLimitReached, unknownLimitMessage, sanitizeOutcomeDebug};
   root.TrafficRules = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

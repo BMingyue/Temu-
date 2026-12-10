@@ -43,182 +43,310 @@
     '/api/flow/analysis/goods/detail', '/api/flow/analysis/goods/total'
   ]);
   const readOnlyAction = /^(?:query|batchQuery|get|list|detail|total|overview|trend|redDot|userInfo|totalUnread)/i;
-  const productFields = new Set(['productId', 'spuId', 'goodsId']);
-  const successMessage = /^(?:ok|success|成功)$/i;
+  const basicSuccess = /^(?:ok|success|成功)$/i;
+  const serviceFailure = /系统繁忙|服务(?:器)?(?:无响应|繁忙|异常|错误|不可用)|网络(?:异常|错误|连接断开)|请求超时|限流|(?:请求|操作|访问)(?:过于)?频繁|too many requests|service unavailable|network error/i;
+  const fatalStatus = status => status === 0 || status === 429 || status >= 500;
+  const submitSuccess = /^(?:ok|success|成功|请求成功|操作成功|提交成功|处理成功|已提交|(?:开启)?流量加速成功|流量加速器开启成功|流量加速成功，可在“查看详情-近期流量加速效果”中查看明细)[。！!]?$/i;
+  const responseKeys = ['success', 'code', 'errorCode', 'error_code', 'errorMsg', 'error_msg', 'msg', 'message', 'result', 'data'];
+  const codeKeys = ['errorCode', 'error_code', 'code'];
+  const messageKeys = ['errorMsg', 'error_msg', 'msg', 'message', 'failMsg'];
   const fetchBelow = window.fetch;
   const xhr = XMLHttpRequest.prototype;
   const openBelow = xhr.open;
   const sendBelow = xhr.send;
+  const headerBelow = xhr.setRequestHeader;
   const opened = new WeakMap();
   let armed = null;
 
   const validRequestId = value => typeof value === 'string' && value.length > 0 && value.length <= 80;
-  const digits = value => /^\d+$/.test(String(value ?? ''));
+  const digits = value => (typeof value === 'string' || Number.isSafeInteger(value)) && /^[1-9]\d{0,39}$/.test(String(value));
   const mallId = () => document.cookie.match(/(?:^|;\s*)mallid=(\d+)(?:;|$)/)?.[1];
 
+  function publish(arm, changes) {
+    if (armed !== arm) return;
+    Object.assign(arm.debug, changes);
+    document.dispatchEvent(new CustomEvent('traffic-submit-debug-v1', {detail:{
+      requestId:arm.requestId, ...arm.debug, lastResKeys:[...arm.debug.lastResKeys]
+    }}));
+  }
   document.addEventListener('traffic-submit-arm-v1', event => {
     const {requestId, spuId, goodsId, skuIds} = event.detail || {};
     if (!onTrafficPage() || !validRequestId(requestId) || !digits(spuId)) return;
-    const productIds = new Set([spuId, goodsId].filter(digits).map(String));
-    const validSkuIds = Array.isArray(skuIds)
-      ? skuIds.slice(0, 200).filter(id => typeof id === 'string' && digits(id))
-      : [];
-    const ids = [...new Set([...productIds, ...validSkuIds])].join('|');
-    armed = {requestId, mall:mallId(), productIds, token:new RegExp(`(?<!\\d)(?:${ids})(?!\\d)`)};
+    armed = {
+      requestId, mall:mallId(), spu:String(spuId), goods:digits(goodsId) ? String(goodsId) : '',
+      skus:new Set(Array.isArray(skuIds) ? skuIds.filter(digits).map(String) : []),
+      debug:{observerAck:true, seenPostCount:0, matchedSubmitCount:0, lastStatus:null, lastPathKind:null,
+        lastBodyMatched:null, lastDropReason:'none', lastResKeys:[], lastResSuccess:'missing',
+        lastResCode:'missing', lastResHasMsg:false}
+    };
+    publish(armed, {});
   });
   document.addEventListener('traffic-submit-disarm-v1', event => {
     if (armed && armed.requestId === event.detail?.requestId) armed = null;
   });
 
-  function submitPath(method, input) {
-    if (String(method).toUpperCase() !== 'POST' || !onTrafficPage()) return '';
+  function beginRequest(arm, method, input) {
+    if (String(method).toUpperCase() !== 'POST' || !onTrafficPage()) return null;
     const url = new URL(input, document.baseURI);
+    if (url.origin !== origin) {
+      publish(arm, {lastDropReason:'origin_mismatch'});
+      return null;
+    }
     const path = url.pathname.replace(/\/+$/, '');
-    if (url.origin !== origin) return '';
-    if (path === knownSubmitPath) return path;
-    return !readOnlyPaths.has(path) && !readOnlyAction.test(path.slice(path.lastIndexOf('/') + 1)) ? path : '';
+    const action = path.slice(path.lastIndexOf('/') + 1);
+    const known = path === knownSubmitPath;
+    // An unknown endpoint can only supply evidence when it names a submission within the flow API.
+    const candidate = (path.startsWith('/api/flow/') || path.startsWith(flowApi)) &&
+      !readOnlyPaths.has(path) && !readOnlyAction.test(action) &&
+      /(?:^|[-_])submit(?:$|[A-Z_-])/.test(action) && !/query|search|preview|check|detail|status/i.test(action);
+    const seenPostCount = arm.debug.seenPostCount + 1;
+    if (!known && !candidate) {
+      publish(arm, {seenPostCount});
+      return path.startsWith('/api/flow/') || path.startsWith(flowApi)
+        ? {arm, known:false, healthOnly:true, tracking:{}, path} : null;
+    }
+    const tracking = {lastPathKind:known ? 'knownSubmitPath' : 'candidate', lastBodyMatched:null,
+      lastStatus:null, lastDropReason:'none', lastResKeys:[], lastResSuccess:'missing',
+      lastResCode:'missing', lastResHasMsg:false};
+    publish(arm, {...tracking, seenPostCount, matchedSubmitCount:arm.debug.matchedSubmitCount + 1});
+    return {arm, known, tracking, path};
   }
   function serializedBody(body) {
     if (typeof body === 'string') return body;
     if (body instanceof URLSearchParams || body instanceof FormData) {
-      return JSON.stringify([...body].filter(([, value]) => typeof value === 'string')
-        .map(([key, value]) => ({[key]:value})));
+      return [...body].filter(([, value]) => typeof value === 'string').map(([key, value]) => ({[key]:value}));
     }
     if (body instanceof Blob) return body.text();
     if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return new TextDecoder().decode(body);
-    return '';
+    return null;
   }
-  function bodyMatches(arm, path, body) {
-    if (path !== knownSubmitPath) return arm.token.test(body);
-
-    // The exact endpoint also submits by SKU only. Explicit product fields take precedence over SKU tokens.
-    let fields = [];
-    try {
-      const pending = [JSON.parse(body)];
-      while (pending.length) {
-        const value = pending.pop();
-        if (!value || typeof value !== 'object') continue;
-        for (const entry of Object.entries(value)) {
-          const [key, child] = entry;
-          if (productFields.has(key)) fields.push(entry);
-          if (child && typeof child === 'object') pending.push(child);
+  function parseBody(body) {
+    if (typeof body !== 'string') return body;
+    try { return JSON.parse(body); } catch {}
+    if (body.includes('=')) return serializedBody(new URLSearchParams(body));
+    return null;
+  }
+  function bodyProblem(arm, body, requireMatch = true) {
+    const pending = [parseBody(body)];
+    let matched = false;
+    while (pending.length) {
+      const item = pending.pop();
+      if (!item || typeof item !== 'object') continue;
+      for (const [field, child] of Object.entries(item)) {
+        // Also handle form field paths such as skuPriceList[0][skuId].
+        const key = field.replace(/\[\d*\]/g, '').split(/[.\[\]]/).filter(Boolean).pop()?.replace(/_/g, '').toLowerCase();
+        const idType = key?.match(/^(productsku|sku|product|spu|goods|mall)id(?:s|list)?$/)?.[1];
+        if (idType) {
+          const values = Array.isArray(child) ? child : [child];
+          for (const id of values) {
+            if (id == null || id === '') continue;
+            const value = String(id);
+            if (idType === 'mall') {
+              if (value !== arm.mall) return 'mall_mismatch';
+            } else {
+              const matches = idType === 'sku' || idType === 'productsku' ? arm.skus.has(value)
+                : idType === 'goods' ? arm.goods === value : arm.spu === value;
+              if (!digits(id) || !matches) return 'body_mismatch';
+              matched = true;
+            }
+          }
+        } else if (child && typeof child === 'object') {
+          pending.push(child);
+        } else if (typeof child === 'string' && /^\s*(?:\{[\s\S]*\}|\[[\s\S]*\])\s*$/.test(child)) {
+          try { pending.push(JSON.parse(child)); }
+          catch { if (/(?:product|spu|goods|sku|mall)_?id/i.test(child)) return 'body_mismatch'; }
         }
       }
-    } catch {
-      fields = new URLSearchParams(body);
     }
-    const explicitIds = [...fields].filter(([key, value]) => productFields.has(key) && value != null && value !== '');
-    return !explicitIds.length || explicitIds.some(([, value]) => arm.productIds.has(String(value)));
+    return matched || !requireMatch ? null : 'body_mismatch';
   }
-  function report(arm, path, kind, message) {
-    if (armed !== arm || !onTrafficPage() || mallId() !== arm.mall) return;
-    const detail = {requestId:arm.requestId, kind, path};
+  function mark(request, changes) {
+    Object.assign(request.tracking, changes);
+    publish(request.arm, request.tracking);
+  }
+  function currentContext(request, responseUrl) {
+    if (armed !== request.arm || !onTrafficPage()) return false;
+    if (!request.arm.mall || mallId() !== request.arm.mall) {
+      mark(request, {lastDropReason:'mall_mismatch'});
+      return false;
+    }
+    if (request.mallHeader != null && request.mallHeader !== request.arm.mall) {
+      mark(request, {lastDropReason:'mall_mismatch'});
+      return false;
+    }
+    if (responseUrl) {
+      const url = new URL(responseUrl);
+      if (url.origin !== origin || url.pathname.replace(/\/+$/, '') !== request.path) {
+        mark(request, {lastDropReason:'origin_mismatch'});
+        return false;
+      }
+    }
+    return true;
+  }
+  function report(request, kind, message) {
+    if (!currentContext(request)) return;
+    const detail = {requestId:request.arm.requestId, kind, path:request.known ? knownSubmitPath : null};
     if (message !== undefined) detail.message = message;
     document.dispatchEvent(new CustomEvent('traffic-submit-result-v1', {detail}));
   }
-  async function observeResponse(arm, path, status, readJson) {
-    if (status === 0 || status === 429 || status >= 500) {
-      report(arm, path, 'server_error', 'HTTP ' + status);
+  function safeCode(value) {
+    if (value === null) return 'null';
+    if (value === undefined) return 'missing';
+    if (value === '') return 'empty';
+    return ['number','string'].includes(typeof value) && /^\d{1,7}$/.test(String(value)) ? String(value) : 'other';
+  }
+  function responseProblem(node, known) {
+    const codes = known ? [null, undefined, '', 0, '0', 200, '200', 1000000, '1000000'] :
+      [null, undefined, 0, '0', 1000000, '1000000'];
+    const isSuccess = known ? submitSuccess : basicSuccess;
+    const invalidMessage = messageKeys.map(key => node[key]).find(value =>
+      value != null && (typeof value !== 'string' || (value.trim() && !isSuccess.test(value.trim()))));
+    const message = typeof invalidMessage === 'string' ? invalidMessage.trim() : null;
+    if ('success' in node && node.success !== true) return {reason:'success_false', message};
+    if (codeKeys.some(key => !codes.includes(node[key]))) return {reason:'code_mismatch', message};
+    if (invalidMessage !== undefined) return {reason:'msg_mismatch', message};
+    if ([node.failCount, node.failedCount, node.fail_count].some(count => Number(count) > 0) ||
+        [node.failList, node.failedList, node.fail_list].some(list => Array.isArray(list) && list.length)) {
+      return {reason:'nested_fail'};
+    }
+    return null;
+  }
+  async function observeResponse(request, body, status, responseUrl, readJson) {
+    if (!currentContext(request, responseUrl)) return;
+    if (request.healthOnly) {
+      if (fatalStatus(status)) {
+        mark(request, {lastStatus:status, lastDropReason:'non_200'});
+        report(request, 'server_error', 'HTTP ' + status);
+      }
       return;
     }
-    if (status !== 200 || armed !== arm) return;
-    const data = await readJson();
-    const messages = values => values.map(value => String(value ?? '').trim()).filter(Boolean);
-    const errors = messages([data?.errorMsg, data?.error_msg]);
-    const [error] = errors;
-    const code = data?.errorCode ?? data?.error_code;
-    if (data?.success === true && errors.every(message => successMessage.test(message)) &&
-        [undefined, null, 0, 1000000, '0', '1000000'].includes(code)) {
-      const result = data.result;
-      const nestedMessages = messages([result?.errorMsg, result?.error_msg, result?.failMsg]);
-      const nestedFailureMessages = nestedMessages.filter(message => !successMessage.test(message));
-      const nestedFailure = result?.success === false || nestedFailureMessages.length > 0 || Number(result?.failCount) > 0 ||
-        [result?.failList, result?.failedList].some(list => Array.isArray(list) && list.length > 0);
-      if (nestedFailure) {
-        if (nestedFailureMessages[0]) report(arm, path, 'failed', nestedFailureMessages[0]);
+    let issue;
+    try { issue = bodyProblem(request.arm, await body); } catch { issue = 'body_mismatch'; }
+    if (!currentContext(request, responseUrl)) return;
+    mark(request, {lastStatus:status, lastBodyMatched:!issue, lastDropReason:issue || 'none'});
+    if (status !== 200) {
+      mark(request, {lastDropReason:'non_200'});
+      if (fatalStatus(status)) report(request, 'server_error', 'HTTP ' + status);
+      return;
+    }
+    if (issue) return;
+    let data;
+    try { data = await readJson(); } catch {}
+    if (!currentContext(request, responseUrl)) return;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      mark(request, {lastDropReason:'json_parse'});
+      return;
+    }
+    const codeKey = codeKeys.find(key => Object.hasOwn(data, key));
+    mark(request, {lastResKeys:responseKeys.filter(key => Object.hasOwn(data, key)),
+      lastResSuccess:typeof data.success === 'boolean' ? data.success : Object.hasOwn(data,'success') ? 'other' : 'missing',
+      lastResCode:safeCode(codeKey && data[codeKey]), lastResHasMsg:messageKeys.some(key => data[key] != null && data[key] !== '')});
+    const responseIdentityProblem = bodyProblem(request.arm, data, false);
+    if (responseIdentityProblem) {
+      mark(request, {lastDropReason:responseIdentityProblem});
+      return;
+    }
+    const pending = [data];
+    let rejection;
+    while (pending.length) {
+      const node = pending.pop();
+      const problem = responseProblem(node, request.known);
+      if (messageKeys.some(key => typeof node[key] === 'string' && serviceFailure.test(node[key]))) {
+        mark(request, {lastDropReason:node === data ? 'msg_mismatch' : 'nested_fail'});
+        report(request, 'server_error', '平台返回服务或网络异常');
         return;
       }
-      report(arm, path, 'success');
-    } else if (data?.success === false && error) {
-      report(arm, path, 'failed', error);
+      if (problem || (node === data && data.success !== true)) {
+        const definite = node.success === false || problem?.reason === 'nested_fail' || (node !== data && problem);
+        if (!rejection || (definite && !rejection.definite)) {
+          rejection = {reason:node === data ? (problem?.reason || 'success_false') : 'nested_fail',
+            definite, message:problem?.message || '平台返回提交失败'};
+        }
+      }
+      for (const child of Object.values(node)) {
+        if (child && typeof child === 'object') pending.push(child);
+      }
     }
+    if (rejection) {
+      mark(request, {lastDropReason:rejection.reason});
+      if (rejection.definite) report(request, 'failed', rejection.message);
+      return;
+    }
+    report(request, 'success');
   }
 
   window.fetch = function (...args) {
     const arm = armed;
     if (!arm) return Reflect.apply(fetchBelow, this, args);
-    let path, body;
+    let observed, body;
     try {
       const [input, init] = args;
       const request = input instanceof Request ? input : null;
-      path = submitPath(init?.method ?? request?.method, request ? request.url : input);
-      if (path) {
-        body = serializedBody(init?.body);
-        if (init?.body == null && request?.body) {
+      observed = beginRequest(arm, init?.method ?? request?.method, request ? request.url : input);
+      if (observed) {
+        observed.mallHeader = new Headers(init?.headers ?? request?.headers).get('mallid');
+        if (!observed.healthOnly) body = serializedBody(init?.body);
+        if (!observed.healthOnly && init?.body == null && request?.body) {
           const copy = request.clone();
           body = /^multipart\/form-data\b/i.test(copy.headers.get('content-type') || '')
-            ? copy.formData().then(serializedBody)
-            : copy.text();
+            ? copy.formData().then(serializedBody) : copy.text();
         }
+        if (body instanceof Promise) void body.catch(() => {});
       }
     } catch {}
     const response = Reflect.apply(fetchBelow, this, args);
-    if (path && body !== undefined) {
-      void Promise.resolve(response).then(async value => {
-        // Clone before yielding so the page can consume its response immediately.
-        if (armed !== arm || (value.url && new URL(value.url).origin !== origin)) return;
-        if (typeof body === 'string' && !bodyMatches(arm, path, body)) return;
-        const copy = value.status === 200 ? value.clone() : null;
-        if (typeof body !== 'string' && !bodyMatches(arm, path, await body)) return;
-        await observeResponse(arm, path, value.status, () => copy.json());
-      }, async () => {
-        if (bodyMatches(arm, path, await body)) report(arm, path, 'server_error', 'HTTP 0');
-      }).catch(() => {});
-      // Request bodies may reject independently of the page's fetch.
-      if (body instanceof Promise) void body.catch(() => {});
+    if (observed) {
+      void Promise.resolve(response).then(value => {
+        // Clone synchronously so the page may consume its original immediately.
+        if (!currentContext(observed, value.url)) return;
+        const copy = !observed.healthOnly && value.status === 200 ? value.clone() : null;
+        return observeResponse(observed, body, value.status, value.url, () => copy.json());
+      }, () => observeResponse(observed, body, 0)).catch(() => {});
     }
     return response;
   };
 
   xhr.open = function (...args) {
-    const arm = armed;
-    if (!arm) return Reflect.apply(openBelow, this, args);
     const result = Reflect.apply(openBelow, this, args);
     opened.get(this)?.detach?.();
-    let path = '';
-    try { path = submitPath(args[0], args[1]); } catch {}
-    opened.set(this, {arm, path});
+    opened.delete(this);
+    if (armed) opened.set(this, {arm:armed, method:args[0], url:args[1]});
+    return result;
+  };
+  xhr.setRequestHeader = function (...args) {
+    const result = Reflect.apply(headerBelow, this, args);
+    const request = opened.get(this);
+    if (request && String(args[0]).toLowerCase() === 'mallid') {
+      request.mallHeader = request.mallHeader == null ? String(args[1]).trim() : request.mallHeader + ', ' + args[1];
+    }
     return result;
   };
   xhr.send = function (...args) {
-    if (!armed) return Reflect.apply(sendBelow, this, args);
     const request = opened.get(this);
-    if (!request?.path || request.arm !== armed || request.detach) return Reflect.apply(sendBelow, this, args);
-    let body;
-    try { body = serializedBody(args[0]); } catch {}
-    if (body === undefined || (typeof body === 'string' && !bodyMatches(request.arm, request.path, body))) {
-      return Reflect.apply(sendBelow, this, args);
-    }
+    if (!request || request.arm !== armed || request.detach) return Reflect.apply(sendBelow, this, args);
+    let observed, body;
+    try {
+      observed = beginRequest(request.arm, request.method, request.url);
+      if (observed) {
+        observed.mallHeader = request.mallHeader;
+        if (!observed.healthOnly) body = serializedBody(args[0]);
+      }
+    } catch {}
+    if (!observed) return Reflect.apply(sendBelow, this, args);
     if (body instanceof Promise) void body.catch(() => {});
     const receive = () => {
       request.detach();
-      if (request.arm !== armed || (this.responseURL && new URL(this.responseURL).origin !== origin)) return;
+      if (!currentContext(observed, this.responseURL)) return;
       const status = this.status;
-      let readJson = () => undefined;
-      if (status === 200) {
-        if (this.responseType === 'json') {
-          const data = this.response;
-          readJson = () => data;
-        } else if (!this.responseType || this.responseType === 'text') {
-          const responseText = this.responseText;
-          readJson = () => JSON.parse(responseText);
-        }
+      let readJson = () => null;
+      if (!observed.healthOnly && status === 200 && this.responseType === 'json') {
+        const data = this.response;
+        readJson = () => data;
+      } else if (!observed.healthOnly && status === 200 && (!this.responseType || this.responseType === 'text')) {
+        const value = this.responseText;
+        readJson = () => JSON.parse(value);
       }
-      void Promise.resolve(body).then(value => {
-        if (typeof body === 'string' || bodyMatches(request.arm, request.path, value)) {
-          return observeResponse(request.arm, request.path, status, readJson);
-        }
-      }).catch(() => {});
+      void observeResponse(observed, body, status, this.responseURL, readJson).catch(() => {});
     };
     request.detach = () => {
       this.removeEventListener('loadend', receive);
@@ -234,7 +362,7 @@
     if (!validRequestId(requestId)) return;
     const mall = mallId();
     const productId = Number(spuId);
-    let active = false;
+    let active = false, serverStatus = null;
     if (onTrafficPage() && mall && digits(spuId) && Number.isSafeInteger(productId) && productId > 0) {
       try {
         const response = await Reflect.apply(fetchBelow, window, [origin + listPath, {
@@ -243,8 +371,10 @@
           credentials:'include', redirect:'error', signal:AbortSignal.timeout(8000),
           body:JSON.stringify({pageSize:20, pageNumber:1, timeDimension:1, productIdList:[productId], siteIdList:[100], flowGrowStatus:1})
         }]);
+        if (fatalStatus(response.status)) serverStatus = response.status;
         if (response.ok && (!response.url || new URL(response.url).origin === origin)) {
-          const data = await response.json();
+          const data = await response.json().catch(() => null);
+          if (messageKeys.some(key => typeof data?.[key] === 'string' && serviceFailure.test(data[key]))) serverStatus = 200;
           const result = data?.result;
           const rows = Array.isArray(result?.pageItems) ? result.pageItems : [];
           const mallMatches = obj => [obj?.mallId, obj?.mall_id].every(v => v == null || String(v) === mall);
@@ -256,8 +386,8 @@
               (row?.flowGrowStatus === 1 || row?.flowGrowStatus === '1') &&
               siteMatches(row) && mallMatches(row));
         }
-      } catch {}
+      } catch { serverStatus = 0; }
     }
-    document.dispatchEvent(new CustomEvent('traffic-verify-active-response-v1', {detail:{requestId, active}}));
+    document.dispatchEvent(new CustomEvent('traffic-verify-active-response-v1', {detail:{requestId, active, serverStatus}}));
   });
 })();
