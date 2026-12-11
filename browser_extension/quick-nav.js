@@ -5,6 +5,13 @@
   const STORAGE_KEY = "temuQuickNavItems.v2";
   const LEGACY_STORAGE_KEY = "temuPopupShortcuts.v1";
   const HOST_ID = "mingyueQuickNavHost";
+  const PEER_HOST_ID = "temuQuickNavHost";
+  const PEER_HOST_MARKER = "[data-temu-quick-nav]";
+  const PEER_LINKS = '.bar .links[aria-label="Temu 快捷跳转"]';
+  const AD_CONTAINER = ".yqsj-temu-ads-container";
+  const HIDDEN_AD = "data-mingyue-quick-nav-hidden";
+  const NAV_CONTAINER = "data-mingyue-quick-nav-container";
+  const headerCenters = new WeakMap();
   const DEFAULT_LINKS = Object.freeze([
     {id:"default-flow", name:"流量分析", url:"https://agentseller-us.temu.com/main/flux-analysis", tone:"teal"},
     {id:"default-products", name:"商品列表", url:"https://agentseller-us.temu.com/goods/list", tone:"orange"},
@@ -14,6 +21,7 @@
   const US_DEFAULT_IDS = new Set(["default-flow", "default-products", "default-orders", "default-newon"]);
 
   const helpers = {
+    findPeerQuickNav,
     normalizeUrl(rawValue) {
       const value = String(rawValue || "").trim();
       if (!value) throw new Error("请填写跳转地址");
@@ -94,27 +102,52 @@
   let lastUrl = "";
   let attachTimer = 0;
   let suppressManagerClick = false;
-  let fallbackContainer = null;
   let mountedContainer = null;
+  let containerStyle = null;
+  const hiddenAds = new WeakMap();
+
+  function hasPeerLinks(node) {
+    return node?.isConnected && node.id !== HOST_ID && node.shadowRoot?.querySelector(PEER_LINKS);
+  }
+
+  function findPeerQuickNav(doc = document) {
+    const isPeer = (node) => node?.isConnected && node.id !== HOST_ID;
+    const byId = doc.getElementById(PEER_HOST_ID);
+    if (isPeer(byId)) return byId;
+    const marked = [...doc.querySelectorAll(PEER_HOST_MARKER)].find(isPeer);
+    if (marked) return marked;
+
+    for (const container of doc.querySelectorAll(AD_CONTAINER)) {
+      const peer = [...container.querySelectorAll("*")].find(hasPeerLinks);
+      if (peer) return peer;
+    }
+    const bodyPeer = [...(doc.body?.children || [])].find(hasPeerLinks);
+    if (bodyPeer) return bodyPeer;
+    const center = findSellerHeaderCenter(doc);
+    if (hasPeerLinks(center)) return center;
+    return [...(center?.children || [])].find(hasPeerLinks) || null;
+  }
 
   function isRenderedContainer(node) {
     if (!node?.isConnected) return false;
-    const style = getComputedStyle(node);
+    const style = node.ownerDocument.defaultView.getComputedStyle(node);
     return style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0" && node.getClientRects().length > 0;
   }
 
   function findAdContainer() {
-    const direct = document.querySelector(".yqsj-temu-ads-container");
+    const direct = document.querySelector(AD_CONTAINER);
     if (isRenderedContainer(direct)) return direct;
     const image = [...document.querySelectorAll("img")].find((item) => /(?:云起浏览器|Y2物流)/i.test(String(item.alt || "")));
-    const container = image?.closest?.(".yqsj-temu-ads-container") || image?.parentElement?.parentElement || null;
+    const container = image?.closest?.(AD_CONTAINER) || image?.parentElement?.parentElement || null;
     return isRenderedContainer(container) ? container : null;
   }
 
-  const compactText = (node) => String(node?.textContent || "").replace(/\s+/g, " ").trim();
+  function compactText(node) {
+    return String(node?.textContent || "").replace(/\s+/g, " ").trim();
+  }
 
-  function deepestHeaderMarker(pattern) {
-    const nodes = document.body ? [...document.body.querySelectorAll("div,span,a,button")] : [];
+  function deepestHeaderMarker(doc, pattern) {
+    const nodes = [...doc.body.querySelectorAll("div,span,a,button")];
     return nodes.find((node) => {
       const text = compactText(node);
       if (!text || text.length > 80 || !pattern.test(text)) return false;
@@ -134,7 +167,7 @@
   function preferredEmptyContainer(node) {
     let current = node;
     for (let depth = 0; depth < 2; depth += 1) {
-      const emptyChildren = [...current.children].filter((child) => child.tagName === "DIV" && !compactText(child));
+      const emptyChildren = [...current.children].filter((child) => child.id !== HOST_ID && child.tagName === "DIV" && !compactText(child));
       if (emptyChildren.length !== 1) break;
       current = emptyChildren[0];
     }
@@ -148,42 +181,44 @@
     const leftIndex = children.indexOf(leftBranch);
     const rightIndex = children.indexOf(rightBranch);
     if (leftIndex < 0 || rightIndex <= leftIndex + 1) return null;
-    const middle = children.slice(leftIndex + 1, rightIndex).find((node) => node !== host && node.tagName === "DIV" && !compactText(node));
+    const middle = children.slice(leftIndex + 1, rightIndex).find((node) => node.id !== HOST_ID && node.tagName === "DIV" && !compactText(node));
     return middle ? preferredEmptyContainer(middle) : null;
   }
 
-  function findSellerHeaderCenter() {
-    if (!/^(?:agentseller-us|agentseller)\.temu\.com$/.test(location.hostname) || !document.body) return null;
-    if (isRenderedContainer(fallbackContainer)) return fallbackContainer;
-    fallbackContainer = null;
+  function findSellerHeaderCenter(doc) {
+    if (!/^(?:agentseller-us|agentseller)\.temu\.com$/.test(doc.location?.hostname) || !doc.body) return null;
+    const cached = headerCenters.get(doc);
+    if (isRenderedContainer(cached)) return cached;
+    headerCenters.delete(doc);
 
-    const rightMarker = deepestHeaderMarker(/(?:履约中心|规则中心|运营对接|消息)/);
+    const rightMarker = deepestHeaderMarker(doc, /(?:履约中心|规则中心|运营对接|消息)/);
     if (!rightMarker) return null;
-    const leftMarker = deepestHeaderMarker(/(?:Seller Central|卖家中心)/i) || deepestHeaderMarker(/^Beta$/i);
+    const leftMarker = deepestHeaderMarker(doc, /(?:Seller Central|卖家中心)/i) || deepestHeaderMarker(doc, /^Beta$/i);
 
     if (leftMarker) {
       const leftAncestors = new Set();
-      for (let node = leftMarker; node && node !== document.body; node = node.parentElement) leftAncestors.add(node);
+      for (let node = leftMarker; node && node !== doc.body; node = node.parentElement) leftAncestors.add(node);
       let common = rightMarker;
-      while (common && common !== document.body && !leftAncestors.has(common)) common = common.parentElement;
-      for (let shell = common; shell && shell !== document.body; shell = shell.parentElement) {
+      while (common && common !== doc.body && !leftAncestors.has(common)) common = common.parentElement;
+      for (let shell = common; shell && shell !== doc.body; shell = shell.parentElement) {
         const middle = emptyContainerBetween(shell, leftMarker, rightMarker);
         if (middle) {
-          fallbackContainer = middle;
-          return fallbackContainer;
+          headerCenters.set(doc, middle);
+          return middle;
         }
       }
     }
 
-    for (let shell = rightMarker.parentElement; shell && shell !== document.body; shell = shell.parentElement) {
+    for (let shell = rightMarker.parentElement; shell && shell !== doc.body; shell = shell.parentElement) {
       const children = [...shell.children];
       const rightBranch = branchBelow(shell, rightMarker);
       const rightIndex = children.indexOf(rightBranch);
       if (rightIndex < 1) continue;
-      const middle = children.slice(0, rightIndex).reverse().find((node) => node !== host && node.tagName === "DIV" && !compactText(node));
+      const middle = children.slice(0, rightIndex).reverse().find((node) => node.id !== HOST_ID && node.tagName === "DIV" && !compactText(node));
       if (!middle) continue;
-      fallbackContainer = preferredEmptyContainer(middle);
-      return fallbackContainer;
+      const center = preferredEmptyContainer(middle);
+      headerCenters.set(doc, center);
+      return center;
     }
     return null;
   }
@@ -412,6 +447,7 @@
 
   function attachViewportFallback() {
     if (!document.body) return;
+    clearMountedContainer();
     if (!host) createHost();
     if (host.parentElement !== document.body) document.body.append(host);
     mountedContainer = document.body;
@@ -426,43 +462,100 @@
     updateActiveLink();
   }
 
+  function clearMountedContainer() {
+    mountedContainer?.removeAttribute(NAV_CONTAINER);
+    mountedContainer = null;
+  }
+
+  function styleContainer(container, mode) {
+    if (!containerStyle?.isConnected) {
+      containerStyle = document.createElement("style");
+      // Scope our layout without overwriting the inline styles the peer may set on mount.
+      containerStyle.textContent = `
+        [${NAV_CONTAINER}="ads"] {
+          display:block!important; flex:1 1 900px!important; width:clamp(560px, 48vw, 980px)!important;
+          max-width:980px!important; height:42px!important; overflow:visible!important;
+        }
+        [${NAV_CONTAINER}="header"] {
+          display:flex!important; align-items:center!important; justify-content:center!important;
+          min-width:0!important; overflow:visible!important;
+        }`;
+      (document.head || document.documentElement).append(containerStyle);
+    }
+    if (mountedContainer !== container) clearMountedContainer();
+    mountedContainer = container;
+    container.setAttribute(NAV_CONTAINER, mode);
+  }
+
+  function hideAd(child) {
+    if (!hiddenAds.has(child)) {
+      hiddenAds.set(child, [child.style.getPropertyValue("display"), child.style.getPropertyPriority("display")]);
+      child.setAttribute(HIDDEN_AD, "true");
+    }
+    child.style.setProperty("display", "none", "important");
+  }
+
+  function yieldToPeer(peer) {
+    closeManager();
+    // The peer may have hidden our host on its own mount. Reuse it without that style.
+    host?.remove();
+    host?.style.removeProperty("display");
+    clearMountedContainer();
+    for (let node = peer; node; node = node.parentElement) {
+      if (!node.hasAttribute(HIDDEN_AD)) continue;
+      const previous = hiddenAds.get(node);
+      if (node.style.getPropertyValue("display") === "none") {
+        if (previous?.[0] && previous[0] !== "none") node.style.setProperty("display", ...previous);
+        else node.style.removeProperty("display");
+      }
+      node.removeAttribute(HIDDEN_AD);
+      hiddenAds.delete(node);
+    }
+  }
+
   function attachNavigation() {
+    const peer = findPeerQuickNav();
+    if (peer) {
+      yieldToPeer(peer);
+      return;
+    }
     const adContainer = findAdContainer();
-    const container = adContainer || findSellerHeaderCenter();
+    const container = adContainer || findSellerHeaderCenter(document);
     if (!container) {
       attachViewportFallback();
       return;
     }
     if (!host) createHost();
     if (host.parentElement !== container) container.append(host);
-    mountedContainer = container;
+    styleContainer(container, adContainer ? "ads" : "header");
     clearViewportFallbackStyles();
     if (adContainer) {
       for (const child of container.children) {
-        if (child !== host) child.style.setProperty("display", "none", "important");
+        if (child !== host) hideAd(child);
       }
-      container.style.setProperty("display", "block", "important");
-      container.style.setProperty("flex", "1 1 900px", "important");
-      container.style.setProperty("width", "clamp(560px, 48vw, 980px)", "important");
-      container.style.setProperty("max-width", "980px", "important");
-      container.style.setProperty("height", "42px", "important");
       host.style.setProperty("width", "100%", "important");
       host.style.removeProperty("max-width");
       host.style.removeProperty("margin");
     } else {
-      container.style.setProperty("display", "flex", "important");
-      container.style.setProperty("align-items", "center", "important");
-      container.style.setProperty("justify-content", "center", "important");
-      container.style.setProperty("min-width", "0", "important");
       host.style.setProperty("width", "min(980px, calc(100% - 24px))", "important");
       host.style.setProperty("max-width", "980px", "important");
       host.style.setProperty("margin", "0 auto", "important");
     }
-    container.style.setProperty("overflow", "visible", "important");
     updateActiveLink();
   }
 
-  function scheduleAttach() {
+  function scheduleAttach(mutations) {
+    const couldAddPeer = host?.isConnected && (
+      document.getElementById(PEER_HOST_ID) || document.querySelector(PEER_HOST_MARKER) ||
+      mutations.some((mutation) => [...mutation.addedNodes].some((node) =>
+        hasPeerLinks(node) || [...(node.querySelectorAll?.("*") || [])].some(hasPeerLinks)))
+    );
+    if (couldAddPeer && findPeerQuickNav()) {
+      clearTimeout(attachTimer);
+      attachTimer = 0;
+      attachNavigation();
+      return;
+    }
     if (host?.isConnected && isRenderedContainer(mountedContainer)) return;
     if (attachTimer) return;
     attachTimer = setTimeout(() => {
@@ -488,7 +581,8 @@
     navItems = helpers.cleanLinks(changes[STORAGE_KEY].newValue);
     renderLinks();
   });
-  new MutationObserver(scheduleAttach).observe(document.documentElement, {childList:true, subtree:true});
+  new MutationObserver(scheduleAttach).observe(document.documentElement, {childList:true, subtree:true,
+    attributes:true, attributeFilter:["id", "data-temu-quick-nav"]});
   setInterval(() => {
     attachNavigation();
     updateActiveLink();

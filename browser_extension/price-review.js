@@ -424,7 +424,13 @@
   }
 
   const CATEGORY_ATTRIBUTES = ['data-category-name', 'data-category', 'data-cat-name', 'data-leaf-category'];
-  const METADATA_NOISE = '[hidden],[aria-hidden="true"],#wbPriceReview,#wbPriceReviewFab,#wbPriceReviewNotice,[id*="wawang" i],[class*="wawang" i],[id*="frog" i],[class*="蛙网"]';
+  const PEER_PRICE_REVIEW_SELECTOR = '#temu-price-review-list, #temu-price-review-threshold, #temu-price-review-threshold-sorted, #temu-sku-review-rules, [data-temu-review-price], [data-temu-price-helper]';
+  const PEER_REVIEW_STOPPED = '检测到同行核价助手，已礼让停止。';
+  function hasPeerPriceReview(doc = document) {
+    return doc.querySelector(PEER_PRICE_REVIEW_SELECTOR)?.isConnected === true;
+  }
+
+  const METADATA_NOISE = `[hidden],[aria-hidden="true"],#wbPriceReview,#wbPriceReviewFab,#wbPriceReviewNotice,[id*="wawang" i],[class*="wawang" i],[id*="frog" i],[class*="蛙网"],${PEER_PRICE_REVIEW_SELECTOR}`;
   const PRODUCT_NOISE = `button,a,script,style,[role="button"],[role="link"],${METADATA_NOISE}`;
   const TITLE_NOISE = `button,script,style,[role="button"],${METADATA_NOISE}`;
   const CATEGORY_LABEL = /^(?:商品)?类目\s*[:：]\s*/;
@@ -684,7 +690,7 @@
       category:productCategory(root) || related.category || '', skuCodes:unique([...productSkuCodes(root), ...(related.skuCodes || [])]), rows};
   }
 
-  const ASSISTANT_UI = '#wbPriceReview,#wbPriceReviewFab,#wbPriceReviewNotice';
+  const ASSISTANT_UI = `#wbPriceReview,#wbPriceReviewFab,#wbPriceReviewNotice,${PEER_PRICE_REVIEW_SELECTOR}`;
   const BUTTON = 'button,[role="button"],[data-testid*="button" i],input[type="button"],input[type="submit"]';
   const POPUP = '[role="dialog"],[role="alertdialog"],[role="tooltip"],[aria-modal="true"],[class*="popconfirm" i],[class*="popover" i],[class*="tooltip" i],[class*="modal" i],[data-testid*="popup" i]';
   const MODAL_MARKER = '[role="dialog"],[role="alertdialog"],[aria-modal="true"],[data-testid*="modal" i],[class*="modal" i],[class*="dialog" i],[class*="MDL_" i]';
@@ -817,7 +823,8 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {normalizeSpec, parseCents, parseAdjustCount, calcActivityLineCents, matchSizeRule, evaluateReviewRow,
       matchReviewRule, productTitle, productCategory, productSkuCodes, matchPresetCategory, buildReviewPlan, chooseBestPreset,
-      chooseBatchPreset, summarizeSpuClassification, inspectDrawerFromRoot, drawerDiagnostic, ackButtons, skipNoticePopups};
+      chooseBatchPreset, summarizeSpuClassification, inspectDrawerFromRoot, drawerDiagnostic, ackButtons, skipNoticePopups,
+      hasPeerPriceReview};
     return;
   }
 
@@ -1102,6 +1109,7 @@
 
   function currentRow(session, key) {
     session.check?.();
+    if (session.active && yieldToPeerPriceReview()) throw Error(PEER_REVIEW_STOPPED);
     if (session.active?.fillInterrupted) throw Error(session.active.fillInterrupted);
     const shell = findDrawer();
     if (!shell || shell.root !== session.root) throw Error('核价弹窗已切换或关闭');
@@ -1340,6 +1348,7 @@
     }
     run.state = state;
     batchStatus(run, message);
+    if (message === PEER_REVIEW_STOPPED) return;
     if (fab && location.pathname === PATH && (state === 'finished' || run.skipped.length || run.failed.length))
       fab.querySelector('.pr-card').hidden = false;
     scan();
@@ -1348,6 +1357,7 @@
 
   function assertBatch(run) {
     if (run.token !== runToken || batch !== run) throw Error('当页核价已停止');
+    if (yieldToPeerPriceReview()) throw Error(PEER_REVIEW_STOPPED);
     if (location.pathname !== PATH) {
       endBatch(run, 'stopped', '已离开商品生命周期管理页，当页核价已停止。');
       throw Error('已离开核价页面');
@@ -1934,7 +1944,7 @@
   }
 
   function startBatch(event) {
-    if (!event.isTrusted || location.pathname !== PATH || batchInProgress()) return;
+    if (!event.isTrusted || location.pathname !== PATH || batchInProgress() || yieldToPeerPriceReview()) return;
     if (busy || findDrawer()) {
       fab.querySelector('[data-pr-msg]').textContent = '请先完成单件核价并关闭当前抽屉。';
       return;
@@ -2032,7 +2042,7 @@
     const run = batch;
     try {
       const result = await send('WORKBENCH_PRICE_REVIEW_PRESETS', {mall_id:run.mallId});
-      if (batch !== run || batchInProgress() || location.pathname !== PATH || findDrawer()) return;
+      if (batch !== run || batchInProgress() || location.pathname !== PATH || yieldToPeerPriceReview() || findDrawer()) return;
       if (String(result.mall_id) !== run.mallId) throw Error('当前店铺和这条核价记录不一致');
       const candidates = listReviewTriggers().map(trigger => ({trigger, context:productFromTrigger(trigger)}));
       let matches = item.skc ? candidates.filter(candidate => candidate.context?.skc === item.skc) : [];
@@ -2048,6 +2058,34 @@
   }
 
   let panel, active, chosen, mall = '', presets = [], busy = false, collapsed = false, lastCaptured = 0;
+  let peerYielded = false;
+  function yieldToPeerPriceReview() {
+    if (!hasPeerPriceReview()) {
+      if (peerYielded) {
+        peerYielded = false;
+        if (panel) delete panel.dataset.wbPeerYield;
+        if (fab) delete fab.dataset.wbPeerYield;
+      }
+      return false;
+    }
+    peerYielded = true;
+    if (batchInProgress()) endBatch(batch, 'stopped', PEER_REVIEW_STOPPED);
+    if (active) active.fillInterrupted = PEER_REVIEW_STOPPED;
+    active = null;
+    recentProduct = null;
+    if (panel) {
+      panel.dataset.priceReviewOpen = 'false';
+      panel.dataset.wbPeerYield = 'true';
+    }
+    if (fab) {
+      fab.hidden = true;
+      fab.dataset.wbPeerYield = 'true';
+      fab.querySelector('.pr-card').hidden = true;
+    }
+    document.getElementById('wbPriceReviewNotice')?.remove();
+    return true;
+  }
+
   function mount() {
     if (panel) return;
     panel = document.createElement('section');
@@ -2177,6 +2215,7 @@
   }
 
   function updateFab() {
+    if (yieldToPeerPriceReview()) return;
     if (location.pathname !== PATH) {
       if (fab) fab.hidden = true;
       return;
@@ -2322,7 +2361,7 @@
   }
 
   async function loadPresets(session) {
-    if (!session || session.loading || batchWorking()) return;
+    if (!session || session.loading || batchWorking() || yieldToPeerPriceReview()) return;
     session.loading = true;
     const identity = presetIdentityFields(session.drawer);
     const pausedRun = batch?.state === 'paused' ? batch : null;
@@ -2432,7 +2471,7 @@
   }
 
   async function fill() {
-    if (!active?.drawer?.skc || busy || batchInProgress() || !writablePreset(chosen)) return;
+    if (yieldToPeerPriceReview() || !active?.drawer?.skc || busy || batchInProgress() || !writablePreset(chosen)) return;
     active.fillInterrupted = '';
     const session = {...active, active, skc:active.drawer.skc};
     const preset = chosen;
@@ -2443,6 +2482,7 @@
     let applied = 0;
     try {
       const result = await send('WORKBENCH_PRICE_REVIEW_PRESETS', {mall_id:mall, ...presetIdentityFields(session.drawer)});
+      if (yieldToPeerPriceReview()) return;
       if (session.active.fillInterrupted) throw Error(session.active.fillInterrupted);
       const latest = result.price_presets?.find(candidate => candidate.name === preset.name);
       if (latest?.scope !== preset.scope || latest.updated !== preset.updated) throw Error('价格预设已变化，请重新读取后再填表');
@@ -2465,7 +2505,7 @@
           applied++;
         } catch (error) {
           failures.push(`${planned.spec || '当前行'} ${error.message}`);
-          if (/弹窗已切换|核价商品已变化|填表停止/.test(error.message)) break;
+          if (session.active.fillInterrupted || /弹窗已切换|核价商品已变化|填表停止/.test(error.message)) break;
         }
       }
       status(`已核验 ${applied} 行。请检查右侧弹窗后手动提交。` +
@@ -2497,6 +2537,7 @@
   }
 
   function syncFailure(message, payload, onSynced) {
+    if (yieldToPeerPriceReview()) return;
     document.getElementById('wbPriceReviewNotice')?.remove();
     const notice = document.createElement('aside');
     notice.id = 'wbPriceReviewNotice';
@@ -2528,7 +2569,7 @@
   }
 
   async function sync(kind) {
-    if (batchInProgress()) return;
+    if (batchInProgress() || yieldToPeerPriceReview()) return;
     let payload;
     try {
       payload = capture(kind);
@@ -2542,6 +2583,7 @@
   }
 
   function scan() {
+    if (yieldToPeerPriceReview()) return;
     if (batchInProgress() && location.pathname !== PATH) {
       endBatch(batch, 'stopped', '已离开商品生命周期管理页，当页核价已停止。');
       return;
@@ -2614,6 +2656,7 @@
   }
 
   document.addEventListener('click', event => {
+    if (hasPeerPriceReview()) return;
     if (!event.isTrusted || location.pathname !== PATH || !event.target.closest) return;
     if (event.target.closest(ASSISTANT_UI)) return;
     const button = findReviewClickTarget(event.target);
@@ -2650,9 +2693,14 @@
     timer = setTimeout(scan, 70);
   }
   new MutationObserver(mutations => {
-    if (mutations.some(mutation => !panel?.contains(mutation.target) && !fab?.contains(mutation.target))) schedule();
+    if (!mutations.some(mutation => !panel?.contains(mutation.target) && !fab?.contains(mutation.target))) return;
+    if (location.pathname === PATH && hasPeerPriceReview() !== peerYielded) {
+      clearTimeout(timer);
+      scan();
+    } else if (!peerYielded) schedule();
   }).observe(document.documentElement, {subtree:true, childList:true, characterData:true, attributes:true,
-    attributeFilter:['aria-hidden','aria-selected','aria-expanded','hidden','disabled','class','style']});
+    attributeFilter:['aria-hidden','aria-selected','aria-expanded','hidden','disabled','class','style',
+      'id','data-temu-review-price','data-temu-price-helper']});
   window.addEventListener('popstate', schedule);
   window.navigation?.addEventListener('currententrychange', () => {
     if (batchInProgress() && location.pathname !== PATH) endBatch(batch, 'stopped', '已离开商品生命周期管理页，当页核价已停止。');

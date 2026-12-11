@@ -1,6 +1,13 @@
 /* Original product carousel images, loaded only for products the user opens. */
 (() => {
+  const PEER_GALLERY = '[data-temu-flow-gallery]';
+  const PEER_VIEWER = '#temu-flow-image-viewer';
+  const OWN_GALLERY = '[data-mingyue-flow-gallery]';
+  const ORIGINAL_MARKER = 'data-mingyue-flow-original';
   const helpers={
+    hasPeerFlowGallery(doc = document) {
+      return Boolean(doc.querySelector(`${PEER_GALLERY}, ${PEER_VIEWER}`));
+    },
     imageRetryDelays:[800,2000,5000],
     imageSource(element){
       const direct=String(element?.currentSrc||element?.src||element?.getAttribute?.('data-src')||element?.getAttribute?.('data-original')||'').trim();
@@ -10,7 +17,7 @@
     },
     productImage(element){
       const source=helpers.imageSource(element),rect=element?.getBoundingClientRect?.()||{};
-      if(!source||element?.closest?.('[data-mingyue-flow-gallery]'))return false;
+      if(!source||element?.hasAttribute?.(ORIGINAL_MARKER)||element?.closest?.(OWN_GALLERY))return false;
       if(Number(rect.width||0)<28||Number(rect.height||0)<28)return false;
       return /(?:img\.kwcdn\.com\/product|temu|product)/i.test(source)||source.startsWith('blob:')||source.startsWith('data:image/');
     },
@@ -32,6 +39,7 @@
   if(location.origin!=='https://agentseller-us.temu.com'||window.MingyueFlowGallery)return;
   const views=new Map(),pending=new Map();
   let timer=0,loading=false,viewer=null,current=null;
+  let originalStyle;
   const style=`:host{display:inline-block;position:relative;z-index:auto;vertical-align:top;width:82px;margin-right:8px;color:#284454;font:11px/1.4 system-ui}button{cursor:pointer;border:0;font:inherit;padding:0;background:transparent;color:inherit}button:focus-visible{outline:2px solid #07988d;outline-offset:2px}.photo{display:block;width:82px;height:82px;border-radius:6px;overflow:hidden;background:#f2f6f7}.photo img{width:100%;height:100%;object-fit:contain}.request{display:block;width:82px;margin-top:3px;border:1px solid #8ccdc8;border-radius:5px;padding:3px 2px;color:#087e76;background:#effaf9}.nav,.thumbs{display:none}.nav{align-items:center;justify-content:space-between;gap:2px;margin:3px 0}.nav button{min-width:18px;min-height:22px;border-radius:4px;background:#eef7f6}.nav button:disabled{opacity:.3;cursor:default}.refresh{color:#087e76}.refresh.loading{animation:spin .8s linear infinite}.count{white-space:nowrap}.thumbs{gap:3px;overflow-x:auto;scrollbar-width:thin;scrollbar-color:#bdd8d4 transparent}.thumbs button{flex:0 0 23px;height:25px;border:1px solid transparent;border-radius:3px;overflow:hidden}.thumbs img{width:100%;height:100%;object-fit:cover}.thumbs .selected{border-color:#07988d}.retry{font-size:10px;color:#a05b11;text-align:left;margin-top:2px}:host([data-expanded="true"]) .request{display:none}:host([data-expanded="true"]) .nav,:host([data-expanded="true"]) .thumbs{display:flex}@keyframes spin{to{transform:rotate(360deg)}}`;
   function ensureViewer(){
     if(viewer)return viewer;
@@ -45,7 +53,7 @@
     shadow.querySelector('.next').onclick=()=>step(current,1);
     dialog.addEventListener('keydown',e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();step(current,e.key==='ArrowLeft'?-1:1);}});
     dialog.addEventListener('click',e=>{if(e.target===dialog){const r=dialog.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)dialog.close();}});
-    dialog.addEventListener('close',()=>{const image=shadow.querySelector('img');image.removeAttribute('src');delete image.dataset.galleryKey;delete image.dataset.galleryUrl;current=null;});
+    dialog.addEventListener('close',()=>{const image=shadow.querySelector('img');image.removeAttribute('src');delete image.dataset.galleryKey;delete image.dataset.galleryUrl;if(viewer?.dialog===dialog)current=null;});
     viewer={host,shadow,dialog};return viewer;
   }
   function updateViewer(){
@@ -115,6 +123,7 @@
   function queue(view,forceRefresh=false){pending.set(view,Boolean(forceRefresh)||pending.get(view)===true);if(!timer)timer=setTimeout(flush,150);}
   async function flush(){
     timer=0;if(loading)return;
+    if(helpers.hasPeerFlowGallery(document)){yieldToPeer();return;}
     const first=[...pending].find(([view])=>view.host.isConnected);
     if(!first)return;
     const forceRefresh=first[1];
@@ -124,20 +133,62 @@
       const result=await chrome.runtime.sendMessage({type:'FLOW_PRODUCT_GALLERY',spuIds:batch.map(v=>v.spuId),forceRefresh});
       if(!result?.success)throw new Error(result?.error||'商品图片读取失败');
       for(const view of batch){
-        if(view.host.dataset.expanded!=='true')continue;
+        if(!views.has(view.host)||view.host.dataset.expanded!=='true')continue;
         const product=result.products.find(item=>item.spuId===view.spuId);
         if(product?.images.length){view.images=product.images;view.index=0;view.error='';view.imageRefreshScheduled=false;view.galleryLoaded=true;view.loadGeneration+=1;view.lastSource=product.source||'';view.lastDurationMs=result.durationMs;}
         else view.error='该商品尚未返回完整图片，点击这里重试';
         paint(view);
       }
-    }catch(error){for(const view of batch)if(view.host.dataset.expanded==='true'){view.error=`${String(error.message||error)} · 点击这里重试`;paint(view);}}
-    finally{for(const view of batch){view.loading=false;paint(view);}loading=false;if(pending.size&&!timer)timer=setTimeout(flush,150);}
+    }catch(error){for(const view of batch)if(views.has(view.host)&&view.host.dataset.expanded==='true'){view.error=`${String(error.message||error)} · 点击这里重试`;paint(view);}}
+    finally{for(const view of batch)if(views.has(view.host)){view.loading=false;paint(view);}loading=false;if(pending.size&&!timer)timer=setTimeout(flush,150);}
   }
+
+  function hideOriginal(original) {
+    if (!originalStyle?.isConnected) {
+      originalStyle = document.createElement('style');
+      // Keep a measurable image box so a late-loading peer can find the native image.
+      // The peer owns any inline display:none it sets when it mounts.
+      originalStyle.textContent = `[${ORIGINAL_MARKER}]{position:absolute!important;visibility:hidden!important}`;
+      (document.head || document.documentElement).append(originalStyle);
+    }
+    original.setAttribute(ORIGINAL_MARKER, '');
+  }
+
+  function forgetView(host, view) {
+    pending.delete(view);
+    view.original.removeAttribute(ORIGINAL_MARKER);
+    if (current === view) {
+      viewer?.dialog.close();
+      current = null;
+    }
+    views.delete(host);
+  }
+
+  function yieldToPeer() {
+    peerObserver.disconnect();
+    if (viewer) {
+      viewer.dialog.close();
+      viewer.host.remove();
+      viewer = null;
+    }
+    current = null;
+    for (const [host, view] of views) forgetView(host, view);
+    document.querySelectorAll(OWN_GALLERY).forEach(host => host.remove());
+    clearTimeout(timer);
+    timer = 0;
+    pending.clear();
+  }
+
+  const peerObserver = new MutationObserver(() => {
+    if (location.pathname === '/main/flux-analysis' && views.size && helpers.hasPeerFlowGallery(document)) yieldToPeer();
+  });
+
   window.MingyueFlowGallery={render(entries){
-    if(location.pathname!=='/main/flux-analysis'){viewer?.dialog.close();return;}
+    if(location.pathname!=='/main/flux-analysis'){peerObserver.disconnect();viewer?.dialog.close();return;}
+    if(helpers.hasPeerFlowGallery(document)){yieldToPeer();return;}
     // Temu rebuilds rows while filtering/paging. Release detached galleries;
     // every carousel the user opened on the current page remains expanded.
-    for(const [host,view] of views)if(!host.isConnected){pending.delete(view);if(current===view){viewer?.dialog.close();current=null;}views.delete(host);}
+    for(const [host,view] of views)if(!host.isConnected)forgetView(host,view);
     for(const entry of entries){
       const {cell,spuId}=entry;
       if(document.querySelector(`[data-mingyue-flow-gallery="${CSS.escape(spuId)}"]`))continue;
@@ -147,9 +198,9 @@
       host.dataset.expanded='false';
       const shadow=host.attachShadow({mode:'open'});
       shadow.innerHTML=`<style>${style}</style><button class="photo" type="button" aria-label="点开该商品轮播"><img alt="商品图片" loading="lazy"></button><button class="request" type="button">▣ 查看轮播</button><div class="nav"><button class="prev" type="button" aria-label="上一张">‹</button><span class="count"></span><button class="next" type="button" aria-label="下一张">›</button><button class="refresh" type="button" aria-label="重新获取图片">↻</button><button class="collapse" type="button" aria-label="收起轮播">×</button></div><div class="thumbs"></div><button class="retry" type="button" hidden></button>`;
-      original.insertAdjacentElement('afterend',host);original.style.display='none';
+      original.insertAdjacentElement('afterend',host);hideOriginal(original);
       const originalUrl=helpers.imageSource(original);
-      const view={host,shadow,spuId,originalUrl,images:[originalUrl],index:0,error:'',loading:false,lastSource:'',lastDurationMs:null,loadGeneration:0,galleryLoaded:false,imageRefreshScheduled:false};views.set(host,view);
+      const view={host,shadow,spuId,original,originalUrl,images:[originalUrl],index:0,error:'',loading:false,lastSource:'',lastDurationMs:null,loadGeneration:0,galleryLoaded:false,imageRefreshScheduled:false};views.set(host,view);
       // Keep native image-preview wrappers from handling our carousel clicks.
       host.addEventListener('click',e=>e.stopPropagation());
       shadow.querySelector('.photo').onclick=()=>{if(!view.galleryLoaded){activate(view);return;}current=view;const v=ensureViewer();if(!v.dialog.open)v.dialog.showModal();updateViewer();};
@@ -161,5 +212,8 @@
       shadow.querySelector('.collapse').onclick=()=>collapse(view);
       paint(view);
     }
+    if (views.size) peerObserver.observe(document.documentElement, {childList:true, subtree:true, attributes:true,
+      attributeFilter:['data-temu-flow-gallery','id']});
+    else peerObserver.disconnect();
   }};
 })();

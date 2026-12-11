@@ -4,7 +4,12 @@
 
   const helpers = {
     actionLabels:new Set(["查询", "搜索"]),
-    extensionRootSelector:"#mingyueCollectorRoot,#temuKeywordAccelerator,#mingyue-flow-image-viewer,#temu-embedded-retail-price,#mingyueQuickNavHost",
+    extensionRootSelector:[
+      "#mingyueCollectorRoot", "#temuKeywordAccelerator", "#mingyue-flow-image-viewer",
+      "#temu-embedded-retail-price", "#mingyueQuickNavHost",
+      "#temuQuickNavHost", "#temu-price-review-list", "#temu-price-review-threshold",
+      "#temu-price-review-threshold-sorted", "#temu-sku-review-rules", "[data-temu-price-helper]",
+    ].join(","),
     normalizeText(value) {
       return String(value || "").replace(/\s+/g, "").trim();
     },
