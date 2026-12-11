@@ -15,7 +15,7 @@ async function wbDailyMount(){
  if(typeof location!=='undefined'){
   try{
    const url=new URL(location.href);
-   if(['wb_product_status','wb_auto_flow','wb_auto_ads','wb_auto_orders','wb_accelerator_status','wb_daily_audit','wb_schedule','wb_traffic_worker','wb_delist_worker'].some(key=>url.searchParams.has(key)))return;
+   if(['wb_product_status','wb_auto_flow','wb_auto_ads','wb_auto_orders','wb_accelerator_status','wb_daily_audit','wb_schedule','wb_traffic_worker','wb_delist_worker','wb_site_publish_worker'].some(key=>url.searchParams.has(key)))return;
   }catch{}
  }
  if(document.getElementById('wbDailyBar'))return;

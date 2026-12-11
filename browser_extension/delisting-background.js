@@ -7,7 +7,9 @@
   const PENDING = 'delistingPending.v2';
   const WORKER = 'wb_delist_worker';
   const RUN = 'wb_delist_run';
-  const ORIGINS = ['https://agentseller.temu.com', 'https://agentseller-us.temu.com'];
+  const SERVICE_ORIGIN = 'https://agentseller.temu.com';
+  const ORIGINS = [SERVICE_ORIGIN, 'https://agentseller-us.temu.com'];
+  const DRY_COMPLETE = 'wb_delist_dry_complete';
   const ID_TYPES = new Set(['SKC ID', 'SKU ID', 'SPU ID']);
   const REASONS = new Set(['业务调整下架', '亏损下架', '经营/库存策略下架', '节假日原因下架', '物流问题下架', '测款失败下架']);
   const MESSAGE_TYPES = new Set([
@@ -38,18 +40,19 @@
   }
 
   function normalUrl(url) {
-    return url && ![WORKER, RUN, 'wb_traffic_worker', 'wb_accelerator_status', 'wb_auto_flow', 'wb_auto_orders'].some(key => url.searchParams.has(key));
+    return url && ![WORKER, RUN, 'wb_site_publish_worker', 'wb_site_publish_run', 'wb_traffic_worker',
+      'wb_accelerator_status', 'wb_auto_flow', 'wb_auto_orders'].some(key => url.searchParams.has(key));
   }
 
   function workerUrl(run, index) {
-    const url = new URL('/goods/list', run.origin);
+    const url = new URL('/goods/list', SERVICE_ORIGIN);
     url.searchParams.set(WORKER, index);
     url.searchParams.set(RUN, run.id);
     return url;
   }
 
   function matchesWorker(url, run, worker) {
-    return url?.origin === run.origin && url.pathname === '/goods/list' &&
+    return url?.origin === run.workerOrigin && url.pathname === '/goods/list' &&
       url.searchParams.get(WORKER) === String(worker.index) && url.searchParams.get(RUN) === run.id;
   }
 
@@ -64,11 +67,30 @@
 
   async function shop(tab) {
     const store = await cookieStore(tab);
-    const options = {url: tab.url, name: 'mallid'};
-    if (store) options.storeId = store;
-    const mallId = String((await chrome.cookies.get(options))?.value || '');
+    const mallId = await readMall(tab.url, store);
     if (!validMall(mallId)) throw Error('未识别当前店铺，请登录商家后台并确认店铺');
     return {mallId, store};
+  }
+
+  async function readMall(url, store) {
+    const options = {url, name: 'mallid'};
+    if (store) options.storeId = store;
+    return String((await chrome.cookies.get(options))?.value || '');
+  }
+
+  async function serviceShop(tab, store) {
+    store ??= await cookieStore(tab);
+    return {mallId: await readMall(SERVICE_ORIGIN, store), store};
+  }
+
+  async function verifiedOwnerShop(tab, url) {
+    const ownerMall = await shop(tab);
+    if (url.origin !== SERVICE_ORIGIN) {
+      const {mallId} = await serviceShop(tab, ownerMall.store);
+      if (!validMall(mallId)) throw Error('当前浏览器尚未登录 Temu 全球站（agentseller.temu.com），请先打开任意全球站页面登录同一店铺后再试');
+      if (mallId !== ownerMall.mallId) throw Error('全球站与当前美国站登录的不是同一家店铺，已阻止执行以防跨店误操作');
+    }
+    return ownerMall;
   }
 
   function normalizeHistory(items) {
@@ -155,7 +177,7 @@
       runId: run.id, total: run.total, completed: run.completed, failed: run.failedIds.length + run.pendingIds.length,
       failedIds: [...run.failedIds], pendingIds: [...run.pendingIds], remainingIds: [...run.ids, ...run.workers.values()]
         .map(item => typeof item === 'string' ? item : item.claim?.noRetry ? null : item.claim?.id).filter(Boolean),
-      paused: run.paused, stopping: run.stopping, done: run.done, reason: run.reason,
+      paused: run.paused, stopping: run.stopping, done: run.done, reason: run.reason, dryRun: run.dryRun,
       cooldownMs: Math.max(0, run.cooldownUntil - Date.now()),
       workers: [...run.workers.values()].map(worker => ({index: worker.index, id: worker.claim?.id || '',
         status: worker.retired ? '已关闭' : worker.registered ? '就绪' : '打开中'})),
@@ -215,7 +237,7 @@
   }
 
   async function closeWorker(worker) {
-    if (worker.main) return;
+    if (worker.main || worker.keepOpen) return;
     if (worker.windowId != null) {
       // Closing the sole owned tab closes its window and preserves user-added tabs.
       const tabs = await chrome.tabs.query({windowId: worker.windowId}).catch(() => null);
@@ -231,7 +253,7 @@
     if (!run.stopping && run.ids.length) return;
     clearResumeTimer(run);
     run.done = true;
-    addLog(run, run.stopping ? '已安全停止' : '处理完成');
+    addLog(run, run.stopping ? '已安全停止' : run.reason || '处理完成');
     await Promise.all([...run.workers.values()].map(closeWorker));
     lastRun = run;
     if (activeRun === run) activeRun = null;
@@ -274,18 +296,22 @@
   async function start(tab, message, requested, mall) {
     if (activeRun) throw Error('已有批量下架任务运行，请在发起页停止后重试');
     const config = settings(message.config || {});
-    const count = Math.min(config.concurrency, requested.ids.length);
+    const dryRun = message.dryRun === true;
+    const ownerOrigin = sellerUrl(tab.url).origin;
+    const ids = dryRun ? requested.ids.slice(0, 1) : requested.ids;
+    const count = Math.min(config.concurrency, ids.length);
+    const single = count === 1 && ownerOrigin === SERVICE_ORIGIN;
     if (count && String(message.mallId || '') !== mall.mallId) throw Error('店铺已变化，请重新核对后开始');
     const run = {
-      id: crypto.randomUUID(), owner: tab.id, origin: sellerUrl(tab.url).origin, mallId: mall.mallId, store: mall.store,
-      config, ids: requested.ids, total: requested.ids.length, workers: new Map(), completed: 0, failedIds: [], pendingIds: [],
+      id: crypto.randomUUID(), owner: tab.id, ownerOrigin, workerOrigin: SERVICE_ORIGIN, mallId: mall.mallId, store: mall.store,
+      config, dryRun, ids, total: ids.length, workers: new Map(), completed: 0, failedIds: [], pendingIds: [],
       paused: false, manualPaused: false, autoResumeAt: 0, resumeTimer: null, rateLimitHits: 0,
       stopping: false, done: false, cooldownUntil: 0, reason: '', logs: [], failures: 0
     };
     if (!count) return {...requested, runId: null};
     activeRun = run;
-    addLog(run, `开始正式执行，共 ${run.total} 条，${count === 1 ? '单页' : `${count} 路并发`}`);
-    if (count === 1) {
+    addLog(run, `开始${dryRun ? '演练' : '正式执行'}，共 ${run.total} 条，${single ? '当前页面' : `${count} 个全球站工作窗口`}`);
+    if (single) {
       run.workers.set(tab.id, {tabId: tab.id, index: 1, main: true, failures: 0, registered: true});
       return {runId: run.id, single: true, status: snapshot(run)};
     }
@@ -294,7 +320,7 @@
         const url = workerUrl(run, index + 1).href;
         let newTab, windowId;
         if (config.windowMode === 'tabs') {
-          const options = {url, windowId: tab.windowId, active: false};
+          const options = {url, windowId: tab.windowId, active: dryRun};
           // Firefox needs an explicit container for non-default seller tabs.
           if (tab.cookieStoreId) options.cookieStoreId = tab.cookieStoreId;
           newTab = await chrome.tabs.create(options);
@@ -332,8 +358,8 @@
   async function checkShop(tab, run, worker) {
     const current = await chrome.tabs.get(tab.id).catch(() => null);
     const url = sellerUrl(current?.url);
-    const valid = worker.main ? normalUrl(url) && url.origin === run.origin : matchesWorker(url, run, worker);
-    const currentShop = valid ? await shop(current).catch(() => null) : null;
+    const valid = worker.main ? normalUrl(url) && url.origin === run.ownerOrigin : matchesWorker(url, run, worker);
+    const currentShop = valid ? await (worker.main ? shop(current) : serviceShop(current)).catch(() => null) : null;
     if (currentShop?.mallId !== run.mallId || currentShop?.store !== run.store) {
       stop(run, '店铺或商家页面发生变化，已安全停止');
       await finishIfReady(run);
@@ -361,15 +387,25 @@
       await finishIfReady(run);
       return {ok: true, status: snapshot(run)};
     }
+    if (run.dryRun && message.ok && !claim.noRetry) {
+      worker.keepOpen = true;
+      worker.claim = null;
+      run.completed += 1;
+      run.reason = '演练完成：已填入表单但未提交，请核对后手动关闭此窗口';
+      await finishIfReady(run);
+      return {status: snapshot(run)};
+    }
     const success = Boolean(message.ok && claim.noRetry);
     const description = String(message.message || (success ? '提交成功' : '流程失败')).slice(0, 300);
-    const {history, pending} = await records();
-    const record = {id: claim.id, ok: success, message: description, at: new Date().toISOString(), mallId: run.mallId};
-    const newHistory = mergeHistory(history, [record]);
-    const newPending = success ? pending.filter(item => item.id !== claim.id) : pending;
-    const changes = {[HISTORY]: newHistory, [PENDING]: newPending};
-    if (success) changes[successKey(claim.id)] = true;
-    await chrome.storage.local.set(changes);
+    if (!run.dryRun) {
+      const {history, pending} = await records();
+      const record = {id: claim.id, ok: success, message: description, at: new Date().toISOString(), mallId: run.mallId};
+      const newHistory = mergeHistory(history, [record]);
+      const newPending = success ? pending.filter(item => item.id !== claim.id) : pending;
+      const changes = {[HISTORY]: newHistory, [PENDING]: newPending};
+      if (success) changes[successKey(claim.id)] = true;
+      await chrome.storage.local.set(changes);
+    }
     worker.claim = null;
     addLog(run, `窗口 #${worker.index} · ${claim.id}：${description}`);
     if (success) {
@@ -415,18 +451,21 @@
         await chrome.storage.local.set({[PENDING]: []});
         return {history, pendingIds: []};
       }
-      const requested = await filterIds(message.ids, history, pending);
+      const requested = message.dryRun === true
+        ? {ids: [...new Set(Array.isArray(message.ids) ? message.ids.filter(validId) : [])].slice(0, 1), known: [], blocked: []}
+        : await filterIds(message.ids, history, pending);
       if (type === 'DELISTING_PREVIEW') {
-        return {...requested, mallId: requested.ids.length && !message.historyOnly ? (await shop(tab)).mallId : ''};
+        return {...requested, mallId: message.historyOnly ? '' : (await verifiedOwnerShop(tab, url)).mallId};
       }
+      const mall = await verifiedOwnerShop(tab, url);
       if (!requested.ids.length) return {...requested, runId: null};
-      return start(tab, message, requested, await shop(tab));
+      return start(tab, message, requested, mall);
     }
 
     const run = activeRun?.id === message.runId ? activeRun : lastRun?.id === message.runId ? lastRun : null;
-    if (!run || url.origin !== run.origin) throw Error('下架会话已结束或后台已重启，请核实处理结果');
+    if (!run) throw Error('下架会话已结束或后台已重启，请核实处理结果');
     if (type === 'DELISTING_STATUS' || type === 'DELISTING_CONTROL') {
-      if (tab.id !== run.owner || !normalUrl(url)) throw Error('只有发起页面可以控制下架会话');
+      if (tab.id !== run.owner || url.origin !== run.ownerOrigin || !normalUrl(url)) throw Error('只有发起页面可以控制下架会话');
       if (!run.done) await tick(run);
       if (!run.done && type === 'DELISTING_CONTROL') {
         if (message.action === 'stop') stop(run, '用户请求安全停止');
@@ -452,7 +491,9 @@
     }
 
     const worker = run.workers.get(tab.id);
-    if (!worker || (worker.main ? !normalUrl(url) : !matchesWorker(url, run, worker))) throw Error('此页面不是本轮工作窗口');
+    if (!worker || (worker.main ? !normalUrl(url) || url.origin !== run.ownerOrigin : !matchesWorker(url, run, worker))) {
+      throw Error('此页面不是本轮工作窗口');
+    }
     if (run.done || worker.retired) return {stop: true};
     if (type === 'DELISTING_WORKER_REGISTER') {
       if (worker.main || typeof message.workerInstance !== 'string') throw Error('工作窗口注册无效');
@@ -465,7 +506,7 @@
       worker.instance = message.workerInstance;
       maybeAutoResume(run);
       return {
-        config: run.config, mallId: run.mallId, paused: run.paused, reason: run.reason,
+        config: run.config, mallId: run.mallId, dryRun: run.dryRun, paused: run.paused, reason: run.reason,
         cooldownMs: Math.max(0, run.cooldownUntil - Date.now()),
         autoResume: Boolean(run.autoResumeAt && !run.manualPaused)
       };
@@ -514,6 +555,7 @@
 
     const claim = worker.claim;
     if (!claim || claim.id !== message.id) throw Error('申请下架前缺少当前编号的独占许可');
+    if (run.dryRun && message.phase !== 'prepare') throw Error('演练模式禁止提交下架申请');
     if (message.phase === 'apply') {
       if (claim.noRetry) throw Error('已进入申请下架阶段，禁止重新提交');
       const {history, pending} = await records();
@@ -535,7 +577,11 @@
 
   globalThis.wbCleanDelistingOrphanTabs = () => serial(async () => {
     const tabs = await chrome.tabs.query({url: ORIGINS.map(origin => `${origin}/*`)});
-    await Promise.all(tabs.filter(tab => [tab.url, tab.pendingUrl].some(value => sellerUrl(value)?.searchParams.has(WORKER)) &&
+    const orphanUrl = value => {
+      const url = sellerUrl(value);
+      return url?.searchParams.has(WORKER) && url.searchParams.get(DRY_COMPLETE) !== '1';
+    };
+    await Promise.all(tabs.filter(tab => [tab.url, tab.pendingUrl].some(orphanUrl) &&
       !activeRun?.workers.has(tab.id)).map(tab => chrome.tabs.remove(tab.id).catch(() => {})));
   });
 

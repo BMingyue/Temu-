@@ -4,7 +4,8 @@ const WB_PRODUCT_INTERVAL = 120 * 60000;
 globalThis.wbWriteWorkerTab = tab => {
   try {
     const url = new URL(tab?.url || tab?.pendingUrl || '');
-    return url.searchParams.has('wb_traffic_worker') || url.searchParams.has('wb_delist_worker');
+    return url.searchParams.has('wb_traffic_worker') || url.searchParams.has('wb_delist_worker') ||
+      url.searchParams.has('wb_site_publish_worker');
   } catch { return false; }
 };
 const wbProductHelper = tab => {

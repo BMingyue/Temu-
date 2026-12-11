@@ -3,7 +3,11 @@
 
   if (!/^https:\/\/agentseller(?:-us)?\.temu\.com$/.test(location.origin)) return;
   const params = new URLSearchParams(location.search);
-  if (['wb_traffic_worker', 'wb_accelerator_status', 'wb_auto_flow', 'wb_auto_orders'].some(key => params.has(key))) return;
+  if (['wb_traffic_worker', 'wb_accelerator_status', 'wb_auto_flow', 'wb_auto_orders',
+    'wb_site_publish_worker', 'wb_site_publish_run'].some(key => params.has(key))) return;
+  const SERVICE_ORIGIN = 'https://agentseller.temu.com';
+  const DRY_COMPLETE = 'wb_delist_dry_complete';
+  const dryCompleteText = '演练完成：已填入表单但未提交，请核对后手动关闭此窗口';
   const workerMode = params.has('wb_delist_worker') || params.has('wb_delist_run');
   const ROOT_ID = workerMode ? '__batch_delisting_assistant_worker__' : '__batch_delisting_assistant_root__';
   const STORAGE_KEY = '__batch_delisting_assistant_v1__';
@@ -89,7 +93,7 @@
     </style>
     <section class="bda-panel bda-hidden" aria-label="商品批量下架助手">
       <header class="bda-head">
-        <div><span class="bda-title">商品批量下架助手</span><span class="bda-version">工作台版 0.31.0</span></div>
+        <div><span class="bda-title">商品批量下架助手</span><span class="bda-version">工作台版 ${chrome.runtime?.getManifest?.()?.version || '0.33.0'}</span></div>
         <button class="bda-icon-btn" data-act="hide" title="收起" type="button">−</button>
       </header>
       <div class="bda-body">
@@ -225,7 +229,8 @@
     applyPauseState(message);
   });
   if (workerMode) {
-    runWorker().catch(error => updateStatus(error.message));
+    if (params.get(DRY_COMPLETE) === '1') updateStatus('演练窗口已重新加载，请手动关闭此窗口');
+    else runWorker().catch(error => updateStatus(error.message));
   } else {
     hydrateSettings();
     updateHistoryInfo();
@@ -392,6 +397,12 @@
   async function startRun() {
     const ids = normalizeTextarea();
     if (!ids.length) return;
+    const page = document.documentElement;
+    if (page.dataset.wbCustomerServiceTask) {
+      updateStatus('当前页面已有客服助手运行，请等待结束后再试');
+      return;
+    }
+    page.dataset.wbCustomerServiceTask = 'delisting';
     const dryRun = els.dryRun.checked;
     const config = readSettings();
     saveSettings();
@@ -407,7 +418,7 @@
     state.failedIds = [];
     setControlsRunning(true);
     try {
-      if (dryRun) {
+      if (dryRun && location.origin === SERVICE_ORIGIN) {
         if (!window.confirm(`将以演练模式填入第一条（${ids[0]}），不会点击“申请下架”。继续吗？`)) return;
         clearLog();
         state.total = 1;
@@ -419,18 +430,22 @@
         return;
       }
 
-      const plan = await rpc('DELISTING_PREVIEW', {ids, legacy: loadPersisted().history || []});
+      const plan = await rpc('DELISTING_PREVIEW', {ids, dryRun, legacy: loadPersisted().history || []});
       if (!plan.ids.length) {
         updateStatus('这些编号均已成功处理或正在等待人工核实');
         logBlocked(plan);
         return;
       }
       const count = Math.min(config.concurrency, plan.ids.length);
-      const mode = count === 1 ? '当前页面单路' : config.windowMode === 'tiled' ? '自动平铺小窗口' : '后台标签页';
-      if (!window.confirm(`即将真实提交 ${plan.ids.length} 条下架申请。\n店铺 ID：${plan.mallId}\n编号类型：${config.idType}\n下架原因：${config.reason}\n并发路数：${count}\n窗口方式：${mode}\n\n请确认店铺、编号和原因无误。`)) return;
+      const mode = count === 1 && location.origin === SERVICE_ORIGIN ? '当前页面单路'
+        : config.windowMode === 'tiled' ? '全球站小窗口' : '全球站标签页';
+      const confirmation = dryRun
+        ? `将在全球站填入第一条（${plan.ids[0]}），演练会停在“申请下架”之前。继续吗？`
+        : `即将真实提交 ${plan.ids.length} 条下架申请。\n店铺 ID：${plan.mallId}\n编号类型：${config.idType}\n下架原因：${config.reason}\n并发路数：${count}\n窗口方式：${mode}\n\n请确认店铺、编号和原因无误。`;
+      if (!window.confirm(confirmation)) return;
       clearLog();
       const run = await rpc('DELISTING_START', {
-        ids: plan.ids, mallId: plan.mallId, config,
+        ids: plan.ids, mallId: plan.mallId, config, dryRun,
         screen: {left: screen.availLeft, top: screen.availTop, width: screen.availWidth, height: screen.availHeight}
       });
       if (!run.runId) {
@@ -456,6 +471,7 @@
       log(`流程中断：${error.message}`);
       updateStatus(`流程中断：${error.message}`);
     } finally {
+      delete page.dataset.wbCustomerServiceTask;
       state.running = false;
       state.paused = false;
       state.stopping = false;
@@ -531,14 +547,14 @@
       if (stop) return;
       state.mallId = mallId;
       applyPauseState(registered);
-      await formalLoop(config);
+      await formalLoop(config, registered.dryRun);
     } catch (error) {
       await runMessage('DELISTING_WORKER_FAULT', {message: error.message, code: error.code}).catch(() => {});
       throw error;
     }
   }
 
-  async function formalLoop(config) {
+  async function formalLoop(config, dryRun = false) {
     const runId = state.runId;
     let ready = false;
     while (state.runId === runId && !state.stopping) {
@@ -561,7 +577,7 @@
             await ensureChatReady();
             ready = true;
           }
-          await submitOne(claim.id, false, config);
+          await submitOne(claim.id, dryRun, config);
           error = null;
           break;
         } catch (failure) {
@@ -571,8 +587,15 @@
         }
       }
       await runMessage('DELISTING_WORKER_REPORT', {
-        runId, id: claim.id, ok: !error, message: error?.message || '提交成功', code: error?.code || ''
+        runId, id: claim.id, ok: !error, message: error?.message || (dryRun ? dryCompleteText : '提交成功'), code: error?.code || ''
       });
+      if (dryRun && !error) {
+        const retained = new URL(location.href);
+        retained.searchParams.set(DRY_COMPLETE, '1');
+        history.replaceState(history.state, '', retained);
+        updateStatus(dryCompleteText);
+        return;
+      }
       state.current = '';
       if (!state.stopping && config.delay) await sleep(config.delay);
     }
@@ -598,12 +621,13 @@
   }
 
   function findServiceEntry() {
-    const exact = findByText('客服', { exact: true });
-    if (exact) return exact;
-    return queryDeep('button,a,[role="button"],[title*="客服"],[aria-label*="客服"],[class*="customer-service"],[class*="service-float"]')
-      .find(el => !excluded(el) && isVisible(el) && /客服/.test(
-        `${briefText(el)} ${el.getAttribute('title') || ''} ${el.getAttribute('aria-label') || ''}`
-      )) || null;
+    const outsideSidebar = el => !el.closest('aside,nav,[class*="sidebar" i],[class*="sider" i],[class*="left-menu" i]');
+    const atTop = el => outsideSidebar(el) && el.getBoundingClientRect().top <= 120;
+    const exact = textCandidates('客服').filter(outsideSidebar);
+    return exact.find(atTop) || exact[0] ||
+      textCandidates(['官方客服', '在线客服']).find(atTop) ||
+      queryDeep('[title],[aria-label]').find(el => !excluded(el) && isVisible(el) && atTop(el) &&
+        [el.title, el.getAttribute('aria-label')].some(label => /^(?:官方|在线)?客服$/.test(normalizeText(label)))) || null;
   }
 
   async function ensureChatReady({forceRefresh = false} = {}) {
@@ -646,12 +670,13 @@
     setControlValue(editor, '商品下架');
     const send = await waitFor(() => chatText('发送', {latest: true}), 5000, '未找到客服“发送”按钮');
     safeClick(send);
-    await waitFor(() => {
+    const freshEntry = await waitFor(() => {
       const current = chatTextCandidates('发商品');
       const fresh = current.find(node => !priorEntries.has(node));
-      return fresh || (!forceRefresh && current.at(-1)) || null;
+      return fresh || null;
     }, 20000, '客服未返回“发商品”入口，请稍后重试');
     log('客服下架入口已准备好');
+    return freshEntry;
   }
 
   function assertShop() {
@@ -680,14 +705,28 @@
     let dialog = findDelistingDialog();
     if (!dialog) {
       const sendProduct = await waitFor(() => chatText('发商品', {latest: true}), 12000, '未找到“发商品”入口');
-      safeClick(sendProduct);
-      try {
-        dialog = await waitFor(findDelistingDialog, 6000, '下架商品表单未弹出');
-      } catch (firstError) {
-        if (firstError?.code || state.stopping) throw firstError;
-        // Older “发商品” links in long chat history may expire; request a fresh card once.
-        await ensureChatReady({forceRefresh: true});
-        const freshEntry = await waitFor(() => chatText('发商品', {latest: true}), 8000, '未找到新的“发商品”入口');
+      let wrongDialog = findSitePublishSearch();
+      if (!wrongDialog) {
+        safeClick(sendProduct);
+        try {
+          const opened = await waitFor(() => findDelistingDialog() || findSitePublishSearch(), 6000, '下架商品表单未弹出');
+          dialog = findDelistingDialog();
+          if (!dialog) wrongDialog = opened;
+        } catch (firstError) {
+          if (firstError.code || state.stopping) throw firstError;
+        }
+      }
+      if (!dialog) {
+        if (wrongDialog) {
+          const close = queryDeep('button,[role="button"],[aria-label],[title],[class*="close" i],[data-testid*="close" i]', wrongDialog).find(el =>
+            usable(el) && (/^(?:[×✕✖]|关闭|close)$/i.test(briefText(el) || el.getAttribute('aria-label') || el.title) ||
+              (!briefText(el) && /close/i.test(`${el.className || ''} ${el.getAttribute('data-testid') || ''}`) &&
+                el.getBoundingClientRect().width <= 48 && el.getBoundingClientRect().height <= 48)));
+          if (close) safeClick(close);
+          else (document.activeElement || wrongDialog).dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+          await waitFor(() => !findSitePublishSearch(), 2000, '无法关闭“商品发布到站点”搜索框，请手动关闭');
+        }
+        const freshEntry = await ensureChatReady({forceRefresh: true});
         safeClick(freshEntry);
         dialog = await waitFor(findDelistingDialog, 12000, '下架商品表单未弹出');
       }
@@ -767,10 +806,10 @@
 
   const CLICKABLE = 'button,a,[role="button"],[role="option"],[tabindex],li';
   const NOTICE_SELECTOR = '[role="alert"],[role="status"],[aria-live],.el-message,.ant-message-notice,[class*="Toast"],[class*="toast"],[class*="notice"],[class*="Notice"],[class*="message"]';
-  const DIALOG_SELECTOR = '[role="dialog"],.el-dialog,.ant-modal,.ant-modal-content,[class*="modal"],[class*="Modal"],[class*="dialog"],[class*="Dialog"]';
+  const DIALOG_SELECTOR = '[role="dialog"],.el-dialog,.ant-modal,.ant-modal-content,[class*="modal"],[class*="Modal"],[class*="dialog"],[class*="Dialog"],[class*="MDL_" i]';
   const OPTIONS_SELECTOR = '[role="option"],li,button,[role="button"],[class*="option"],[class*="Option"]';
   const CHAT_SELECTOR = '[data-chat],[class*="chat-panel"],[class*="ChatPanel"],[class*="chat-container"],[class*="ChatContainer"]';
-  const OWN_SURFACE = `#${ROOT_ID},#wbPanelManager,#mingyueCollectorRoot`;
+  const OWN_SURFACE = `#${ROOT_ID},#wbSitePublishRoot,#wbSitePublishWorker,#wbPanelManager,#mingyueCollectorRoot`;
 
   const REAL_TOAST_SELECTOR = '[role="alert"],[role="status"],[aria-live],.el-message,.ant-message-notice,[class*="Toast"],[class*="toast"]';
 
@@ -886,6 +925,25 @@
       if (text.includes('商品ID') && text.includes('下架原因') && text.includes('申请下架')) return node;
     }
     return null;
+  }
+
+  function findSitePublishSearch() {
+    const input = queryDeep('input').find(el => isVisible(el) &&
+      /请输入完整\s*SKC\s*ID/i.test(el.placeholder || el.getAttribute('aria-label') || ''));
+    if (!input) return null;
+    const dialog = input.closest(DIALOG_SELECTOR);
+    if (dialog && findByText('查询', {within: dialog})) return dialog;
+    let fallback = null;
+    for (let node = input.parentElement, depth = 0; node && depth < 6; node = node.parentElement, depth += 1) {
+      if (findByText('查询', {within: node})) {
+        if (queryDeep('button,[role="button"],[aria-label],[title],[class*="close" i],[data-testid*="close" i]', node).some(el =>
+          usable(el) && (/^(?:[×✕✖]|关闭|close)$/i.test(briefText(el) || el.getAttribute('aria-label') || el.title) ||
+            (!briefText(el) && /close/i.test(`${el.className || ''} ${el.getAttribute('data-testid') || ''}`) &&
+              el.getBoundingClientRect().width <= 48 && el.getBoundingClientRect().height <= 48)))) return node;
+        if (!fallback && node.getBoundingClientRect().width <= 1200) fallback = node;
+      }
+    }
+    return fallback;
   }
 
   function findIdInput(dialog) {

@@ -7,6 +7,7 @@
     extensionRootSelector:[
       "#mingyueCollectorRoot", "#temuKeywordAccelerator", "#mingyue-flow-image-viewer",
       "#temu-embedded-retail-price", "#mingyueQuickNavHost",
+      "#__batch_delisting_assistant_root__", "#wbSitePublishRoot",
       "#temuQuickNavHost", "#temu-price-review-list", "#temu-price-review-threshold",
       "#temu-price-review-threshold-sorted", "#temu-sku-review-rules", "[data-temu-price-helper]",
     ].join(","),

@@ -89,6 +89,41 @@ class ExtensionPackageTests(unittest.TestCase):
                 background = manifest['background']['scripts']
                 self.assertLess(background.index('delisting-background.js'), background.index('service-worker.js'))
 
+    def test_site_publish_scripts_match_source_in_every_package(self):
+        source = ROOT / 'browser_extension'
+        for browser, suffix in [('chrome', 'zip'), ('edge', 'zip'), ('firefox', 'xpi')]:
+            with self.subTest(browser=browser), zipfile.ZipFile(
+                    RELEASE / f'Temu-data-collector-{browser}-{VERSION}.{suffix}') as archive:
+                manifest = json.loads(archive.read('manifest.json'))
+                self.assertEqual(manifest['version'], VERSION)
+                for name in ('site-publish-background.js', 'site-publish-assistant.js',
+                             'delisting-background.js', 'delisting-assistant.js'):
+                    self.assertEqual(archive.read(name), (source / name).read_bytes())
+                scripts = next(entry['js'] for entry in manifest['content_scripts'] if 'site-publish-assistant.js' in entry['js'])
+                self.assertEqual(scripts.index('site-publish-assistant.js'), scripts.index('delisting-assistant.js') + 1)
+                background = manifest['background']['scripts']
+                self.assertEqual(background.index('site-publish-background.js'), background.index('delisting-background.js') + 1)
+                worker = archive.read('service-worker.js').decode('utf-8')
+                self.assertIn('"delisting-background.js", "site-publish-background.js"', worker)
+                self.assertIn('globalThis.wbCleanSitePublishOrphanTabs?.()', worker)
+                self.assertIn("key:'sitePublish', label:'商品批量催加站', selector:'#wbSitePublishRoot'",
+                              archive.read('workbench-panel-manager.js').decode('utf-8'))
+
+    def test_pickup_toolbox_scripts_match_source_in_every_package(self):
+        source = ROOT / 'browser_extension'
+        for browser, suffix in [('chrome', 'zip'), ('edge', 'zip'), ('firefox', 'xpi')]:
+            with self.subTest(browser=browser), zipfile.ZipFile(
+                    RELEASE / f'Temu-data-collector-{browser}-{VERSION}.{suffix}') as archive:
+                manifest = json.loads(archive.read('manifest.json'))
+                page = next(entry for entry in manifest['content_scripts'] if 'pickup/page.js' in entry['js'])
+                self.assertEqual(page['matches'], ['https://agentseller-us.temu.com/*'])
+                self.assertEqual(page['js'], ['pickup/workflow.js', 'pickup/page.js'])
+                manager = next(entry for entry in manifest['content_scripts'] if 'pickup/panel.js' in entry['js'])
+                self.assertIn('workbench-panel-manager.js', manager['js'])
+                for name in ('workflow.js', 'background.js', 'page.js', 'panel.js'):
+                    path = f'pickup/{name}'
+                    self.assertEqual(archive.read(path), (source / path).read_bytes())
+
     def test_firefox_package_uses_scripts_and_contains_fix(self):
         path = RELEASE / f'Temu-data-collector-firefox-{VERSION}.xpi'
         self.assertTrue(path.is_file(), path)

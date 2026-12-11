@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "明月工作台",
-  "version": "0.31.4",
+  "version": "0.33.0",
   "description": "明月工作台助手：工作台版本与打开/强制重启、护眼色调实时调试、静默经营数据同步与红点巡检。",
   "icons": {
     "48": "icon-48.png",
@@ -35,6 +35,9 @@
       "traffic/rules.js",
       "traffic-background.js",
       "delisting-background.js",
+      "site-publish-background.js",
+      "pickup/workflow.js",
+      "pickup/background.js",
       "workbench-config.js",
       "workbench-sync.js",
       "collector-engine.js",
@@ -94,12 +97,14 @@
         "content.js",
         "workbench-panel-drag.js",
         "workbench-panel-manager.js",
+        "pickup/panel.js",
         "workbench-daily.js",
         "activity-evidence.js",
         "activity-enrollment.js",
         "price-window.js",
         "price-review.js",
         "delisting-assistant.js",
+        "site-publish-assistant.js",
         "promotion-audit.js",
         "flow-gallery.js",
         "local-flow-tools.js",
@@ -108,6 +113,11 @@
         "quick-nav.js",
         "sidepanel.js"
       ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://agentseller-us.temu.com/*"],
+      "js": ["pickup/workflow.js", "pickup/page.js"],
       "run_at": "document_idle"
     },
     {

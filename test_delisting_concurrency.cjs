@@ -23,7 +23,7 @@ function event() {
 }
 
 function coordinator({origin = US, saved = {}, extraTabs = [], cookieStoreId} = {}) {
-  const tabs = new Map([[1, {id: 1, url: origin + '/goods/list', windowId: 7, cookieStoreId}],
+  const tabs = new Map([[1, {id: 1, url: origin + (origin === US ? '/main/flux-analysis' : '/goods/list'), windowId: 7, cookieStoreId}],
     ...extraTabs.map(tab => [tab.id, tab])]);
   const removed = new Set();
   const broadcasts = [];
@@ -33,6 +33,7 @@ function coordinator({origin = US, saved = {}, extraTabs = [], cookieStoreId} = 
   const updated = event();
   let offset = 0;
   let mallId = '12345';
+  let serviceMall;
   let nextId = 100;
   function addTab(options, windowId) {
     const tab = {id: nextId++, url: options.url, windowId, cookieStoreId: options.cookieStoreId};
@@ -51,7 +52,10 @@ function coordinator({origin = US, saved = {}, extraTabs = [], cookieStoreId} = 
       get: async keys => structuredClone(Object.fromEntries(keys.map(key => [key, saved[key]]))),
       set: async changes => Object.assign(saved, structuredClone(changes))
     }},
-    cookies: {get: async () => ({value: mallId})},
+    cookies: {get: async ({url}) => {
+      const value = new URL(url).origin === GLOBAL && serviceMall !== undefined ? serviceMall : mallId;
+      return value ? {value} : null;
+    }},
     tabs: {
       onRemoved: closed, onUpdated: updated,
       get: async id => {
@@ -89,11 +93,11 @@ function coordinator({origin = US, saved = {}, extraTabs = [], cookieStoreId} = 
       response => resolve(structuredClone(response)));
     if (!accepted.includes(true)) reject(Error('message was not accepted: ' + type));
   });
-  async function start(ids, config = {}) {
-    const requested = await send(1, 'DELISTING_PREVIEW', {ids});
+  async function start(ids, config = {}, dryRun = false) {
+    const requested = await send(1, 'DELISTING_PREVIEW', {ids, dryRun});
     assert.equal(requested.ok, true);
     const session = await send(1, 'DELISTING_START',
-      {ids: requested.ids, mallId: requested.mallId, config: {...SETTINGS, ...config}, screen: {width: 1800, height: 800}});
+      {ids: requested.ids, mallId: requested.mallId, dryRun, config: {...SETTINGS, ...config}, screen: {width: 1800, height: 800}});
     assert.equal(session.ok, true);
     const call = (tabId, name, payload) => send(tabId, 'DELISTING_' + name, {
       runId: session.runId, workerInstance: 'worker-' + tabId, ...payload
@@ -101,7 +105,7 @@ function coordinator({origin = US, saved = {}, extraTabs = [], cookieStoreId} = 
     return {session, call};
   }
   return {saved, tabs, opened, removed, broadcasts, send, start, removeTab,
-    advance: ms => { offset += ms; }, setMall: mall => { mallId = mall; },
+    advance: ms => { offset += ms; }, setMall: mall => { mallId = mall; }, setServiceMall: mall => { serviceMall = mall; },
     sweep: scope.wbCleanDelistingOrphanTabs};
 }
 
@@ -201,7 +205,7 @@ test('closing a worker reclaims only its pre-apply assignment and restart sweeps
 });
 
 test('one remaining ID stays in the source page and a changed shop cannot cross the apply gate', async () => {
-  const app = coordinator();
+  const app = coordinator({origin: GLOBAL});
   const {call, session} = await app.start(['1234']);
   assert.equal(session.single, true);
   assert.equal(app.opened.length, 0);
@@ -241,8 +245,14 @@ test('tiled windows take the source Firefox cookie store and preserve windows wi
 });
 
 const fixtureHtml = `<!doctype html><html><body>
+  <aside class="sidebar"><button id="sidebar">客服中心</button><button id="sidebar-exact">客服</button></aside>
+  <header><button id="header-service">客服</button></header>
+  <button id="contact" hidden>联系官方客服</button>
   <div id="decoy"><button>亏损下架</button><button>SKU ID</button><button id="wrong">申请下架</button></div>
-  <div data-chat><button id="entry">发商品</button><button>发送</button></div>
+  <div data-chat><button id="entry">发商品</button><textarea placeholder="请输入消息"></textarea><button id="send">发送</button></div>
+  <section id="wrong-dialog" role="dialog" hidden><button id="close-search" aria-label="关闭">×</button>
+    <input placeholder="请输入完整SKC ID"><button>查询</button>
+  </section>
   <section id="form" role="dialog" hidden>
     <h2>发送下架商品信息</h2>
     <div><label>商品ID</label><button role="combobox" aria-controls="types" id="type">SKC ID</button></div>
@@ -258,7 +268,7 @@ const fixtureHtml = `<!doctype html><html><body>
   <div id="toast" role="alert" hidden></div><div id="large-list"></div>
 </body></html>`;
 
-async function fixture(browser, app, tabId, {hidden = false, shadow = false} = {}) {
+async function fixture(browser, app, tabId, {hidden = false, shadow = false, crossSiteChat = false} = {}) {
   const context = await browser.newContext();
   const page = await context.newPage();
   const url = app.tabs.get(tabId).url;
@@ -270,7 +280,7 @@ async function fixture(browser, app, tabId, {hidden = false, shadow = false} = {
     return app.send(tabId, type, payload);
   });
   await page.goto(url);
-  await page.evaluate(({hidden, shadow}) => {
+  await page.evaluate(({hidden, shadow, crossSiteChat}) => {
     window.chrome = {runtime: {id: 'test-extension', sendMessage: message => {
       window.fixture.sends.push(message);
       return window.delistingMessage(message);
@@ -288,6 +298,25 @@ async function fixture(browser, app, tabId, {hidden = false, shadow = false} = {
     get('large-list').innerHTML = clutter;
     const form = get('form');
     get('entry').onclick = () => { form.hidden = false; };
+    if (crossSiteChat) {
+      const chat = document.querySelector('[data-chat]');
+      chat.hidden = true;
+      window.fixture.chatSteps = [];
+      for (const sidebar of ['sidebar', 'sidebar-exact']) {
+        get(sidebar).onclick = () => window.fixture.chatSteps.push('sidebar');
+      }
+      get('header-service').onclick = () => { window.fixture.chatSteps.push('header'); get('contact').hidden = false; };
+      get('contact').onclick = () => { window.fixture.chatSteps.push('contact'); get('contact').hidden = true; chat.hidden = false; };
+      get('entry').onclick = () => { window.fixture.chatSteps.push('old-link'); get('wrong-dialog').hidden = false; };
+      get('close-search').onclick = () => { window.fixture.chatSteps.push('close-search'); get('wrong-dialog').hidden = true; };
+      get('send').onclick = () => {
+        window.fixture.chatSteps.push(chat.querySelector('textarea').value);
+        const fresh = document.createElement('button');
+        fresh.textContent = '发商品';
+        fresh.onclick = () => { window.fixture.chatSteps.push('new-link'); form.hidden = false; };
+        chat.append(fresh);
+      };
+    }
     get('wrong').onclick = () => { window.fixture.decoys++; };
     for (const [trigger, portal] of [['type', 'types'], ['reason', 'reasons']]) {
       const dropdown = get(trigger);
@@ -322,7 +351,7 @@ async function fixture(browser, app, tabId, {hidden = false, shadow = false} = {
       host.attachShadow({mode: 'open'}).append(form);
       document.body.append(host);
     }
-  }, {hidden, shadow});
+  }, {hidden, shadow, crossSiteChat});
   await page.addScriptTag({content: assistant});
   return {page, close: () => context.close()};
 }
@@ -333,7 +362,7 @@ test('DOM fixture fills only the first ID in dry-run and finds local portal choi
     headless: true
   });
   try {
-    const app = coordinator();
+    const app = coordinator({origin: GLOBAL});
     const {page} = await fixture(browser, app, 1, {shadow: true});
     await page.evaluate(() => {
       window.confirm = () => true;
@@ -553,6 +582,93 @@ test('worker ignores chat-history noise, recovers expired 发商品 links when c
     assert(out.refreshed >= 1);
     assert((await call(1, 'STATUS')).status.completed >= 1);
     await context.close();
+  } finally {
+    await browser.close();
+  }
+});
+
+test('US flux analysis launches 3 or 1 global workers; only the US owner may control them', async () => {
+  for (const concurrency of [3, 1]) {
+    const app = coordinator();
+    assert.equal(app.tabs.get(1).url, US + '/main/flux-analysis');
+    const {session, call} = await app.start(['8111', '8222', '8333'], {concurrency});
+    assert.equal(session.single, false);
+    assert.equal(app.opened.length, concurrency);
+    for (const [index, {tab}] of app.opened.entries()) {
+      const url = new URL(tab.url);
+      assert.equal(url.origin + url.pathname, GLOBAL + '/goods/list');
+      assert.equal(url.searchParams.get('wb_delist_worker'), String(index + 1));
+      assert.equal(url.searchParams.get('wb_delist_run'), session.runId);
+      assert.equal((await call(tab.id, 'STATUS')).ok, false);
+      assert.equal((await call(tab.id, 'WORKER_REGISTER')).ok, true);
+    }
+    assert.equal((await call(1, 'CONTROL', {action: 'stop'})).status.done, true);
+  }
+});
+
+test('US preview and start reject a missing or different global shop; history-only preview still works', async () => {
+  for (const [serviceMall, error] of [['', /尚未登录 Temu 全球站/], ['99999', /不是同一家店铺/]]) {
+    const app = coordinator();
+    app.setServiceMall(serviceMall);
+    const payload = {ids: ['8111'], mallId: '12345', config: SETTINGS};
+    assert.match((await app.send(1, 'DELISTING_PREVIEW', payload)).error, error);
+    assert.match((await app.send(1, 'DELISTING_START', {...payload, dryRun: true})).error, error);
+    assert.deepEqual((await app.send(1, 'DELISTING_PREVIEW', {...payload, historyOnly: true})).ids, ['8111']);
+    assert.equal(app.opened.length, 0);
+  }
+});
+
+test('Chrome worker chooses top service and closes the historical site-publish search before applying', async () => {
+  const browser = await chromium.launch({
+    executablePath: process.env.WORKBENCH_TEST_CHROME || path.resolve('runtime/gpt-chrome/chrome-win64/chrome.exe'),
+    headless: true
+  });
+  try {
+    const app = coordinator();
+    const {call} = await app.start(['8111'], {concurrency: 1});
+    const {page} = await fixture(browser, app, app.opened[0].tab.id, {crossSiteChat: true});
+    await page.waitForFunction(() => window.fixture.sends.some(message => message.type === 'DELISTING_WORKER_REPORT'));
+    const result = await page.evaluate(() => window.fixture);
+    assert.deepEqual(result.chatSteps, ['header', 'contact', 'old-link', 'close-search', '商品下架', 'new-link']);
+    assert.deepEqual(result.applied.map(item => item.id), ['8111']);
+    assert.equal(result.confirmed, 1);
+    assert.equal((await call(1, 'STATUS')).status.completed, 1);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('Chrome US dry run opens one global worker and keeps its filled form open without a submission lock', async () => {
+  const browser = await chromium.launch({
+    executablePath: process.env.WORKBENCH_TEST_CHROME || path.resolve('runtime/gpt-chrome/chrome-win64/chrome.exe'),
+    headless: true
+  });
+  try {
+    const app = coordinator();
+    const {page: owner} = await fixture(browser, app, 1);
+    await owner.evaluate(() => {
+      window.confirm = () => true;
+      document.getElementById('bda-ids').value = '8111\n8222';
+      document.getElementById('bda-id-type').value = 'SKU ID';
+      document.getElementById('bda-reason').value = '亏损下架';
+      document.querySelector('[data-act="start"]').click();
+    });
+    await owner.waitForFunction(() => window.fixture.sends.some(message => message.type === 'DELISTING_START'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.opened.length, 1);
+    const {tab} = app.opened[0];
+    assert.equal(new URL(tab.url).origin, GLOBAL);
+    const {page} = await fixture(browser, app, tab.id);
+    await page.waitForFunction(() => document.querySelector('#__batch_delisting_assistant_worker__').textContent.includes('演练完成'));
+    assert.equal(await page.locator('#idInput').inputValue(), '8111');
+    assert.equal(await page.locator('#form').isVisible(), true);
+    assert.deepEqual(await page.evaluate(() => window.fixture.applied), []);
+    assert(!app.removed.has(tab.id));
+    assert.equal(app.saved[PENDING], undefined);
+    assert.deepEqual(app.saved[HISTORY] || [], []);
+    tab.url = page.url();
+    await app.sweep();
+    assert(!app.removed.has(tab.id));
   } finally {
     await browser.close();
   }

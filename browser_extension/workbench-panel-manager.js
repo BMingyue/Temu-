@@ -16,6 +16,8 @@
     {key:'flow', label:'流量页本地工具', selector:'#workbench-flow-tools'},
     {key:'traffic', label:'流量加速助手', selector:'[data-traffic-assistant]'},
     {key:'delisting', label:'商品批量下架', selector:'#__batch_delisting_assistant_root__'},
+    {key:'sitePublish', label:'商品批量催加站', selector:'#wbSitePublishRoot'},
+    {key:'pickup', label:'催揽收助手', selector:'#wbPickupAssistant'},
   ];
   const DEFAULTS = Object.fromEntries(PANELS.map((panel) => [panel.key, false]));
   DEFAULTS.priceReview = null;

@@ -1,7 +1,7 @@
 // Chrome loads this file as a service worker and needs the imports below.
 // Firefox loads the same dependency list as background scripts from the manifest;
 // importScripts is unavailable in that document context, so guard the call.
-if (typeof importScripts === "function") importScripts("traffic/rules.js", "traffic-background.js", "delisting-background.js", "workbench-config.js", "workbench-sync.js", "collector-engine.js", "workbench-auto.js", "product-status-sync.js", "workbench-daily-audit.js", "sidebar-alerts.js", "extension-features.js");
+if (typeof importScripts === "function") importScripts("traffic/rules.js", "traffic-background.js", "delisting-background.js", "site-publish-background.js", "pickup/workflow.js", "pickup/background.js", "workbench-config.js", "workbench-sync.js", "collector-engine.js", "workbench-auto.js", "product-status-sync.js", "workbench-daily-audit.js", "sidebar-alerts.js", "extension-features.js");
 
 // Reattach only the local UI bridge after extension reload. Existing workbench
 // tabs retain their UI state; no seller tab, collector or traffic task is run.
@@ -15,7 +15,7 @@ async function wbReconnectLocalWebBridges() {
   return {attempted:targets.length,connected:results.filter(result => result.status === "fulfilled").length};
 }
 async function wbCleanOrphanHelperTabs() {
-  await Promise.allSettled([globalThis.wbCleanSilentOrphanTabs?.(),globalThis.wbCleanTrafficOrphanTabs?.(),globalThis.wbCleanDelistingOrphanTabs?.()]);
+  await Promise.allSettled([globalThis.wbCleanSilentOrphanTabs?.(),globalThis.wbCleanTrafficOrphanTabs?.(),globalThis.wbCleanDelistingOrphanTabs?.(),globalThis.wbCleanSitePublishOrphanTabs?.()]);
   if (typeof chrome.tabs?.query !== "function") return;
   try {
     const tabs = await chrome.tabs.query({url:["https://agentseller-us.temu.com/*","https://agentseller.temu.com/*","https://ads.temu.com/*"]});
@@ -32,6 +32,7 @@ async function wbRecoverCollectorOnStartup() {
 }
 wbReconnectLocalWebBridges().catch(() => {});
 if (globalThis.wbCleanSilentOrphanTabs || globalThis.wbCleanTrafficOrphanTabs || globalThis.wbCleanDelistingOrphanTabs ||
+    globalThis.wbCleanSitePublishOrphanTabs ||
     globalThis.wbRecoverInterruptedCommand) void wbRecoverCollectorOnStartup();
 chrome.runtime.onStartup?.addListener(() => {
   wbReconnectLocalWebBridges().catch(() => {});
