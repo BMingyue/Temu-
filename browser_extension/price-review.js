@@ -286,7 +286,7 @@
 
   const HEADERS = {
     spec:['SKU属性集', 'SKU规格', '规格'], site:['站点'], count:['改价次数'],
-    original:['原申报价格'], platform:['调整后申报价格'], action:['操作'], price:['新申报价格'],
+    original:['原申报价格'], platform:['调整后申报价格', '调整后价格方案'], action:['操作'], price:['新申报价格'],
     sku:['SKUID', 'SKU编号']
   };
   const REQUIRED = ['spec','site','count','original','platform','action','price'];
@@ -382,8 +382,8 @@
       return text(cell);
     });
     const keys = labels.map(label => Object.entries(HEADERS).find(([, aliases]) => aliases.includes(headerKey(label)))?.[0] || '');
-    // Real Temu price-review drawers have two "操作" columns: the review-action dropdown
-    // situated between 调整后申报价格 (platform) and 新申报价格 (price), plus a trailing row-action column.
+    // The review 操作 sits between 调整后价格方案 (formerly 调整后申报价格) and 新申报价格.
+    // Both platform labels map to one required key, so a table containing both is rejected below.
     const actionIndices = keys.reduce((list, value, index) => (value === 'action' ? [...list, index] : list), []);
     if (actionIndices.length > 1) {
       const platformIndex = keys.indexOf('platform');

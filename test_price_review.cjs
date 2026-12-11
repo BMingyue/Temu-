@@ -601,13 +601,17 @@ async function withBatchPage(products, callback, bridge, {splitList, nestedDialo
           products.map(item => `<tr ${splitList === 'keyed' ? `data-key="${item.skc}"` : ''}>${triggerCell(item)}</tr>`).join('');
       }
       function renderDrawer() {
+        submit.textContent = `全部提交(${current.rows.length}项)`;
+        if (current.drawerHtml) {
+          content.innerHTML = current.drawerHtml;
+          return;
+        }
         const labels = ['SKU属性集','站点','改价次数','原申报价格','调整后申报价格','操作','新申报价格',
           current.extraLabel || '同类商品信息参考'];
         content.innerHTML = `${current.drawerSkcHtml ?? `<p>SKC: ${current.skc}</p>`}<table><thead><tr>${labels.map(label => '<th>' + label + '</th>').join('')}</tr></thead>
           <tbody>${current.rows.map(row => `<tr><td>${row.spec}</td><td>${row.site || '美国站'}</td>
             <td>${row.adjustCount ?? '2'}</td><td>${row.original ?? '75.00'}</td><td>${row.platform ?? '49.00'}</td>
             <td>${native}</td><td><input data-price disabled></td><td>${row.extra || ''}</td></tr>`).join('')}</tbody></table>`;
-        submit.textContent = `全部提交(${current.rows.length}项)`;
       }
       function error(label) {
         notice.textContent = label;
@@ -757,6 +761,105 @@ async function withBatchPage(products, callback, bridge, {splitList, nestedDialo
 
 const waitBatchText = (page, text, timeout = 12000) => page.locator(batchButton('status')).getByText(text).waitFor({timeout});
 const finishBatch = page => waitBatchText(page, '当页核价已完成。');
+
+test('browser reads the 13-column 调整后价格方案 drawer and verifies manual and batch fills', batchBrowser, async () => {
+  const skc = '582594385316';
+  const rows = [
+    {spec:'60*80in-法兰绒', id:'730000000470', original:'120.00'},
+    {spec:'50*60in-法兰绒', id:'730000000471', original:'110.00'},
+  ];
+  const labels = ['<input type="checkbox">','SKC信息(2)','SKU属性集','站点','可调价提效','改价次数',
+    '原申报价格(CNY)','调整后价格方案(CNY)','操作','新申报价格(CNY)','同类商品信息参考','商品备注','操作'];
+  const drawerHtml = `<table><thead><tr>${labels.map(label => `<th>${label}</th>`).join('')}</tr></thead></table>
+    <table><tbody>${rows.map(row => `<tr>
+      <td><input type="checkbox"></td><td><div>法兰绒盖毯</div>SKC:<br>${skc}<br>SKC货号:</td><td>${row.spec}<br>SKU货号:</td>
+      <td>美国站</td><td>-</td><td>1</td><td>¥${row.original}</td><td>¥94.01</td>
+      <td><div data-testid="beast-core-select"><div data-testid="beast-core-select-selector" class="ST_box">
+        <input readonly value="申请调整更新申报价格"></div></div></td>
+      <td>¥<input data-price disabled value="94.01"></td><td>参考内容甲</td><td>测试备注乙 ${row.id}</td><td><button>查看详情</button></td>
+    </tr>`).join('')}</tbody></table>`;
+  const item = batchProduct(47,{skc, rows, drawerHtml, title:'法兰绒盖毯', category:'小盖毯、午休毯'});
+  const testPreset = {...blanketPreset, config:{...blanketPreset.config, size_prices:{
+    ...blanketPreset.config.size_prices, '60×80in':{floor:'95.00',activity_price:'107.00'},
+  }}};
+  await withBatchPage([item], async ({page, records, readTimeline}) => {
+    await page.evaluate(labels => {
+      const menu = document.createElement('ul');
+      menu.hidden = true;
+      menu.innerHTML = labels.map(label => `<li role="option">${label}</li>`).join('');
+      document.body.append(menu);
+      let selectedRow;
+      document.querySelector('#drawer-content').addEventListener('click', event => {
+        if (!event.target.closest('[data-testid="beast-core-select"]')) return;
+        selectedRow = event.target.closest('tr');
+        menu.hidden = false;
+      });
+      menu.onclick = event => {
+        const label = event.target.textContent;
+        selectedRow.querySelector('input[readonly]').value = label;
+        selectedRow.querySelector('[data-price]').disabled = label !== '重新调整报价';
+        menu.hidden = true;
+      };
+    }, choices);
+    await page.addScriptTag({content:'window.module={exports:{}};\n' + source +
+      '\nwindow.reviewKit=window.module.exports; delete window.module;'});
+    await page.locator('[data-open]').click();
+    await page.getByRole('button',{name:'全部提交(2项)',exact:true}).waitFor();
+    const inspected = await page.evaluate(() => {
+      const root = document.querySelector('#drawer');
+      const result = window.reviewKit.inspectDrawerFromRoot(root);
+      return {
+        skc:result.skc,
+        rows:result.rows.map(row => ({
+          spec:row.spec, site:row.site, count:row.adjustCount, original:row.originalCents, platform:row.platformCents,
+          actionIndex:row.actionCell.cellIndex, priceIndex:row.priceCell.cellIndex,
+          action:row.selectedAction, price:row.enteredPriceCents,
+        })),
+        diagnostic:window.reviewKit.drawerDiagnostic(root),
+      };
+    });
+    assert.equal(inspected.skc, skc);
+    assert.deepEqual(inspected.rows, rows.map(row => ({
+      spec:row.spec, site:'美国站', count:'1', original:Number(row.original) * 100, platform:9401,
+      actionIndex:8, priceIndex:9, action:'accept', price:9401,
+    })));
+    assert.deepEqual(inspected.diagnostic.tables, [
+      {visible:true, headers:['附加列','附加列','SKU属性集','站点','附加列','改价次数','原申报价格','调整后价格方案',
+        '操作','新申报价格','附加列','附加列','操作'], bodyRows:0, controls:['input']},
+      {visible:true, headers:[], bodyRows:2, controls:['input']},
+    ]);
+    assert.doesNotMatch(JSON.stringify(inspected.diagnostic),
+      /582594385316|73000000047[01]|60\*80|50\*60|法兰绒|美国站|120\.00|110\.00|94\.01|参考内容甲|测试备注乙/);
+    const ambiguous = await page.evaluate(() => {
+      const root = document.querySelector('#drawer').cloneNode(true);
+      root.querySelector('thead tr').cells[10].textContent = '调整后申报价格(CNY)';
+      try {
+        window.reviewKit.inspectDrawerFromRoot(root,{visible:() => true});
+        return '';
+      } catch (error) { return error.message; }
+    });
+    assert.match(ambiguous,/尚未识别核价表头/);
+    await page.getByRole('button',{name:'一键自动填入弹窗',exact:true}).click();
+    await page.locator('#wbPriceReview output').getByText(/已核验 2 行/).waitFor();
+    assert.deepEqual(await page.locator('#drawer tbody tr').evaluateAll(trs => trs.map(tr =>
+      [tr.querySelector('input[readonly]').value,tr.querySelector('[data-price]').value])), [
+      ['重新调整报价','115.00'], ['申请调整更新申报价格','94.01'],
+    ]);
+    assert.equal(records().length,0);
+    await page.locator('#cancel').click();
+    await page.locator('#wbPriceReview').waitFor({state:'hidden'});
+    await page.locator(batchButton('start')).click();
+    await finishBatch(page);
+    assert.equal(records().length,1);
+    const record = records()[0].body;
+    assert.equal(record.skc_id, skc);
+    assert.deepEqual(record.rows.map(row => [row.selectedAction,row.enteredPriceCents]), [
+      ['requote',11500], ['accept',9401],
+    ]);
+    assert.equal((await readTimeline()).filter(event => event.event === 'submit-click').length,1);
+  }, message => message.type === 'WORKBENCH_PRICE_REVIEW_PRESETS' ?
+    {ok:true,mall_id:'111',price_presets:[testPreset],active_preset:testPreset.name} : undefined);
+});
 
 test('browser batches shirts, blankets and doormats by category and leaves an unknown sculpture untouched',
   batchBrowser, async () => {
