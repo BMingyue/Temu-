@@ -183,6 +183,106 @@ async function mock(route) {
   return json({});
 }
 
+async function checkTempleLayout(chronicle, mobile) {
+  const geometry = await chronicle.evaluate(list => {
+    const dialog = list.closest('dialog');
+    const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+    const stages = ['radiant', 'phoenix', 'dragon_phoenix'].map(name => {
+      const item = list.querySelector('[data-milestone-temple="' + name + '"]');
+      const stage = item.querySelector('.tracking-milestone-stage').getBoundingClientRect();
+      const image = item.querySelector('.tracking-milestone-temple');
+      const art = image.getBoundingClientRect();
+      // Compare the painted marble, excluding transparent padding and CSS shadows.
+      const canvas = document.createElement('canvas');
+      canvas.width = image.naturalWidth;
+      canvas.height = image.naturalHeight;
+      const context = canvas.getContext('2d');
+      context.drawImage(image, 0, 0);
+      const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+      let left = canvas.width, right = 0, bottom = 0;
+      for (let y = Math.floor(canvas.height * .83); y < canvas.height; y++) {
+        for (let x = 0; x < canvas.width; x++) {
+          if (pixels[(y * canvas.width + x) * 4 + 3] <= 72) continue;
+          left = Math.min(left, x);
+          right = Math.max(right, x + 1);
+          bottom = y + 1;
+        }
+      }
+      return {
+        width: stage.width / rem, height: stage.height / rem,
+        baseWidth: (right - left) * art.width / canvas.width,
+        baseline: art.top + bottom * art.height / canvas.height - stage.bottom,
+        headroom: art.top - list.getBoundingClientRect().top,
+        clearance: item.querySelector('.tracking-milestone-plaque').getBoundingClientRect().left - art.right,
+        nodeWidth: item.getBoundingClientRect().width / rem,
+      };
+    });
+    return {
+      stages, dialogOverflow: dialog.scrollWidth - dialog.clientWidth,
+      listOverflow: list.scrollWidth - list.clientWidth,
+    };
+  });
+  assert.ok(geometry.dialogOverflow <= 1, JSON.stringify(geometry));
+  if (mobile) assert.ok(geometry.listOverflow <= 1, JSON.stringify(geometry));
+  const [standard] = geometry.stages;
+  for (const stage of geometry.stages) {
+    assert.ok(Math.abs(stage.width - (mobile ? 6.1 : 9.25)) < .01);
+    assert.ok(Math.abs(stage.height - (mobile ? 6 : 9.1)) < .01);
+    assert.ok(stage.headroom > 0 && (mobile ? stage.clearance >= 0 : stage.nodeWidth >= 11.59));
+    assert.ok(stage.baseWidth > 0 && Math.abs(stage.baseWidth - standard.baseWidth) < 1, JSON.stringify(geometry));
+    assert.ok(Math.abs(stage.baseline - standard.baseline) < 1, JSON.stringify(geometry));
+  }
+}
+
+async function checkFlight(chronicle) {
+  const result = await chronicle.evaluate(list => {
+    const solo = list.querySelector('[data-milestone-kind="daily_50"] .temple-flight');
+    const pair = list.querySelector('[data-milestone-kind="daily_100"] .temple-art');
+    const animations = [...solo.getAnimations({subtree: true}), ...pair.getAnimations({subtree: true})];
+    const times = animations.map(animation => animation.currentTime);
+    // The WebPs have large transparent margins. Project the top corners of
+    // each painted wing through the nested pivot transforms into stage space.
+    const wings = [
+      [solo.querySelector('.temple-phoenix-wing-left'), 146, 253, 43],
+      [solo.querySelector('.temple-phoenix-wing-right'), 245, 339, 80],
+      [pair.querySelector('.temple-phoenix-wing'), 288, 374, 31],
+    ];
+    const positions = [];
+    let clearance = Infinity;
+    let singing = 0;
+    for (let ms = 0; ms < 6000; ms += 100) {
+      for (const animation of animations) animation.currentTime = ms;
+      positions.push(solo.getBoundingClientRect().left);
+      const rings = solo.querySelectorAll('.temple-song-ring');
+      singing = Math.max(singing, [...rings].filter(ring => Number(getComputedStyle(ring).opacity) > .1).length);
+      for (const [wing, left, right, top] of wings) {
+        const art = wing.closest('.temple-art');
+        const rect = art.getBoundingClientRect();
+        const stage = art.parentElement;
+        const clipTop = stage.getBoundingClientRect().top - parseFloat(getComputedStyle(stage).overflowClipMargin);
+        const ceiling = Math.max(clipTop, list.getBoundingClientRect().top);
+        let matrix = new DOMMatrix();
+        for (let node = wing; node !== art; node = node.parentElement) {
+          const style = getComputedStyle(node);
+          if (style.transform === 'none') continue;
+          const [x, y] = style.transformOrigin.split(' ').map(parseFloat);
+          // The independent translate on the outer flight is horizontal only.
+          const pivot = new DOMMatrix().translate(x, y).multiply(new DOMMatrix(style.transform)).translate(-x, -y);
+          matrix.preMultiplySelf(pivot);
+        }
+        for (const x of [left, right]) {
+          const point = matrix.transformPoint({x: x * rect.width / 420, y: top * rect.height / 406});
+          clearance = Math.min(clearance, rect.top + point.y - ceiling);
+        }
+      }
+    }
+    animations.forEach((animation, index) => { animation.currentTime = times[index]; });
+    return {clearance, singing, travel: (Math.max(...positions) - Math.min(...positions)) / solo.clientWidth};
+  });
+  assert.ok(result.clearance > 0 && result.singing === 3 && result.travel > .15, JSON.stringify(result));
+  console.log('巡游全周期采样，翼尖顶部最小余量 ' + result.clearance.toFixed(1) + 'px，三道凤鸣同时可见。');
+}
+
 async function checkTempleMotion(page, chronicle, matte) {
   const dragon = chronicle.locator('[data-milestone-kind="daily_100"]');
   const waves = chronicle.locator('canvas[data-wave]');
@@ -216,19 +316,26 @@ async function checkTempleMotion(page, chronicle, matte) {
       };
     });
     const next = () => new Promise(resolve => requestAnimationFrame(resolve));
-    const start = await next();
-    paints.fill(0);
-    let end = start;
-    let count = 0;
-    while (end - start < 1000) {
-      end = await next();
-      count++;
-    }
+    // Report startup separately so a slow first composite or canvas readback
+    // does not mask drift during continuous playback on high-refresh displays.
+    const sample = async duration => {
+      const start = await next();
+      paints.fill(0);
+      let end = start;
+      let count = 0;
+      while (end - start < duration) {
+        end = await next();
+        count++;
+      }
+      const seconds = (end - start) / 1000;
+      return {fps: Math.round(count / seconds), rates: paints.map(value => Math.round(value / seconds))};
+    };
+    const startup = await sample(1000);
+    const steady = await sample(3000);
     contexts.forEach(context => { delete context.clearRect; });
     return {
-      paints,
+      startup, steady,
       ratio: window.devicePixelRatio,
-      fps: Math.round(count * 1000 / (end - start)),
       visible: list.querySelectorAll('canvas[data-ready]').length,
       changed: canvases.map((canvas, index) => {
         const pixels = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
@@ -240,11 +347,32 @@ async function checkTempleMotion(page, chronicle, matte) {
     };
   }, active);
   assert.deepEqual(frames.changed, [true, true, true, true]);
-  console.log(`天坛动效采样：DPR ${frames.ratio}，${frames.visible} 个可见画布，浏览器 RAF 约 ${frames.fps} 帧/秒，烟、朱凤尾、龙、彩凤尾各绘制 ${frames.paints.join('/')} 次。`);
-  if (process.env.TEMPLE_UI_SCREENSHOT_DIR) {
-    await mkdir(process.env.TEMPLE_UI_SCREENSHOT_DIR, {recursive: true});
-    await chronicle.screenshot({path: join(process.env.TEMPLE_UI_SCREENSHOT_DIR, 'temple-motion.png')});
+  assert.ok(frames.startup.rates.every(rate => rate > 0 && rate <= 62), JSON.stringify(frames));
+  assert.ok(frames.steady.rates.every(rate => rate > 0 && rate <= 61 && rate >= Math.min(60, frames.steady.fps) - 2),
+    JSON.stringify(frames));
+  console.log(`天坛动效采样：DPR ${frames.ratio}，${frames.visible} 个可见画布，浏览器 RAF 约 ${frames.steady.fps} 帧/秒，`
+    + `烟、朱凤尾、龙、彩凤尾首秒 ${frames.startup.rates.join('/')} 次，随后 3 秒平均 ${frames.steady.rates.join('/')} 次/秒。`);
+  const evidence = process.env.TEMPLE_UI_SCREENSHOT_DIR;
+  if (evidence) await mkdir(evidence, {recursive: true});
+  await checkFlight(chronicle);
+  const originalPreset = await page.locator('html').getAttribute('data-mingyue-preset');
+  const setPreset = preset => page.evaluate(value => {
+    document.documentElement.dataset.mingyuePreset = value;
+  }, preset);
+  const presets = ['celadon-soft', 'parchment-warm', 'moon-ivory', 'ink-night'];
+  for (const preset of presets) {
+    await setPreset(preset);
+    await checkTempleLayout(chronicle, false);
+    assert.deepEqual(await matte(), []);
+    if (evidence && (preset === 'celadon-soft' || preset === 'ink-night')) {
+      if (preset === 'ink-night') {
+        await page.waitForFunction(() => [...document.querySelectorAll('[data-milestone-kind="daily_50"] .temple-song-ring')]
+          .every(ring => Number(getComputedStyle(ring).opacity) > .25));
+      }
+      await page.screenshot({path: join(evidence, 'temple-' + preset + '.png')});
+    }
   }
+  await setPreset(originalPreset);
   assert.deepEqual(await matte(), []);
   const celebrate = dragon.getByRole('button', {name: '龙凤齐鸣，点亮瑞光'});
   for (const key of ['Enter', 'Space', 'click']) {
@@ -266,13 +394,22 @@ async function checkTempleMotion(page, chronicle, matte) {
   await dragon.locator('canvas[data-wave="dragon"][data-ready]').waitFor();
   await chronicle.evaluate(list => { list.scrollLeft = 0; });
   await dragon.locator('canvas').first().waitFor({state: 'detached'});
+  assert.ok(await dragon.evaluate(node => node.getAnimations({subtree: true})
+    .every(animation => animation.playState !== 'running')));
+  await page.mouse.move(1, 1);
+  await celebrate.blur();
   await page.setViewportSize({width: 375, height: 850});
   await dragon.evaluate(node => node.scrollIntoView({block: 'center', behavior: 'instant'}));
   await dragon.locator('canvas[data-wave="dragon"][data-ready]').waitFor();
-  assert.ok(await chronicle.evaluate(list => list.scrollWidth <= list.clientWidth + 1));
-  if (process.env.TEMPLE_UI_SCREENSHOT_DIR) {
-    await page.screenshot({path: join(process.env.TEMPLE_UI_SCREENSHOT_DIR, 'temple-mobile.png')});
+  await chronicle.locator('[data-milestone-kind="daily_50"] canvas[data-ready]').waitFor();
+  await checkFlight(chronicle);
+  for (const preset of presets) {
+    await setPreset(preset);
+    await checkTempleLayout(chronicle, true);
+    assert.deepEqual(await matte(), []);
   }
+  if (evidence) await page.screenshot({path: join(evidence, 'temple-mobile.png')});
+  await setPreset(originalPreset);
   await page.emulateMedia({reducedMotion: 'reduce'});
   await checkStatic();
   await page.setViewportSize({width: 1460, height: 960});
@@ -557,6 +694,13 @@ async function run() {
     await button(row('5104'), '全程监控').click();
     await dialog.getByText('首次破零出单', {exact: true}).waitFor();
     await assertChronicle();
+    assert.equal(await button(dialog, '前往单品追踪').count(), 0);
+    assert.ok(await dialog.evaluate(root => {
+      const editor = root.querySelector('.tracking-mark-editor');
+      const records = root.querySelector('.tracking-table-scroll').closest('section');
+      return editor === records.nextElementSibling && !editor.nextElementSibling
+        && editor.getBoundingClientRect().top >= records.getBoundingClientRect().bottom;
+    }), '跟进标记应紧接逐日完整明细，位于弹窗内容末尾');
     await screenshot('detail-celadon.png');
     assert.equal(await dialog.getByText('近3日曝光下降', {exact: true}).count(), 1);
     await dialog.locator('.recharts-line-curve').first().waitFor({state: 'attached'});
@@ -625,7 +769,18 @@ async function run() {
         unique: new Set(images.filter(img => img.src.includes('/milestones/layers/')).map(img => img.src)).size,
       };
     });
-    assert.deepEqual(layers, {broken: [], unique: 35});
+    assert.deepEqual(layers, {broken: [], unique: 37});
+    const joints = chronicle.locator('[data-milestone-kind="daily_100"] img[src*="t10-dragon-"]');
+    assert.deepEqual(await joints.evaluateAll(images => images.map(image =>
+      [image.src.split('/').pop(), image.naturalWidth, image.naturalHeight])), [
+      ['t10-dragon-body.webp', 420, 406],
+      ['t10-dragon-claws.webp', 420, 406],
+      ['t10-dragon-head.webp', 420, 406],
+    ]);
+    const solo = chronicle.locator('[data-milestone-kind="daily_50"] .temple-flight');
+    assert.equal(await solo.locator('.temple-phoenix-pose .temple-song-ring').count(), 3);
+    assert.equal(await solo.locator('.temple-feather-dust i').count(), 3);
+    assert.equal(await chronicle.locator('[data-milestone-kind="daily_100"] .temple-harmony i').count(), 4);
     const templeCheck = await chronicle.locator('li').evaluateAll(nodes => nodes.map(node => {
       const img = node.querySelector('img.tracking-milestone-temple');
       const metric = node.querySelector('.tracking-milestone-metric');
@@ -658,18 +813,6 @@ async function run() {
     await fullyOpaque(dialog.locator('.tracking-milestone-plaque, .tracking-milestone-seal'));
     assert.deepEqual(await matte(), []);
     await checkTempleMotion(page, chronicle, matte);
-    if (process.env.TEMPLE_UI_SCREENSHOT_DIR) {
-      await mkdir(process.env.TEMPLE_UI_SCREENSHOT_DIR, {recursive: true});
-      await chronicle.focus();
-      const prevPreset = await page.evaluate(() => document.documentElement.dataset.mingyuePreset || '');
-      await page.evaluate(() => { document.documentElement.dataset.mingyuePreset = 'ink-night'; });
-      await chronicle.evaluate(el => { el.scrollLeft = 480; });
-      await dialog.locator('.tracking-chronicle').screenshot({path: join(process.env.TEMPLE_UI_SCREENSHOT_DIR, 'temple-legendary-dark.png')});
-      await page.evaluate(() => { document.documentElement.dataset.mingyuePreset = 'parchment-warm'; });
-      await chronicle.evaluate(el => { el.scrollLeft = 480; });
-      await dialog.locator('.tracking-chronicle').screenshot({path: join(process.env.TEMPLE_UI_SCREENSHOT_DIR, 'temple-legendary-light.png')});
-      await page.evaluate(preset => { document.documentElement.dataset.mingyuePreset = preset; }, prevPreset);
-    }
     await page.emulateMedia({reducedMotion: 'no-preference'});
     const activeDragon = chronicle.locator('[data-milestone-kind="daily_100"] canvas[data-wave="dragon"][data-ready]');
     await chronicle.locator('[data-milestone-kind="daily_100"]').scrollIntoViewIfNeeded();
@@ -683,6 +826,26 @@ async function run() {
       return !canvas.isConnected && canvas.toDataURL() === before;
     }), '关闭弹窗后金龙画布仍在绘制');
     await detachedCanvas.dispose();
+    for (const part of ['body', 'head', 'claws']) {
+      await button(row('5104'), '全程监控').click();
+      const stage = dialog.locator('[data-milestone-kind="daily_100"] .tracking-milestone-stage');
+      await stage.scrollIntoViewIfNeeded();
+      await stage.locator('canvas[data-wave="dragon"][data-ready]').waitFor();
+      // A cached WebP can bypass request interception on a second dialog open.
+      // Trigger a real decoder error on the mounted joint, without modifying any asset.
+      await stage.locator('img[src$="/t10-dragon-' + part + '.webp"]').evaluate(image => {
+        image.src = 'data:image/webp;base64,AAAA';
+      });
+      const fallback = stage.locator('img[src$="/temple-10-dragon-phoenix.webp"]');
+      await fallback.waitFor();
+      await fallback.scrollIntoViewIfNeeded();
+      await fallback.evaluate(image => image.decode());
+      assert.equal(await stage.locator('img').count(), 1);
+      assert.equal(await stage.locator('canvas, .temple-art').count(), 0);
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({state: 'hidden'});
+    }
+    console.log('通过：金龙身体、头、爪逐一解码失败均回退至完整龙凤图。');
     await page.emulateMedia({reducedMotion: 'reduce'});
     milestoneOverride = undefined;
     console.log('通过：皇家祈年殿 10 阶段（含日出50单凤凰飞舞、日出100单龙凤齐鸣、峰值自动升阶、天雷震殿、震后复生）验收。');

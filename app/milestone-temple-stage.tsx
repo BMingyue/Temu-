@@ -26,8 +26,8 @@ type Wave = 'smoke' | 'dragon' | 'red-tail' | 'gold-tail';
 const turn = 2 * Math.PI;
 const frameInterval = 1000 / 60;
 
-// Draw one physical pixel per strip. Only sample the occupied band, retaining the
-// full transparent margins along the direction of displacement.
+// Draw one physical pixel per strip. Sample only the occupied bounds of each
+// source, but keep the complete destination canvas for movement at the edges.
 function drawWave(context: CanvasRenderingContext2D, image: HTMLImageElement, wave: Wave, seconds: number) {
   const {width, height} = context.canvas;
   const sourceWidth = image.naturalWidth;
@@ -40,14 +40,14 @@ function drawWave(context: CanvasRenderingContext2D, image: HTMLImageElement, wa
     const phase = seconds / 5.6 % 1;
     for (const progress of [phase, (phase + .5) % 1]) {
       const weight = .5 - .5 * Math.cos(turn * progress);
-      for (let row = Math.floor(.28 * height); row < .79 * height; row++) {
+      for (let row = Math.floor(.18 * height); row < .79 * height; row++) {
         const y = row / height;
         const rise = Math.max(0, .76 - y);
-        const offset = width * rise * .055 * Math.sin(18 * rise - seconds * 1.55);
-        context.globalAlpha = weight * Math.min(1, Math.max(0, (y - .28) / .16));
-        const sample = y + .18 * progress * rise;
-        context.drawImage(image, 0, sample * sourceHeight, sourceWidth, sourceHeight / height,
-          offset, row, width, 1);
+        const offset = width * rise * .073 * Math.sin(16 * rise - seconds * 1.45);
+        context.globalAlpha = weight * Math.min(1, Math.max(0, (y - .18) / .19));
+        const sample = y + (.2 + .24 * progress) * rise;
+        context.drawImage(image, .42 * sourceWidth, sample * sourceHeight, .24 * sourceWidth, sourceHeight / height,
+          .42 * width + offset, row, .24 * width, 1);
       }
     }
     context.globalAlpha = 1;
@@ -55,12 +55,20 @@ function drawWave(context: CanvasRenderingContext2D, image: HTMLImageElement, wa
   }
 
   if (wave === 'dragon') {
-    const phase = turn * seconds / 4.8;
-    for (let row = Math.floor(.07 * height); row < .58 * height; row++) {
+    const phase = turn * seconds / 4.4;
+    const shoulder = Math.floor(.26 * height);
+    context.drawImage(image, 0, 0, sourceWidth / 2, sourceHeight * shoulder / height,
+      0, 0, width / 2, shoulder);
+    for (let row = shoulder; row < .57 * height; row++) {
       const y = row / height;
-      const offset = width * (.014 * Math.sin(14 * y - phase) + .005 * Math.sin(25 * y - 2 * phase));
-      context.drawImage(image, 0, y * sourceHeight, sourceWidth, sourceHeight / height,
-        offset, row, width, 1);
+      // The head and shoulder travel with the group. Ease the wave in below
+      // the neck, keeping the entire shoulder seam almost stationary.
+      const bend = Math.min(1, Math.max(0, (y - .26) / .15));
+      const strength = bend * bend * (3 - 2 * bend);
+      const coil = .032 * Math.sin(19 * y - phase) + .01 * Math.sin(30 * y - 2 * phase);
+      const offset = width * strength * coil;
+      context.drawImage(image, 0, y * sourceHeight, sourceWidth / 2, sourceHeight / height,
+        offset, row, width / 2, 1);
     }
     return;
   }
@@ -72,12 +80,14 @@ function drawWave(context: CanvasRenderingContext2D, image: HTMLImageElement, wa
   const span = red ? -.39 : .25;
   const start = Math.floor((red ? .13 : .67) * width);
   const end = (red ? .58 : .97) * width;
+  const phase = turn * seconds / (red ? 3 : 2.2);
   for (let column = start; column < end; column++) {
     const x = column / width;
     const distance = Math.max(0, (x - root) / span);
-    const offset = height * .033 * distance * distance * Math.sin(6 * distance - seconds * 2);
-    context.drawImage(image, x * sourceWidth, 0, sourceWidth / width, sourceHeight,
-      column, offset, 1, height);
+    const ripple = .052 * Math.sin(6 * distance - phase) + .012 * Math.sin(10 * distance - 2 * phase);
+    const offset = height * distance * distance * ripple;
+    context.drawImage(image, x * sourceWidth, .17 * sourceHeight, sourceWidth / width, .39 * sourceHeight,
+      column, .17 * height + offset, 1, .39 * height);
   }
 }
 
@@ -105,9 +115,11 @@ function WaveLayerCanvas({src, wave, playing}: {src: string; wave: Wave; playing
 
     const paint = (now: number) => {
       if (stopped) return;
-      // Keep a stable 60 Hz cadence on 90/120/144 Hz displays without catch-up bursts.
+      // Paint at most once per refresh. Carry a late tick into the next
+      // refresh on fast displays, but discard any backlog after a long stall.
       if (width && height && now + .5 >= nextPaint) {
-        nextPaint = (now - nextPaint >= frameInterval ? now : nextPaint) + frameInterval;
+        if (!nextPaint || now - nextPaint >= 2 * frameInterval) nextPaint = now;
+        nextPaint += frameInterval;
         const scale = Math.max(1.5, window.devicePixelRatio);
         const pixelsX = Math.min(image.naturalWidth, Math.round(width * scale));
         const pixelsY = Math.min(image.naturalHeight, Math.round(height * scale));
@@ -136,12 +148,22 @@ function WaveLayerCanvas({src, wave, playing}: {src: string; wave: Wave; playing
   </span>;
 }
 
+function PhoenixCall() {
+  return <span className="temple-phoenix-call" aria-hidden="true">
+    <span className="temple-crown" />
+    <span className="temple-song-ring" />
+    <span className="temple-song-ring" />
+    <span className="temple-song-ring" />
+    <span className="temple-feather-dust"><i /><i /><i /></span>
+  </span>;
+}
+
 function TempleArtwork({temple, playing}: {temple: TempleKey; playing: boolean}) {
   const [failed, setFailed] = useState(false);
   const prefix = layerPrefixes[temple];
   const file = (part: string) => `/assets/mingyue/milestones/layers/${prefix}-${part}.webp`;
   const part = (name: string) => <img className={`temple-part temple-${name}`} src={file(name)} alt="" decoding="async" />;
-  const building = <img className="tracking-milestone-temple" alt="" width={108} height={106}
+  const building = <img className="tracking-milestone-temple" alt="" width={148} height={146}
     src={prefix && !failed ? file('temple') : TEMPLE_ASSETS[temple]} decoding="async" />;
   const legendary = temple === 'phoenix' || temple === 'dragon_phoenix';
 
@@ -154,28 +176,47 @@ function TempleArtwork({temple, playing}: {temple: TempleKey; playing: boolean})
       {part('clouds-right')}
     </>}
     {temple === 'radiant' && <>
+      <span className="temple-sun-ripple" />
       {part('crane-left')}
       {part('crane-right')}
     </>}
     {temple === 'destroyed' && part('storm')}
-    {temple === 'dragon_phoenix' && <WaveLayerCanvas src={file('dragon')} wave="dragon" playing={playing} />}
+    {temple === 'dragon_phoenix' && <>
+      <span className="temple-harmony" aria-hidden="true"><i /><i /><i /><i /></span>
+      <span className="temple-part temple-dragon-flight">
+        <WaveLayerCanvas src={file('dragon-body')} wave="dragon" playing={playing} />
+        {part('dragon-claws')}
+        <span className="temple-part temple-dragon-neck">
+          {part('dragon-head')}
+          <span className="temple-dragon-breath" />
+          <span className="temple-whisker" />
+        </span>
+      </span>
+    </>}
     {legendary && <span className="temple-part temple-flight">
-      <WaveLayerCanvas src={file('phoenix-tail')} wave={temple === 'phoenix' ? 'red-tail' : 'gold-tail'} playing={playing} />
-      {temple === 'phoenix' && part('phoenix-wing-left')}
-      {part('phoenix-body')}
-      {part(temple === 'phoenix' ? 'phoenix-wing-right' : 'phoenix-wing')}
+      <span className="temple-part temple-phoenix-pose">
+        <WaveLayerCanvas src={file('phoenix-tail')} wave={temple === 'phoenix' ? 'red-tail' : 'gold-tail'} playing={playing} />
+        {temple === 'phoenix' && part('phoenix-wing-left')}
+        {part('phoenix-body')}
+        {part(temple === 'phoenix' ? 'phoenix-wing-right' : 'phoenix-wing')}
+        {temple === 'phoenix' && <PhoenixCall />}
+      </span>
     </span>}
     {building}
     {legendary && <span className="temple-candle" />}
     {temple === 'incense' && <>
-      {part('lantern-1')}
-      {part('lantern-2')}
-      {part('lantern-3')}
-      {part('lantern-4')}
+      {[1, 2, 3, 4].map(index => <span className={`temple-part temple-lantern temple-lantern-${index}`} key={index}>
+        <img src={file(`lantern-${index}`)} alt="" decoding="async" />
+        <span className="temple-wick" />
+      </span>)}
       {part('burner')}
       <WaveLayerCanvas src={file('smoke')} wave="smoke" playing={playing} />
+      <span className="temple-embers" aria-hidden="true"><i /><i /><i /><i /></span>
     </>}
-    {temple === 'destroyed' && part('bolt')}
+    {temple === 'destroyed' && <>
+      {part('bolt')}
+      <span className="temple-impact" aria-hidden="true"><i /><i /><i /><i /><i /></span>
+    </>}
   </span>;
 }
 

@@ -19,7 +19,13 @@ type ProductDetail = {
   timeline: TimelineDay[]; milestones: Milestone[];
   declineClues: {kind: string; label: string; recentAvg?: Metric; baselineAvg?: Metric}[];
 };
-type DetailProps = {mall: string; spuId: string; onClose: () => void; onSaved: () => void};
+type DetailProps = {
+  mall: string;
+  spuId: string;
+  onClose: () => void;
+  onSaved: () => void;
+  onGoToTrackingList?: () => void;
+};
 type ApiResult = {success?: boolean; error?: string; message?: string};
 
 const money = (value?: Metric) => value == null ? '—' : '¥' + value.toFixed(2);
@@ -251,7 +257,7 @@ function DailyRecords({days}: {days: TimelineDay[]}) {
   </section>;
 }
 
-function MarkEditor({mark, mall, spuId, onSaved}: {mark: TrackingMark} & Omit<DetailProps, 'onClose'>) {
+function MarkEditor({mark, mall, spuId, onSaved}: {mark: TrackingMark} & Pick<DetailProps, 'mall' | 'spuId' | 'onSaved'>) {
   const [draft, setDraft] = useState(mark);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
@@ -293,7 +299,7 @@ function MarkEditor({mark, mall, spuId, onSaved}: {mark: TrackingMark} & Omit<De
   </form>;
 }
 
-function DetailDialog({mall, spuId, onClose, onSaved}: DetailProps) {
+function DetailDialog({mall, spuId, onClose, onSaved, onGoToTrackingList}: DetailProps) {
   const dialog = useMingyueDialog(true);
   const [revision, setRevision] = useState(0);
   const [detail, setDetail] = useState<ProductDetail>();
@@ -318,15 +324,25 @@ function DetailDialog({mall, spuId, onClose, onSaved}: DetailProps) {
   const product = detail?.product;
   const days = [...(detail?.timeline || [])].sort((a, b) => a.date.localeCompare(b.date));
   const threshold = product?.stockThreshold ?? 10;
-  const close = () => dialog.current?.close();
+  const close = () => {
+    dialog.current?.close();
+    onClose();
+  };
   return <dialog ref={dialog} aria-labelledby="tracking-detail-title" className="tracking-detail-dialog"
     onClose={onClose} onClick={e => { if (e.target === e.currentTarget) close(); }}>
     <div className="tracking-detail-sheet">
-      <div className="tracking-detail-heading"><div className="tracking-detail-title">
-        <span className="tracking-detail-seal" aria-hidden="true">追</span>
-        <div><h2 id="tracking-detail-title">单品全程监控</h2><span>SPU {spuId}</span></div>
-      </div>
-        <button type="button" autoFocus onClick={close}>关闭</button>
+      <div className="tracking-detail-heading tracking-detail-header">
+        <div className="tracking-detail-title">
+          <span className="tracking-detail-seal" aria-hidden="true">追</span>
+          <div><h2 id="tracking-detail-title">单品全程监控</h2><span>SPU {spuId}</span></div>
+        </div>
+        <div className="tracking-detail-actions">
+          {onGoToTrackingList && <button type="button" onClick={() => {
+            close();
+            onGoToTrackingList();
+          }}>前往单品追踪</button>}
+          <button type="button" autoFocus onClick={close}>关闭</button>
+        </div>
       </div>
       {error && <p role="alert">{error} <button type="button" onClick={() => setRevision(n => n + 1)}>重新读取</button></p>}
       {!detail && !error && <div role="status" aria-label="正在读取单品监控详情"><MingyueSkeleton /></div>}
@@ -338,8 +354,6 @@ function DetailDialog({mall, spuId, onClose, onSaved}: DetailProps) {
           <p>SKC {product.skcIds?.join('、') || '—'} · 累计出单 {product.totalOrders ?? '—'} 笔 / {product.totalUnits ?? '—'} 件</p>
         </section>
         <MilestoneChronicle milestones={detail.milestones ?? []} />
-        <MarkEditor key={product.mark.updated_at} mall={mall} spuId={spuId} mark={product.mark}
-          onSaved={() => { setRevision(n => n + 1); onSaved(); }} />
         {(product.decline?.warning || Boolean(detail.declineClues?.length)) && <section className="tracking-detail-section tracking-decline-clues">
           <h3>跌因诊断线索</h3>
           {product.decline?.dropPct != null && <p>近3日均 {product.decline.recentAvg} 笔 · 前7日均 {product.decline.baselineAvg} 笔 · 跌幅 {product.decline.dropPct}%</p>}
@@ -358,6 +372,8 @@ function DetailDialog({mall, spuId, onClose, onSaved}: DetailProps) {
           })}</ul> : <p>尚无 SKU 库存记录。</p>}
         </section>
         <DailyRecords days={days} />
+        <MarkEditor key={product.mark.updated_at} mall={mall} spuId={spuId} mark={product.mark}
+          onSaved={() => { setRevision(n => n + 1); onSaved(); }} />
       </>}
     </div>
   </dialog>;
