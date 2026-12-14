@@ -415,23 +415,25 @@ async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", 
     };
     const observed=new Map();let pages=0,batches=0;
     let pending=[];
-    let batchSize=40,offset=0;
+    const pacedCatalog=targetIds.size>=80;
+    let batchSize=pacedCatalog?100:40,offset=0;
+    let pendingRows=0;
     while(offset<targets.spuIds.length){
       await guard();
       const productIds=targets.spuIds.slice(offset,offset+batchSize),batchIds=new Set(productIds);
       let result;
       try {
-        result=await wbAutoCall(ownTabId,"ACCELERATORS_QUERY",{mallId:mall,marker,productIds,includeTrafficAttention:true,
+        result=await wbAutoCall(ownTabId,"ACCELERATORS_QUERY",{mallId:mall,marker,productIds,pacedCatalog,includeTrafficAttention:true,
           includeSiteJoinFallback:true,includeRealtimeFlow:false,
           skcIdsBySpu:Object.fromEntries(productIds.map(id=>[id,targets.skcIdsBySpu[id]]))},{readyTimeout:0});
       } catch (error) {
         if(productIds.length<=20 || !(error.rateLimited || error.acceleratorBatchTruncated))throw error;
-        batchSize=20;
+        batchSize=productIds.length>40?40:20;
         const reason=error.rateLimited?"流量列表限流，30 秒后":"流量列表返回不完整，";
-        await report(reason+"按每批 20 个商品重试",{
+        await report(reason+"按每批 "+batchSize+" 个商品重试",{
           current:offset,total:targetIds.size,unit:"个商品",items_collected:offset,items_total:targetIds.size
         });
-        await waitBetweenBatches(error.rateLimited?30000:200);
+        await waitBetweenBatches(error.rateLimited?30000:(pacedCatalog?4000:200));
         continue;
       }
       await guard();
@@ -466,12 +468,15 @@ async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", 
       for(const row of rows)observed.set(row.spuId,row.status);
       pages+=Number(result.pages)||1;batches++;
       pending.push(result);
-      if(pending.length===5 || observed.size===targetIds.size){
+      pendingRows+=rows.length;
+      // Flush before the next batch could exceed the existing 200-row memory budget.
+      if(pending.length>=5 || pendingRows+batchSize>200 || observed.size===targetIds.size){
        await wbEnqueue({method:"POST",path:"/api/client/products/accelerators/upload",body:{
         mall_id:mall,source_mall_id:mall,store_name:identity.store_name||"",rows:pending.flatMap(batch=>batch.rows),
         crawl_result:{source:"native_flow_catalog_query",source_mall_id:mall,complete:false,scan_id:marker,
           catalog_captured:targets.catalogCaptured,target_hash:targets.targetHash,target_count:targetIds.size,
-          batch:batches,batch_target_count:pending.reduce((n,b)=>n+b.rows.length,0),
+          batch:batches,batch_target_count:pendingRows,
+          native_queries:pending.reduce((n,b)=>n+(b.queryCount||0),0),
           raw_count:pending.reduce((n,b)=>n+b.rawCount,0),total:pending.reduce((n,b)=>n+b.total,0),pages:pending.length,
           detail_queries:pending.reduce((n,b)=>n+(b.detailRequests||0),0),diagnostics:pending.flatMap(b=>b.diagnostics||[]),
           state_rule:result.stateRule,traffic_attention_rule:result.trafficAttentionRule||null,
@@ -484,12 +489,13 @@ async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", 
       const sync=await wbFlush();
       if(sync.pending)throw Error("加速器状态已保存在扩展，待补传 "+sync.pending+" 批");
       pending=[];
+      pendingRows=0;
       }
       offset+=productIds.length;
       const enabled=[...observed.values()].filter(value=>value==="enabled").length,disabled=[...observed.values()].filter(value=>value==="disabled").length;
       await report("全部在售加速器已查询 "+observed.size+" / "+targetIds.size+"：已开启 "+enabled+"，未开启 "+disabled+"，待确认 "+(observed.size-enabled-disabled),
         {current:observed.size,total:targetIds.size,unit:"个商品",items_collected:observed.size,items_total:targetIds.size});
-      if(offset<targets.spuIds.length)await waitBetweenBatches(200);
+      if(offset<targets.spuIds.length)await waitBetweenBatches(pacedCatalog?4000:200);
     }
     await guard();
     const currentTargets=await readTargets();

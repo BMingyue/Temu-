@@ -2433,7 +2433,7 @@
     responses:activityResponses.filter((item) => Number(item.capturedAt || 0) >= Number(since || 0)),
     diagnostics:activityResponseDiagnostics.filter((item) => Number(item.capturedAt || 0) >= Number(since || 0)),
   });
-  const handlers = {ACCELERATORS_QUERY:payload=>{if (!window.MingyueAcceleratorQuery) throw Error("加速器查询器尚未加载，请刷新商家后台");return window.MingyueAcceleratorQuery.readBatch(payload,post);},USER_INFO: userInfo, ADS_AUTH_STATUS:adsAuthStatus, VERIFY_SELLER_SHOP: verifySellerShop, PREPARE_FLOW:prepareFlow, FLOW: flow, PREPARE_ORDERS: prepareOrders, ORDERS: orders, ORDER_AUDIT:orderAudit, ORDER_DETAILS:orderDetails, MONEY: money, PRECISE_SHIPPING:preciseShipping, RETURNS: returns, ADS_REPORTS: adsReports, PRODUCTS: products, ACTIVITIES:activities, ACTIVITY_NETWORK_EVIDENCE:activityNetworkEvidence, ACTIVITY_REACT_EVIDENCE:activityReactEvidence};
+  const handlers = {ACCELERATORS_QUERY:payload=>{if (!window.MingyueAcceleratorQuery) throw Error("加速器查询器尚未加载，请刷新商家后台");return window.MingyueAcceleratorQuery.readBatch(payload,post,sleep);},USER_INFO: userInfo, ADS_AUTH_STATUS:adsAuthStatus, VERIFY_SELLER_SHOP: verifySellerShop, PREPARE_FLOW:prepareFlow, FLOW: flow, PREPARE_ORDERS: prepareOrders, ORDERS: orders, ORDER_AUDIT:orderAudit, ORDER_DETAILS:orderDetails, MONEY: money, PRECISE_SHIPPING:preciseShipping, RETURNS: returns, ADS_REPORTS: adsReports, PRODUCTS: products, ACTIVITIES:activities, ACTIVITY_NETWORK_EVIDENCE:activityNetworkEvidence, ACTIVITY_REACT_EVIDENCE:activityReactEvidence};
   window.addEventListener("message", async (event) => {
     if (event.source !== window || event.data?.source !== "mingyue-workbench-extension") return;
     if (event.data.command === "ADS_OBSERVED_ENDPOINT") {

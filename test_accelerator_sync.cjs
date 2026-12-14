@@ -74,6 +74,28 @@ test('growth validation blocks conflicting fields before upload and accepts lega
   }
 });
 
+test('496 products use five sequential reads and never buffer more than 200 rows',async()=>{
+ const ids=Array.from({length:496},(_,i)=>String(100001+i));
+ const h=harness({ids});
+ await h.run();
+ const calls=h.calls.filter(c=>c.command==='ACCELERATORS_QUERY');
+ assert.deepEqual(calls.map(c=>c.payload.productIds.length),[100,100,100,100,96]);
+ assert.deepEqual(h.batchDelays,[4000,4000,4000,4000]);
+ assert.ok(calls.every(c=>c.payload.pacedCatalog && c.payload.includeSiteJoinFallback));
+ assert.deepEqual(h.saved.map(s=>s.body.rows.length),[200,200,96]);
+ assert.deepEqual(h.saved.flatMap(s=>s.body.rows.map(r=>r.spuId)),ids);
+ assert.equal(h.read().acceleratorResult.targetCount,496);
+});
+
+test('a truncated full page retries the same offset in smaller batches',async()=>{
+ const ids=Array.from({length:145},(_,i)=>String(100001+i));
+ const h=harness({ids,retryFlag:'acceleratorBatchTruncated'});
+ await h.run();
+ const calls=h.calls.filter(c=>c.command==='ACCELERATORS_QUERY');
+ assert.deepEqual(calls.map(c=>c.payload.productIds.length),[100,40,40,40,25]);
+ assert.deepEqual(h.saved.flatMap(s=>s.body.rows.map(r=>r.spuId)),ids);
+});
+
 test('queries every on-sale SPU with a complete badge-rule result in bounded native batches',async()=>{
  const h=harness();await h.run();assert.equal(h.read().acceleratorError,'');
  assert.equal(h.created.length,1);assert.equal(h.created[0].active,false);assert.deepEqual(h.closed,[2]);
@@ -203,7 +225,7 @@ test('inconsistent active totals or returned-row statistics cannot certify an en
  }
 });
 test('later batch errors preserve prior observations and do not mark a complete scan',async()=>{
- const h=harness({ids:Array.from({length:245},(_,i)=>String(100001+i)),queryError:7});await h.run();assert.equal(h.saved.length,1);assert.equal(h.saved[0].body.rows.length,200);
+ const h=harness({ids:Array.from({length:245},(_,i)=>String(100001+i)),queryError:3});await h.run();assert.equal(h.saved.length,1);assert.equal(h.saved[0].body.rows.length,200);
  assert.match(h.read().acceleratorError,/原生查询失败/);assert.equal(h.read().acceleratorFinishedAt,undefined);
 });
 test('a later incomplete badge result preserves earlier uploads without filling the missing product as disabled',async()=>{

@@ -142,7 +142,7 @@
       fields.get(name).add(value === null ? "null" : Array.isArray(value) ? "array" : typeof value);
     }
   }
-  async function readBatch(payload={},postFn){
+  async function readBatch(payload={},postFn,sleep){
     if(!object(payload)||typeof postFn!=="function")throw Error("加速器查询缺少有效参数或原生请求器");
     const mall=id(payload.mallId),capturedMall=id(payload.capturedMallId),marker=payload.marker;
     if(!mall||capturedMall!==mall)throw Error("加速器查询店铺与原生请求 mallid 不匹配");
@@ -158,8 +158,14 @@
       }
     };
     assertContext();
-    if(!Array.isArray(payload.productIds)||!payload.productIds.length||payload.productIds.length>MAX_IDS){
-      throw Error(`加速器每批须提供 1 至 ${MAX_IDS} 个在售商品标识`);
+    // A larger group is safe only with a paced reader and an independent unfiltered check.
+    const paced=payload.pacedCatalog===true;
+    if(paced && (typeof sleep!=="function" || payload.includeTrafficAttention!==true)){
+      throw Error("整页采集需要间隔计时和流量列表交叉核对");
+    }
+    const limit=paced?PAGE_SIZE:MAX_IDS;
+    if(!Array.isArray(payload.productIds)||!payload.productIds.length||payload.productIds.length>limit){
+      throw Error(`加速器每批须提供 1 至 ${limit} 个在售商品标识`);
     }
     const productIds=[];
     for(const value of payload.productIds){
@@ -170,7 +176,19 @@
     }
     const requested=new Set(productIds);
     const adaptiveFlowBatch=productIds.length>FALLBACK_IDS;
-    const request=(body,label)=>postFn(ENDPOINT,body,{...headers},{label,adaptiveFlowBatch});
+    let queryCount=0;
+    const request=async(body,label)=>{
+      // Keep successful windows on a transient limit. The bridge retries just this request.
+      if(paced && queryCount>0)await sleep(4000);
+      assertContext();
+      queryCount++;
+      const reply=await postFn(ENDPOINT,body,{...headers},{label,adaptiveFlowBatch:adaptiveFlowBatch && !paced});
+      if(paced && body.productIdList.length>MAX_IDS && reply?.success===false &&
+          /最多|上限|不能超过|不得超过|too many (?:products|ids)|maximum.*(?:products|ids)/i.test(String(reply.errorMsg??reply.error_msg??""))){
+        throw truncated("流量查询商品数超出平台上限");
+      }
+      return reply;
+    };
     const truncated=message=>Object.assign(Error(message),{acceleratorBatchTruncated:true});
     // One native page must prove the exact active set for every requested SPU.
     // Legacy skcIdsBySpu is accepted but is irrelevant to this badge rule.
@@ -266,6 +284,9 @@
         for(const key of ["mallId","mall_id"]){
           if(Object.hasOwn(item,key)&&id(item[key])!==mall)throw Error("流量待关注原生商品行店铺不匹配");
         }
+        if(paced && item.flowGrowStatus===1 && !active.has(productId)){
+          throw truncated("流量列表与加速中集合不一致，缩小范围重新核对");
+        }
         fluxSeen.add(productId);
         collectMetrics(productId, item, 1);
         const code=Object.hasOwn(item,"flowLimitStatus")&&Number.isInteger(item.flowLimitStatus)&&Object.hasOwn(ATTENTION_LABELS,item.flowLimitStatus)?item.flowLimitStatus:null;
@@ -277,6 +298,11 @@
           if (detail.longTermBoost !== null) active.set(productId, detail);
         }
         if(siteJoin)siteJoinBySpu.set(productId,siteJoin);
+      }
+      // Some list APIs silently take only a prefix even when total matches pageItems.
+      if(productIds.length>MAX_IDS && attention.size>0 &&
+          !productIds.slice(MAX_IDS).some(pid=>attention.has(pid))){
+        throw truncated("流量列表只返回了首段商品，需分批核对");
       }
       if(payload.includeSiteJoinFallback===true){
         // Search both remaining windows for unseen products and missing join dates.
@@ -291,7 +317,7 @@
             fallbackResponse=await request({pageSize:PAGE_SIZE,pageNumber:1,timeDimension:dim,productIdList:missing.map(Number),siteIdList:[US_SITE]},dimLabel);
           }catch(error){
             assertContext();
-            if (error?.authExpired || error?.rateLimited || /未登录|登录.*失效|限流|访问人数过多|店铺不匹配/.test(String(error?.message || error))) throw error;
+            if (error?.authExpired || error?.rateLimited || error?.acceleratorBatchTruncated || /未登录|登录.*失效|限流|访问人数过多|店铺不匹配/.test(String(error?.message || error))) throw error;
             continue;
           }
           assertContext();
@@ -371,7 +397,7 @@
     return {success:true,sourceMallId:mall,stateRule:STATE_RULE,rows,missingIds:[],unknownIds:[],
       flowMetricDiagnostics:{totalSpus:rows.length, dailyObservedSpus:dailyFlows.size, realtimeObservedSpus:realtimeFlows.size,
         fields:[...metricFields.keys()].sort().map(name=>({name, types:[...metricFields.get(name)].sort()}))},
-      rawCount:items.length,total,pages:1,complete:true,detailRequests:0,diagnostics,
+      queryCount,rawCount:items.length,total,pages:1,complete:true,detailRequests:0,diagnostics,
       ...(payload.includeTrafficAttention===true?{trafficAttentionRule:ATTENTION_RULE,trafficAttentionRows:attention.size,
         trafficAttentionKnown:rows.filter(row=>typeof row.trafficAttention==="boolean").length,
         siteJoinDiagnostics}: {})};

@@ -50,8 +50,52 @@ function harness(options={}){
   assert.equal(args[0],'/api/flow/analysis/list','badge queries must not call a single-product detail endpoint');
   return Object.hasOwn(options,'response')?options.response:response([activeItem(100001)]);
  };
- return {context,payload,calls,run:patch=>context.window.MingyueAcceleratorQuery.readBatch({...payload,...patch},post)};
+ return {context,payload,calls,run:patch=>context.window.MingyueAcceleratorQuery.readBatch({...payload,...patch},post,options.sleep)};
 }
+
+test('paced scan preserves all windows and delegates individual request retries to the bridge',async()=>{
+ const productIds=Array.from({length:100},(_,i)=>String(100001+i));
+ const delays=[];
+ const h=harness({
+   payload:{productIds,pacedCatalog:true,includeTrafficAttention:true,includeSiteJoinFallback:true},
+   sleep:async ms=>delays.push(ms),
+   post:async(_url,body)=>{
+     if(body.flowGrowStatus===1)return response([activeItem(productIds[99],{growDays:-1})]);
+     if(body.timeDimension===1)return response([activeItem(productIds[99],{flowLimitStatus:0})]);
+     return response([]);
+   }
+ });
+ const result=await h.run();
+ assert.deepEqual(h.calls.map(([,body])=>body.timeDimension),[1,1,5,0]);
+ assert.ok(h.calls.every(call=>call[3].adaptiveFlowBatch===false));
+ assert.deepEqual(delays,[4000,4000,4000]);
+ assert.equal(result.queryCount,4);
+ assert.equal(result.rows.length,100);
+ assert.equal(result.rows[99].longTermBoost,true);
+ assert.equal(result.rows[0].fluxListed,false);
+});
+
+test('paced read rejects prefix-only results, contradictory badges and missing timer',async()=>{
+ const productIds=Array.from({length:100},(_,i)=>String(100001+i));
+ const payload={productIds,pacedCatalog:true,includeTrafficAttention:true};
+ await assert.rejects(harness({payload}).run(),/间隔计时/);
+ for(const item of [activeItem(productIds[0],{flowGrowStatus:0}),activeItem(productIds[99])]){
+   const h=harness({payload,sleep:async()=>{},post:async(_url,body)=>response(body.flowGrowStatus?[]:[item])});
+   await assert.rejects(h.run(),{acceleratorBatchTruncated:true});
+ }
+});
+
+test('paced scan rechecks page ownership after waiting and honors explicit quantity caps',async()=>{
+ const productIds=Array.from({length:100},(_,i)=>String(100001+i));
+ const payload={productIds,pacedCatalog:true,includeTrafficAttention:true};
+ const navigated=harness({payload,sleep:async()=>{navigated.context.location=new URL('https://agentseller-us.temu.com/')}});
+ await assert.rejects(navigated.run(),/独立的美国站流量页/);
+ assert.equal(navigated.calls.length,1);
+ const capped=harness({payload,sleep:async()=>{},response:{success:false,errorMsg:'最多允许40个商品'}});
+ await assert.rejects(capped.run(),{acceleratorBatchTruncated:true});
+ await assert.rejects(capped.run({productIds:[...productIds,'200000']}),/1 至 100/);
+ assert.equal(capped.calls.length,1);
+});
 
 test('native growth days take priority over the end sentinel and preserve ordinary evidence', async () => {
   const result = await harness({response:response([

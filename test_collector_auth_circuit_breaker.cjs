@@ -115,7 +115,7 @@ async function harness({saved = {}, initialTabs = [updated(1)], targetIds = ['45
     chrome,URL,Date:class extends Date {static now(){return now}},AbortSignal,crypto:webcrypto,navigator:{userAgent:'Chrome/120'},
     setTimeout:(callback,ms)=>{
       sleeps.push(ms);
-      if(ms<=500){
+      if(ms<=500 || ms===ACCELERATOR_BATCH_PAUSE_MS){
         now+=ms;
         onSleep?.(ms);
         callback();
@@ -436,9 +436,9 @@ test('all three forced stages wait for a refreshing seller source before verifyi
 });
 
 const acceleratorTargets=Array.from({length:337},(_,index)=>String(1000+index));
-const ACCELERATOR_BATCH_PAUSE_MS=200;
+const ACCELERATOR_BATCH_PAUSE_MS=4000;
 
-test('accelerator finishes all nine batches after source, silent tab and USER_INFO readiness flicker',async()=>{
+test('accelerator finishes all four paced batches after source, silent tab and USER_INFO readiness flicker',async()=>{
   const h=await harness({targetIds:acceleratorTargets});
   h.setRedirect(false);
   let refreshed=false;
@@ -456,7 +456,7 @@ test('accelerator finishes all nine batches after source, silent tab and USER_IN
   assert.equal(result.authPaused,false);
   assert.equal(result.acceleratorResult.unknown,0);
   assert.equal(result.acceleratorResult.rows,337);
-  assert.equal(h.calls.filter(call=>call.command==='ACCELERATORS_QUERY').length,9);
+  assert.equal(h.calls.filter(call=>call.command==='ACCELERATORS_QUERY').length,4);
   assert.deepEqual(h.uploads.map(value=>value.body.rows.length),[200,137]);
   assert.deepEqual(h.closed,[helperId]);
 });
@@ -474,7 +474,9 @@ test('accelerator trips immediately on a real login redirect before batch three'
   assert.equal(result.authPaused,true);
   assert.equal(h.storage[AUTO].authUrl,AUTH);
   assert.equal(h.calls.filter(call=>call.command==='ACCELERATORS_QUERY').length,2);
-  assert.equal(h.uploads.length,0);
+  // Two complete pages were already persisted before the redirect.
+  assert.deepEqual(h.uploads.map(value=>value.body.rows.length),[200]);
+  assert.equal(h.uploads[0].body.crawl_result.complete,false);
   assert.equal(result.acceleratorFinishedAt,undefined);
   assert.deepEqual(h.closed,[h.created[0].id]);
 });
