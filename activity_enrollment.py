@@ -57,8 +57,8 @@ def _current_plan(db, mall, campaign, wanted=None):
     if not snapshot:
         raise ValueError('找不到当前店铺和活动的只读采集结果')
     config = _settings(db, mall)
-    evidence = activity_jobs.resolve_evidence(db, mall, json.loads(snapshot['payload']))
-    products, duplicates = activity_jobs._collector_products(db, mall)
+    products, duplicates, index = activity_jobs._catalog_for_review(db, mall)
+    evidence = activity_jobs.resolve_evidence(db, mall, json.loads(snapshot['payload']), index=index)
     groups = {}
     for candidate in evidence.get('candidates', []):
         precheck = activity_jobs.enrollment_precheck(candidate, products.get(candidate['skuId']), candidate['skuId'] in duplicates, config, snapshot['captured'])

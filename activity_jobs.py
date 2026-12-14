@@ -348,24 +348,42 @@ def _candidate_rows(body):
     return result
 
 
-def _resolve_missing_skus(db, mall, rows):
-    """Recover hidden SKU IDs from a unique exact SPU+SKC+price match."""
-    products = []
-    for record in collector.current_records(db, "products", mall):
-        value = json.loads(record["payload"])
-        if not _text(value.get("skuId")):
-            continue
-        products.append({**value, "_captured": record["captured"]})
+class EvidenceCatalog:
+    """One shop's current product identities, scoped to one read or transaction."""
 
-    products_by_spu = {}
-    for product in products:
-        products_by_spu.setdefault(_text(product.get("spuId")), []).append(product)
+    def __init__(self, mall, rows=()):
+        self.mall = mall
+        self.by_spu = {}
+        self.count = 0
+        self.captured = ""
+        for row in rows:
+            self.add(row)
+
+    def add(self, product):
+        self.count += 1
+        self.captured = max(self.captured, _text(product.get("_captured")))
+        if _text(product.get("skuId")):
+            self.by_spu.setdefault(_text(product.get("spuId")), []).append(product)
+
+    @classmethod
+    def load(cls, db, mall):
+        catalog = cls(mall)
+        for record in collector.current_records(db, "products", mall):
+            product = json.loads(record["payload"])
+            identity = {key: product.get(key) for key in ("spuId", "skcId", "skuId", "skuCode", "declaredPrice")}
+            identity["_captured"] = record["captured"]
+            catalog.add(identity)
+        return catalog
+
+
+def _resolve_missing_skus(catalog, rows):
+    """Recover hidden SKU IDs from a unique exact SPU+SKC+price match."""
     resolved, unresolved, used_skus = [], [], set()
     recovered = 0
     for source in rows:
         row = dict(source)
         row["sourceIdentity"] = {key: source.get(key, "") for key in ("skcId", "skuId", "skuCode")}
-        spu_products = products_by_spu.get(row["spuId"], [])
+        spu_products = catalog.by_spu.get(row["spuId"], [])
         if row["skuId"]:
             if not row["skcId"]:
                 unique = {
@@ -420,9 +438,8 @@ def _resolve_missing_skus(db, mall, rows):
     return resolved, unresolved, recovered
 
 
-def _product_catalog_state(db, mall):
-    rows = list(collector.current_records(db, "products", mall))
-    captured = max((_text(row["captured"]) for row in rows), default="")
+def _product_catalog_state(catalog):
+    captured = catalog.captured
     age_hours = None
     if captured:
         try:
@@ -432,10 +449,10 @@ def _product_catalog_state(db, mall):
             age_hours = max(0, (datetime.now(timezone.utc) - parsed.astimezone(timezone.utc)).total_seconds() / 3600)
         except ValueError:
             pass
-    return {"sku_count": len(rows), "captured": captured, "age_hours": age_hours}
+    return {"sku_count": catalog.count, "captured": captured, "age_hours": age_hours}
 
 
-def resolve_evidence(db, mall, payload):
+def resolve_evidence(db, mall, payload, *, index=None):
     """Rebuild derived IDs against the current catalog without changing evidence."""
     sources = []
     for original in payload.get("candidates", []) + payload.get("unresolved_candidates", []):
@@ -457,8 +474,12 @@ def resolve_evidence(db, mall, payload):
             row["skuCode"] = ""
         sources.append(row)
     source_candidates = _candidate_rows({"candidates": sources})
-    candidates, unresolved, recovered = _resolve_missing_skus(db, mall, source_candidates)
-    catalog = _product_catalog_state(db, mall)
+    if index is None:
+        index = EvidenceCatalog.load(db, mall)
+    if index.mall != mall:
+        raise ValueError("活动证据与商品目录的店铺不一致")
+    candidates, unresolved, recovered = _resolve_missing_skus(index, source_candidates)
+    catalog = _product_catalog_state(index)
     needs_refresh = bool(unresolved) and (
         not catalog["captured"] or catalog["age_hours"] is None or catalog["age_hours"] > 12
     )
@@ -500,8 +521,9 @@ def ingest_evidence(body, connect):
         raise ValueError("证据时间必须包含时区")
     source_candidates = _candidate_rows(body)
     with connect() as db:
-        candidates, unresolved, recovered = _resolve_missing_skus(db, mall, source_candidates)
-        product_catalog = _product_catalog_state(db, mall)
+        index = EvidenceCatalog.load(db, mall)
+        candidates, unresolved, recovered = _resolve_missing_skus(index, source_candidates)
+        product_catalog = _product_catalog_state(index)
     supplied_warnings = [_text(x)[:300] for x in body.get("warnings", []) if _text(x)][:30]
     resolution_warnings = []
     if recovered:
@@ -542,34 +564,41 @@ def ingest_evidence(body, connect):
     return {"id": snapshot_id, "mall_id": mall, "campaign_id": campaign, "rows": len(candidates), "scanned": len(source_candidates), "recovered": recovered, "unresolved": len(unresolved), "needs_product_refresh": needs_product_refresh, "product_catalog": product_catalog, "captured": captured}
 
 
-def _collector_products(db, mall):
+def _catalog_for_review(db, mall):
     # Import at call time: product_rules also uses this module's size parser.
     import product_rules
 
     result = {}
     duplicates = set()
-    by_spu = {}
+    index = EvidenceCatalog(mall)
     saved_scope = db.execute("SELECT * FROM collector_snapshots WHERE dataset='products' AND mall_id=?", (mall,)).fetchone()
+    taxonomy_paths = {}
     category_scope = {**dict(saved_scope), 'meta': json.loads(saved_scope['payload'])} if saved_scope else None
     for row in collector.current_records(db, "products", mall):
         value = json.loads(row["payload"])
-        sku = _text(value.get("skuId"))
+        value["_captured"] = row["captured"]
+        item = product_rules.enrich_platform_category(value, category_scope, mall, paths=taxonomy_paths)
+        index.add(item)
+        sku = _text(item.get("skuId"))
         if not sku:
             continue
-        item = product_rules.enrich_platform_category({**value, "_captured": row["captured"]}, category_scope, mall)
         if sku in result and (result[sku].get("spuId"), result[sku].get("skcId")) != (item.get("spuId"), item.get("skcId")):
             duplicates.add(sku)
         result[sku] = item
-        by_spu.setdefault(_text(value.get("spuId")), []).append(item)
     category_config = product_rules.load(db, mall)
-    for spu, items in by_spu.items():
+    for spu, items in index.by_spu.items():
         category = product_rules.classify(items, category_config)
         override = category_config.get('overrides', {}).get(spu, {}).get('category')
         if override:
             category.update(categoryName=override, categorySource='local_maintenance', categorySourceLabel='手动归类')
         for item in items:
             item['_productCategory'] = category
-    return result, duplicates
+    return result, duplicates, index
+
+
+def _collector_products(db, mall):
+    products, duplicates, _ = _catalog_for_review(db, mall)
+    return products, duplicates
 
 
 # Exact official names observed in the blanket catalog. Only unmapped platform
@@ -853,8 +882,8 @@ def create_plan(body, connect):
             snapshot = db.execute("SELECT * FROM activity_evidence_snapshots WHERE mall_id=? ORDER BY captured DESC LIMIT 1", (mall,)).fetchone()
         if not snapshot:
             raise ValueError("当前店铺还没有活动候选证据，请先在目标活动报名页运行只读采集")
-        evidence = resolve_evidence(db, mall, json.loads(snapshot["payload"]))
-        products, duplicates = _collector_products(db, mall)
+        products, duplicates, index = _catalog_for_review(db, mall)
+        evidence = resolve_evidence(db, mall, json.loads(snapshot["payload"]), index=index)
         items = [_make_item(candidate, products.get(candidate["skuId"]), candidate["skuId"] in duplicates, config, snapshot["captured"]) for candidate in evidence["candidates"]]
         job_id = uuid.uuid4().hex
         created = now()
@@ -1041,6 +1070,19 @@ def record_transition(body, connect):
     return job_snapshot(connect, job_id)
 
 
+def _evaluate_snapshots(db, mall, snapshots, config):
+    products, duplicates, index = _catalog_for_review(db, mall)
+    for snapshot in snapshots:
+        payload = resolve_evidence(db, mall, snapshot["payload"], index=index)
+        snapshot["payload"] = payload
+        payload["evaluated_candidates"] = [
+            {**candidate, "precheck": enrollment_precheck(
+                candidate, products.get(candidate["skuId"]), candidate["skuId"] in duplicates,
+                config, snapshot["captured"])}
+            for candidate in payload.get("candidates", [])
+        ]
+
+
 def job_snapshot(connect, job_id="", mall_id=""):
     with connect() as db:
         if job_id:
@@ -1079,16 +1121,10 @@ def job_snapshot(connect, job_id="", mall_id=""):
         if not active_row and mall_id:active_row=db.execute("SELECT payload FROM activity_settings WHERE id='active_preset'").fetchone()
         active_preset=json.loads(active_row["payload"]) if active_row else ""
         checked_config = config_from(activity_settings)
-        products_by_mall = {}
+        # Preserve display order while holding at most one shop catalog at a time.
+        snapshots_by_mall = {}
         for snapshot in evidence:
-            mall = snapshot['mall_id']
-            if mall not in products_by_mall:
-                products_by_mall[mall] = _collector_products(db, mall)
-            products, duplicates = products_by_mall[mall]
-            snapshot['payload'] = resolve_evidence(db, mall, snapshot['payload'])
-            snapshot['payload']['evaluated_candidates'] = [
-                {**candidate, 'precheck': enrollment_precheck(candidate, products.get(candidate['skuId']),
-                    candidate['skuId'] in duplicates, checked_config, snapshot['captured'])}
-                for candidate in snapshot['payload'].get('candidates', [])
-            ]
+            snapshots_by_mall.setdefault(snapshot["mall_id"], []).append(snapshot)
+        for mall, snapshots in snapshots_by_mall.items():
+            _evaluate_snapshots(db, mall, snapshots, checked_config)
     return {"jobs": output, "job": output[0] if job_id and output else None, "evidence": evidence, "shops": shops, "default_config": DEFAULT_CONFIG, "activity_settings": activity_settings, "price_presets":presets,"active_preset":active_preset,"real_execution_enabled": False}

@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button';
 
 import {BatchSelectionTools,useBatchSelection,batchCellText} from './batch-selection';
 import type {BatchColumn} from './batch-selection';
+import {openProductImagePreview, sanitizeImageList} from './product-image-preview';
 type Row = Record<string, any>;
 const iso = (date: Date) => date.toLocaleDateString('sv-SE');
 const daysAgo = (days: number) => {
@@ -40,7 +41,7 @@ export default function FeatureCenter({ preferredMall = '', open }: { preferredM
 
   useEffect(() => { if (preferredMall) setMall(preferredMall); }, [preferredMall]);
   useEffect(() => {
-    read('/api/collector/state').then((value) => setShops(value.shops || [])).catch((reason) => setError(reason.message));
+    read('/api/collector/state?dataset=shops').then((value) => setShops(value.shops || [])).catch((reason) => setError(reason.message));
   }, []);
   async function run(kind: 'catalog' | 'zero' | 'promotion') {
     if (!mall) { setError('请先选择已经同步过数据的店铺'); return; }
@@ -122,6 +123,6 @@ export default function FeatureCenter({ preferredMall = '', open }: { preferredM
 
 function SelectablePreview({rows,scope,label,columns,showImage=false}:{rows:Row[];scope:string;label:string;columns:BatchColumn<Row>[];showImage?:boolean}){
  const batch=useBatchSelection(rows,scope,item=>JSON.stringify([item.spuId,item.skcId,item.skuId,item.issue]));
- return <><BatchSelectionTools selection={batch} total={rows.length} label={label} copyFields={[{label:'SPU',value:item=>item.spuId},{label:'SKC',value:item=>item.skcId},{label:'SKU',value:item=>item.skuId||item.skuIds}]} columns={columns}/><div className="tablewrap"><table><thead><tr><th>选择</th>{showImage&&<th>图片</th>}{columns.map(column=><th key={column.label}>{column.label}</th>)}</tr></thead><tbody>{batch.visibleRows.map((item,index)=><tr key={index} data-batch-selected={batch.isSelected(item)}><td><input className="batch-row-check" type="checkbox" aria-label={'选择'+label+' SPU '+item.spuId+' '+(item.skuId||item.skcId||index)} checked={batch.isSelected(item)} onChange={event=>batch.toggle(item,event.target.checked)}/></td>{showImage&&<td>{item.imageUrl?<img className="feature-thumb" src={item.imageUrl} alt=""/>:'—'}</td>}{columns.map(column=><td key={column.label}>{batchCellText(column.value(item))||'—'}</td>)}</tr>)}</tbody></table></div></>;
+ return <><BatchSelectionTools selection={batch} total={rows.length} label={label} copyFields={[{label:'SPU',value:item=>item.spuId},{label:'SKC',value:item=>item.skcId},{label:'SKU',value:item=>item.skuId||item.skuIds}]} columns={columns}/><div className="tablewrap"><table><thead><tr><th>选择</th>{showImage&&<th>图片</th>}{columns.map(column=><th key={column.label}>{column.label}</th>)}</tr></thead><tbody>{batch.visibleRows.map((item,index)=><tr key={index} data-batch-selected={batch.isSelected(item)}><td><input className="batch-row-check" type="checkbox" aria-label={'选择'+label+' SPU '+item.spuId+' '+(item.skuId||item.skcId||index)} checked={batch.isSelected(item)} onChange={event=>batch.toggle(item,event.target.checked)}/></td>{showImage&&<td>{(() => { const imgs = sanitizeImageList(item.images, item.imageUrl); return imgs[0] ? <button type="button" className="product-thumb-preview-btn" style={{width:44,height:44}} title="点击查看商品大图" aria-label={`查看 SPU ${item.spuId} 大图`} onClick={() => openProductImagePreview({title: item.title || ('SPU ' + item.spuId), spuId: String(item.spuId || ''), images: imgs})}><img className="feature-thumb" src={imgs[0]} alt="" loading="lazy" referrerPolicy="no-referrer" style={{width:'100%',height:'100%'}}/></button> : '—'; })()}</td>}{columns.map(column=><td key={column.label}>{batchCellText(column.value(item))||'—'}</td>)}</tr>)}</tbody></table></div></>;
 }
 

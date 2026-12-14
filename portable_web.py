@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from http.server import SimpleHTTPRequestHandler
 from urllib.parse import unquote, urlsplit
-from backend import BoundedThreadingHTTPServer
+from backend import BoundedThreadingHTTPServer, MAX_REQUEST_BYTES, local_request_headers, request_size
 from workbench_version import health_identity
 
 ROOT = Path(__file__).resolve().parent
@@ -26,18 +26,26 @@ class Handler(SimpleHTTPRequestHandler):
         pass
 
     def local_host(self):
-        return self.headers.get('Host', '').split(':')[0] in ('127.0.0.1', 'localhost')
+        return local_request_headers(self.headers)
+
+    def _body_chunks(self, remaining):
+        while remaining:
+            chunk = self.rfile.read(min(remaining, 65536))
+            if not chunk:
+                raise EOFError("Incomplete request")
+            remaining -= len(chunk)
+            yield chunk
 
     def proxy(self):
         if not self.local_host():
             return self.send_error(403)
         try:
-            size = int(self.headers.get('Content-Length', '0'))
+            size = request_size(self.headers)
         except ValueError:
             return self.send_error(400)
-        if size < 0 or size > 100_000_000 or self.headers.get('Transfer-Encoding'):
+        if size > MAX_REQUEST_BYTES:
             return self.send_error(413)
-        body = self.rfile.read(size) if size else None
+        body = self._body_chunks(size) if size else None
         headers = {k:v for k,v in self.headers.items() if k.lower() not in HOP_HEADERS | {'host'}}
         connection = http.client.HTTPConnection('127.0.0.1', BACKEND_PORT, timeout=60)
         started = False
@@ -54,6 +62,9 @@ class Handler(SimpleHTTPRequestHandler):
             if self.command != 'HEAD':
                 while chunk := response.read(65536):
                     self.wfile.write(chunk)
+        except EOFError:
+            if not started:
+                self.send_error(400, 'Incomplete request')
         except (OSError, http.client.HTTPException):
             if not started:
                 self.send_error(502, 'Local data service unavailable')

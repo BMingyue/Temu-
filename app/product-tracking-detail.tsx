@@ -5,6 +5,7 @@ import {Bar, CartesianGrid, ComposedChart, Legend, Line, ResponsiveContainer, To
 import {MingyueSkeleton, mingyueToast} from './mingyue-motion';
 import {useMingyueDialog} from './mingyue-rabbit';
 import {MilestoneTempleStage, type TempleKey, type GlowLevel} from './milestone-temple-stage';
+import {openProductImagePreview, ProductTitlePreview, sanitizeImageList} from './product-image-preview';
 import type {TrackingMark, TrackingProduct, TrackingSku, TrackingTagMode} from './product-tracking-types';
 
 type Metric = number | null;
@@ -346,12 +347,38 @@ function DetailDialog({mall, spuId, onClose, onSaved, onGoToTrackingList}: Detai
       </div>
       {error && <p role="alert">{error} <button type="button" onClick={() => setRevision(n => n + 1)}>重新读取</button></p>}
       {!detail && !error && <div role="status" aria-label="正在读取单品监控详情"><MingyueSkeleton /></div>}
-      {detail && product && <>
+      {detail && product && (() => {
+        const productTitle = product.title || 'SPU ' + spuId;
+        const previewImages = sanitizeImageList(product.images);
+        return <>
         <section className="tracking-detail-identity">
-          <h3>{product.title || 'SPU ' + spuId}</h3>
-          <p>{product.matchedPresetName || product.categoryName || product.platformCategoryName || '未分类'} · {product.trackingStageLabel}
-            {product.isHot && ' · ' + (product.hotSource === 'manual' ? '手动爆品' : '自动爆品')} · {product.saleStatusLabel || '销售状态待确认'}</p>
-          <p>SKC {product.skcIds?.join('、') || '—'} · 累计出单 {product.totalOrders ?? '—'} 笔 / {product.totalUnits ?? '—'} 件</p>
+          {previewImages.length > 0 && (
+            <button
+              type="button"
+              className="product-thumb-preview-btn tracking-detail-thumb"
+              title="点击查看商品大图"
+              aria-label={`查看 ${productTitle} 大图`}
+              onClick={() => openProductImagePreview({title: productTitle, spuId, images: previewImages})}
+            >
+              <img
+                src={previewImages[0]}
+                alt=""
+                width={58}
+                height={58}
+                loading="lazy"
+                referrerPolicy="no-referrer"
+                onError={event => { event.currentTarget.closest('button')?.setAttribute('hidden', ''); }}
+              />
+            </button>
+          )}
+          <div className="tracking-detail-identity-copy">
+            <h3>
+              <ProductTitlePreview title={productTitle} spuId={spuId} images={previewImages} />
+            </h3>
+            <p>{product.matchedPresetName || product.categoryName || product.platformCategoryName || '未分类'} · {product.trackingStageLabel}
+              {product.isHot && ' · ' + (product.hotSource === 'manual' ? '手动爆品' : '自动爆品')} · {product.saleStatusLabel || '销售状态待确认'}</p>
+            <p>SKC {product.skcIds?.join('、') || '—'} · 累计出单 {product.totalOrders ?? '—'} 笔 / {product.totalUnits ?? '—'} 件</p>
+          </div>
         </section>
         <MilestoneChronicle milestones={detail.milestones ?? []} />
         {(product.decline?.warning || Boolean(detail.declineClues?.length)) && <section className="tracking-detail-section tracking-decline-clues">
@@ -374,7 +401,8 @@ function DetailDialog({mall, spuId, onClose, onSaved, onGoToTrackingList}: Detai
         <DailyRecords days={days} />
         <MarkEditor key={product.mark.updated_at} mall={mall} spuId={spuId} mark={product.mark}
           onSaved={() => { setRevision(n => n + 1); onSaved(); }} />
-      </>}
+      </>;
+      })()}
     </div>
   </dialog>;
 }

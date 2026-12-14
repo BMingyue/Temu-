@@ -54,6 +54,26 @@ function harness(options={}){
  return {run:(force=true,mall='123',stages)=>context.tick(tabs.get(1),force,mall,message=>progress.push(message),stages),
   saved,created,closed,calls,context,read:()=>state,progress,batchDelays,clearedDelays};
 }
+test('growth validation blocks conflicting fields before upload and accepts legacy rows', async () => {
+  const native = {...row(100001), trafficAttention:null, flowLimitStatus:null,
+    trafficAttentionSource:'', trafficAttentionLabel:'', longTermBoost:true,
+    flowGrowMode:'long_term', flowGrowDays:-1, flowGrowEndTime:4102415999000};
+  const run = async patch => {
+    const h = harness({ids:['100001'], queryReply:{rows:[{...native,...patch}]}});
+    await h.run();
+    return h;
+  };
+  const valid = await run({});
+  assert.equal(valid.saved[0].body.rows[0].flowGrowDays, -1);
+  valid.context.wbValidateGrowth(row(100001));
+  for (const patch of [{status:'disabled'}, {flowGrowDays:14}, {flowGrowDays:'-1'},
+    {flowGrowMode:'standard'}, {longTermBoost:1}, {flowGrowEndTime:0}]) {
+    const invalid = await run(patch);
+    assert.match(invalid.read().acceleratorError, /加速器.*本批未保存/);
+    assert.equal(invalid.saved.length, 0);
+  }
+});
+
 test('queries every on-sale SPU with a complete badge-rule result in bounded native batches',async()=>{
  const h=harness();await h.run();assert.equal(h.read().acceleratorError,'');
  assert.equal(h.created.length,1);assert.equal(h.created[0].active,false);assert.deepEqual(h.closed,[2]);

@@ -59,7 +59,7 @@ export default function PatrolTraffic({
   useEffect(() => setMall(preferredMall), [preferredMall]);
   useEffect(() => {
     const controller = new AbortController();
-    fetch('/api/collector/state', { signal: controller.signal })
+    fetch('/api/collector/state?dataset=shops', { signal: controller.signal })
       .then((r) => {
         if (!r.ok) throw Error('店铺列表读取失败');
         return r.json() as Promise<{

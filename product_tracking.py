@@ -150,21 +150,29 @@ class Sales:
 
 def _load_orders(db, mall, today, *, spu=None, store=False, targets=None):
     by_product, by_day, active = defaultdict(dict), {}, defaultdict(set)
-    query = "SELECT payload FROM collector_records WHERE dataset='orders' AND mall_id=?"
+    # Restrict the row to the fields used for aggregation. Keep JSON booleans
+    # distinct from quantities and prices, even though SQLite exposes them as 0/1.
+    query = """SELECT CASE WHEN json_type(payload,'$.productSpuId') IN ('integer','text')
+                           THEN json_extract(payload,'$.productSpuId') END,
+                      json_extract(payload,'$.parentConfirmTimeStr'),
+                      CASE WHEN json_type(payload,'$.originQuantity') IN ('integer','real')
+                           THEN json_extract(payload,'$.originQuantity') END,
+                      CASE WHEN json_type(payload,'$.money') IN ('integer','real')
+                           THEN json_extract(payload,'$.money') END
+               FROM collector_records WHERE dataset='orders' AND mall_id=?"""
     rows = db.execute(query + (f" AND {SPU_SQL}=?" if spu else ""), (mall, spu) if spu else (mall,))
-    for (payload,) in rows:
-        row = json.loads(payload)
-        key = str(row.get("productSpuId") or "")
+    today_iso = today.isoformat()
+    for product_id, confirmed, qty, money in rows:
+        key = str(product_id or "")
         if targets is not None and key not in targets:
             continue
-        day = collector.order_day(row.get("parentConfirmTimeStr"))
-        if not day or day > today.isoformat():
+        day = collector.order_day(confirmed)
+        if not day or day > today_iso:
             continue
         day = date.fromisoformat(day)
-        qty = row.get("originQuantity")
         if type(qty) not in (int, float) or not math.isfinite(qty) or qty <= 0:
             qty = 1
-        price = row.get("money") if collector.positive_money(row.get("money")) else None
+        price = money if collector.positive_money(money) else None
         if store:
             if day not in by_day:
                 by_day[day] = Sales()

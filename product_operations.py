@@ -49,6 +49,42 @@ def _time(value):
         return None
 
 
+class RefreshWindow:
+    """Stop reusing an unchanged dashboard before any time-based status can change."""
+
+    def __init__(self, now):
+        self.now = now
+        # All patrol slots and the Beijing date change on the hour.
+        next_hour = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+        self.until = min(now + timedelta(seconds=60), next_hour)
+
+    def transition(self, instant):
+        if instant is not None and self.now <= instant < self.until:
+            self.until = instant
+
+    def capture(self, value, minutes=FRESHNESS_WINDOW_MINUTES):
+        instant = _time(value)
+        if instant is None:
+            return
+        self.transition(instant)
+        # The UI also compares age rounded to tenths of a minute.
+        if instant <= self.now:
+            remaining = minutes * 60 - (self.now - instant).total_seconds()
+            if 0 <= remaining <= (self.until - self.now).total_seconds() + 3:
+                self.transition(self.now + timedelta(seconds=max(0, remaining - 3)))
+
+    def observe_catalog(self, current, activities, boosts, product_scope, activity_scope):
+        for scope in (product_scope, activity_scope):
+            if scope:
+                self.capture(scope["captured"])
+        for rows in (current, activities, boosts):
+            for row in rows:
+                self.capture(row["_captured"])
+        for row in activities:
+            self.transition(_time(row.get("sessionStartTime")))
+            self.transition(_time(row.get("sessionEndTime")))
+
+
 def freshness(captured, now=None):
     parsed = _time(captured)
     now = now or datetime.now(timezone.utc)
@@ -100,8 +136,33 @@ def activity_state(row, now=None):
 
 
 def _rows(db, kind, mall, spu_id=None):
-    return [{**json.loads(row["payload"]), "_captured": row["captured"]}
-            for row in collector.current_records(db, kind, mall, spu_id=spu_id)]
+    for record in collector.current_records(db, kind, mall, spu_id=spu_id):
+        row = json.loads(record["payload"])
+        row["_captured"] = record["captured"]
+        yield row
+
+
+def _evidence_specs(db, mall, current, spu_id):
+    # Resolve against one complete catalog. A detail view contains only one SPU.
+    index = None
+    specs = {}
+    evidence = db.execute("""SELECT e.payload FROM activity_evidence_snapshots e
+        WHERE mall_id=? AND NOT EXISTS(
+            SELECT 1 FROM activity_evidence_snapshots newer WHERE newer.mall_id=e.mall_id
+            AND newer.campaign_id=e.campaign_id AND newer.captured>e.captured)
+        ORDER BY captured DESC LIMIT 30""", (mall,))
+    for saved in evidence:
+        if index is None:
+            index = (activity_jobs.EvidenceCatalog(mall, current) if spu_id is None
+                     else activity_jobs.EvidenceCatalog.load(db, mall))
+        payload = activity_jobs.resolve_evidence(db, mall, json.loads(saved["payload"]), index=index)
+        for row in payload["candidates"]:
+            if spu_id is not None and row["spuId"] != spu_id:
+                continue
+            key = (row["spuId"], row["skcId"], row["skuId"])
+            if row.get("specification") and key not in specs:
+                specs[key] = (row["specification"], "activity_identity_evidence")
+    return specs
 
 
 def accelerator_targets(connect, mall_id, now=None):
@@ -174,12 +235,41 @@ def resolve_effective_accelerator(product):
         return "unknown", False
     boost = product.get("acceleratorStatus")
     if boost and boost != "unknown":
-        return boost, False
+        return boost, product.get("acceleratorFromStale") is True
     known = {row.get("status") for row in product.get("accelerators") or []
              if row.get("status") not in (None, "", "unknown")}
     if len(known) == 1:
         return next(iter(known)), True
     return "unknown", False
+
+
+def resolve_long_term_boost(product):
+    """Use only the newest US evidence in the freshest available group."""
+    unknown = (False, "", None, None)
+    if resolve_effective_accelerator(product)[0] != "enabled":
+        return unknown
+    latest = None
+    observations = set()
+    for row in product.get("accelerators") or []:
+        if row.get("siteName") != "美国站" or row.get("status") != "enabled":
+            continue
+        freshness_info = row.get("freshness") or {}
+        captured = row.get("_captured") or freshness_info.get("captured")
+        stamp = _time(captured)
+        if captured and stamp is None:
+            continue
+        rank = (not freshness_info.get("stale"), stamp or datetime.min.replace(tzinfo=timezone.utc))
+        if latest is not None and rank < latest:
+            continue
+        if rank != latest:
+            latest = rank
+            observations.clear()
+        try:
+            observations.add(collector.validated_growth(row))
+        except ValueError:
+            observations.add(unknown)
+    # Never resurrect an older exemption when the newest evidence is missing or conflicting.
+    return observations.pop() if len(observations) == 1 else unknown
 
 
 def accelerator_switch_status(observations):
@@ -273,14 +363,17 @@ def traffic_attention_state(observations, now=None):
             "reason": "官方商品流量待关注标记" if flag else "官方列表明确无此特定标记"}
 
 
-def _specification(row, evidence_specs, review_specs, maintained=""):
+def _catalog_specification(row):
     direct = activity_jobs.normalize_variant(row.get("specification") or row.get("properties"))
     if direct:
         return direct, "product_catalog"
     matched = re.search(r"\d+(?:\.\d+)?\s*[×*xX]\s*\d+(?:\.\d+)?\s*(?:cm|in|inch)", str(row.get("skuCode") or ""), re.I)
     if matched:
         return activity_jobs.normalize_variant(matched.group()), "sku_code"
-    key = tuple(str(row.get(field) or "") for field in ("spuId", "skcId", "skuId"))
+    return None
+
+
+def _fallback_specification(key, evidence_specs, review_specs, maintained):
     if key in evidence_specs:
         return evidence_specs[key]
     if not maintained and key[1] and key[2] and (spec := review_specs.get(key[1:])):
@@ -386,12 +479,12 @@ def _sku_site_review(row):
     return review
 
 
-def _evaluate_prices(item, active_skus, presets, category_rules):
+def _evaluate_prices(item, active_skus, presets):
     declared = [price_review.parse_cents(sku["declaredPrice"]) if sku["currency"] == "CNY" else None
                 for sku in active_skus]
     observed = [price for price in declared if price is not None]
     price_product = {**item, "skus": active_skus}
-    preset, rules, match_reason = price_review.match_product_preset(price_product, presets, category_rules)
+    preset, rules, match_reason = price_review.match_product_preset(price_product, presets)
     lines = [(None, None)] * len(active_skus)
     invalid_rule = ""
     if preset:
@@ -483,17 +576,31 @@ def _site_join_observation(row):
     return value, instant if collector.valid_site_join_time(instant) else ""
 
 
-def _activity_history_dates(rows):
+def _activity_history_dates(db, where, params):
+    # Do not deserialize descriptions, prices and other large fields from archived rows.
+    rows = db.execute("""SELECT json_extract(payload,'$.spuId'), json_extract(payload,'$.skcId'),
+                         json_extract(payload,'$.skuId'),
+                         CASE WHEN json_type(payload,'$.enrollTime') IN ('integer','real','text')
+                              THEN json_extract(payload,'$.enrollTime') END,
+                         CASE WHEN json_type(payload,'$.sessionStartTime') IN ('integer','real','text')
+                              THEN json_extract(payload,'$.sessionStartTime') END
+                         FROM collector_records """ + where, ["activities", *params])
     earliest_by_sku = {}
-    for record in rows:
-        activity = json.loads(record["payload"])
-        key = tuple(str(activity.get(field) or "") for field in ("spuId", "skcId", "skuId"))
-        for field in ("enrollTime", "sessionStartTime"):
-            instant = _time(activity.get(field))
-            if instant:
-                observed = instant.astimezone(BEIJING_TZ).date()
-                if key not in earliest_by_sku or observed < earliest_by_sku[key]:
-                    earliest_by_sku[key] = observed
+    days = {}
+    for spu, skc, sku, enrolled, started in rows:
+        key = (str(spu or ""), str(skc or ""), str(sku or ""))
+        for value in (enrolled, started):
+            if value is None:
+                continue
+            if value in days:
+                observed = days[value]
+            else:
+                instant = _time(value)
+                observed = instant.astimezone(BEIJING_TZ).date() if instant else None
+                if len(days) < 4096:
+                    days[value] = observed
+            if observed and (key not in earliest_by_sku or observed < earliest_by_sku[key]):
+                earliest_by_sku[key] = observed
     return earliest_by_sku
 
 
@@ -553,80 +660,84 @@ def _first_https_image(images):
     return []
 
 
-def state(connect, mall_id, now=None, *, include_tracking=True, spu_id=None):
+def state(connect, mall_id, now=None, *, include_tracking=True, spu_id=None, refresh=None):
     mall = str(mall_id or "").strip()
     if not re.fullmatch(r"\d{1,40}", mall):
         raise ValueError("请选择有效店铺")
     now = now or datetime.now(timezone.utc)
     today = now.astimezone(BEIJING_TZ).date()
     with connect() as db:
+        if not db.in_transaction:
+            db.execute("BEGIN")
         threshold = product_tracking.get_settings(db, mall)["low_stock_threshold"]
         category_config = product_rules.load(db, mall)
-        presets = price_review.effective_presets(db, mall)
+        presets = price_review.ProductPresets(price_review.effective_presets(db, mall), category_config["rules"])
         product_scope = snapshot_scope(db, "products", mall)
         activity_scope = snapshot_scope(db, "activities", mall)
-        current = [product_rules.enrich_platform_category(row, product_scope, mall)
+        taxonomy_paths = {}
+        current = [product_rules.enrich_platform_category(row, product_scope, mall, paths=taxonomy_paths)
                    for row in _rows(db, "products", mall, spu_id)]
-        activities = _rows(db, "activities", mall)
+        # A "current" campaign scope needs shop-wide membership validation even
+        # in a detail view. An "all" scope does not depend on unrelated SKUs.
+        activity_meta = activity_scope["meta"] if activity_scope else {}
+        needs_all = activity_meta.get("enrollment_scope") == "current"
+        activities = list(_rows(db, "activities", mall, None if needs_all else spu_id))
         # The current activity snapshot drives enrollment status. Archived rows
         # can independently establish the age of the exact same SKU.
-        history_query = "SELECT payload FROM collector_records WHERE dataset=? AND mall_id=?"
+        history_query = "WHERE dataset=? AND mall_id=?"
         history_params = [mall]
         if spu_id is not None:
             history_query += " AND CAST(json_extract(payload,'$.spuId') AS TEXT)=?"
             history_params.append(spu_id)
-        activity_dates = _activity_history_dates(db.execute(history_query, ["activities", *history_params]))
-        boosts = _rows(db, "accelerators", mall, spu_id)
+        activity_dates = _activity_history_dates(db, history_query, history_params)
+        boosts = list(_rows(db, "accelerators", mall, spu_id))
+        if refresh is not None:
+            refresh.observe_catalog(current, activities, boosts, product_scope, activity_scope)
+        flux_query = """SELECT spu_id, join_date, join_time, captured
+                        FROM collector_flux_site_joins WHERE mall_id=?"""
+        if spu_id is not None:
+            flux_query += " AND spu_id=?"
         flux_joins = {row["spu_id"]: (row["captured"], (row["join_date"], row["join_time"]))
-                      for row in db.execute("""SELECT spu_id, join_date, join_time, captured
-                          FROM collector_flux_site_joins WHERE mall_id=?""", (mall,))}
+                      for row in db.execute(flux_query, history_params)}
         known_skcs_by_spu: dict[str, set[str]] = {}
-        historical = (json.loads(row["payload"]) for row in db.execute(history_query, ["products", *history_params]))
-        for source in (historical, current):
-            for row in source:
-                spu = str(row.get("spuId") or "").strip()
-                if spu:
-                    skcs = known_skcs_by_spu.setdefault(spu, set())
-                    skc = str(row.get("skcId") or "").strip()
-                    if skc:
-                        skcs.add(skc)
+        historical = db.execute("""SELECT json_extract(payload,'$.spuId'), json_extract(payload,'$.skcId')
+                                   FROM collector_records """ + history_query, ["products", *history_params])
+        # Current products are already a subset of these same collector_records.
+        for raw_spu, raw_skc in historical:
+            spu = str(raw_spu or "").strip()
+            if spu:
+                skcs = known_skcs_by_spu.setdefault(spu, set())
+                skc = str(raw_skc or "").strip()
+                if skc:
+                    skcs.add(skc)
         # A variant identity recovered from exact current SPU/SKC/price evidence
         # may supply its specification; eligibility/price are never copied here.
-        evidence_specs = {}
-        evidence = db.execute("""SELECT * FROM activity_evidence_snapshots e WHERE mall_id=? AND NOT EXISTS(
-            SELECT 1 FROM activity_evidence_snapshots newer WHERE newer.mall_id=e.mall_id
-            AND newer.campaign_id=e.campaign_id AND newer.captured>e.captured)
-            ORDER BY captured DESC LIMIT 30""", (mall,)).fetchall()
-        for saved in evidence:
-            payload = activity_jobs.resolve_evidence(db, mall, json.loads(saved["payload"]))
-            for row in payload["candidates"]:
-                key = (row["spuId"], row["skcId"], row["skuId"])
-                if row.get("specification") and key not in evidence_specs:
-                    evidence_specs[key] = (row["specification"], "activity_identity_evidence")
-        review_specs = price_review.recorded_sku_specifications(db, mall)
+        direct_specs = [_catalog_specification(row) for row in current]
+        evidence_specs, review_specs = {}, {}
+        if None in direct_specs:
+            evidence_specs = _evidence_specs(db, mall, current, spu_id)
+            review_specs = price_review.recorded_sku_specifications(db, mall)
 
     by_sku = {}
     for row in activities:
         key = tuple(str(row.get(k) or "") for k in ("spuId", "skcId", "skuId"))
         state_key = activity_state(row, now)
-        by_sku.setdefault(key, []).append({
-            **row, "status": state_key, "statusLabel": ACTIVITY_LABELS[state_key],
-            "freshness": freshness(row["_captured"], now),
-        })
+        row.update(status=state_key, statusLabel=ACTIVITY_LABELS[state_key],
+                   freshness=freshness(row["_captured"], now))
+        by_sku.setdefault(key, []).append(row)
     by_spu_boost = {}
     for row in boosts:
         spu = str(row.get("spuId") or "")
-        by_spu_boost.setdefault(spu, []).append({
-            **row, "statusLabel": BOOST_LABELS.get(row.get("status"), "待确认"),
-            "freshness": freshness(row["_captured"], now),
-        })
+        row.update(statusLabel=BOOST_LABELS.get(row.get("status"), "待确认"),
+                   freshness=freshness(row["_captured"], now))
+        by_spu_boost.setdefault(spu, []).append(row)
         if row.get("siteName") == "美国站" and (observed := _site_join_observation(row)):
             if spu not in flux_joins or row["_captured"] > flux_joins[spu][0]:
                 flux_joins[spu] = row["_captured"], observed
 
     grouped = {}
     catalog_joins, created_dates = {}, {}
-    for row in current:
+    for row, direct in zip(current, direct_specs):
         spu = str(row.get("spuId") or "")
         if not spu:
             continue
@@ -653,7 +764,8 @@ def state(connect, mall_id, now=None, *, include_tracking=True, spu_id=None):
         linked = by_sku.get(key, [])
         override = category_config["overrides"].get(spu, {})
         maintained_specification = override.get("specifications", {}).get(key[1] + "|" + key[2], "")
-        specification, spec_source = _specification(row, evidence_specs, review_specs, maintained_specification)
+        specification, spec_source = direct or _fallback_specification(
+            key, evidence_specs, review_specs, maintained_specification)
         observed_specification = specification
         if maintained_specification:
             specification, spec_source = maintained_specification, "local_maintenance"
@@ -685,7 +797,6 @@ def state(connect, mall_id, now=None, *, include_tracking=True, spu_id=None):
             grouped[spu] = {"spuId": spu, "saleStatus": "not_on_sale", "skus": [], "images": []}
 
     # Check this shared activity set once, rather than once per on-sale SPU.
-    activity_meta = activity_scope["meta"] if activity_scope else {}
     activity_complete = bool(activity_scope and activity_meta.get("complete") is True
                              and activity_meta.get("source") == "browser_extension"
                              and str(activity_meta.get("source_mall_id") or "") == mall
@@ -774,7 +885,14 @@ def state(connect, mall_id, now=None, *, include_tracking=True, spu_id=None):
             item.update(fluxNewProductPending=True, fluxStatus="new_pending",
                         acceleratorStatus="unknown", acceleratorStatusLabel="新品待出数",
                         acceleratorSwitchStatus="unknown", acceleratorSwitchStatusLabel="新品待出数")
-        _evaluate_prices(item, active_skus, presets, category_config["rules"])
+        long_term, mode, days, end = resolve_long_term_boost(item)
+        item.update(longTermBoost=long_term, acceleratorMode=mode,
+                    acceleratorGrowDays=days, acceleratorEndTime=end)
+        if long_term:
+            item["acceleratorFromStale"] = resolve_effective_accelerator(item)[1]
+            item["acceleratorStatus"] = item["acceleratorSwitchStatus"] = "enabled"
+            item["acceleratorStatusLabel"] = item["acceleratorSwitchStatusLabel"] = "流量长期加速中"
+        _evaluate_prices(item, active_skus, presets)
         if flux_absent and age_days is not None and age_days >= PASSIVE_DELIST_AGE_DAYS:
             captures = [row["_captured"] for row in item["accelerators"]]
             captures.extend(sku["freshness"]["captured"] for sku in item["skus"])
@@ -820,7 +938,7 @@ def state(connect, mall_id, now=None, *, include_tracking=True, spu_id=None):
     price_tiers = Counter(p["priceTier"] for p in active)
     trash_types = Counter(p["trashType"] for p in trash)
     expected_accelerators = sum(p.get("fluxNewProductPending") is not True for p in active)
-    fresh_accelerators = sum(p["acceleratorStatus"] != "unknown" for p in active)
+    fresh_accelerators = sum(p["acceleratorStatus"] != "unknown" and not p.get("acceleratorFromStale") for p in active)
     if include_tracking and active:
         with connect() as db:
             badges = product_tracking.lightweight_badges(db, mall, active, now)
@@ -853,6 +971,7 @@ def state(connect, mall_id, now=None, *, include_tracking=True, spu_id=None):
                    "skus": sum(p["skuCount"] for p in active),
                    "enrolled": sum(p["activityStatus"] == "enrolled" for p in active),
                    "accelerating": sum(p["acceleratorStatus"] == "enabled" for p in active),
+                   "longTermBoost": sum(p["longTermBoost"] for p in active),
                    "acceleratorUnknown": sum(p["acceleratorStatus"] == "unknown" for p in active),
                    "acceleratorSwitchEnabled": sum(p["acceleratorSwitchStatus"] == "enabled" for p in active),
                    "acceleratorSwitchDisabled": sum(p["acceleratorSwitchStatus"] == "disabled" for p in active),
@@ -868,7 +987,8 @@ def state(connect, mall_id, now=None, *, include_tracking=True, spu_id=None):
                                      "freshProducts": fresh_accelerators,
                                      "expectedProducts": expected_accelerators,
                                      "accurate": expected_accelerators == 0 or fresh_accelerators > 0,
-                                     "switchFreshProducts": sum(p["acceleratorSwitchStatus"] != "unknown" for p in active)},
+                                     "switchFreshProducts": sum(p["acceleratorSwitchStatus"] != "unknown"
+                                                                and not p.get("acceleratorFromStale") for p in active)},
                     "trafficAttention": {**freshness(max((p["trafficAttentionFreshness"]["captured"] for p in active), default=""), now),
                                          "observedProducts": sum(bool(p["trafficAttentionSource"]) for p in active),
                                          "freshProducts": sum(p["trafficAttentionStatus"] != "unknown" for p in active)}},

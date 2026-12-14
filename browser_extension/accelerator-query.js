@@ -18,6 +18,27 @@
     return /^\d+$/.test(text)?text:"";
   };
   const object=value=>value!==null&&typeof value==="object"&&!Array.isArray(value);
+
+  function extractLongTermBoost(item) {
+    if (!object(item) || !Object.hasOwn(item, "flowGrowStatus") || item.flowGrowStatus !== 1) {
+      return {longTermBoost:false, flowGrowMode:"", flowGrowDays:null, flowGrowEndTime:null};
+    }
+    function boundedInteger(key, min, max) {
+      if (!Object.hasOwn(item, key)) return null;
+      const value = item[key];
+      return Number.isSafeInteger(value) && value >= min && value <= max ? value : null;
+    }
+    const flowGrowDays = boundedInteger("growDays", -1, 36500);
+    const flowGrowEndTime = boundedInteger("flowGrowEndTime", 1514764800000, 9999999999999);
+    let longTermBoost = null;
+    if (flowGrowDays === -1) longTermBoost = true;
+    else if (flowGrowDays > 0) longTermBoost = false;
+    else if (flowGrowDays === null && flowGrowEndTime !== null && flowGrowEndTime >= 4070880000000) {
+      longTermBoost = true;
+    }
+    const flowGrowMode = longTermBoost === null ? "" : longTermBoost ? "long_term" : "standard";
+    return {longTermBoost, flowGrowMode, flowGrowDays, flowGrowEndTime};
+  }
   const usSiteName=value=>typeof value==="string"&&/^(?:美国(?:站)?|US|USA|United States(?: of America)?)$/i.test(value.trim());
   const SITE_JOIN_KEYS = [
     "firstJoinSiteTime", "joinSiteTime", "firstAddSiteTime", "addSiteTime", "addedToSiteTime",
@@ -179,7 +200,7 @@
         throw Error("加速器原生列表返回了其他站点范围，不能判定未开启");
       }
     }
-    const active=new Set();
+    const active=new Map();
     const dailyFlows = new Map(), realtimeFlows = new Map(), metricFields = new Map();
     function collectMetrics(productId, item, dimension) {
       if (dimension !== 0 && dimension !== 1) return;
@@ -199,11 +220,11 @@
       if(!Object.hasOwn(item,"flowGrowStatus")||item.flowGrowStatus!==1){
         throw Error("加速中筛选未生效：返回行不是原始数字 flowGrowStatus=1，不能判定未开启");
       }
-      active.add(productId);
+      active.set(productId, extractLongTermBoost(item));
       collectMetrics(productId, item, 1);
     }
     if(items.length!==total)throw truncated("加速器小批列表未读全：已返回 "+items.length+" / "+total+"，不能判定未开启");
-    const fluxSeen=new Set(active);
+    const fluxSeen=new Set(active.keys());
     const attention=new Map();
     const siteJoinBySpu=new Map();
     const siteJoinFields=new Map();
@@ -251,6 +272,10 @@
         rememberFlowSiteJoinSchema(item,siteJoinFields);
         const siteJoin = readSiteJoin(item,FLOW_SITE_JOIN_KEYS,"temu_flux_list_site_join_v1");
         attention.set(productId,code);
+        if (active.get(productId)?.longTermBoost === null && Object.hasOwn(item, "flowGrowStatus") && item.flowGrowStatus === 1) {
+          const detail = extractLongTermBoost(item);
+          if (detail.longTermBoost !== null) active.set(productId, detail);
+        }
         if(siteJoin)siteJoinBySpu.set(productId,siteJoin);
       }
       if(payload.includeSiteJoinFallback===true){
@@ -310,10 +335,15 @@
     const diagnostics=[];
     const rows=productIds.map(productId=>{
       const enabled=active.has(productId);
+      const growth = active.get(productId) ?? extractLongTermBoost(null);
       const fluxListed=fluxSeen.has(productId);
       const fluxFallbackChecked=payload.includeSiteJoinFallback===true;
       let message="本批同店美国站完整“流量加速中”集合已核对；商品不在集合，按用户确认的标志规则判为未开启";
-      if(enabled)message="商品信息存在“流量加速中”标志：原生 flowGrowStatus=1";
+      if (growth.longTermBoost) {
+        message = "商品信息存在“流量长期加速中”标志：原生 flowGrowStatus=1 且" +
+          (growth.flowGrowDays === -1 ? " growDays=-1" : "长期有效");
+      }
+      else if(enabled)message="商品信息存在“流量加速中”标志：原生 flowGrowStatus=1";
       else if(!fluxListed && payload.includeTrafficAttention===true){
         message=fluxFallbackChecked ?
           "本批同店美国站流量分析列表未查到此商品（近1日/近30日/实时均无记录）" :
@@ -324,7 +354,7 @@
       const siteJoin=siteJoinBySpu.get(productId);
       return {mallId:mall,spuId:productId,skcId:"",skuId:"",siteId:US_SITE,siteName:"美国站",status:enabled?"enabled":"disabled",
         sourceUrl:ORIGIN+PATH,evidence:message,fluxListed,fluxFallbackChecked,
-        ...siteJoin,
+        ...growth, ...siteJoin,
         ...(dailyFlows.has(productId) ? {dailyFlow:dailyFlows.get(productId)} : {}),
         ...(realtimeFlows.has(productId) ? {realtimeFlow:realtimeFlows.get(productId)} : {}),
         ...(payload.includeTrafficAttention===true?{trafficAttention:code===null?null:code===2,flowLimitStatus:code,
@@ -346,7 +376,7 @@
         trafficAttentionKnown:rows.filter(row=>typeof row.trafficAttention==="boolean").length,
         siteJoinDiagnostics}: {})};
   }
-  const api={readBatch, extractFlowMetrics};
+  const api={readBatch, extractFlowMetrics, extractLongTermBoost};
   if(typeof module!=="undefined"&&module.exports)module.exports=api;
   else window.MingyueAcceleratorQuery=api;
 })();

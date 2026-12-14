@@ -1,4 +1,5 @@
 'use client';
+import {useCollectorPoll} from './use-collector-poll';
 import { useState, useEffect, useCallback } from 'react';
 import { Button } from '@/components/ui/button';
 import SyncAudit from './sync-audit';
@@ -100,36 +101,33 @@ export default function Collector({
 }) {
   const { professional } = useWorkbenchMode();
   const [data, setData] = useState<Row | null>(null),
-    [shop, setShop] = useState(''),
+    [shop, setShop] = useState(preferredMall),
     [kind, setKind] = useState('flow'),
     [error, setError] = useState(''),
     [audit, setAudit] = useState<Row[]>([]);
   useEffect(() => {
     setShop(preferredMall);
   }, [preferredMall]);
-  const control = useCollectorControl();
-  const load = useCallback(async () => {
-    const r = await fetch('/api/collector/state?' + new URLSearchParams({ mall_id: shop }));
-    if (!r.ok) throw Error('扩展数据服务未连接');
-    setData(await r.json());
-    const a = await fetch(
-      '/api/sync-audit?' + new URLSearchParams({ mall_id: shop }),
-    );
-    if (a.ok) setAudit(((await a.json()) as Row).items);
-    setError('');
-  }, [shop]);
   useEffect(() => {
-    load().catch((e) => setError(e.message));
-    const tick = () => {
-      if (!document.hidden) load().catch((e) => setError(e.message));
-    };
-    const t = setInterval(tick, 15000);
-    document.addEventListener('visibilitychange', tick);
-    return () => {
-      clearInterval(t);
-      document.removeEventListener('visibilitychange', tick);
-    };
-  }, [load]);
+    setData(previous => previous ? {shops: previous.shops} : null);
+    setAudit([]);
+  }, [shop]);
+  const control = useCollectorControl();
+  const readPreview = useCallback(async (signal: AbortSignal) => {
+    const query = new URLSearchParams({mall_id: shop, preview: kind});
+    const response = await fetch('/api/collector/state?' + query, {signal});
+    if (!response.ok) throw Error('扩展数据服务未连接');
+    const preview = await response.json() as Row;
+    if (signal.aborted) return;
+    setData(preview);
+    const auditQuery = new URLSearchParams({mall_id: shop});
+    const result = await fetch('/api/sync-audit?' + auditQuery, {signal});
+    const items = result.ok ? (await result.json() as {items: Row[]}).items : [];
+    if (signal.aborted) return;
+    setAudit(items);
+    setError('');
+  }, [shop, kind]);
+  const load = useCollectorPoll(readPreview, setError);
   const records: Row[] = (data?.records?.[kind] || []).filter((row:Row)=>!shop||String(row._mall_id)===shop),
     receipts: Row[] = data?.receipts || [];
   const cell = (r: Row, key: string) => {
@@ -290,7 +288,7 @@ export default function Collector({
         </span>
         <Button
           variant="outline"
-          onClick={() => load().catch((e) => setError(e.message))}
+          onClick={() => void load()}
         >
           刷新接收结果
         </Button>

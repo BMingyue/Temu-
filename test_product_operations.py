@@ -399,6 +399,47 @@ class ProductOperationsTests(unittest.TestCase):
         return {"spuId": "100001", "skuId": "", "siteName": "美国站", "status": status,
                 "price": None, "currency": "", "sourceUrl": "https://agentseller-us.temu.com/main/flux-analysis", **patch}
 
+    def test_long_term_status_round_trip_standard_and_legacy(self):
+        self.upload([self.product(str(100001+i), str(200001+i), str(300001+i)) for i in range(3)])
+        self.upload([
+            self.boost(longTermBoost=True, flowGrowMode='long_term', flowGrowDays=-1, flowGrowEndTime=4102415999000),
+            self.boost(spuId='100002', longTermBoost=False, flowGrowMode='standard',
+                       flowGrowDays=14, flowGrowEndTime=1797263999000),
+            self.boost(spuId='100003'),
+        ], 'accelerators')
+        state = self.state()
+        self.assertEqual(state['counts']['longTermBoost'], 1)
+        self.assertEqual(state['counts']['acceleratorSwitchEnabled'], 3)
+        long, standard, legacy = sorted(state['products'], key=lambda row: row['spuId'])
+        for field in ('acceleratorStatus', 'acceleratorSwitchStatus'):
+            self.assertEqual(long[field], 'enabled')
+            self.assertEqual(long[field + 'Label'], '流量长期加速中')
+        def growth(item):
+            return tuple(item[key] for key in ('longTermBoost', 'acceleratorMode', 'acceleratorGrowDays', 'acceleratorEndTime'))
+        self.assertEqual(growth(long), (True, 'long_term', -1, 4102415999000))
+        self.assertEqual(growth(standard), (False, 'standard', 14, 1797263999000))
+        self.assertEqual(growth(legacy), (False, '', None, None))
+        self.assertEqual(long['accelerators'][0]['flowGrowMode'], 'long_term')
+        self.assertIs(long['accelerators'][0]['longTermBoost'], True)
+        stale = product_operations.state(self.connect, '123', now=datetime.now(timezone.utc) + timedelta(days=1))
+        old_long = next(p for p in stale['products'] if p['spuId'] == '100001')
+        self.assertEqual(product_operations.resolve_effective_accelerator(old_long), ('enabled', True))
+        self.assertEqual(stale['sources']['accelerators']['freshProducts'], 0)
+
+    def test_growth_uses_newest_fresh_us_observation_and_rejects_conflicts(self):
+        long = self.boost(longTermBoost=True, flowGrowMode='long_term', flowGrowDays=None,
+                          flowGrowEndTime=4070880000000, _captured='2026-12-14T04:00:00Z')
+        standard = self.boost(flowGrowDays=14, _captured='2026-12-14T03:00:00Z')
+        def resolved(*rows, status='enabled'):
+            return product_operations.resolve_long_term_boost({'acceleratorStatus':status, 'accelerators':rows})[0]
+        self.assertTrue(resolved(long, standard))
+        self.assertTrue(resolved(dict(long, freshness={'stale':True}), status='unknown'))
+        self.assertFalse(resolved(dict(long, freshness={'stale':True}), standard))
+        self.assertFalse(resolved(long, dict(standard, _captured=long['_captured'])))
+        self.assertFalse(resolved(long, self.boost(_captured='2026-12-14T05:00:00Z')))
+        self.assertFalse(resolved(dict(long, siteName='加拿大站')))
+        self.assertFalse(resolved(long, status='disabled'))
+
     def activity(self, **patch):
         return {"enrollId": "400001", "spuId": "100001", "skcId": "200001", "skuId": "300001",
                 "activityName": "黑五", "siteName": "美国站", "siteId": "100", "dailyPrice": 80,

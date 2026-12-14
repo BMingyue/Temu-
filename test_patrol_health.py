@@ -68,6 +68,72 @@ class PatrolHealthTests(unittest.TestCase):
         flow_time = capture('flow', {'data': {'response': {'errorCode': 1000000, 'result': {'clickCount': 0}}}}, 719.8)
         self.assertEqual(patrol.snapshot(self.connect, '123', now)['sources']['flow']['captured'], flow_time)
 
+    def enable_long_term(self):
+        self.product.update(acceleratorStatus='enabled', activityFreshness={'stale': False},
+                            accelerators=[{'siteName': '美国站', 'status': 'enabled', 'longTermBoost': True,
+                                           'flowGrowDays': -1, 'flowGrowEndTime': 4102415999000,
+                                           'flowGrowMode': 'long_term', 'freshness': {'stale': False}}])
+
+    def test_long_term_is_informational_and_prunes_old_clears_only_when_resolved(self):
+        self.enable_long_term()
+        self.product.update(needsPriceAdjustment=True, strategy={'presetMatched': True, 'eligibleForActivity': True})
+        self.db.executemany("INSERT INTO patrol_alert_clears VALUES('123',?,'1',?,'','')",
+                            [('old_health', 'health'), ('old_strategy', 'strategy')])
+        self.product['activityFreshness']['stale'] = True
+        snapshot = patrol.snapshot(self.connect, '123')
+        self.assertEqual(self.db.execute('SELECT kind FROM patrol_alert_clears').fetchall(), [('health',)])
+        self.product['activityFreshness']['stale'] = False
+        snapshot = patrol.snapshot(self.connect, '123')
+        self.assertEqual(self.db.execute('SELECT * FROM patrol_alert_clears').fetchall(), [])
+        self.assertEqual(snapshot['health']['unclearedCount'], 0)
+        self.assertEqual(snapshot['strategyMonitoring']['items'], [])
+        self.assertEqual(snapshot['longTermBoostMonitoring']['exemptedNoActivityCount'], 1)
+        self.assertEqual(snapshot['pending'], 0)
+        self.assertIs(snapshot['warnModal'], False)
+        self.assertIs(snapshot['forceModal'], False)
+        self.product['accelerators'] = [{'siteName':'美国站', 'status':'enabled'}]
+        legacy = patrol.snapshot(self.connect, '123')
+        self.assertEqual(legacy['longTermBoostMonitoring']['totalCount'], 0)
+        self.assertEqual(legacy['health']['items'][0]['reasons'], ['无活动却有加速器'])
+        self.assertEqual(legacy['strategyMonitoring']['items'][0]['categories'], ['needs_price_adjustment'])
+        self.assertTrue(legacy['warnModal'])
+
+    def test_enrolled_long_term_suppresses_pricing_and_age_but_keeps_all_hot_reasons(self):
+        self.enable_long_term()
+        self.product.update(activityStatus='enrolled', activityFreshness={'stale':True}, priceTier='below_bare',
+                            strategy={'presetMatched':True, 'hasActivityBelowBare':True, 'minActivityPrice':30,
+                                      'hasBoostPriceBelowFloorOrActivity':True, 'hasBoostPriceSpreadTooWide':True})
+        self.assertEqual(patrol.health_anomalies(self.connect, '123'), [])
+        self.product['strategy']['hasBoostPriceBelowFloorOrActivity'] = False
+        self.assertEqual(patrol.health_anomalies(self.connect, '123'), [])
+        self.product.update(isHot=True, trafficAttentionStatus='attention', trafficAttentionFreshness={'stale':False},
+                            decline={'warning':True}, hasLowActivityStock=True, stockThreshold=10,
+                            lowActivityStockSkus=[{'skuId':'71', 'skcId':'72', 'remainingStock':9}])
+        snapshot = patrol.snapshot(self.connect, '123')
+        self.assertEqual(snapshot['health']['items'][0]['reasons'], list(patrol.HOT_REASON_ORDER))
+        self.assertEqual(snapshot['health']['hotUnclearedCount'], 1)
+        self.assertEqual(snapshot['pending'], 1)
+        self.assertTrue(snapshot['warnModal'])
+        self.assertEqual(snapshot['longTermBoostMonitoring']['withActivityCount'], 1)
+
+    def test_long_term_group_sorting_and_product_details(self):
+        self.enable_long_term()
+        self.product.update(title='青山', images=['https://example.test/1.png'], categoryName='毛毯',
+                            skus=[{'skcId':'21', 'skuId':'31'}])
+        products = [self.product, dict(self.product, spuId='2', isHot=True),
+                    dict(self.product, spuId='3', activityStatus='enrolled'),
+                    dict(self.product, spuId='4', activityStatus='unknown', isHot=True),
+                    dict(self.product, spuId='5', saleStatus='not_on_sale')]
+        group = patrol.long_term_boost_monitoring(self.connect, '123', {'products':products})
+        self.assertEqual([group[k] for k in ('totalCount','exemptedNoActivityCount','withActivityCount','otherActivityCount')],
+                         [4, 2, 1, 1])
+        self.assertEqual([item['spuId'] for item in group['items']], ['2','1','4','3'])
+        item = group['items'][0]
+        self.assertEqual(item['alertKey'], 'long_term_boost:2')
+        self.assertEqual((item['title'], item['skcIds'], item['skuIds'], item['categoryLabel']), ('青山',['21'],['31'],'毛毯'))
+        self.assertEqual(item['imageUrl'], self.product['images'][0])
+        self.assertEqual((item['flowGrowDays'], item['flowGrowEndTime']), (-1, 4102415999000))
+
     def test_only_on_sale_is_healthy(self):
         self.assertEqual(patrol.health_anomalies(self.connect, '123'), [])
         self.product['acceleratorStatus'] = 'disabled'

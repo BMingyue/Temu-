@@ -104,14 +104,14 @@ def _product_alert_details(product, boost, from_stale):
     images = [url for url in (product.get('images') or []) if isinstance(url, str) and url.startswith('https://')]
     strategy = product.get('strategy') or {}
     return {k: product.get(k) for k in (
-        'spuId', 'tags', 'activityStatus', 'acceleratorStatus', 'saleStatus', 'priceTier', 'priceTierLabel',
+        'spuId', 'title', 'tags', 'activityStatus', 'acceleratorStatus', 'saleStatus', 'priceTier', 'priceTierLabel',
         'minDeclaredPrice', 'maxDeclaredPrice')} | _product_category_fields(product) | {
         'skcIds': _product_skc_ids(product),
         **_product_sku_fields(product),
         'acceleratorResolved': boost, 'acceleratorFromStale': from_stale,
         'imageUrl': images[0] if images else '', 'images': images[:3],
         'activityNames': product.get('activityNames') or [],
-        'acceleratorStatusLabel': product_operations.BOOST_LABELS.get(boost, '待确认'),
+        'acceleratorStatusLabel': '流量长期加速中' if product.get('longTermBoost') else product_operations.BOOST_LABELS.get(boost, '待确认'),
         'activityStatusLabel': product.get('activityStatusLabel') or '',
         'saleStatusLabel': product.get('saleStatusLabel') or '',
         'minActivityPrice': strategy.get('minActivityPrice'), 'maxActivityPrice': strategy.get('maxActivityPrice'),
@@ -185,14 +185,15 @@ def health_anomalies(connect, mall_id, data=None):
         # manual clear. Unknown evidence must not hide ordinary health alerts.
         attention = resolve_traffic_attention(product)[0] == 'attention'
         is_hot = product.get('isHot') is True
-        if attention and not is_hot:
+        long_term = product_operations.resolve_long_term_boost(product)[0]
+        if attention and not is_hot and not long_term:
             continue
         activity = product.get('activityStatus')
         boost, from_stale = product_operations.resolve_effective_accelerator(product)
         strategy = product.get('strategy') or {}
         hot_reasons, hot_details = _hot_alert(product, attention) if is_hot else ([], {})
         reasons = list(hot_reasons)
-        if activity == 'enrolled' and not attention:
+        if activity == 'enrolled' and not attention and not long_term:
             if product.get('fluxNewProductPending') is not True:
                 if boost == 'unknown':
                     reasons.append('加速器状态无法确认')
@@ -211,7 +212,7 @@ def health_anomalies(connect, mall_id, data=None):
                         reasons.append('加速器申报价异常（低于活动价或底线）')
                     elif strategy.get('hasBoostPriceSpreadTooWide'):
                         reasons.append('加速器未压价到位')
-        elif not attention and activity == 'none' and boost == 'enabled':
+        elif not long_term and not attention and activity == 'none' and boost == 'enabled':
             reasons.append('无活动却有加速器')
         if not reasons:
             if (activity in {'none', 'enrolled'}
@@ -250,9 +251,14 @@ def strategy_monitoring(connect, mall_id, data=None):
     resolved_spus = {p['spuId'] for p in (data.get('trash') or []) if p.get('spuId')}
     for product in data['products']:
         strategy = product.get('strategy') or {}
-        if product.get('saleStatus') != 'on_sale' or not strategy.get('presetMatched'):
+        if product.get('saleStatus') != 'on_sale':
             continue
         spu = product['spuId']
+        if product_operations.resolve_long_term_boost(product)[0]:
+            resolved_spus.add(spu)
+            continue
+        if not strategy.get('presetMatched'):
+            continue
         if strategy.get('dualBoostHealthy'):
             healthy_spus.add(spu)
         activity = product.get('activityStatus')
@@ -292,6 +298,37 @@ def strategy_monitoring(connect, mall_id, data=None):
     items = [item | {'cleared': key in cleared} for key, item in raw_items]
     return {'items': items, 'unclearedCount': sum(not item['cleared'] for item in items),
             'counts': counts, 'dualBoostHealthyCount': len(healthy_spus)}
+
+
+def long_term_boost_monitoring(connect, mall_id, data=None):
+    mall = _mall(mall_id)
+    data = data if data is not None else product_operations.state(connect, mall)
+    items = []
+    scopes = {
+        'none': ('no_activity', '无活动已豁免'),
+        'enrolled': ('enrolled', '已报活动'),
+    }
+    for product in data['products']:
+        if product.get('saleStatus') != 'on_sale':
+            continue
+        long_term, _, days, end = product_operations.resolve_long_term_boost(product)
+        if not long_term:
+            continue
+        scope, reason = scopes.get(product.get('activityStatus'), ('other', '活动状态待确认'))
+        boost, from_stale = product_operations.resolve_effective_accelerator(product)
+        items.append(_product_alert_details(product, boost, from_stale) | {
+            'alertKey': 'long_term_boost:' + product['spuId'], 'kind': 'long_term_boost',
+            'cleared': False, 'longTermBoost': True, 'acceleratorStatusLabel': '流量长期加速中',
+            'exemptScope': scope, 'exemptReason': reason, 'reasons': [reason],
+            'flowGrowDays': days, 'flowGrowEndTime': end, 'isHot': product.get('isHot') is True,
+        })
+    items.sort(key=lambda row: (row['exemptScope'] != 'no_activity', not row['isHot'], row['spuId']))
+    return {
+        'items': items, 'totalCount': len(items),
+        'exemptedNoActivityCount': sum(item['exemptScope'] == 'no_activity' for item in items),
+        'withActivityCount': sum(item['exemptScope'] == 'enrolled' for item in items),
+        'otherActivityCount': sum(item['exemptScope'] == 'other' for item in items),
+    }
 
 
 def inventory_alerts(connect, mall_id, data=None):
@@ -501,19 +538,25 @@ def _collector_source_freshness(connect, mall, now=None):
     return sources
 
 
-def snapshot(connect, mall_id, now=None):
+def snapshot(connect, mall_id, now=None, *, refresh=None):
     mall = _mall(mall_id)
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=SHANGHAI)
     now = now.astimezone(timezone.utc)
-    ops = product_operations.state(connect, mall, now=now)
+    ops = product_operations.state(connect, mall, now=now, refresh=refresh)
     sources = dict(ops.get('sources') or {})
     sources.update(_collector_source_freshness(connect, mall, now))
     health = health_anomalies(connect, mall, data=ops)
     traffic = traffic_attention(connect, mall, data=ops)
     shop = shop_attention(connect, mall, now)
+    if refresh is not None:
+        for source in sources.values():
+            refresh.capture(source.get("captured"))
+        for item in shop["items"]:
+            refresh.capture(item["captured"], SHOP_BADGE_FRESH_MINUTES)
     strategy = strategy_monitoring(connect, mall, data=ops)
+    long_term = long_term_boost_monitoring(connect, mall, data=ops)
     inventory = inventory_alerts(connect, mall, data=ops)
     window = windows_for(now)
     uncleared_health = [item for item in health if not item['cleared']]
@@ -527,7 +570,7 @@ def snapshot(connect, mall_id, now=None):
             'health': {'items': health, 'unclearedCount': len(uncleared_health),
                        'hotUnclearedCount': sum(item['priority'] == 'hot' for item in uncleared_health)},
             'trafficAttention': traffic, 'shopAttention':shop, 'strategyMonitoring': strategy, 'window': window,
-            'inventoryMonitoring': inventory, 'pending': pending,
+            'inventoryMonitoring': inventory, 'longTermBoostMonitoring': long_term, 'pending': pending,
             # warnModal: any uncleared alerts (dismissible UI). forceModal kept as alias for older clients.
             'warnModal': pending > 0, 'forceModal': pending > 0}
 

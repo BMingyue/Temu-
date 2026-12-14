@@ -318,57 +318,89 @@ def effective_presets(db, mall):
     return _presets(db, mall, include_global=False)["price_presets"]
 
 
-def _keyword_matches(keyword, value):
-    word, candidate = (" ".join(_text(text).lower().split()) for text in (keyword, value))
-    if not word:
-        return False
-    if re.fullmatch(r"[ -~]+", word):
-        return bool(re.search(r"(?<![a-z0-9])" + re.escape(word) + r"(?![a-z0-9])", candidate))
-    return word in candidate
+def _match_text(value):
+    return " ".join(_text(value).lower().split())
 
 
-def _preset_category_tier(preset, product, linked_rules):
-    config = preset["config"]
-    category = config.get("category", "")
-    if category == "未分类":
-        category = ""
-    linked = linked_rules.get(category, {}) if category else {}
-    match = config.get("category_match") or {}
-    ids = {*match.get("platform_category_ids", []), *linked.get("platformCategoryIds", [])}
-    keywords = [*match.get("keywords", []), *linked.get("platformCategoryNames", []), category]
-    trusted_category = product.get("categorySource") in ("platform_category_rule", "local_maintenance")
-    if category and trusted_category and product.get("categoryName") == category:
-        return 3
-    if not product.get("platformCategoryConflict"):
+def _keyword_checks(words):
+    # Preserve ASCII token boundaries and substring matching for non-ASCII labels.
+    checks = []
+    for word in dict.fromkeys(map(_match_text, words)):
+        if not word:
+            continue
+        if re.fullmatch(r"[ -~]+", word):
+            checks.append(re.compile(r"(?<![a-z0-9])" + re.escape(word) + r"(?![a-z0-9])").search)
+        else:
+            checks.append(lambda candidate, needle=word: needle in candidate)
+    return checks
+
+
+class ProductPresets:
+    """Prepare a shop's match rules once per operation, never across requests."""
+
+    def __init__(self, presets, category_rules):
+        linked_rules = {rule["name"]: rule for rule in category_rules}
+        self.entries = []
+        self.size_matches = {}
+        for preset in presets:
+            config = preset["config"]
+            category = config.get("category", "")
+            if category == "未分类":
+                category = ""
+            linked = linked_rules.get(category, {}) if category else {}
+            match = config.get("category_match") or {}
+            ids = {*match.get("platform_category_ids", []), *linked.get("platformCategoryIds", [])}
+            keywords = _keyword_checks([*match.get("keywords", []), *linked.get("platformCategoryNames", []), category])
+            codes = _keyword_checks(linked.get("codeKeywords", []))
+            self.entries.append((preset, category, ids, keywords, codes))
+
+    def candidates(self, product):
+        trusted = product.get("categorySource") in ("platform_category_rule", "local_maintenance")
         path = product.get("platformCategoryPath", [])
-        category_texts = [product.get("platformCategoryName"), *path, " > ".join(path)]
-        category_ids = {product.get("platformCategoryId"), *product.get("platformCategoryIds", [])}
-        if (ids & (category_ids - {"", None})
-                or any(_keyword_matches(word, text) for word in keywords for text in category_texts)):
-            return 3
-    sku_codes = [sku.get("skuCode") for sku in product["skus"]]
-    if (any(_keyword_matches(word, text) for word in keywords for text in [product.get("title"), *sku_codes])
-            or any(_keyword_matches(word, code) for word in linked.get("codeKeywords", []) for code in sku_codes)):
-        return 2
-    return 0
+        texts = set(map(_match_text, [product.get("platformCategoryName"), *path, " > ".join(path)]))
+        category_ids = {product.get("platformCategoryId"), *product.get("platformCategoryIds", [])} - {"", None}
+        codes = {_match_text(sku.get("skuCode")) for sku in product["skus"]}
+        descriptions = codes | {_match_text(product.get("title"))}
+        for preset, category, ids, keywords, code_checks in self.entries:
+            if category and trusted and product.get("categoryName") == category:
+                yield preset, 3
+            elif not product.get("platformCategoryConflict") and (
+                ids & category_ids or any(check(text) for check in keywords for text in texts)
+            ):
+                yield preset, 3
+            elif (any(check(text) for check in keywords for text in descriptions)
+                  or any(check(code) for check in code_checks for code in codes)):
+                yield preset, 2
+            else:
+                yield preset, 0
+
+    def match_size(self, preset, spec, allow_uniform):
+        key = (id(preset), spec, allow_uniform)
+        if key in self.size_matches:
+            return self.size_matches[key]
+        prices = preset["config"].get("size_prices", {})
+        if not allow_uniform:
+            prices = {name: rule for name, rule in prices.items() if name not in (UNIFORM_SPEC, "*")}
+        result = match_review_rule(spec, prices)
+        if len(self.size_matches) < 512:
+            self.size_matches[key] = result
+        return result
 
 
-def match_product_preset(product, presets, category_rules):
+def match_product_preset(product, presets, category_rules=()):
     """Match the whole product using the automatic review preset precedence."""
-    if not presets:
+    if not isinstance(presets, ProductPresets):
+        presets = ProductPresets(presets, category_rules)
+    if not presets.entries:
         return None, [], "当前店铺没有价格预设"
-    linked_rules = {rule["name"]: rule for rule in category_rules}
-    candidates = [(preset, _preset_category_tier(preset, product, linked_rules)) for preset in presets]
+    candidates = list(presets.candidates(product))
     category_tier = max(tier for _, tier in candidates)
     top_presets = [preset for preset, tier in candidates if tier == category_tier]
     specs = [sku["specification"] for sku in product["skus"]]
     complete = []
     errors = []
     for preset in top_presets:
-        size_prices = preset["config"].get("size_prices", {})
-        if category_tier < 2:
-            size_prices = {spec: rule for spec, rule in size_prices.items() if spec not in (UNIFORM_SPEC, "*")}
-        matches = [match_review_rule(spec, size_prices) for spec in specs]
+        matches = [presets.match_size(preset, spec, category_tier >= 2) for spec in specs]
         errors.extend(error for _, _, error, _ in matches if error and error not in errors)
         if not matches or any(rule is None for _, rule, _, _ in matches):
             continue

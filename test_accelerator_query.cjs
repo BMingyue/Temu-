@@ -53,6 +53,45 @@ function harness(options={}){
  return {context,payload,calls,run:patch=>context.window.MingyueAcceleratorQuery.readBatch({...payload,...patch},post)};
 }
 
+test('native growth days take priority over the end sentinel and preserve ordinary evidence', async () => {
+  const result = await harness({response:response([
+    activeItem(100001, {growDays:-1, flowGrowEndTime:4102415999000}),
+    activeItem(100002, {growDays:14, flowGrowEndTime:1797263999000}),
+  ])}).run();
+  const [long, standard] = result.rows;
+  assert.deepEqual([long.longTermBoost, long.flowGrowMode, long.flowGrowDays, long.flowGrowEndTime],
+    [true, 'long_term', -1, 4102415999000]);
+  assert.equal(long.evidence, '商品信息存在“流量长期加速中”标志：原生 flowGrowStatus=1 且 growDays=-1');
+  assert.deepEqual([standard.longTermBoost, standard.flowGrowMode, standard.flowGrowDays, standard.flowGrowEndTime],
+    [false, 'standard', 14, 1797263999000]);
+  assert.match(standard.evidence, /流量加速中.*flowGrowStatus=1/);
+});
+
+test('growth fallback accepts only safe own fields, and never upgrades a disabled product', async () => {
+  const {extractLongTermBoost} = require('./browser_extension/accelerator-query.js');
+  const parse = patch => extractLongTermBoost(activeItem(100001, patch));
+  const sentinel = 4070880000000;
+  assert.equal(parse({flowGrowEndTime:sentinel - 1}).longTermBoost, null);
+  assert.equal(parse({flowGrowEndTime:sentinel}).longTermBoost, true);
+  assert.equal(parse({growDays:0, flowGrowEndTime:sentinel}).longTermBoost, null);
+  assert.equal(parse({growDays:36500, flowGrowEndTime:sentinel}).longTermBoost, false);
+  for (const bad of [-2, 36501, 0.5, '-1', true, NaN, Infinity, {}, null]) {
+    assert.equal(parse({growDays:bad}).flowGrowDays, null);
+    assert.equal(parse({growDays:bad, flowGrowEndTime:sentinel}).longTermBoost, true);
+  }
+  for (const bad of [1514759999999, 10000000000000, sentinel + 0.5, String(sentinel), true, NaN, Infinity]) {
+    assert.equal(parse({flowGrowEndTime:bad}).flowGrowEndTime, null);
+  }
+  const inherited = Object.assign(Object.create({growDays:-1,flowGrowEndTime:sentinel}), {flowGrowStatus:1});
+  assert.deepEqual(extractLongTermBoost(inherited), {longTermBoost:null,flowGrowMode:'',flowGrowDays:null,flowGrowEndTime:null});
+  assert.deepEqual(parse({flowGrowStatus:0,growDays:-1}), {longTermBoost:false,flowGrowMode:'',flowGrowDays:null,flowGrowEndTime:null});
+  const {rows} = await harness({payload:{includeTrafficAttention:true}, post:async (_, body) =>
+    body.flowGrowStatus === 1 ? response([activeItem(100001)]) :
+      response([activeItem(100001, {flowGrowEndTime:sentinel}), activeItem(100002, {growDays:-1})])}).run();
+  assert.match(rows[0].evidence, /流量长期加速中.*原生 flowGrowStatus=1 且长期有效/);
+  assert.deepEqual([rows[1].status, rows[1].longTermBoost, rows[1].flowGrowDays], ['disabled',false,null]);
+});
+
 test('MAIN and CJS expose readBatch without starting requests',()=>{
  const h=harness();assert.equal(typeof h.context.window.MingyueAcceleratorQuery.readBatch,'function');
  const cjs={module:{exports:{}}};vm.createContext(cjs);vm.runInContext(source,cjs);

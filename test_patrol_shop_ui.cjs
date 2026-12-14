@@ -26,6 +26,7 @@ let edgeItems=[row('cancellations','Edge 店待处理订单',{count:7})];
 const localItems=[row('refunds','历史店待核对退款',{status:'unknown'})];
 const shopRows=[{mall_id:'111',name:'巡店测试店铺',captured}];
 let healthItems=[], trafficItems=[];
+let longTermBoostMonitoring;
 let importedSpuTitles=[];
 let autoPolicy={enabled:true,interval_minutes:60};
 let notifyPolicy={enabled:true,repeatMinutes:10,sound:true};
@@ -39,12 +40,333 @@ const snapshot=mall=>{
  const health=mall==='111'?healthItems:[];
  const traffic=mall==='111'?trafficItems:[];
  return {mallId:mall,generatedAt:captured,sources,health:{items:health,unclearedCount:health.length},
+ ...(mall==='111' && longTermBoostMonitoring ? {longTermBoostMonitoring, pending:0, forceModal:false,
+   inventoryMonitoring:{items:[],unclearedCount:0,warehousePendingCount:0,stockCoverage:{observedSkus:21,totalSkus:21,missingSkus:0}}} : {}),
  trafficAttention:{items:traffic,available:true,unclearedCount:traffic.length,
   coverage:{total:traffic.length,observed:traffic.length,fresh:traffic.length,attention:traffic.length,clear:0,unknown:0,stale:0}},
  shopAttention:{items:shopItems,unclearedCount:shopItems.filter(r=>r.status==='attention'&&!r.cleared).length,
  unknownCount:shopItems.filter(r=>r.status==='unknown').length,freshnessMinutes:5},
  window:{active:false,date:'2026-11-12',slot:''},warnModal:shopItems.some(r=>r.status==='attention'&&!r.cleared)};
 };
+async function checkLongTermBoost(page, refresh, applyPreset, shot) {
+  const section = page.locator('#patrol-long-term-boost');
+  assert.equal(await section.count(), 0);
+  const rows = Array.from({length:21}, (_, index) => {
+    const spuId = String(48894138184 + index);
+    const enrolled = index === 20;
+    const exemptReason = enrolled ? '已报活动' : '无活动已豁免';
+    return {
+      kind:'long_term_boost', alertKey:'long_term_boost:' + spuId, spuId, cleared:false,
+      title:'云影织纹 ' + spuId, images:['/assets/mingyue/mingyue-icon.png'], skcIds:[String(71000 + index)],
+      longTermBoost:true, acceleratorStatusLabel:'流量长期加速中', isHot:index === 0,
+      categoryLabel:index === 0 ? '地垫' : '毛毯', exemptScope:enrolled ? 'enrolled' : 'no_activity',
+      exemptReason, reasons:[exemptReason],
+    };
+  });
+  longTermBoostMonitoring = {items:rows,totalCount:21,exemptedNoActivityCount:20,withActivityCount:1,otherActivityCount:0};
+  await refresh();
+  await section.getByRole('heading', {name:'流量长期加速中（已豁免）'}).waitFor();
+  assert.match(await section.innerText(), /共 21 件 · 无活动已豁免 20 件 · 已报活动 1 件/);
+  assert(await section.evaluate(node => node.previousElementSibling.id === 'patrol-inventory'));
+  const cards = section.getByRole('article');
+  assert.equal(await cards.count(), 0);
+  await section.getByRole('button', {name:'展开明细（21）'}).click();
+  assert.equal(await cards.count(), 21);
+  assert.equal(await section.locator('.red, .patrol-alert-note').count(), 0);
+  assert.equal(await section.getByText(/消警/).count(), 0);
+  await section.getByLabel('流量长期加速中每页条数').selectOption('20');
+  await section.getByRole('button', {name:'下一页'}).click();
+  assert.equal(await cards.count(), 1);
+  assert.match(await cards.innerText(), /48894138204/);
+  const scope = section.getByRole('group', {name:'流量长期加速中状态筛选'});
+  await scope.getByRole('button', {name:/已报活动/}).click();
+  assert.equal(await cards.count(), 1);
+  await scope.getByRole('button', {name:/无活动已豁免/}).click();
+  assert.equal(await cards.count(), 20);
+  await section.getByRole('button', {name:/地垫/}).click();
+  assert.equal(await cards.count(), 1);
+  await cards.getByRole('button', {name:'查看全程追踪'}).waitFor();
+  for (const selector of ['.product-thumb-preview-btn', '.panelnote .product-title-preview-btn']) {
+    await cards.locator(selector).click();
+    await page.locator('dialog.product-image-lightbox[open]').waitFor();
+    await page.keyboard.press('Escape');
+    await page.locator('dialog.product-image-lightbox[open]').waitFor({state:'detached'});
+  }
+  await cards.getByRole('checkbox').check();
+  // Capture the actual browser clipboard payload without replacing the operator's clipboard.
+  await page.evaluate(() => Object.defineProperty(navigator.clipboard, 'writeText', {
+    configurable:true, value:async text => { window.__boostCopy = text; },
+  }));
+  for (const [field, expected] of [['SPU','48894138184'], ['SKC','71000']]) {
+    await section.getByRole('button', {name:'复制所选 ' + field}).click();
+    assert.equal(await page.evaluate(() => window.__boostCopy), expected);
+  }
+  await page.evaluate(() => { delete navigator.clipboard.writeText; });
+  const download = page.waitForEvent('download');
+  await section.getByRole('button', {name:'导出所选 CSV'}).click();
+  const csv = fs.readFileSync(await (await download).path(), 'utf8');
+  assert.match(csv, /48894138184.*71000.*无活动已豁免/);
+  assert.doesNotMatch(csv, /48894138185|待处理/);
+  const size = page.viewportSize();
+  await page.setViewportSize({width:375,height:812});
+  for (const preset of presets) {
+    await applyPreset(preset);
+    assert(await section.evaluate(node => node.scrollWidth <= node.clientWidth + 2));
+    assert(await page.locator('.patrol-zen-banner').isVisible());
+    assert.equal(await page.getByRole('alertdialog').count(), 0);
+    assert.deepEqual(await page.locator('.patrol-pulse-number').allTextContents(), ['0','0','0','0']);
+  }
+  await cards.scrollIntoViewIfNeeded();
+  await page.locator('.mingyue-toast-item').first().waitFor({state:'detached'});
+  await shot('long-term-boost-mobile');
+  await page.setViewportSize(size);
+  await applyPreset('celadon-soft');
+  await scope.getByRole('button', {name:/全部/}).click();
+  await section.getByRole('button', {name:'收起',exact:true}).click();
+  assert.equal(await cards.count(), 0);
+  longTermBoostMonitoring = undefined;
+  await refresh();
+  await section.waitFor({state:'detached'});
+  result.checks.push('长期加速分区折叠、分页、筛选、灯箱、复制及导出，四主题窄屏保持清平且四项计数为零');
+}
+
+async function checkSanctuary(page, applyPreset, shot) {
+  const product = (spuId, title, yesterdayOrders, peakDayOrders, decline = {}, extra = {}) => ({
+    spuId, title, yesterdayOrders, peakDayOrders, orders7d: yesterdayOrders * 6,
+    totalOrders: 1250, totalUnits: 1360, units7d: 260, categoryName: '家居织物', saleStatusLabel: '在售',
+    trackingStageLabel: '爆品', mark: {tag_mode: 'auto', custom_label: '', note: '', pinned: false, updated_at: captured},
+    isHot: true, decline, ...extra,
+  });
+  const excluded = [
+    product('31', '已下架', 200, 230, {}, {saleStatus: 'delisted'}),
+    product('32', '被动下架', 100, 150, {}, {saleStatus: 'passive_delisted'}),
+    product('33', '普通商品', 49, 49, {}, {isHot: false}),
+  ];
+  const products = [
+    product('901', '竹影流光 · 青绿山水提花盖毯', 152, 152, {complete: true, dropPct: -42, recentAvg: 98}),
+    product('902', '松风听雪 · 云绒毛毯', 81, 110, {baselineAvg: 83}),
+    product('903', '赤霞锦鲤 · 双面绒抱枕', 38, 128, {baselineAvg: 60}, {isHot: false}),
+    product('904', '海棠春睡 · 绣花床品套装', 76, 88, {complete: true, dropPct: -20, recentAvg: 2}),
+    product('905', '月白桂枝 · 棉麻桌旗', 50, 63, {baselineAvg: 49}, {isHot: false}),
+    product('906', '丹枫照水 · 秋色印花窗帘', 20, 50, {complete: true, dropPct: 36, baselineAvg: 24}),
+    product('907', '鹤舞青云 · 轻薄空调被', 27, 41, {baselineAvg: 20}),
+    product('908', '云纹素绢 · 刺绣靠垫', 18, 32, {warning: true, baselineAvg: 5}),
+    product('909', '白露蒹葭 · 亚麻床单', 12, 18, {}, {images: ['/assets/mingyue/mingyue-icon.png']}),
+    product('910', '长标题'.repeat(30), 12, 17, {}, {images: ['data:image/png;base64,AAAA']}),
+    product('911', '落梅', 12, 23, {complete: true, dropPct: 20, baselineAvg: 1}, {orders7d: 40}),
+    ...excluded,
+  ];
+  const populated = {
+    mallId: '111', success: true, products: [...products].reverse(), storePriceSummary: {},
+    declineWindowCoverage: {ready: true}, settings: {low_stock_threshold: 10},
+  };
+  const reads = [];
+  let overviewData = {products: excluded};
+  let saved;
+  await page.route(testUrl.origin + '/api/tracking/**', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.pathname === '/api/tracking/overview') {
+      const revision = request.headers()['x-workbench-revision'];
+      reads.push([url.searchParams.get('mall_id'), revision]);
+      if (overviewData === 'error') return route.fulfill({status: 503, json: {error: '模拟接口错误'}});
+      if (overviewData === 'unchanged') return route.fulfill({status: 204});
+      // Only the sanctuary sends a revision. Keep the tracking page fixture self-contained.
+      const json = revision ? overviewData : {...populated, products: products.slice(0, 8)};
+      return route.fulfill({headers: {'X-Workbench-Revision': 'store-111'}, json});
+    }
+    if (url.pathname === '/api/tracking/mark') {
+      saved = request.postDataJSON();
+      return route.fulfill({json: {success: true}});
+    }
+    if (url.pathname === '/api/tracking/product') {
+      const product = products.find(item => item.spuId === url.searchParams.get('spu_id'));
+      const milestones = ['created', 'first_order', 'first_hot', 'daily_50', 'daily_100'].map((kind, index) => ({
+        kind, date: '2026-12-0' + (index + 1), label: ['商品创建', '首次出单', '首次达爆品阈值', '日出 50 单', '日出 100 单'][index],
+      }));
+      const timeline = [55, 76, 82, 74, 108, 119, 152].map((orderCount, index) => ({
+        date: '2026-12-0' + (index + 1), orderCount, unitCount: orderCount + 6, ordersComplete: true,
+        avgOrderPrice: 56, orderAmount: orderCount * 56, pricedOrderCount: orderCount, flow: null,
+      }));
+      return route.fulfill({json: {success: true, mallId: '111', product, timeline, milestones, declineClues: []}});
+    }
+    return route.fallback();
+  });
+
+  const stage = page.getByRole('region', {name: '爆品瑞兽台'});
+  const seats = stage.locator('.sanctuary-seat');
+  const ids = () => seats.evaluateAll(nodes => nodes.map(node => node.dataset.spu));
+  const poll = async () => {
+    const response = page.waitForResponse(value => value.url().includes('/api/tracking/overview?'));
+    await page.clock.fastForward(60_100);
+    await (await response).finished();
+    await page.clock.runFor(50);
+  };
+  const initialRead = page.waitForResponse(value => value.url().includes('/api/tracking/overview?'));
+  await page.goto(testUrl.href);
+  await initialRead;
+  await page.getByText('今日巡店清平 · 静候雪落', {exact: true}).waitFor();
+  assert.equal(await stage.count(), 0);
+  for (const response of ['error', {}, {products: []}, {...populated, mallId: '222'}]) {
+    overviewData = response;
+    await poll();
+    assert.equal(await stage.count(), 0);
+    assert(await page.locator('.patrol-zen-banner').isVisible());
+  }
+  result.checks.push('未入榜、下架、空响应、错误与错店数据均静默，清平赏雪保留');
+
+  overviewData = populated;
+  await poll();
+  await stage.waitFor();
+  assert(await page.locator('.patrol-overview + .patrol-sanctuary + #patrol-shop').count());
+  assert.deepEqual(await ids(), products.slice(0, 8).map(item => item.spuId));
+  await stage.getByRole('button', {name: '展开全部 11 件爆品'}).click();
+  assert.deepEqual(await ids(), products.slice(0, 11).map(item => item.spuId));
+  assert.deepEqual(await seats.evaluateAll(nodes => nodes.slice(0, 9).map(node => [node.dataset.tier, node.dataset.trend])), [
+    ['dragon', 'surging'], ['dragon', 'steady'], ['dragon', 'declining'],
+    ['phoenix', 'surging'], ['phoenix', 'steady'], ['phoenix', 'declining'],
+    ['crane', 'surging'], ['crane', 'declining'], ['crane', 'steady'],
+  ]);
+  assert.match(await seats.nth(2).innerText(), /峰值 128 单/);
+  assert.match(await seats.nth(5).innerText(), /36% 落羽折翼/);
+  assert.match(await seats.nth(8).innerText(), /稳态 · 7日 72 单/);
+  await seats.nth(9).scrollIntoViewIfNeeded();
+  await seats.nth(9).locator('.sanctuary-name img[hidden]').waitFor({state: 'attached'});
+  assert(await seats.nth(8).locator('.sanctuary-name img').evaluate(image => image.loading === 'lazy' && image.naturalWidth > 0));
+  await stage.getByRole('button', {name: '收起', exact: true}).click();
+  for (const [label, expected] of [
+    ['龙凤（6）', ['901', '902', '903', '904', '905', '906']],
+    ['增量起势（3）', ['901', '904', '907']],
+    ['掉量告警（4）', ['903', '906', '908', '911']],
+    ['全部（11）', products.slice(0, 8).map(item => item.spuId)],
+  ]) {
+    await stage.getByRole('button', {name: label, exact: true}).click();
+    assert.deepEqual(await ids(), expected);
+  }
+  result.checks.push('龙凤鹤九态、历史峰值、同单量排序、警兆优先、折叠筛选、缩略图回退');
+
+  const position = () => stage.evaluate(node => node.scrollIntoView({block: 'center', behavior: 'instant'}));
+  await position();
+  await page.waitForFunction(() => document.querySelectorAll('.sanctuary-seat[data-live]').length === 8);
+  await stage.evaluate(node => Promise.all([...node.querySelectorAll('img')].map(image => image.decode())));
+  const files = fs.readdirSync('public/assets/mingyue/sanctuary').filter(name => name.endsWith('.webp'));
+  assert.equal(files.length, 15);
+  const decoded = await page.evaluate(async names => Promise.all(names.map(async name => {
+    const image = new Image();
+    image.src = '/assets/mingyue/sanctuary/' + name;
+    await image.decode();
+    return image.naturalWidth > 0 && image.naturalHeight > 0;
+  })), files);
+  assert(decoded.every(Boolean));
+  const layout = async () => {
+    const failures = await stage.evaluate(node => [node, ...node.querySelectorAll('*')].filter(element => {
+      const style = getComputedStyle(element);
+      if (style.backdropFilter !== 'none') return true;
+      if (!element.matches('.patrol-sanctuary,.sanctuary-seat,.sanctuary-header,.sanctuary-grid,button')) return false;
+      const bounds = element.getBoundingClientRect();
+      return element.scrollWidth > element.clientWidth + 1 || bounds.left < -1 || bounds.right > innerWidth + 1;
+    }).map(element => element.className));
+    assert.deepEqual(failures, []);
+  };
+  for (const preset of presets) {
+    await applyPreset(preset);
+    await position();
+    await layout();
+    if (['celadon-soft', 'ink-night'].includes(preset)) {
+      assert(await seats.evaluateAll(nodes => nodes.every(node => {
+        const rect = node.getBoundingClientRect();
+        return rect.top >= 0 && rect.bottom <= innerHeight;
+      })));
+      await shot('sanctuary-' + preset);
+    }
+  }
+  await page.setViewportSize({width: 375, height: 812});
+  for (const preset of presets) {
+    await applyPreset(preset);
+    await stage.evaluate(node => window.scrollBy(0, node.getBoundingClientRect().top - 90));
+    await layout();
+    if (preset === 'celadon-soft') await shot('sanctuary-375');
+  }
+  result.checks.push('15 张 WebP 解码成功，四主题桌面及 375px 瑞兽台无溢出、无毛玻璃');
+
+  await page.setViewportSize({width: 1540, height: 1040});
+  await applyPreset('celadon-soft');
+  await position();
+  const canvas = seats.first().locator('canvas');
+  const frame = () => canvas.evaluate(node => node.toDataURL());
+  const assertMotion = async running => {
+    const before = await frame();
+    await page.clock.runFor(190);
+    assert.equal(await frame() !== before, running);
+  };
+  await assertMotion(true);
+  await page.emulateMedia({reducedMotion: 'reduce'});
+  await page.waitForFunction(() => !document.querySelector('.sanctuary-seat[data-live]'));
+  assert.equal(await stage.evaluate(node => node.getAnimations({subtree: true}).filter(anim => anim instanceof CSSAnimation).length), 0);
+  await assertMotion(false);
+  await page.emulateMedia({reducedMotion: 'no-preference'});
+  const hide = hidden => page.evaluate(value => {
+    if (value) Object.defineProperty(document, 'hidden', {configurable: true, value: true});
+    else delete document.hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, hidden);
+  await hide(true);
+  await assertMotion(false);
+  const count = reads.length;
+  await page.clock.fastForward(61_000);
+  assert.equal(reads.length, count);
+  overviewData = 'unchanged';
+  const resumed = page.waitForResponse(value => value.url().includes('/api/tracking/overview?'));
+  await hide(false);
+  assert.equal((await resumed).status(), 204);
+  assert.deepEqual(reads.at(-1), ['111', 'store-111']);
+  await assertMotion(true);
+  await page.setViewportSize({width: 1000, height: 420});
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+  await page.waitForFunction(() => !document.querySelector('.sanctuary-seat')?.hasAttribute('data-live'));
+  await assertMotion(false);
+  await page.setViewportSize({width: 1540, height: 1040});
+  await position();
+  await page.waitForFunction(() => document.querySelector('.sanctuary-seat[data-live]'));
+  await assertMotion(true);
+  result.checks.push('减弱动效、后台和滚出停帧，后台不轮询，恢复后使用版本标记并保留 204 画面');
+
+  const dialog = page.getByRole('dialog', {name: '单品全程监控'});
+  const go = dialog.getByRole('button', {name: '前往单品追踪'});
+  for (const key of ['Enter', 'Space']) {
+    await seats.first().press(key);
+    await go.waitFor();
+    await dialog.getByRole('button', {name: '关闭', exact: true}).click();
+    await dialog.waitFor({state: 'detached'});
+  }
+  await seats.first().click();
+  await dialog.getByText(products[0].title, {exact: true}).waitFor();
+  assert(await stage.isVisible());
+  await go.waitFor();
+  await dialog.evaluate(node => Promise.all([...node.querySelectorAll('img')].map(image => image.decode())));
+  await shot('sanctuary-detail');
+  overviewData = populated;
+  const prior = reads.length;
+  await dialog.getByLabel('跟进备注').fill('关注本周趋势');
+  const refreshed = page.waitForResponse(value => value.url().includes('/api/tracking/overview?'));
+  await dialog.getByRole('button', {name: '保存跟进标记'}).click();
+  await refreshed;
+  assert.equal(reads.length, prior + 1);
+  assert.equal(saved.spu_id, '901');
+  assert.equal(saved.note, '关注本周趋势');
+  await canvas.evaluate(node => { window.detachedSeatCanvas = node; });
+  await go.click();
+  await page.locator('.product-tracking .tracking-list').waitFor();
+  await stage.waitFor({state: 'detached'});
+  await dialog.getByText('SPU 901', {exact: true}).waitFor();
+  assert.equal(await go.count(), 0);
+  const detachedFrame = () => page.evaluate(() => window.detachedSeatCanvas.toDataURL());
+  const stopped = await detachedFrame();
+  await page.clock.runFor(200);
+  assert.equal(await detachedFrame(), stopped);
+  result.checks.push('键鼠原地弹出单品全程监控，保存标记立即刷新一次，跳转单品追踪定位原 SPU 并停帧');
+}
+
 (async()=>{
  const browser=await chromium.launch({executablePath,headless:true});
  let page;
@@ -496,6 +818,7 @@ const snapshot=mall=>{
   healthItems=[];trafficItems=[];
   await refresh();
   await zen.getByRole('heading',{name:'今日巡店清平 · 静候雪落',exact:true}).waitFor();
+  assert.equal(await page.locator('.patrol-sanctuary').count(), 0);
   assert.deepEqual(await pulseCards.locator('.patrol-pulse-number').allTextContents(),['0','0','0']);
   await support.getByText('已确认处理',{exact:true}).waitFor();
   assert.equal(await panel.locator('.shop-quiet-tag').count(),3);
@@ -504,6 +827,7 @@ const snapshot=mall=>{
   await panel.getByRole('button',{name:'展开明细',exact:true}).waitFor();
   assert.equal(await panel.locator('.shop-quiet-tag').count(),4);
   assert.equal(await panel.getByRole('article').count(),0);
+  await checkLongTermBoost(page, refresh, applyScreenshotPreset, shot);
   await zen.getByRole('button',{name:'展开巡店明细',exact:true}).click();
   assert.equal(await panel.getByRole('article').count(),4);
   assert.equal(await panel.getByRole('link',{name:'打开后台 ↗'}).count(),4);
@@ -523,6 +847,9 @@ const snapshot=mall=>{
   await applyScreenshotPreset('celadon-soft');
   result.checks.push('三类全清默认赏雪，展开巡店明细打开三栏，收起后恢复清平留白');
 
+  // Start a fresh ambient interval so a timed crane cannot overlap the manual flight checks.
+  await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+  await cranes.first().waitFor({state:'detached'});
   await page.evaluate(()=>{
    window.__snowBursts=[];
    window.addEventListener('mingyue:snow-burst',event=>window.__snowBursts.push(event.detail));
@@ -895,6 +1222,13 @@ const snapshot=mall=>{
   await switcherButton.waitFor();
   await storeTitle.getByText('等待识别店铺',{exact:true}).waitFor();
   result.checks.push('本地存储冷启动缺少时间戳时离线，未绑定时仍可打开店铺切换器');
+  collectorPresent = true;
+  heartbeatAt = undefined;
+  collectorName = '巡店测试店铺';
+  items = items.map(item => ({...item, status: 'clear', count: 0}));
+  healthItems = [];
+  trafficItems = [];
+  await checkSanctuary(page, applyScreenshotPreset, shot);
   assert.equal(result.errors.length,0);assert.equal(result.external.length,0);
  }catch(error){if(page){fs.writeFileSync(path.join(evidence,'ui-failure.txt'),await page.locator('body').innerText());await page.screenshot({path:path.join(evidence,'ui-failure.png'),fullPage:false});}throw error;
  }finally{await browser.close();fs.writeFileSync(path.join(evidence,'patrol-ui-tests.json'),JSON.stringify(result,null,2));}

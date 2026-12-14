@@ -301,6 +301,24 @@ function wbFlowMetricDiagnostics(batches) {
   }
   return {...summary,fields:[...fields.keys()].sort().map(name => ({name,types:[...fields.get(name)].sort()}))};
 }
+function wbValidateGrowth(row) {
+  const {flowGrowDays: days = null, flowGrowEndTime: end = null} = row;
+  const enabled = row.status === "enabled";
+  if ((days !== null && (!Number.isSafeInteger(days) || days < -1 || days > 36500)) ||
+      (end !== null && (!Number.isSafeInteger(end) || end < 1514764800000 || end > 9999999999999)) ||
+      (!enabled && (days !== null || end !== null))) {
+    throw Error("加速器天数或截止时间无效，本批未保存");
+  }
+  let expected = null;
+  if (!enabled || days > 0) expected = false;
+  else if (days === -1 || (days === null && end !== null && end >= 4070880000000)) expected = true;
+  const mode = !enabled || expected === null ? "" : expected ? "long_term" : "standard";
+  if ((Object.hasOwn(row, "longTermBoost") && row.longTermBoost !== expected) ||
+      (Object.hasOwn(row, "flowGrowMode") && row.flowGrowMode !== mode)) {
+    throw Error("加速器长期标记与原生证据不一致，本批未保存");
+  }
+}
+
 async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", onProgress=async()=>{}, stageContext) {
   const context=stageContext || {};
   const standalone=!context.collection;
@@ -426,6 +444,7 @@ async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", 
         if(String(row.mallId||"")!==mall || (row.mall_id!=null && String(row.mall_id)!==mall))throw Error("加速器商品行店铺不匹配，本批未保存");
         const id=String(row.spuId||"");
         if(!batchIds.has(id) || row.siteName!=="美国站" || returned.has(id) || !["enabled","disabled"].includes(row.status)) throw Error("加速器标志核对返回了清单外、重复、状态不明或站点不符的商品");
+        wbValidateGrowth(row);
         for(const field of ["fluxListed","fluxFallbackChecked"]){
           if(Object.hasOwn(row,field)&&typeof row[field]!=="boolean")throw Error("流量页存在证据必须为布尔值，本批未保存");
         }

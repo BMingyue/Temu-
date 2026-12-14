@@ -40,6 +40,7 @@ import {BatchSelectionTools, useBatchSelection} from './batch-selection';
 import { sections, tools as nav, sectionForTab } from './workbench-navigation';
 import { applyMingyueTheme, loadSavedMingyueTheme, transitionMingyueTheme, type MingyuePresetId } from './mingyue-theme-sync';
 import { MingyueToaster, mingyueToast } from './mingyue-motion';
+import { ProductImageLightbox } from './product-image-preview';
 import { loadMingyueSoundEnabled, playMingyueSound, setMingyueSoundEnabled } from './mingyue-sound';
 import workbenchRelease from '../workbench-release.json';
 type Row = Record<string, any>;
@@ -613,7 +614,7 @@ function WorkbenchContent() {
       } catch {}
     }
     async function pollStoredShops(signal: AbortSignal) {
-      const response = await fetch('/api/collector/state?mall_id=__none__', {signal, cache: 'no-store'});
+      const response = await fetch('/api/collector/state?mall_id=__none__&dataset=shops', {signal, cache: 'no-store'});
       if (!response.ok) return;
       const data = await response.json() as {shops?: StoredShop[]};
       if (!signal.aborted) setStoredShops(data.shops || []);
@@ -842,6 +843,7 @@ function WorkbenchContent() {
           }}
           onRestart={() => { if (!busy) void restartWorkbench(); }} />
         <MingyueToaster />
+        <ProductImageLightbox />
       </div>
       <div
         className={

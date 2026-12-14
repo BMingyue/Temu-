@@ -1,4 +1,6 @@
 'use client';
+import {readDashboard} from './use-collector-poll';
+import PatrolHotSanctuary from './patrol-hot-sanctuary';
 import {FULL_COLLECTION_TITLE, requestFullCollection, wakeCollector} from './collector-progress';
 import {type ReactNode,type Ref,useCallback,useEffect,useImperativeHandle,useRef,useState} from 'react';
 import {Bell,BellOff,BellRing,Volume2,VolumeX} from 'lucide-react';
@@ -6,8 +8,9 @@ import {Button} from '@/components/ui/button';
 import {useWorkbenchMode} from './workbench-mode';
 import {useMingyueDialog} from './mingyue-rabbit';
 
-import {batchCellText,type BatchColumn,BatchSelectionTools,useBatchSelection} from './batch-selection';
+import {batchCellText,type BatchColumn,type BatchSelection,BatchSelectionTools,useBatchSelection} from './batch-selection';
 import {MingyueNumber, MingyueSkeleton, mingyueToast} from './mingyue-motion';
+import {openProductImagePreview, ProductTitlePreview, sanitizeImageList} from './product-image-preview';
 import {useTrafficAcceleratorEntry} from './traffic-accelerator-bridge';
 import {playMingyueSound} from './mingyue-sound';
 import workbenchRelease from '../workbench-release.json';
@@ -46,6 +49,15 @@ type Alert = {
   acceleratorFromStale?: boolean; trafficAttentionFromStale?: boolean; saleStatusLabel?: string;
   categories?: StrategyCategory[]; strategySummary?: string;
   categoryLabel?: string; matchedPresetName?: string; categoryName?: string; platformCategoryName?: string;
+};
+
+type LongTermItem = Alert & {
+  kind: 'long_term_boost'; longTermBoost: true; exemptScope: 'no_activity' | 'enrolled' | 'other';
+  exemptReason: string; flowGrowDays: number | null; flowGrowEndTime: number | null;
+};
+type LongTermMonitoring = {
+  items: LongTermItem[]; totalCount: number; exemptedNoActivityCount: number;
+  withActivityCount: number; otherActivityCount: number;
 };
 
 type InventorySku = {skuId: string; skcId: string; skuCode?: string; specification?: string};
@@ -146,6 +158,7 @@ type State = {
   shopAttention?: {items: ShopAlert[]; unclearedCount: number; unknownCount: number; freshnessMinutes: number};
   strategyMonitoring?: {items: Alert[]; unclearedCount: number; counts: Record<StrategyCategory, number>; dualBoostHealthyCount: number};
   inventoryMonitoring?: InventoryMonitoring;
+  longTermBoostMonitoring?: LongTermMonitoring;
   window: {active: boolean; slot: string; date: string};
   forceModal: boolean;
   warnModal?: boolean;
@@ -195,6 +208,65 @@ function exportPatrolCsv<T>(items: T[], columns: BatchColumn<T>[], filename: str
   link.download = filename;
   link.click();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const longTermColumns: BatchColumn<Alert>[] = [
+  {label:'SPU', value:item => item.spuId},
+  {label:'SKC', value:item => item.skcIds?.join('；')},
+  {label:'商品标题', value:item => item.title},
+  {label:'类目', value:item => alertCategory(item) || '未分类'},
+  {label:'加速器', value:() => '流量长期加速中'},
+  {label:'豁免状态', value:item => item.reasons.join('；')},
+  {label:'活动', value:item => item.activityNames?.join('；')},
+  {label:'爆品标记', value:item => item.isHot ? '爆品' : ''},
+];
+
+function LongTermBoostSection({monitoring, renderRows}: {
+  monitoring: LongTermMonitoring;
+  renderRows: (items: Alert[], batch: BatchSelection<Alert>, label: string) => ReactNode;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [scope, setScope] = useState('');
+  const [category, setCategory] = useState('');
+  const {items, totalCount, exemptedNoActivityCount, withActivityCount} = monitoring;
+  const scoped = scope ? items.filter(item => item.exemptScope === scope) : items;
+  const options = categoryFilterOptions(scoped);
+  const activeCategory = options.some(option => option.value === category) ? category : '';
+  const filtered = activeCategory ? scoped.filter(item => (alertCategory(item) || '未分类') === activeCategory) : scoped;
+  const batch = useBatchSelection<Alert>(filtered, JSON.stringify([scope, activeCategory]), item => item.alertKey);
+  const label = '流量长期加速中';
+  return <section className="panel patrol-list" id="patrol-long-term-boost" aria-labelledby="patrol-long-term-title">
+    <div className="sectionhead">
+      <div>
+        <h2 id="patrol-long-term-title">流量长期加速中（已豁免）</h2>
+        <p className="panelnote">共 {totalCount} 件 · 无活动已豁免 {exemptedNoActivityCount} 件 · 已报活动 {withActivityCount} 件（已移出健康预警与待调价，仅保留爆品高危提醒）</p>
+      </div>
+      <button className="patrol-detail-toggle" type="button" aria-expanded={expanded}
+        aria-controls="patrol-long-term-details" onClick={() => setExpanded(!expanded)}>
+        {expanded ? '收起' : `展开明细（${totalCount}）`}
+      </button>
+    </div>
+    {expanded && <div id="patrol-long-term-details">
+      <PatrolFilters label={label + '状态筛选'} value={scope} onChange={value => {
+        setScope(value);
+        setCategory('');
+      }} options={[
+        {value:'', label:'全部', count:totalCount},
+        {value:'no_activity', label:'无活动已豁免', count:exemptedNoActivityCount},
+        {value:'enrolled', label:'已报活动', count:withActivityCount},
+      ]}/>
+      {!!options.length && <PatrolFilters label={label + '类目筛选'} value={activeCategory}
+        options={options} onChange={setCategory}/>}
+      {filtered.length ? <>
+        <BatchSelectionTools selection={batch} total={filtered.length} label={label}
+          copyFields={[{label:'SPU', value:item => item.spuId}, {label:'SKC', value:item => item.skcIds || []}]}
+          columns={longTermColumns}/>
+        <div className="buttons"><Button type="button" size="sm" variant="outline" disabled={!batch.selectedRows.length}
+          onClick={() => exportPatrolCsv(batch.selectedRows, longTermColumns, '巡店长期加速豁免.csv')}>导出所选 CSV</Button></div>
+        {renderRows(batch.visibleRows, batch, label)}
+      </> : <p className="panelnote">当前筛选暂无商品。</p>}
+    </div>}
+  </section>;
 }
 
 function ageText(row?: Freshness | null) {
@@ -308,6 +380,8 @@ export default function Patrol({
   const located = useRef<PatrolGuideEntry>(null);
   const highlightTimer = useRef<number>(undefined);
   const manualRead = useRef(false);
+  const dashboardRevision = useRef('');
+  const activeRead = useRef<AbortController | null>(null);
   const collecting = useRef(false);
   const lastFingerprint = useRef('');
 
@@ -325,16 +399,36 @@ export default function Patrol({
 
   const load = useCallback(async (signal?: AbortSignal, manual = false) => {
     if (!preferredMall) return '请选择单个店铺查看巡店预警。';
-    if (manual && manualRead.current) return '正在重读本地巡店数据。';
+    if (manualRead.current || (activeRead.current && !manual)) return '正在重读本地巡店数据。';
+    activeRead.current?.abort();
+    const request = new AbortController();
+    activeRead.current = request;
+    const cancel = () => request.abort();
+    signal?.addEventListener('abort', cancel, {once: true});
+    let timedOut = false;
+    const timeout = window.setTimeout(() => {
+      timedOut = true;
+      cancel();
+    }, 20000);
     if (manual) {
       manualRead.current = true;
       setRefreshing(true);
     }
     try {
-      const value = await api<State>('/api/patrol/state?mall_id=' + encodeURIComponent(preferredMall), undefined, signal);
-      if (scope.current !== preferredMall || signal?.aborted) return '店铺已切换，请重新刷新。';
+      const result = await readDashboard<State>(
+        '/api/patrol/state?mall_id=' + encodeURIComponent(preferredMall),
+        manual ? '' : dashboardRevision.current,
+        request.signal,
+      );
+      if (scope.current !== preferredMall || request.signal.aborted) return '店铺已切换，请重新刷新。';
+      dashboardRevision.current = result.revision;
+      const value = result.data;
+      if (!value) {
+        setError('');
+        void loadNotify(signal);
+        return '巡店清单与上次相同。';
+      }
       const fingerprint = JSON.stringify({
-        generatedAt: value.generatedAt,
         uncleared: value.health?.unclearedCount,
         keys: (value.health?.items || []).map((item) => [item.alertKey, item.cleared]),
         traffic: {
@@ -348,7 +442,8 @@ export default function Patrol({
         shopAttention: value.shopAttention,
         strategyMonitoring: value.strategyMonitoring,
         inventoryMonitoring: value.inventoryMonitoring,
-      });
+        longTerm: value.longTermBoostMonitoring?.items.map(item => [item.spuId, item.exemptScope, item.isHot]),
+      }, (key, entry) => key === 'ageMinutes' ? undefined : entry);
       setData(value);
       setError('');
       void loadNotify(signal);
@@ -370,13 +465,22 @@ export default function Patrol({
         lastFingerprint.current = fingerprint;
       }
     } catch (reason: unknown) {
+      if (timedOut && activeRead.current === request) {
+        const message = '巡店数据读取超时，请稍后刷新。';
+        setError(message);
+        if (manual) setStatus(message);
+        return message;
+      }
       if (scope.current === preferredMall && reason instanceof Error && reason.name !== 'AbortError') {
         setError(reason.message);
         if (manual) setStatus('刷新失败：' + reason.message);
       }
       return reason instanceof Error ? '刷新失败：' + reason.message : '巡店预警刷新失败。';
     } finally {
-      if (manual) {
+      window.clearTimeout(timeout);
+      signal?.removeEventListener('abort', cancel);
+      if (activeRead.current === request) activeRead.current = null;
+      if (manual && !activeRead.current) {
         manualRead.current = false;
         setRefreshing(false);
       }
@@ -396,6 +500,9 @@ export default function Patrol({
     setInventoryType('');
     setInventoryCategory('');
     lastFingerprint.current = '';
+    dashboardRevision.current = '';
+    manualRead.current = false;
+    setRefreshing(false);
     const controller = new AbortController();
     const initial = setTimeout(() => { void load(controller.signal); }, 0);
     const tick = () => { if (!document.hidden) void load(controller.signal); };
@@ -403,6 +510,8 @@ export default function Patrol({
     document.addEventListener('visibilitychange', tick);
     return () => {
       scope.current = '';
+      activeRead.current?.abort();
+      activeRead.current = null;
       controller.abort();
       clearTimeout(initial);
       clearInterval(timer);
@@ -642,22 +751,32 @@ export default function Patrol({
     return items.map(item => {
       const category = alertCategory(item);
       const hot = item.priority === 'hot' || item.isHot;
+      const exempt = item.kind === 'long_term_boost';
+      const previewImages = sanitizeImageList(item.images, item.imageUrl);
+      const previewTitle = item.title || spuTitles.get(item.spuId) || ('SPU ' + item.spuId);
       return <article key={item.alertKey} className="patrol-alert-item" data-guide-key={item.alertKey} tabIndex={-1}>
         <div className="patrol-alert-thumb">
-          {item.imageUrl
-            ? <img src={item.imageUrl} alt={'SPU ' + item.spuId} width={74} height={74} style={{width: '100%', height: '100%', objectFit: 'cover'}} loading="lazy" referrerPolicy="no-referrer" />
+          {previewImages[0]
+            ? <button type="button" className="product-thumb-preview-btn" style={{width: '100%', height: '100%', border: 0, borderRadius: 'inherit'}}
+                title="点击查看商品大图" aria-label={`查看 ${previewTitle} 大图`}
+                onClick={() => openProductImagePreview({title: previewTitle, spuId: item.spuId, images: previewImages})}>
+                <img src={previewImages[0]} alt={'SPU ' + item.spuId} width={74} height={74} style={{width: '100%', height: '100%', objectFit: 'cover'}} loading="lazy" referrerPolicy="no-referrer" />
+              </button>
             : <span className="panelnote" style={{margin:0}}>无图</span>}
         </div>
         <div>
           <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,flexWrap:'wrap'}}>
-            <strong>SPU {item.spuId}</strong>
+            <strong><ProductTitlePreview title={previewTitle} spuId={item.spuId} images={previewImages}>SPU {item.spuId}</ProductTitlePreview></strong>
             <label className="batch-row-check" style={{marginBottom:0}}><input type="checkbox" aria-label={'选择'+label+' SPU '+item.spuId} checked={batch.isSelected(item)} onChange={e=>batch.toggle(item,e.target.checked)}/>选择</label>
           </div>
+          {(item.title || spuTitles.get(item.spuId)) && <div className="panelnote" style={{margin:'2px 0 0',fontWeight:500,color:'var(--ink-deep)'}}><ProductTitlePreview title={previewTitle} spuId={item.spuId} images={previewImages}>{item.title || spuTitles.get(item.spuId)}</ProductTitlePreview></div>}
           {!!item.skcIds?.length && <small className="panelnote" style={{overflowWrap:'anywhere'}}>SKC {item.skcIds.join(' / ')}</small>}
           <div style={{display:'flex',gap:6,flexWrap:'wrap',marginTop:6}}>
-            {hot && <span className="tag red">{item.kind === 'traffic_attention' ? '爆品 · 疑似调价单' : '爆品高危'}</span>}
+            {exempt && <span className="tag green">流量长期加速中</span>}
+            {hot && (exempt ? <span className="tag green">爆品</span>
+              : <span className="tag red">{item.kind === 'traffic_attention' ? '爆品 · 疑似调价单' : '爆品高危'}</span>)}
             {item.reasons.map((reason) =>
-            <span key={reason} className={item.kind === 'strategy' ? 'tag patrol-strategy-reason' : 'tag red'}>{reason}</span>)}</div>
+            <span key={reason} className={exempt ? 'tag green' : item.kind === 'strategy' ? 'tag patrol-strategy-reason' : 'tag red'}>{reason}</span>)}</div>
           <p className="panelnote" style={{marginTop:8}}>
             {[item.saleStatusLabel || '在售',
               category ? '类目：' + category : '',
@@ -667,9 +786,10 @@ export default function Patrol({
               item.trafficAttentionFromStale ? '快照较旧' : '',
             ].filter(Boolean).join(' · ')}
           </p>
-          {item.strategySummary && <p className="panelnote patrol-strategy-summary">{item.strategySummary}</p>}
+          {!exempt && item.strategySummary && <p className="panelnote patrol-strategy-summary">{item.strategySummary}</p>}
           {item.hotAlertSummary && <p className="panelnote">{item.hotAlertSummary}</p>}
-          {item.cleared
+          {exempt ? <Button variant="outline" size="sm" onClick={() => onTrackSpu(item.spuId)}>查看全程追踪</Button>
+            : item.cleared
             ? <span className="tag green" style={{marginTop:8}}>已消警</span>
             : <div className="buttons" style={{marginTop:10}}>
                 {hot && <Button variant="outline" size="sm" onClick={() => onTrackSpu(item.spuId)}>查看全程追踪</Button>}
@@ -1039,6 +1159,7 @@ export default function Patrol({
           </div>
         )}
       </section>
+      <PatrolHotSanctuary key={preferredMall} mall={preferredMall} active={active} onGoToTrackingList={onTrackSpu} />
       {current && <section className="panel patrol-list" id="patrol-shop" ref={shopList} aria-label="客服与订单红点预警">
         {(!shopAllClear || expanded.shop) && <h2>客服与订单提醒 · {shopCounts}</h2>}
         {quietShopItems.length > 0 && <div className="shop-quiet-strip">
@@ -1168,20 +1289,26 @@ export default function Patrol({
           <div className="buttons"><Button variant="outline" size="sm" disabled={!inventoryBatch.selectedRows.length}
             onClick={() => exportPatrolCsv(inventoryBatch.selectedRows, inventoryColumns, '巡店库存补货提醒.csv')}>导出所选 CSV</Button></div>
           {inventoryBatch.visibleRows.map(item => {
-            const image = item.imageUrl || item.images?.[0];
+            const previewImages = sanitizeImageList(item.images, item.imageUrl);
+            const previewTitle = item.title || spuTitles.get(item.spuId) || ('SPU ' + item.spuId);
             return <article key={item.alertKey} className="patrol-alert-item patrol-inventory-item" tabIndex={-1}
               data-guide-key={item.alertKey} data-hot={item.isHot && !item.cleared ? 'true' : undefined}>
-              <div className="patrol-alert-thumb">{image
-                ? <img src={image} alt={'SPU ' + item.spuId} width={74} height={74} loading="lazy" referrerPolicy="no-referrer"/>
+              <div className="patrol-alert-thumb">{previewImages[0]
+                ? <button type="button" className="product-thumb-preview-btn" style={{width: '100%', height: '100%', border: 0, borderRadius: 'inherit'}}
+                    title="点击查看商品大图" aria-label={`查看 ${previewTitle} 大图`}
+                    onClick={() => openProductImagePreview({title: previewTitle, spuId: item.spuId, images: previewImages})}>
+                    <img src={previewImages[0]} alt={'SPU ' + item.spuId} width={74} height={74} loading="lazy" referrerPolicy="no-referrer"/>
+                  </button>
                 : <span className="panelnote">无图</span>}</div>
               <div>
                 <div className="patrol-inventory-identity">
-                  <strong>SPU {item.spuId}</strong>
+                  <strong><ProductTitlePreview title={previewTitle} spuId={item.spuId} images={previewImages}>SPU {item.spuId}</ProductTitlePreview></strong>
                   {item.isHot && <span className="tag inventory-hot">爆品缺货</span>}
                   {item.cleared && <span className="tag green">已消警</span>}
                   <label className="batch-row-check"><input type="checkbox" aria-label={'选择库存补货提醒 SPU ' + item.spuId}
                     checked={inventoryBatch.isSelected(item)} onChange={e => inventoryBatch.toggle(item, e.target.checked)}/>选择</label>
                 </div>
+                {(item.title || spuTitles.get(item.spuId)) && <div className="panelnote" style={{margin:'2px 0 0',fontWeight:500,color:'var(--ink-deep)'}}><ProductTitlePreview title={previewTitle} spuId={item.spuId} images={previewImages}>{item.title || spuTitles.get(item.spuId)}</ProductTitlePreview></div>}
                 <p className="panelnote">类目：{alertCategory(item) || '未分类'}{item.skcIds?.length ? ' · SKC ' + item.skcIds.join(' / ') : ''}</p>
                 <details className="patrol-inventory-skus">
                   <summary>{item.stockSummary || '缺货规格'} · 查看缺货明细</summary>
@@ -1200,6 +1327,8 @@ export default function Patrol({
           })}
         </> : <p className="panelnote">{inventoryItems.length ? '当前筛选暂无商品。' : (inventory.items.length ? '当前无待处理低库存提醒。' : '已采集的规格中暂无低库存提醒。')}</p>}
       </section>}
+      {!!current?.longTermBoostMonitoring?.items.length && <LongTermBoostSection key={preferredMall}
+        monitoring={current.longTermBoostMonitoring} renderRows={alerts}/>}
       {professional && (collectorBar || current) && <section className="panel patrol-footer-panel" aria-label="采集与通知设置">
         <h2>采集与通知设置</h2>
         {!settingsOpen && settingsBody}

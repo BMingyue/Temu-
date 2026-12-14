@@ -1,4 +1,5 @@
 'use client';
+import {readDashboard} from './use-collector-poll';
 import {batchSearchHint, batchSearchPlaceholder, handleBatchSearchPaste, matchesBatchSearch, parseBatchSearchQuery, skuSearchFields} from './batch-search';
 import {useCallback,useEffect,useMemo,useState} from 'react';
 import {AlertCircle,CheckCircle2,Clock3,Zap} from 'lucide-react';
@@ -9,6 +10,7 @@ import {useWorkbenchMode} from './workbench-mode';
 import {useTrafficAcceleratorEntry} from './traffic-accelerator-bridge';
 
 import {BatchSelectionTools,useBatchSelection} from './batch-selection';
+import {openProductImagePreview, ProductTitlePreview, sanitizeImageList} from './product-image-preview';
 import CollectorProgress, {FullCollectionButton, useCollectorControl, wakeCollector, mallClient} from './collector-progress';
 type Row=Record<string,any>;
 const trashFilters=[
@@ -107,16 +109,36 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
  const [editingRules,setEditingRules]=useState(false),[editingProduct,setEditingProduct]=useState<Row|null>(null);
  const [batchCategory,setBatchCategory]=useState('');
  useEffect(()=>{if(preferredMall)setMall(preferredMall)},[preferredMall]);
- useEffect(()=>{const controller=new AbortController();api('/api/collector/state',undefined,controller.signal).then(value=>setShops(value.shops||[])).catch(reason=>{if(reason.name!=='AbortError')setError(reason.message)});return()=>controller.abort()},[]);
+ useEffect(()=>{const controller=new AbortController();api('/api/collector/state?dataset=shops',undefined,controller.signal).then(value=>setShops(value.shops||[])).catch(reason=>{if(reason.name!=='AbortError')setError(reason.message)});return()=>controller.abort()},[]);
  useEffect(()=>{
   setData(null);setError('');if(!mall)return;
-  const controller=new AbortController();let loading=false;
-  const load=async()=>{if(loading||document.hidden)return;loading=true;try{
-   const value=await api('/api/features/product-status?'+new URLSearchParams({mall_id:mall}),undefined,controller.signal);
-   if(!controller.signal.aborted){setData(value);setError('')}
-  }catch(reason:any){if(reason.name!=='AbortError')setError(reason.message)}finally{loading=false}};
-  load();const timer=setInterval(load,15000);window.addEventListener('focus',load);
-  return()=>{controller.abort();clearInterval(timer);window.removeEventListener('focus',load)};
+  const controller = new AbortController();
+  const path = '/api/features/product-status?' + new URLSearchParams({mall_id: mall});
+  let loading = false;
+  let revision = '';
+  const load = async () => {
+   if (loading || document.hidden) return;
+   loading = true;
+   try {
+    const result = await readDashboard<Row>(path, revision, controller.signal);
+    if (controller.signal.aborted) return;
+    revision = result.revision;
+    if (result.data) setData(result.data);
+    setError('');
+   } catch (reason) {
+    if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : '读取失败');
+   } finally {
+    loading = false;
+   }
+  };
+  void load();
+  const timer = setInterval(load, 15000);
+  window.addEventListener('focus', load);
+  return () => {
+   controller.abort();
+   clearInterval(timer);
+   window.removeEventListener('focus', load);
+  };
  },[mall,reload]);
  useEffect(()=>{setMessage('');setEditingRules(false);setEditingProduct(null)},[mall]);
  useEffect(()=>{setMessage('');setEditingRules(false);setEditingProduct(null);setPriceScope(null)},[mode]);
@@ -157,7 +179,10 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
    return pool!=='on_sale'||(!category||(row.categoryName||'未分类')===category)
     &&(!onlyHot||row.isHot)&&(!onlyLowStock||hasStockAlert(row))
     &&(!platformCategory||platformLeaf(row).key===platformCategory)
-    &&(activity==='all'||row.activityStatus===activity)&&(boost==='all'||row.acceleratorSwitchStatus===boost);
+    &&(activity==='all'||row.activityStatus===activity)
+    &&(boost==='all'||row.acceleratorSwitchStatus===boost
+      ||(boost==='long_term'&&row.longTermBoost===true)
+      ||(boost==='standard_enabled'&&row.acceleratorSwitchStatus==='enabled'&&row.acceleratorMode==='standard'));
   });
  },[data,mall,pool,trashFilter,category,platformCategory,searchQuery,activity,boost,onlyHot,onlyLowStock]);
  const {joinNodes,missingJoins}=useMemo(()=>{
@@ -362,7 +387,11 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
      <select aria-label="平台类目筛选" style={{width:300,maxWidth:'100%'}} title={platformCategories.find(item=>item.key===platformCategory)?.label||'按商品所属的末级平台类目筛选，保留完整路径区分同名类目'} value={platformCategory} onChange={event=>setPlatformCategory(event.target.value)}><option value="">全部平台类目（{data?.products?.length??0}）</option>{platformCategories.map(item=><option key={item.key} value={item.key}>{item.label}（{item.count}）</option>)}</select>
      <select aria-label="商品类目筛选" style={{width:180,maxWidth:'100%'}} value={category} onChange={event=>setCategory(event.target.value)}><option value="">全部业务类目（{data?.products?.length??0}）</option>{categories.map(item=><option key={item.name} value={item.name}>{item.name}（{item.count}）</option>)}</select>
       <select aria-label="活动状态筛选" value={activity} onChange={event=>setActivity(event.target.value)}><option value="all">全部活动状态</option><option value="enrolled">有报名记录</option><option value="none">当前无生效活动</option><option value="unknown">活动待确认</option></select>
-     <select aria-label="加速器状态筛选" value={boost} onChange={event=>setBoost(event.target.value)}><option value="all">全部加速器状态</option><option value="enabled">已开启</option><option value="disabled">未开启</option><option value="unknown">待确认</option></select>
+     <select aria-label="加速器状态筛选" value={boost} onChange={event=>setBoost(event.target.value)}>
+       <option value="all">全部加速器状态</option><option value="enabled">已开启</option>
+       <option value="long_term">流量长期加速中</option><option value="standard_enabled">普通流量加速中</option>
+       <option value="disabled">未开启</option><option value="unknown">待确认</option>
+     </select>
     </>}
    </div>
    {pool==='not_on_sale'&&data?.mallId===mall&&<div className="site-join-controls" role="group" aria-label="下架分类筛选">
@@ -437,13 +466,16 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
     <div className="tablewrap"><table><thead><tr><th>选择</th><th>SPU</th><th>{pool==='not_on_sale'?'下架分类':'在售状态'}</th>{pool==='on_sale'?<><th>活动</th><th>流量加速器</th><th>规格与价格</th></>:<th>状态更新时间</th>}</tr></thead><tbody>
     {batch.visibleRows.map(row=>{
      const skcIds=skcIdsOf(row);
+     const previewImages=sanitizeImageList(row.images);
+     const rowTitle=String(row.title||('SPU '+row.spuId));
      const passiveTrash=pool==='not_on_sale'&&trashTypeOf(row)==='platform_vanished';
      const rejectedTrash=pool==='not_on_sale'&&trashTypeOf(row)==='review_rejected';
      return <tr key={row.spuId} data-spu-id={row.spuId} data-category={row.categoryName||undefined} data-batch-selected={batch.isSelected(row)}>
      <td><input className="batch-row-check" type="checkbox" aria-label={`选择商品状态 SPU ${row.spuId}`} checked={batch.isSelected(row)} onChange={event=>batch.toggle(row,event.target.checked)}/></td>
      <td>
-      {row.images?.[0]&&<img className="feature-thumb" src={row.images[0]} alt="" loading="lazy"/>}
-      <div>{row.spuId}</div>
+      {previewImages[0]&&<button type="button" className="product-thumb-preview-btn" style={{width:52,height:52,marginBottom:4}} title="点击查看商品大图" aria-label={`查看 ${rowTitle} 大图`} onClick={()=>openProductImagePreview({title:rowTitle,spuId:String(row.spuId),images:previewImages})}><img className="feature-thumb" src={previewImages[0]} alt="" loading="lazy" referrerPolicy="no-referrer" style={{width:'100%',height:'100%'}}/></button>}
+      <div><ProductTitlePreview title={rowTitle} spuId={String(row.spuId)} images={previewImages}>{row.spuId}</ProductTitlePreview></div>
+      {row.title&&<small className="panelnote" style={{display:'block',maxWidth:240,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}} title={row.title}><ProductTitlePreview title={rowTitle} spuId={String(row.spuId)} images={previewImages}>{row.title}</ProductTitlePreview></small>}
       {skcIds.length>0&&<small className="panelnote" style={{display:'block',overflowWrap:'anywhere'}}>SKC {skcIds.join(' / ')}</small>}
       {passiveTrash&&<>
        {row.categoryName&&<small className="site-join-source">类目：{row.categoryName}</small>}
@@ -469,7 +501,8 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
      {pool==='on_sale'?<>
       <td><span className={'tag '+(row.activityStatus==='enrolled'?'green':'amber')}>{row.activityStatusLabel}</span>{row.activityNames.map((name:string)=><div key={name}>{name}</div>)}</td>
       <td>{row.fluxNewProductPending?<span className="tag amber">新品待出数（刚加站，流量页尚未出数）</span>:<>
-       <span className={'tag '+(row.acceleratorSwitchStatus==='enabled'?'green':'amber')}>{row.acceleratorSwitchStatusLabel||'待确认'}</span>
+       <span className={'tag '+(row.acceleratorSwitchStatus==='enabled'?'green':'amber')}>{row.longTermBoost?'流量长期加速中':row.acceleratorSwitchStatusLabel||'待确认'}</span>
+       {row.longTermBoost&&<p className="panelnote">已豁免巡店常规维护预警</p>}
        {(row.accelerators||[]).map((entry:Row,index:number)=><p className="panelnote" key={index}>{entry.siteName} · {entry.statusLabel}{entry.freshness.stale?'（较旧）':''}<br/>{entry.status==='unknown'&&entry.evidence?<>{entry.evidence}<br/></>:null}{entry.priceKind==='offer'?'开启报价':'开启后价格'}：{money(entry.price,entry.currency)}{entry.skuId?' · SKU '+entry.skuId:''}<br/>{stamp(entry.freshness.captured)}</p>)}
        {!row.accelerators.length&&<p className="panelnote">开启后价格待采集</p>}
       </>}</td>

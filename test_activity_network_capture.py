@@ -9,7 +9,10 @@ EVIDENCE = (ROOT / 'browser_extension' / 'activity-evidence.js').read_text(encod
 class ActivityNetworkCaptureTests(unittest.TestCase):
     def test_main_world_captures_fetch_and_xhr_batches(self):
         self.assertIn('window.fetch = async function activityAwareFetch', BRIDGE)
-        self.assertIn('XMLHttpRequest.prototype.send = function(body)', BRIDGE)
+        xhr = BRIDGE.split('XMLHttpRequest.prototype.send = function(...args)', 1)[1].split('const progress =', 1)[0]
+        self.assertIn('[body] = args', xhr)
+        self.assertIn('rememberActivityResponse(meta.url,body,value)', xhr)
+        self.assertIn('Reflect.apply(previousXhrSend,this,args)', xhr)
         self.assertIn('ACTIVITY_NETWORK_EVIDENCE:activityNetworkEvidence', BRIDGE)
         self.assertIn('extractActivityNetworkCandidates', BRIDGE)
 

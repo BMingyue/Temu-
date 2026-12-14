@@ -44,7 +44,40 @@
 .tracking-store-prices small, .tracking-store-prices p { color: var(--ink-secondary); }
 .tracking-detail-sheet p, .tracking-store-prices p { margin: .3rem 0; }
 .tracking-detail-section, .tracking-detail-identity { min-width: 0; padding-top: .85rem; border-top: 1px solid var(--moon-hairline); }
-.tracking-detail-dialog button, .tracking-store-prices button {
+.tracking-detail-identity {
+  display: flex;
+  align-items: flex-start;
+  gap: .85rem;
+}
+.tracking-detail-identity-copy {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.tracking-detail-dialog .tracking-detail-thumb {
+  width: 58px;
+  height: 58px;
+  padding: 0;
+  border-radius: 8px;
+  background: var(--moon-porcelain-soft);
+}
+.tracking-detail-dialog .product-title-preview-btn {
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+.tracking-detail-dialog .product-title-preview-btn:hover,
+.tracking-detail-dialog .product-title-preview-btn:focus-visible {
+  color: var(--celadon-deep);
+}
+[data-mingyue-preset="ink-night"] .tracking-detail-dialog .product-title-preview-btn:hover,
+[data-mingyue-preset="ink-night"] .tracking-detail-dialog .product-title-preview-btn:focus-visible {
+  color: var(--moon-gold);
+}
+.tracking-detail-dialog button:not(.product-title-preview-btn):not(.product-thumb-preview-btn):not(.temple-blessing), .tracking-store-prices button {
   padding: .35rem .8rem; border: 1px solid var(--moon-hairline); border-radius: 999px;
   color: var(--celadon-deep); background: var(--moon-porcelain-soft); font: inherit; cursor: pointer;
 }

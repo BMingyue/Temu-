@@ -71,7 +71,7 @@ class PortableWebTests(unittest.TestCase):
                 with patch.object(backend, 'launch_tool', return_value={'message':'reviewed'}) as launch:
                     status, body = self.request('/api/launch', 'POST', {'Content-Type':'application/json','X-Workbench':'local','Origin':'http://127.0.0.1:5173'}, '{"tool":"uploader"}')
                     self.assertEqual(status, 200)
-                    launch.assert_called_once_with('uploader')
+                    launch.assert_called_once_with('uploader', concurrency=None)
                 status, _ = self.request('/api/launch', 'POST', {'Content-Type':'application/json','X-Workbench':'local','Origin':'https://attacker.test'}, '{"tool":"uploader"}')
                 self.assertEqual(status, 403)
         finally:

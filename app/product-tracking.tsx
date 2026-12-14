@@ -6,6 +6,7 @@ import {Button} from '@/components/ui/button';
 import {BatchSelectionTools, useBatchSelection} from './batch-selection';
 import CollectorProgress, {collectionPercent, FullCollectionButton, isCollecting, useCollectorControl, wakeCollector} from './collector-progress';
 import {MingyueNumber, MingyueSkeleton, mingyueToast} from './mingyue-motion';
+import {openProductImagePreview, ProductTitlePreview, sanitizeImageList} from './product-image-preview';
 import ProductTrackingDetail from './product-tracking-detail';
 import type {TrackingMark, TrackingOverview, TrackingProduct, TrackingSettings, TrackingStage} from './product-tracking-types';
 
@@ -258,11 +259,24 @@ function ProductRow({product: p, selected, toggle, onMark, open, threshold}: Row
     setSaving(true);
     try { await onMark(patch, message); } finally { setSaving(false); }
   }
+  const previewImages = sanitizeImageList(p.images);
+  const productTitle = p.title || 'SPU ' + p.spuId;
   return <article className="tracking-row" data-spu={p.spuId} data-hot={p.isHot || undefined} aria-label={'单品 ' + p.spuId}>
     <div className="tracking-identity">
       <input type="checkbox" aria-label={'选择 SPU ' + p.spuId} checked={selected} onChange={e => toggle(e.target.checked)}/>
-      {p.images?.[0] && <img src={p.images[0]} alt="" loading="lazy" width="56" height="56"/>}
-      <div><strong>{p.title || 'SPU ' + p.spuId}</strong>
+      {previewImages[0] && (
+        <button
+          type="button"
+          className="product-thumb-preview-btn"
+          style={{width: 56, height: 56}}
+          title="点击查看商品大图"
+          aria-label={`查看 ${productTitle} 大图`}
+          onClick={() => openProductImagePreview({title: productTitle, spuId: p.spuId, images: previewImages})}
+        >
+          <img src={previewImages[0]} alt="" loading="lazy" width="56" height="56" referrerPolicy="no-referrer"/>
+        </button>
+      )}
+      <div><strong><ProductTitlePreview title={productTitle} spuId={p.spuId} images={previewImages}/></strong>
         <small>SPU {p.spuId} · SKC {p.skcIds?.join(' / ') || '—'}</small>
         <small>{categoryOf(p)} · {p.productAgeDays == null ? '上架日期待同步' : '上架 ' + p.productAgeDays + ' 天'}
           {p.productAgeDate && '（' + (sourceLabels[p.productAgeSource || ''] || '记录日期') + ' ' + p.productAgeDate + '）'}</small>

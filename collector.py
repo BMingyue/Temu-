@@ -32,7 +32,9 @@ FIELDS={
  'shipping':['parent_order_sn','package_sn','tracking_no','carrier','service_name','lookup_status','online_shipping_amount_usd','source'],
  'ads':['date','response_ok','values'], 'flow':['time_dimension','data'],
  'daily':['date','captured_at','status','traffic','consultations','orders','steps','warnings','source_urls'],
- 'accelerators':['spuId','skcId','skuId','siteName','status','price','currency','priceKind','sourceUrl','evidence','trafficAttention','flowLimitStatus','trafficAttentionSource','trafficAttentionLabel','fluxListed','fluxFallbackChecked','dailyFlow','realtimeFlow',*SITE_JOIN_FIELDS],
+ 'accelerators':['spuId','skcId','skuId','siteName','status','price','currency','priceKind','sourceUrl','evidence',
+                 'longTermBoost','flowGrowMode','flowGrowDays','flowGrowEndTime',
+                 'trafficAttention','flowLimitStatus','trafficAttentionSource','trafficAttentionLabel','fluxListed','fluxFallbackChecked','dailyFlow','realtimeFlow',*SITE_JOIN_FIELDS],
 }
 
 def sanitize(value,depth=0):
@@ -120,6 +122,26 @@ def save_product_flows(db, mall, rows, observed):
         ((*observation, today) for observation in observations))
 
 
+def validated_growth(row):
+    """Check derived fields against the native days and end time, including legacy rows."""
+    enabled = row.get('status') == 'enabled'
+    days = row.get('flowGrowDays')
+    end = row.get('flowGrowEndTime')
+    if days is not None and (not enabled or type(days) is not int or not -1 <= days <= 36500):
+        raise ValueError('加速器天数无效')
+    if end is not None and (not enabled or type(end) is not int or not 1514764800000 <= end <= 9999999999999):
+        raise ValueError('加速器截止时间无效')
+    expected = None
+    if not enabled or (days is not None and days > 0):
+        expected = False
+    elif days == -1 or (days is None and end is not None and end >= 4070880000000):
+        expected = True
+    mode = ('long_term' if expected else 'standard') if enabled and expected is not None else ''
+    if row.get('longTermBoost', expected) is not expected or row.get('flowGrowMode', mode) != mode:
+        raise ValueError('加速器长期标记与原生证据不一致')
+    return expected is True, mode, days, end
+
+
 def key_for(kind,row):
  needed={'products':['spuId','skcId'],'activities':['enrollId','skuId'],'orders':['parentOrderSn','orderSn','skuId'],'returns':['afterSalesSn','productSkuId'],'shipping':['parent_order_sn'],'ads':['date'],'flow':['time_dimension'],'daily':['date'],'accelerators':['spuId','siteName'],'shop_alerts':['kind']}[kind]
  for key in needed:
@@ -150,6 +172,7 @@ def key_for(kind,row):
   if row.get('categoryId') and not re.fullmatch(r'\d{1,40}',row['categoryId']):raise ValueError('商品类目标识无效')
   if any(not re.fullmatch(r'\d{1,40}',value) for value in row.get('categoryIds',[])):raise ValueError('商品类目路径标识无效')
  if kind=='accelerators':
+  validated_growth(row)
   for field in ('dailyFlow','realtimeFlow'):
    if field in row:validate_product_flow(row[field])
   for field in ('fluxListed','fluxFallbackChecked'):
@@ -395,18 +418,59 @@ def bootstrap_current_snapshots(db):
    db.execute('INSERT OR REPLACE INTO collector_snapshots VALUES(?,?,?,?,?,?,?)',(kind,mall,archived['id'],archived['observed_at'],len(set(keys)),total,json.dumps(inferred,ensure_ascii=False)))
    existing.add(mall)
 
-def current_records(db,kind,mall='', *, spu_id=None):
- params=[kind]
- mall_sql=''
- if mall:mall_sql=' AND records.mall_id=?';params.append(mall)
+def _current_filter(kind, mall, spu_id=None):
+ params = [kind]
+ conditions = ["records.dataset=?"]
+ if mall:
+  conditions.append("records.mall_id=?")
+  params.append(mall)
  if spu_id is not None:
-  mall_sql+=" AND CAST(json_extract(records.payload,'$.spuId') AS TEXT)=?"
+  conditions.append("CAST(json_extract(records.payload,'$.spuId') AS TEXT)=?")
   params.append(spu_id)
- return db.execute('''SELECT records.* FROM collector_records records
-  WHERE records.dataset=?'''+mall_sql+''' AND (
+ conditions.append("""(
    NOT EXISTS(SELECT 1 FROM collector_snapshots snapshots WHERE snapshots.dataset=records.dataset AND snapshots.mall_id=records.mall_id)
    OR EXISTS(SELECT 1 FROM collector_current_items current WHERE current.dataset=records.dataset AND current.mall_id=records.mall_id AND current.item_key=records.item_key)
-  ) ORDER BY records.captured DESC,records.item_key''',params)
+  )""")
+ return " FROM collector_records records WHERE " + " AND ".join(conditions), params
+
+
+def current_records(db, kind, mall='', *, spu_id=None):
+ # With a fixed read snapshot, start from current keys rather than walking
+ # every historical row. Keep the single-statement fallback for other callers.
+ if mall and db.in_transaction and db.execute(
+     "SELECT 1 FROM collector_snapshots WHERE dataset=? AND mall_id=?", (kind, mall)).fetchone():
+  query = '''SELECT records.* FROM collector_current_items current
+             CROSS JOIN collector_records records
+             WHERE current.dataset=? AND current.mall_id=?
+               AND records.dataset=current.dataset AND records.mall_id=current.mall_id
+               AND records.item_key=current.item_key'''
+  params = [kind, mall]
+  if spu_id is not None:
+   query += " AND CAST(json_extract(records.payload,'$.spuId') AS TEXT)=?"
+   params.append(spu_id)
+  return db.execute(query + " ORDER BY records.captured DESC, records.item_key", params)
+ selection, params = _current_filter(kind, mall, spu_id)
+ return db.execute("SELECT records.*" + selection + " ORDER BY records.captured DESC,records.item_key", params)
+
+
+def _preview(db, kind, mall, limit):
+ # Sort keys only. Large JSON payloads are read for the selected rows only.
+ selection, params = _current_filter(kind, mall)
+ rows = db.execute("""
+  SELECT r.payload, r.mall_id, r.item_key, r.captured
+  FROM (SELECT records.rowid AS id, records.captured, records.item_key
+  """ + selection + """
+  ORDER BY records.captured DESC, records.item_key, records.rowid LIMIT ?) page
+  JOIN collector_records r ON r.rowid=page.id
+  ORDER BY page.captured DESC, page.item_key, page.id""", [*params, limit])
+ return [{**json.loads(row['payload']), '_mall_id': row['mall_id'],
+          '_key': row['item_key'], '_captured': row['captured']} for row in rows]
+
+
+def _current_count(db, kind, mall):
+ selection, params = _current_filter(kind, mall)
+ return db.execute("SELECT COUNT(*)" + selection, params).fetchone()[0]
+
 
 def record_attempt(connect,status,message):
  with connect() as db:
@@ -576,24 +640,65 @@ def display_flow(db,row):
    return {**candidate,'_mall_id':row['_mall_id'],'_key':row['_key'],'_captured':archived['observed_at'],'_quality':{**warning,'fallback':True,'message':'最新后台汇总全部为空，已保留同店铺、同范围的上次有效报表；下方时间为有效报表采集时间。'}}
  return {**row,'_quality':warning}
 
-def snapshot(connect,mall=''):
+def _shops(db):
+ shops = [dict(row) for row in db.execute('SELECT * FROM collector_shops ORDER BY name')]
+ # Ads-only stores may not yet have a named shop record.
+ known = {row['mall_id'] for row in shops}
+ # Skip to the next distinct key using the existing (dataset, mall_id, item_key)
+ # primary key. Repeated polls should scale with shops, not order or SKU count.
+ pairs = db.execute('''WITH RECURSIVE datasets(kind) AS (
+    SELECT min(dataset) FROM collector_records
+    UNION ALL
+    SELECT (SELECT min(dataset) FROM collector_records WHERE dataset > kind)
+    FROM datasets WHERE kind IS NOT NULL
+   ), shops(kind,shop) AS (
+    SELECT kind,(SELECT min(mall_id) FROM collector_records WHERE dataset IS kind)
+    FROM datasets
+    UNION ALL
+    SELECT kind,(SELECT min(mall_id) FROM collector_records WHERE dataset IS kind AND mall_id > shop)
+    FROM shops WHERE shop IS NOT NULL
+   )
+   SELECT kind,shop FROM shops WHERE shop IS NOT NULL ORDER BY kind,shop''')
+ for _, mall_id in pairs:
+  if mall_id not in known:
+   shops.append({'mall_id': mall_id, 'name': '店铺 ' + mall_id})
+   known.add(mall_id)
+ return shops
+
+
+def snapshot(connect, mall='', *, dataset='', preview=''):
+ if preview and preview not in LABELS:
+  raise ValueError('未知采集类别')
+ limit = 200
  with connect() as db:
-  diagnostic=db.execute("SELECT value FROM settings WHERE key='collector_last_attempt'").fetchone()
-  diagnostic=json.loads(diagnostic['value']) if diagnostic else None
-  shops=[dict(r) for r in db.execute('SELECT * FROM collector_shops ORDER BY name')]
-  # Some ads payloads only contain mall_id; still make those stores selectable.
-  known={r['mall_id'] for r in shops}
-  shops += [{'mall_id':r[0],'name':'店铺 '+r[0]} for r in db.execute('SELECT DISTINCT mall_id FROM collector_records') if r[0] not in known]
-  where=' WHERE mall_id=?' if mall else '';params=(mall,) if mall else ()
-  counts={k:sum(1 for _ in current_records(db,k,mall)) for k in LABELS}
-  records={}
+  # Keep the counts and preview on the same snapshot during an incoming sync.
+  if not db.in_transaction:
+   db.execute('BEGIN')
+  shops = _shops(db)
+  if dataset == 'shops':
+   return {'shops': shops}
+
+  receipts = [json.loads(row['payload']) for row in db.execute(
+      'SELECT payload FROM collector_receipts ORDER BY observed_at DESC LIMIT 100')]
+  if mall:
+   receipts = [row for row in receipts if row['mall_id'] == mall]
+  flow = [display_flow(db, row) for row in _preview(db, 'flow', mall, limit)]
+  if dataset == 'flow':
+   return {'shops': shops, 'records': {'flow': flow},
+           'receipts': [row for row in receipts if row.get('dataset') == 'flow']}
+
+  diagnostic = db.execute("SELECT value FROM settings WHERE key='collector_last_attempt'").fetchone()
+  counts = {kind: _current_count(db, kind, mall) for kind in LABELS}
+  records = {}
   for kind in LABELS:
-   records[kind]=[{**json.loads(r['payload']),'_mall_id':r['mall_id'],'_key':r['item_key'],'_captured':r['captured']} for index,r in enumerate(current_records(db,kind,mall)) if index<200]
-  records['flow']=[display_flow(db,r) for r in records['flow']]
-  records['daily']=[display_daily(r) for r in records['daily']]
-  receipts=[json.loads(r['payload']) for r in db.execute('SELECT payload FROM collector_receipts ORDER BY observed_at DESC LIMIT 100')]
-  if mall:receipts=[r for r in receipts if r['mall_id']==mall]
- return {'diagnostic':diagnostic,'shops':shops,'counts':counts,'records':records,'receipts':receipts,'source':'Temu 数据采集助手','record_limit':200}
+   if preview and kind not in ('flow', preview):
+    continue
+   records[kind] = flow if kind == 'flow' else _preview(db, kind, mall, limit)
+  if 'daily' in records:
+   records['daily'] = [display_daily(row) for row in records['daily']]
+ return {'diagnostic': json.loads(diagnostic['value']) if diagnostic else None,
+         'shops': shops, 'counts': counts, 'records': records, 'receipts': receipts,
+         'source': 'Temu 数据采集助手', 'record_limit': limit}
 
 
 def flow_history(connect,mall='',day=''):

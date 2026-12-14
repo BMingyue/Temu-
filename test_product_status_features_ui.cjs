@@ -229,6 +229,61 @@ async function openPage(t, {rejectFirstExport = false, statusFixtures = {}, auto
   return {page, errors, writes, presetReads};
 }
 
+test('enabled includes legacy rows while the two growth mode filters require native evidence', async t => {
+  const enabled = {acceleratorSwitchStatus:'enabled', acceleratorSwitchStatusLabel:'已开启'};
+  const rows = [
+    {...products[0], ...enabled, longTermBoost:true, acceleratorMode:'long_term'},
+    {...products[1], ...enabled, longTermBoost:false, acceleratorMode:'standard'},
+    {...products[2], ...enabled},
+    products[3],
+  ];
+  const {page, errors} = await openPage(t, {statusFixtures:{[mall]:{products:rows}}});
+  const filter = page.getByLabel('加速器状态筛选');
+  const selected = () => page.locator('input[aria-label^="选择商品状态 SPU "]')
+    .evaluateAll(nodes => nodes.map(node => node.ariaLabel.split(' ').at(-1)).sort());
+  await filter.selectOption('enabled');
+  assert.deepEqual(await selected(), ['11101','11102','11103']);
+  await filter.selectOption('long_term');
+  assert.deepEqual(await selected(), ['11101']);
+  await page.locator('td').filter({hasText:'流量长期加速中'}).getByText('已豁免巡店常规维护预警').waitFor();
+  await filter.selectOption('standard_enabled');
+  assert.deepEqual(await selected(), ['11102']);
+  await filter.selectOption('disabled');
+  assert.deepEqual(await selected(), ['11104']);
+  assert.deepEqual(errors, []);
+});
+
+test('unchanged status polls keep the displayed shop and a later revision updates it', async t => {
+  const {page, errors} = await openPage(t);
+  const path = '/api/features/product-status';
+  const first = page.getByLabel('选择商品状态 SPU 11101', {exact: true});
+  await first.waitFor();
+  const revisions = [];
+  await page.route('**/api/features/product-status?*', async route => {
+    revisions.push(route.request().headers()['x-workbench-revision']);
+    if (revisions.length === 2) return route.fulfill({status: 204});
+    const rows = revisions.length === 1 ? products : products.slice(1);
+    return route.fulfill({
+      headers: {'X-Workbench-Revision': 'marker-' + revisions.length},
+      json: {mallId: mall, products: rows, trash: [], pending: [], categoryConfig: {rules: []},
+        counts: {onSale: rows.length}, sources: {products: {captured: now}}},
+    });
+  });
+  async function focusAndRead() {
+    const response = page.waitForResponse(r => new URL(r.url()).pathname === path);
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await (await response).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  }
+  await focusAndRead();
+  await focusAndRead();
+  assert.equal(await first.count(), 1);
+  await focusAndRead();
+  await first.waitFor({state: 'detached'});
+  assert.deepEqual(revisions, ['initial', 'marker-1', 'marker-1']);
+  assert.deepEqual(errors, []);
+});
+
 test('product search accepts pasted mixed IDs, space-separated SPUs and a full title', async t => {
   const rows = products.map((row, index) => ({
     ...row, title: index === 0 ? 'Unisex T-Shirt' : index === 1 ? 'Unisex Joggers' : '地垫',

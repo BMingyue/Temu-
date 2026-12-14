@@ -28,6 +28,23 @@ class CollectorAttentionEventsTests(unittest.TestCase):
         with self.db:
             yield self.db
 
+    def test_growth_fields_are_optional_but_must_agree_with_the_native_values(self):
+        enabled = {**self.row, 'status': 'enabled'}
+        native = dict(enabled, flowGrowDays=-1, flowGrowEndTime=4102415999000,
+                      longTermBoost=True, flowGrowMode='long_term')
+        for valid in (self.row, enabled, native, dict(native, flowGrowDays=None),
+                      dict(native, flowGrowDays=14, longTermBoost=False, flowGrowMode='standard'),
+                      dict(native, flowGrowDays=0, longTermBoost=None, flowGrowMode=''),
+                      dict(self.row, longTermBoost=False, flowGrowMode='', flowGrowDays=None, flowGrowEndTime=None)):
+            collector.key_for('accelerators', valid)
+        for change in (dict(status='disabled'), dict(longTermBoost=1), dict(longTermBoost=None),
+                       dict(flowGrowMode='standard'), dict(flowGrowMode=None), dict(flowGrowDays=True),
+                       dict(flowGrowDays=14), dict(flowGrowDays=-2), dict(flowGrowDays=36501),
+                       dict(flowGrowDays='-1'), dict(flowGrowEndTime=1514759999999),
+                       dict(flowGrowEndTime=10000000000000), dict(flowGrowEndTime=4102415999000.0)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                collector.key_for('accelerators', {**native, **change})
+
     def history(self, key, observed, row, mall='123'):
         self.db.execute('INSERT INTO collector_records VALUES(?,?,?,?,?)',
                         ('accelerators', mall, key, json.dumps(row), observed))

@@ -1822,6 +1822,23 @@ h2 {
 .patrol-strategy .sectionhead { align-items: baseline; flex-wrap: wrap; gap: 6px 16px; }
 .patrol-strategy .sectionhead .panelnote { margin: 0; }
 .patrol-strategy-summary { color: var(--ink-secondary); overflow-wrap: anywhere; }
+#patrol-long-term-boost {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  border-inline-start: 2px solid var(--celadon);
+}
+#patrol-long-term-boost .sectionhead {
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin: 0;
+}
+#patrol-long-term-boost .sectionhead .panelnote { margin: 4px 0 0; }
+#patrol-long-term-boost .tag.green {
+  background: color-mix(in srgb, var(--celadon) 10%, transparent) !important;
+  border-color: color-mix(in srgb, currentColor 38%, transparent) !important;
+  border-radius: 6px;
+  padding: 3px 8px;
+}
 .patrol-alert-item > div:last-child { min-width: 0; }
 .patrol-alert-item .patrol-strategy-reason { color: var(--ink-secondary); }
 .patrol-filters { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 10px; }

@@ -23,10 +23,13 @@ class BrowserStoreIsolationTests(unittest.TestCase):
             auto,
         )
 
-    def test_manual_collection_preserves_current_seller_origin(self):
+    def test_manual_flow_uses_us_while_orders_and_returns_keep_current_origin(self):
         sidepanel = (EXTENSION / 'sidepanel.js').read_text(encoding='utf-8')
         self.assertIn('function currentSellerOrigin()', sidepanel)
-        self.assertIn('currentSellerOrigin()+"/main/flux-analysis"', sidepanel)
+        self.assertIn('const COLLECTOR_US_FLOW_URL = "https://agentseller-us.temu.com/main/flux-analysis"', sidepanel)
+        flow = sidepanel.split('async function enterFlowPage(', 1)[1].split('function finishSellerShop(', 1)[0]
+        self.assertIn('tabUpdate(tabId,{url:COLLECTOR_US_FLOW_URL,active:true})', flow)
+        self.assertNotIn('currentSellerOrigin()', flow)
         self.assertIn('currentSellerOrigin()+"/mmsos/orders.html"', sidepanel)
         self.assertIn(
             'currentSellerOrigin()+"/mmsos/return-refund-list.html"',

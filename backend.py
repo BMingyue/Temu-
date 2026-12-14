@@ -20,7 +20,7 @@ import patrol_traffic
 import product_rules
 import windows_notifier
 from workbench_version import health_identity
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
@@ -88,6 +88,151 @@ def tool_status(key):
  return info
 
 
+MAX_REQUEST_BYTES = 16_000_000
+LARGE_REQUEST_BYTES = 1_000_000
+
+
+def local_request_headers(headers):
+ # Check before proxying, since converting headers to a dict loses duplicates.
+ hosts = headers.get_all('Host', [])
+ if len(hosts) != 1 or not re.fullmatch(r'(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?', hosts[0], re.I):
+  return False
+ for field in ('Origin', 'Authorization', 'X-Workbench'):
+  values = headers.get_all(field, [])
+  if len(values) > 1 or (values and not values[0].strip()):
+   return False
+ return True
+
+
+def bridge_token():
+ try:
+  token = (DATA / 'bridge-token').read_text(encoding='utf-8')
+ except (OSError, UnicodeError):
+  return None
+ return token if token and token.isascii() and not any(ch.isspace() for ch in token) else None
+
+
+def request_size(headers):
+ # The local API accepts a single fixed-length body. Keep both listeners in sync.
+ lengths = headers.get_all('Content-Length', [])
+ if 'Transfer-Encoding' in headers or len(lengths) > 1:
+  raise ValueError('不支持的请求长度格式')
+ raw = lengths[0].strip() if lengths else '0'
+ if not re.fullmatch(r'[0-9]+', raw):
+  raise ValueError('请求长度无效')
+ return int(raw)
+
+
+def _finite_number(raw):
+ number = float(raw)
+ if not math.isfinite(number):
+  raise ValueError('请求包含无效数字')
+ return number
+
+
+def read_json_object(stream, size):
+ if not size:
+  return {}
+ data = stream.read(size)
+ if len(data) != size:
+  raise ValueError('请求内容不完整')
+ try:
+  body = json.loads(data, parse_constant=_finite_number, parse_float=_finite_number)
+ except RecursionError:
+  raise ValueError('请求内容嵌套过深') from None
+ if not isinstance(body, dict):
+  raise ValueError('请求内容必须是 JSON 对象')
+ return body
+
+
+def _json_bytes(value):
+ return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()
+
+
+def encode_response(value):
+ # Avoid building a second full-size Unicode copy of a large product list.
+ # Still finish serialization before HTTP headers, so invalid data can fail cleanly.
+ if (not isinstance(value, dict) or not isinstance(value.get('products'), list)
+     or len(value['products']) < 64 or not all(isinstance(key, str) for key in value)):
+  return _json_bytes(value)
+ output = io.BytesIO()
+ output.write(b'{')
+ for position, (key, field) in enumerate(value.items()):
+  if position:
+   output.write(b',')
+  output.write(_json_bytes(key))
+  output.write(b':')
+  if not isinstance(field, list) or len(field) < 64:
+   output.write(_json_bytes(field))
+   continue
+  output.write(b'[')
+  for offset in range(0, len(field), 32):
+   if offset:
+    output.write(b',')
+   block = _json_bytes(field[offset:offset + 32])
+   output.write(memoryview(block)[1:-1])
+  output.write(b']')
+ output.write(b'}')
+ return output.getvalue()
+
+
+class DashboardRevisions:
+ """Keep small revision markers, never product data or response bodies."""
+
+ def __init__(self):
+  self.lock = threading.Lock()
+  self.observer = None
+  self.database = None
+  self.markers = {}
+
+ def _reset(self):
+  self.markers.clear()
+  if self.observer is not None:
+   self.observer.close()
+   self.observer = None
+  self.database = None
+
+ def close(self):
+  with self.lock:
+   self._reset()
+
+ def _version(self):
+  # SQLite data_version values are comparable only on the same connection.
+  # This observer never writes or holds an open transaction between polls.
+  path = (DATA / 'workbench.sqlite3').resolve()
+  try:
+   identity = (path, path.stat().st_ino)
+   if self.database != identity:
+    self._reset()
+    self.observer = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True,
+                                    check_same_thread=False, timeout=0.1, cached_statements=4)
+    self.observer.execute('PRAGMA cache_size=-128')
+    self.database = identity
+   return self.observer.execute('PRAGMA data_version').fetchone()[0]
+  except (OSError, sqlite3.Error):
+   self._reset()
+   return None
+
+ def check(self, scope, token, now):
+  with self.lock:
+   version = self._version()
+   marker = self.markers.get(token)
+   unchanged = bool(marker and marker[0] == scope and marker[1] == version
+                    and marker[2] <= now < marker[3])
+   return (self.observer, version), unchanged
+
+ def remember(self, scope, before, refresh):
+  with self.lock:
+   version = self._version()
+   if version is None or before != (self.observer, version) or refresh.until <= refresh.now:
+    return None
+   if len(self.markers) >= 32:
+    self.markers.pop(next(iter(self.markers)))
+   token = uuid.uuid4().hex
+   self.markers[token] = (scope, version, refresh.now, refresh.until)
+   return token
+
+
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
  """Keep browser polling from exhausting the Windows thread limit.
 
@@ -103,7 +248,14 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
  def __init__(self, server_address, request_handler_class, max_workers=48):
   self.worker_slots = threading.BoundedSemaphore(max_workers)
+  # Keep health checks and extension heartbeats responsive during bulk imports.
+  self.large_uploads = threading.BoundedSemaphore(2)
+  self.revisions = DashboardRevisions()
   super().__init__(server_address, request_handler_class)
+
+ def server_close(self):
+  self.revisions.close()
+  super().server_close()
 
  def process_request(self, request, client_address):
   request.settimeout(20)
@@ -407,14 +559,18 @@ class Handler(BaseHTTPRequestHandler):
   origin=self.headers.get('Origin','')
   return re.fullmatch(r'(?:chrome-extension://[a-p]{32}|moz-extension://[0-9a-f-]{36})',origin,re.I) is not None
  def bridge_allowed(self):
-  origin=self.headers.get('Origin','')
-  token=(DATA/'bridge-token').read_text(encoding='utf-8')
-  return self.headers.get('Host','').split(':')[0] in ['127.0.0.1','localhost'] and (not origin or self.bridge_origin()) and secrets.compare_digest(self.headers.get('Authorization',''),'Bearer '+token)
+  if not local_request_headers(self.headers):
+   return False
+  if 'Origin' in self.headers and not self.bridge_origin():
+   return False
+  token = bridge_token()
+  supplied = self.headers.get('Authorization', '')
+  return bool(token and supplied.isascii() and secrets.compare_digest(supplied, 'Bearer ' + token))
  def bridge_bootstrap_allowed(self):
   # Pairing is intentionally limited to an installed browser extension on the
   # same computer. Normal web pages, remote hosts, and origin-less requests are
   # rejected even though the service itself listens on loopback only.
-  return self.headers.get('Host','').split(':')[0] in ['127.0.0.1','localhost'] and self.bridge_origin()
+  return local_request_headers(self.headers) and self.bridge_origin()
  def end_headers(self):
   if self.path in PRICE_BRIDGE_PATHS and self.bridge_origin():
    self.send_header('Access-Control-Allow-Origin',self.headers['Origin'])
@@ -429,23 +585,25 @@ class Handler(BaseHTTPRequestHandler):
    self.send_header('Access-Control-Allow-Methods','POST')
    self.send_header('Access-Control-Allow-Headers','Authorization, Content-Type')
    return self.end_headers()
-  if self.path not in ['/api/health','/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/gpt/bootstrap','/api/bridge/collector-control','/api/bridge/collector-accelerator-request','/api/bridge/activity-enrollment','/api/bridge/force-restart',*ORDER_BRIDGE_PATHS] or not self.bridge_origin() or self.headers.get('Host','').split(':')[0] not in ['127.0.0.1','localhost']: return self.reply({'error':'来源不受支持'},403)
+  if self.path not in ['/api/health','/api/bridge/capture','/api/bridge/collector','/api/bridge/activity-evidence','/api/bridge/coverage','/api/bridge/gpt/bootstrap','/api/bridge/collector-control','/api/bridge/collector-accelerator-request','/api/bridge/activity-enrollment','/api/bridge/force-restart',*ORDER_BRIDGE_PATHS] or not self.bridge_bootstrap_allowed(): return self.reply({'error':'来源不受支持'},403)
   self.send_response(204)
   self.send_header('Access-Control-Allow-Methods','GET, POST')
   self.send_header('Access-Control-Allow-Headers','Authorization, Content-Type')
   self.end_headers()
  def log_message(self,*args): pass
- def reply(self,value,status=200):
-  data=json.dumps(value,ensure_ascii=False,allow_nan=False).encode()
-  return self._reply_data(data,'application/json; charset=utf-8',status)
+ def reply(self,value,status=200,*,revision=None):
+  data = encode_response(value)
+  return self._reply_data(data,'application/json; charset=utf-8',status,revision=revision)
  def reply_binary(self,data,content_type,filename,ascii_filename=None):
   fallback=ascii_filename if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}',ascii_filename or '') else 'download.xlsx'
   disposition=f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{quote(filename,safe="")}'
   return self._reply_data(data,content_type,200,disposition)
- def _reply_data(self,data,content_type,status,disposition=None):
+ def _reply_data(self,data,content_type,status,disposition=None,*,revision=None):
   try:
    self.send_response(status)
    self.send_header('Content-Type',content_type)
+   if revision:
+    self.send_header('X-Workbench-Revision', revision)
    self.send_header('Cache-Control','no-store')
    self.send_header('Connection','close')
    self.send_header('Content-Length',str(len(data)))
@@ -458,8 +616,7 @@ class Handler(BaseHTTPRequestHandler):
    # Upload retries remain safe through the stored batch ID.
    self.close_connection=True
  def allowed(self):
-  host=self.headers.get('Host','').split(':')[0]
-  if host not in ['127.0.0.1','localhost']: return False
+  if not local_request_headers(self.headers): return False
   origin=self.headers.get('Origin')
   return not origin or origin in ['http://127.0.0.1:5173','http://localhost:5173',f'http://127.0.0.1:{PORT}'] or (self.path=='/api/health' and self.bridge_origin())
  def do_GET(self):
@@ -468,6 +625,30 @@ class Handler(BaseHTTPRequestHandler):
    self.close_connection=True
   except Exception as error:
    return self.reply({'error':'本地读取失败：'+str(error)},500)
+ def _dashboard(self, url, read):
+  mall = parse_qs(url.query).get('mall_id', [''])[0]
+  token = self.headers.get('X-Workbench-Revision')
+  try:
+   if not token:
+    return self.reply(read(connect, mall))
+   scope = (url.path, mall)
+   now = datetime.now(timezone.utc)
+   revisions = self.server.revisions
+   before, unchanged = revisions.check(scope, token, now)
+   if unchanged:
+    self.send_response(204)
+    self.send_header('Cache-Control', 'no-store')
+    self.send_header('Connection', 'close')
+    self.end_headers()
+    self.close_connection = True
+    return
+   refresh = product_operations.RefreshWindow(now)
+   value = read(connect, mall, now=now, refresh=refresh)
+   revision = revisions.remember(scope, before, refresh)
+   return self.reply(value, revision=revision)
+  except ValueError as error:
+   return self.reply({'error': str(error)}, 400)
+
  def _do_GET(self):
   if not self.allowed(): return self.reply({'error':'仅允许本机工作台访问'},403)
   url=urlparse(self.path)
@@ -515,10 +696,14 @@ class Handler(BaseHTTPRequestHandler):
    if q.get('dataset')==['ads']:
     try:return self.reply(collector.ads_records(connect,mall))
     except ValueError as e:return self.reply({'error':str(e)},400)
-   return self.reply(collector.snapshot(connect,mall))
+   dataset = q.get('dataset', [''])[0]
+   preview = q.get('preview', [''])[0]
+   try:
+    return self.reply(collector.snapshot(connect, mall, dataset=dataset, preview=preview))
+   except ValueError as error:
+    return self.reply({'error': str(error)}, 400)
   if url.path in ['/api/patrol/health','/api/patrol/state']:
-   try:return self.reply(patrol_health.snapshot(connect,parse_qs(url.query).get('mall_id',[''])[0]))
-   except ValueError as e:return self.reply({'error':str(e)},400)
+   return self._dashboard(url, patrol_health.snapshot)
   if url.path=='/api/patrol/notifications':
    return self.reply(windows_notifier.status_for_mall(connect,parse_qs(url.query).get('mall_id',[''])[0]))
   if url.path in ('/api/tracking/overview','/api/tracking/product'):
@@ -533,8 +718,7 @@ class Handler(BaseHTTPRequestHandler):
                                                 end_date=query.get('end_date')))
    except ValueError as e:return self.reply({'error':str(e)},400)
   if url.path=='/api/features/product-status':
-   try:return self.reply(product_operations.state(connect,parse_qs(url.query).get('mall_id',[''])[0]))
-   except ValueError as e:return self.reply({'error':str(e)},400)
+   return self._dashboard(url, product_operations.state)
   if url.path=='/api/features/product-status/accelerator-targets':
    try:return self.reply(product_operations.accelerator_targets(connect,parse_qs(url.query).get('mall_id',[''])[0]))
    except ValueError as e:return self.reply({'error':str(e)},400)
@@ -576,9 +760,23 @@ class Handler(BaseHTTPRequestHandler):
    if not self.bridge_allowed(): return self.reply({'error':'扩展连接凭据或来源不匹配'},403)
   elif not self.allowed() or self.headers.get('X-Workbench')!='local': return self.reply({'error':'仅允许本机工作台操作'},403)
   try:
-   size=int(self.headers.get('Content-Length','0'))
-   if size>16_000_000: raise ValueError('请求过大')
-   body=json.loads(self.rfile.read(size)) if size>0 else {}
+   size = request_size(self.headers)
+  except ValueError as error:
+   return self.reply({'error': str(error)}, 400)
+  if size > MAX_REQUEST_BYTES:
+   return self.reply({'error': '请求过大'}, 413)
+  if size < LARGE_REQUEST_BYTES:
+   return self._handle_post(size)
+  if not self.server.large_uploads.acquire(timeout=3):
+   return self.reply({'error': '大批量数据处理中，请稍后重试'}, 503)
+  try:
+   return self._handle_post(size)
+  finally:
+   self.server.large_uploads.release()
+
+ def _handle_post(self, size):
+  try:
+   body = read_json_object(self.rfile, size)
    if self.path in ('/api/tracking/mark','/api/tracking/settings'):
     sync_audit.validated_mall(body)
     if self.path=='/api/tracking/mark':return self.reply(product_tracking.save_mark(body,connect))
@@ -597,7 +795,10 @@ class Handler(BaseHTTPRequestHandler):
     ext_ver=''
     try: ext_ver=json.loads((ROOT/'browser_extension/manifest.json').read_text(encoding='utf-8')).get('version','')
     except (OSError,ValueError): pass
-    return self.reply({'ok':True,'token':(DATA/'bridge-token').read_text(encoding='utf-8'),'service':'temu-workbench','extension_version':ext_ver})
+    token = bridge_token()
+    if not token:
+     return self.reply({'error': '本机扩展连接凭据不可用'}, 503)
+    return self.reply({'ok':True,'token':token,'service':'temu-workbench','extension_version':ext_ver})
    if self.path=='/api/bridge/activity-enrollment': return self.reply(activity_enrollment.bridge(body,connect))
    if self.path=='/api/colleague-browser/open':
     import colleague_browser

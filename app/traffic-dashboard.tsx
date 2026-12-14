@@ -1,4 +1,5 @@
 'use client';
+import {useCollectorPoll} from './use-collector-poll';
 import {FullCollectionButton, mallClient, refreshCollectorControl, useCollectorControl, wakeCollector} from './collector-progress';
 import { useCallback, useEffect, useState } from 'react';
 import {useWorkbenchMode} from './workbench-mode';
@@ -135,28 +136,17 @@ export default function TrafficDashboard({
     setViewChoice(null);
     setCompareChoice(null);
   }, [preferredMall]);
-  const load = useCallback(async () => {
-    try {
-      const r = await fetch('/api/collector/state');
-      if (!r.ok) throw Error('本地数据服务暂时不可用');
-      setSnapshot(await r.json());
-      setAdsRevision(revision => revision + 1);
-      await refreshCollectorControl();
-      setError('');
-    } catch (e: any) {
-      setError(e.message);
-    }
+  const readTraffic = useCallback(async (signal: AbortSignal) => {
+    const response = await fetch('/api/collector/state?dataset=flow', {signal});
+    if (!response.ok) throw Error('本地数据服务暂时不可用');
+    const traffic = await response.json() as Row;
+    if (signal.aborted) return;
+    setSnapshot(traffic);
+    setAdsRevision(revision => revision + 1);
+    setError('');
+    await refreshCollectorControl();
   }, []);
-  useEffect(() => {
-    load();
-    const tick = () => { if (!document.hidden) void load(); };
-    const t = setInterval(tick, 15000);
-    document.addEventListener('visibilitychange', tick);
-    return () => {
-      clearInterval(t);
-      document.removeEventListener('visibilitychange', tick);
-    };
-  }, [load]);
+  const load = useCollectorPoll(readTraffic, setError);
   const storedShops: Row[] = snapshot.shops || [];
   const shops: Row[] =
     preferredMall && !storedShops.some((s) => s.mall_id === preferredMall)
@@ -202,6 +192,15 @@ export default function TrafficDashboard({
   const compareDay = compareDisabled ? '' : (activeCompareChoice?.day || defaultCompareDay);
   const compareDateOptions = dates.filter(day => day !== activeViewDay);
   const compareDayHistory = compareDay ? cachedDay(compareDay) : null;
+  // Retain only the days being viewed and compared. The latest day lives in historyIndex.
+  useEffect(() => {
+    const keep = new Set([`${selected}|${activeViewDay}`, `${selected}|${compareDay}`]);
+    setDayCache(previous => {
+      const keys = Object.keys(previous);
+      if (keys.every(key => keep.has(key))) return previous;
+      return Object.fromEntries(Object.entries(previous).filter(([key]) => keep.has(key)));
+    });
+  }, [selected, activeViewDay, compareDay]);
   const compareLoading = Boolean(selected && !compareDisabled && (!index || (compareDay && !compareDayHistory)));
   const compareError = !compareDisabled ? (index?.error || compareDayHistory?.error) : undefined;
   useEffect(() => {
@@ -230,7 +229,7 @@ export default function TrafficDashboard({
     return () => controller.abort();
   }, [selected, isHistoricalView, activeViewDay, viewDayHistory]);
   useEffect(() => {
-    if (!selected || !compareDay || compareDayHistory) return;
+    if (!selected || !compareDay || compareDayHistory || (isHistoricalView && compareDay === activeViewDay)) return;
     const controller = new AbortController();
     const key = `${selected}|${compareDay}`;
     readFlowHistory(selected, compareDay, controller.signal)
@@ -241,7 +240,7 @@ export default function TrafficDashboard({
         if (!controller.signal.aborted) setDayCache(prev => ({...prev, [key]: {error: error.message}}));
       });
     return () => controller.abort();
-  }, [selected, compareDay, compareDayHistory]);
+  }, [selected, compareDay, compareDayHistory, isHistoricalView, activeViewDay]);
   const extractSnapshots = (dayHistory: {data?: FlowHistory; error?: string} | null) =>
     (dayHistory?.data?.snapshots || []).flatMap(entry => {
       const matched = entry.records?.find(r => r._mall_id === selected && r.time_dimension === activeDimension);

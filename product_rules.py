@@ -100,7 +100,7 @@ def matches(spec, expected, tolerance):
     return bool(spec and str(spec).strip().casefold() == str(expected).strip().casefold())
 
 
-def enrich_platform_category(row, scope, mall):
+def enrich_platform_category(row, scope, mall, *, paths=None):
     """Copy a row with a verified taxonomy path from its exact complete batch."""
     meta = scope.get("meta", {}) if isinstance(scope, dict) else {}
     if not (scope and isinstance(meta, dict) and meta.get("complete") is True
@@ -127,6 +127,24 @@ def enrich_platform_category(row, scope, mall):
     taxonomies = meta.get("category_taxonomies")
     if not leaf_id or not leaf_name or not isinstance(taxonomies, list) or len(taxonomies) > 100:
         return row
+    # Only reuse a path within the exact scope that supplied the taxonomies.
+    key = (leaf_id, leaf_name)
+    if paths is not None and key in paths:
+        resolved = paths[key]
+    else:
+        resolved = _taxonomy_path(taxonomies, leaf_id, leaf_name, identity, name)
+        if paths is not None and len(paths) < 128:
+            paths[key] = resolved
+    if not resolved:
+        return row
+    path, ids = resolved
+    return {**row, "categoryPath": list(path), "categoryIds": list(ids),
+            "categoryPathSource": "same_snapshot_taxonomy",
+            "categoryPathEvidence": {"source": "crawl_result.category_taxonomies",
+                                     "catalogCaptured": scope["captured"], "categoryId": leaf_id}}
+
+
+def _taxonomy_path(taxonomies, leaf_id, leaf_name, identity, name):
     candidates = set()
     invalid = False
     for taxonomy in taxonomies:
@@ -165,14 +183,11 @@ def enrich_platform_category(row, scope, mall):
             return tuple(result)
         candidates.add((suffix("name"), suffix("id")))
     if invalid or len(candidates) != 1:
-        return row
+        return None
     path, ids = next(iter(candidates))
     if len(path) <= 1 and len(ids) <= 1:
-        return row
-    return {**row, "categoryPath": list(path), "categoryIds": list(ids),
-            "categoryPathSource": "same_snapshot_taxonomy",
-            "categoryPathEvidence": {"source": "crawl_result.category_taxonomies",
-                                     "catalogCaptured": scope["captured"], "categoryId": leaf_id}}
+        return None
+    return path, ids
 
 
 def platform_category(skus):

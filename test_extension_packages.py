@@ -35,7 +35,8 @@ class ExtensionPackageTests(unittest.TestCase):
                     'run_at': 'document_start',
                     'world': 'MAIN',
                 }])
-                for name in ('collector.css', 'flow-gallery.js', 'promotion-audit.js', 'enter-query.js',
+                for name in ('accelerator-query.js', 'product-status-sync.js',
+                             'collector.css', 'flow-gallery.js', 'promotion-audit.js', 'enter-query.js',
                              'quick-nav.js', 'image-hover-download.js', 'popup.js'):
                     self.assertEqual(archive.read(name), (source / name).read_bytes())
 
