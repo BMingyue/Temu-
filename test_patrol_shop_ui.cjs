@@ -48,9 +48,7 @@ const snapshot=mall=>{
  unknownCount:shopItems.filter(r=>r.status==='unknown').length,freshnessMinutes:5},
  window:{active:false,date:'2026-11-12',slot:''},warnModal:shopItems.some(r=>r.status==='attention'&&!r.cleared)};
 };
-async function checkLongTermBoost(page, refresh, applyPreset, shot) {
-  const section = page.locator('#patrol-long-term-boost');
-  assert.equal(await section.count(), 0);
+function boostFixture() {
   const rows = Array.from({length:21}, (_, index) => {
     const spuId = String(48894138184 + index);
     const enrolled = index === 20;
@@ -63,7 +61,13 @@ async function checkLongTermBoost(page, refresh, applyPreset, shot) {
       exemptReason, reasons:[exemptReason],
     };
   });
-  longTermBoostMonitoring = {items:rows,totalCount:21,exemptedNoActivityCount:20,withActivityCount:1,otherActivityCount:0};
+  return {items:rows,totalCount:21,exemptedNoActivityCount:20,withActivityCount:1,otherActivityCount:0};
+}
+
+async function checkLongTermBoost(page, refresh, applyPreset, shot) {
+  const section = page.locator('#patrol-long-term-boost');
+  assert.equal(await section.count(), 0);
+  longTermBoostMonitoring = boostFixture();
   await refresh();
   await section.getByRole('heading', {name:'流量长期加速中（已豁免）'}).waitFor();
   assert.match(await section.innerText(), /共 21 件 · 无活动已豁免 20 件 · 已报活动 1 件/);
@@ -130,7 +134,7 @@ async function checkLongTermBoost(page, refresh, applyPreset, shot) {
   result.checks.push('长期加速分区折叠、分页、筛选、灯箱、复制及导出，四主题窄屏保持清平且四项计数为零');
 }
 
-async function checkSanctuary(page, applyPreset, shot) {
+async function checkSanctuary(page, applyPreset, shot, refresh) {
   const product = (spuId, title, yesterdayOrders, peakDayOrders, decline = {}, extra = {}) => ({
     spuId, title, yesterdayOrders, peakDayOrders, orders7d: yesterdayOrders * 6,
     totalOrders: 1250, totalUnits: 1360, units7d: 260, categoryName: '家居织物', saleStatusLabel: '在售',
@@ -222,6 +226,27 @@ async function checkSanctuary(page, applyPreset, shot) {
   assert.deepEqual(await ids(), products.slice(0, 8).map(item => item.spuId));
   await stage.getByRole('button', {name: '展开全部 11 件爆品'}).click();
   assert.deepEqual(await ids(), products.slice(0, 11).map(item => item.spuId));
+  // Both store-specific sections must survive the same parent refresh without remounting.
+  const boost = page.locator('#patrol-long-term-boost');
+  const originalStage = await stage.elementHandle();
+  longTermBoostMonitoring = boostFixture();
+  await refresh();
+  await boost.waitFor();
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await refresh();
+    await page.clock.runFor(100);
+    assert.equal(await stage.count(), 1, '巡店刷新后只能有一个爆品瑞兽台');
+    assert.equal(await boost.count(), 1);
+    assert(await originalStage.evaluate(node => node.isConnected));
+    assert.deepEqual(await ids(), products.slice(0, 11).map(item => item.spuId));
+  }
+  await originalStage.dispose();
+  longTermBoostMonitoring = undefined;
+  await refresh();
+  await boost.waitFor({state:'detached'});
+  assert.equal(await stage.count(), 1);
+  result.checks.push('长期加速分区与爆品瑞兽台同时显示，连续刷新和移除分区后仍保留唯一展开的爆品台');
+
   assert.deepEqual(await seats.evaluateAll(nodes => nodes.slice(0, 9).map(node => [node.dataset.tier, node.dataset.trend])), [
     ['dragon', 'surging'], ['dragon', 'steady'], ['dragon', 'declining'],
     ['phoenix', 'surging'], ['phoenix', 'steady'], ['phoenix', 'declining'],
@@ -1228,7 +1253,7 @@ async function checkSanctuary(page, applyPreset, shot) {
   items = items.map(item => ({...item, status: 'clear', count: 0}));
   healthItems = [];
   trafficItems = [];
-  await checkSanctuary(page, applyScreenshotPreset, shot);
+  await checkSanctuary(page, applyScreenshotPreset, shot, refresh);
   assert.equal(result.errors.length,0);assert.equal(result.external.length,0);
  }catch(error){if(page){fs.writeFileSync(path.join(evidence,'ui-failure.txt'),await page.locator('body').innerText());await page.screenshot({path:path.join(evidence,'ui-failure.png'),fullPage:false});}throw error;
  }finally{await browser.close();fs.writeFileSync(path.join(evidence,'patrol-ui-tests.json'),JSON.stringify(result,null,2));}

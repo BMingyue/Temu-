@@ -1159,7 +1159,7 @@ export default function Patrol({
           </div>
         )}
       </section>
-      <PatrolHotSanctuary key={preferredMall} mall={preferredMall} active={active} onGoToTrackingList={onTrackSpu} />
+      <PatrolHotSanctuary key={`sanctuary:${preferredMall}`} mall={preferredMall} active={active} onGoToTrackingList={onTrackSpu} />
       {current && <section className="panel patrol-list" id="patrol-shop" ref={shopList} aria-label="客服与订单红点预警">
         {(!shopAllClear || expanded.shop) && <h2>客服与订单提醒 · {shopCounts}</h2>}
         {quietShopItems.length > 0 && <div className="shop-quiet-strip">
@@ -1327,7 +1327,7 @@ export default function Patrol({
           })}
         </> : <p className="panelnote">{inventoryItems.length ? '当前筛选暂无商品。' : (inventory.items.length ? '当前无待处理低库存提醒。' : '已采集的规格中暂无低库存提醒。')}</p>}
       </section>}
-      {!!current?.longTermBoostMonitoring?.items.length && <LongTermBoostSection key={preferredMall}
+      {!!current?.longTermBoostMonitoring?.items.length && <LongTermBoostSection key={`long-term-boost:${preferredMall}`}
         monitoring={current.longTermBoostMonitoring} renderRows={alerts}/>}
       {professional && (collectorBar || current) && <section className="panel patrol-footer-panel" aria-label="采集与通知设置">
         <h2>采集与通知设置</h2>
