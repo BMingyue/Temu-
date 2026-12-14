@@ -183,6 +183,102 @@ async function mock(route) {
   return json({});
 }
 
+async function checkTempleMotion(page, chronicle, matte) {
+  const dragon = chronicle.locator('[data-milestone-kind="daily_100"]');
+  const waves = chronicle.locator('canvas[data-wave]');
+  const checkStatic = async () => {
+    await waves.first().waitFor({state: 'detached'});
+    assert.ok(await chronicle.evaluate(list =>
+      [...list.querySelectorAll('.temple-part img')].every(img => getComputedStyle(img).visibility === 'visible')
+      && [...list.querySelectorAll('.tracking-milestone-stage')].every(stage =>
+        stage.getAnimations({subtree: true}).every(animation => animation.playState !== 'running'))));
+  };
+  await checkStatic();
+  await page.emulateMedia({reducedMotion: 'no-preference'});
+  await chronicle.locator('[data-milestone-kind="daily_50"]').evaluate(node =>
+    node.scrollIntoView({inline: 'center', block: 'center', behavior: 'instant'}));
+  const active = [
+    ['units_10', 'smoke'], ['daily_50', 'red-tail'], ['daily_100', 'dragon'], ['daily_100', 'gold-tail'],
+  ];
+  for (const [kind, wave] of active) {
+    await chronicle.locator(`[data-milestone-kind="${kind}"] canvas[data-wave="${wave}"][data-ready]`).waitFor();
+  }
+  const frames = await chronicle.evaluate(async (list, active) => {
+    const canvases = active.map(([kind, wave]) =>
+      list.querySelector(`[data-milestone-kind="${kind}"] canvas[data-wave="${wave}"]`));
+    const before = canvases.map(canvas => canvas.toDataURL());
+    const paints = canvases.map(() => 0);
+    const contexts = canvases.map(canvas => canvas.getContext('2d'));
+    contexts.forEach((context, index) => {
+      context.clearRect = (...args) => {
+        paints[index]++;
+        CanvasRenderingContext2D.prototype.clearRect.apply(context, args);
+      };
+    });
+    const next = () => new Promise(resolve => requestAnimationFrame(resolve));
+    const start = await next();
+    paints.fill(0);
+    let end = start;
+    let count = 0;
+    while (end - start < 1000) {
+      end = await next();
+      count++;
+    }
+    contexts.forEach(context => { delete context.clearRect; });
+    return {
+      paints,
+      ratio: window.devicePixelRatio,
+      fps: Math.round(count * 1000 / (end - start)),
+      visible: list.querySelectorAll('canvas[data-ready]').length,
+      changed: canvases.map((canvas, index) => {
+        const pixels = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+        const expectedWidth = Math.min(canvas.nextElementSibling.naturalWidth, canvas.clientWidth * devicePixelRatio);
+        return canvas.width >= expectedWidth - 2 && pixels.some((value, i) => i % 4 === 3 && value > 0)
+          && canvas.toDataURL() !== before[index]
+          && getComputedStyle(canvas.nextElementSibling).visibility === 'hidden';
+      }),
+    };
+  }, active);
+  assert.deepEqual(frames.changed, [true, true, true, true]);
+  console.log(`天坛动效采样：DPR ${frames.ratio}，${frames.visible} 个可见画布，浏览器 RAF 约 ${frames.fps} 帧/秒，烟、朱凤尾、龙、彩凤尾各绘制 ${frames.paints.join('/')} 次。`);
+  if (process.env.TEMPLE_UI_SCREENSHOT_DIR) {
+    await mkdir(process.env.TEMPLE_UI_SCREENSHOT_DIR, {recursive: true});
+    await chronicle.screenshot({path: join(process.env.TEMPLE_UI_SCREENSHOT_DIR, 'temple-motion.png')});
+  }
+  assert.deepEqual(await matte(), []);
+  const celebrate = dragon.getByRole('button', {name: '龙凤齐鸣，点亮瑞光'});
+  for (const key of ['Enter', 'Space', 'click']) {
+    if (key === 'click') await celebrate.click();
+    else await celebrate.press(key);
+    await celebrate.locator('.temple-pulse').waitFor({state: 'attached'});
+    await celebrate.locator('.temple-pulse').waitFor({state: 'detached'});
+  }
+  // Chromium headless keeps background tabs visible. Exercise the same visibilitychange listener.
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', {configurable: true, value: true});
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await checkStatic();
+  await page.evaluate(() => {
+    delete document.hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await dragon.locator('canvas[data-wave="dragon"][data-ready]').waitFor();
+  await chronicle.evaluate(list => { list.scrollLeft = 0; });
+  await dragon.locator('canvas').first().waitFor({state: 'detached'});
+  await page.setViewportSize({width: 375, height: 850});
+  await dragon.evaluate(node => node.scrollIntoView({block: 'center', behavior: 'instant'}));
+  await dragon.locator('canvas[data-wave="dragon"][data-ready]').waitFor();
+  assert.ok(await chronicle.evaluate(list => list.scrollWidth <= list.clientWidth + 1));
+  if (process.env.TEMPLE_UI_SCREENSHOT_DIR) {
+    await page.screenshot({path: join(process.env.TEMPLE_UI_SCREENSHOT_DIR, 'temple-mobile.png')});
+  }
+  await page.emulateMedia({reducedMotion: 'reduce'});
+  await checkStatic();
+  await page.setViewportSize({width: 1460, height: 960});
+  console.log('通过：四种柔性图层逐帧变化、键鼠瑞光、后台与滚出停帧、375px 恢复、减少动态效果静态回退。');
+}
+
 async function run() {
   assert.equal(base.hostname, '127.0.0.1');
   assert.ok(base.port && !['5173', '18769'].includes(base.port) || portable);
@@ -192,6 +288,7 @@ async function run() {
   });
   try {
     const context = await browser.newContext({viewport: {width: 1460, height: 960}, locale: 'zh-CN',
+      deviceScaleFactor: Number(process.env.WORKBENCH_TEST_DPR || 1),
       timezoneId: 'America/Los_Angeles', reducedMotion: 'reduce', serviceWorkers: 'block',
       permissions: ['clipboard-read', 'clipboard-write']});
     await context.route('**/*', mock);
@@ -489,6 +586,9 @@ async function run() {
         await dialog.getByText(`共 ${events.length} 个成长节点`, {exact: true}).waitFor();
         assert.deepEqual(await chronicle.locator('.tracking-milestone-seal').allTextContents(), ['记', '伍', '百'].slice(0, events.length));
         assert.deepEqual(await chronicle.locator('.tracking-milestone-gap').allTextContents(), Array(events.length - 1).fill('同日'));
+        if (events.length === 3) {
+          assert.equal(await chronicle.locator('[data-milestone-kind="units_50"] .temple-art img').count(), 7);
+        }
       } else {
         await dialog.getByText('暂无里程碑记录。', {exact: true}).waitFor();
         assert.equal(await chronicle.count(), 0);
@@ -518,6 +618,14 @@ async function run() {
     ];
     await button(row('5104'), '全程监控').click();
     await dialog.getByText('共 14 个成长节点 · 历时 43 天', {exact: true}).waitFor();
+    const layers = await chronicle.locator('.tracking-milestone-stage img').evaluateAll(async images => {
+      await Promise.all(images.map(image => image.decode()));
+      return {
+        broken: images.filter(img => !img.complete || !img.naturalWidth || !img.naturalHeight).map(img => img.src),
+        unique: new Set(images.filter(img => img.src.includes('/milestones/layers/')).map(img => img.src)).size,
+      };
+    });
+    assert.deepEqual(layers, {broken: [], unique: 35});
     const templeCheck = await chronicle.locator('li').evaluateAll(nodes => nodes.map(node => {
       const img = node.querySelector('img.tracking-milestone-temple');
       const metric = node.querySelector('.tracking-milestone-metric');
@@ -549,8 +657,10 @@ async function run() {
     ]);
     await fullyOpaque(dialog.locator('.tracking-milestone-plaque, .tracking-milestone-seal'));
     assert.deepEqual(await matte(), []);
+    await checkTempleMotion(page, chronicle, matte);
     if (process.env.TEMPLE_UI_SCREENSHOT_DIR) {
       await mkdir(process.env.TEMPLE_UI_SCREENSHOT_DIR, {recursive: true});
+      await chronicle.focus();
       const prevPreset = await page.evaluate(() => document.documentElement.dataset.mingyuePreset || '');
       await page.evaluate(() => { document.documentElement.dataset.mingyuePreset = 'ink-night'; });
       await chronicle.evaluate(el => { el.scrollLeft = 480; });
@@ -560,8 +670,20 @@ async function run() {
       await dialog.locator('.tracking-chronicle').screenshot({path: join(process.env.TEMPLE_UI_SCREENSHOT_DIR, 'temple-legendary-light.png')});
       await page.evaluate(preset => { document.documentElement.dataset.mingyuePreset = preset; }, prevPreset);
     }
+    await page.emulateMedia({reducedMotion: 'no-preference'});
+    const activeDragon = chronicle.locator('[data-milestone-kind="daily_100"] canvas[data-wave="dragon"][data-ready]');
+    await chronicle.locator('[data-milestone-kind="daily_100"]').scrollIntoViewIfNeeded();
+    await activeDragon.waitFor();
+    const detachedCanvas = await activeDragon.elementHandle();
     await page.keyboard.press('Escape');
     await dialog.waitFor({state: 'hidden'});
+    assert.ok(await detachedCanvas.evaluate(async canvas => {
+      const before = canvas.toDataURL();
+      await new Promise(resolve => setTimeout(resolve, 100));
+      return !canvas.isConnected && canvas.toDataURL() === before;
+    }), '关闭弹窗后金龙画布仍在绘制');
+    await detachedCanvas.dispose();
+    await page.emulateMedia({reducedMotion: 'reduce'});
     milestoneOverride = undefined;
     console.log('通过：皇家祈年殿 10 阶段（含日出50单凤凰飞舞、日出100单龙凤齐鸣、峰值自动升阶、天雷震殿、震后复生）验收。');
 

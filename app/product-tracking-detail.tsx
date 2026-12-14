@@ -4,6 +4,7 @@ import {useEffect, useRef, useState, type CSSProperties, type FormEvent} from 'r
 import {Bar, CartesianGrid, ComposedChart, Legend, Line, ResponsiveContainer, Tooltip, XAxis, YAxis} from 'recharts';
 import {MingyueSkeleton, mingyueToast} from './mingyue-motion';
 import {useMingyueDialog} from './mingyue-rabbit';
+import {MilestoneTempleStage, type TempleKey, type GlowLevel} from './milestone-temple-stage';
 import type {TrackingMark, TrackingProduct, TrackingSku, TrackingTagMode} from './product-tracking-types';
 
 type Metric = number | null;
@@ -25,21 +26,6 @@ const money = (value?: Metric) => value == null ? '—' : '¥' + value.toFixed(2
 const percent = (value?: Metric) => value == null ? '—' : (value * 100).toFixed(2) + '%';
 const dayMs = 86400000;
 const calendarTime = (date: string) => Date.parse(date + 'T00:00:00Z');
-const TEMPLE_ASSETS = {
-  base: '/assets/mingyue/milestones/temple-01-base.webp',
-  scaffolding: '/assets/mingyue/milestones/temple-02-scaffolding.webp',
-  rising: '/assets/mingyue/milestones/temple-03-rising.webp',
-  complete: '/assets/mingyue/milestones/temple-04-complete.webp',
-  incense: '/assets/mingyue/milestones/temple-05-incense.webp',
-  radiant: '/assets/mingyue/milestones/temple-06-radiant.webp',
-  phoenix: '/assets/mingyue/milestones/temple-09-phoenix.webp',
-  dragon_phoenix: '/assets/mingyue/milestones/temple-10-dragon-phoenix.webp',
-  destroyed: '/assets/mingyue/milestones/temple-07-destroyed.webp',
-  moss: '/assets/mingyue/milestones/temple-08-moss.webp',
-} as const;
-
-type TempleKey = keyof typeof TEMPLE_ASSETS;
-type GlowLevel = 'none' | 'soft' | 'warm' | 'radiant' | 'phoenix' | 'dragon_phoenix' | 'rebirth' | 'danger';
 
 const milestoneSeals = new Map<string, {tone: string; seal: string; temple: TempleKey; glow: GlowLevel; stageLabel: string}>([
   ['created', {tone: 'ink', seal: '创', temple: 'base', glow: 'none', stageLabel: '奠基初坛'}],
@@ -181,19 +167,9 @@ function MilestoneChronicle({milestones}: {milestones: Milestone[]}) {
           '--milestone-axis-start': milestoneAxisColor(index / segments),
           '--milestone-axis-end': milestoneAxisColor(Math.min(index + 1, last) / segments),
         } as CSSProperties;
-        const sparkCount = glow === 'dragon_phoenix' || glow === 'phoenix' ? 7 : 5;
         return <li key={event.kind + event.date} data-milestone-tone={tone} data-milestone-kind={event.kind}
           data-milestone-temple={temple} data-milestone-glow={glow} data-milestone-cycle={isRebirth ? 'rebirth' : 'initial'} style={axis}>
-          <div className="tracking-milestone-stage" title={stageLabel}>
-            {glow !== 'none' && <span className="tracking-milestone-aura" aria-hidden="true" />}
-            {(glow === 'warm' || glow === 'radiant' || glow === 'phoenix' || glow === 'dragon_phoenix' || glow === 'rebirth') && (
-              <span className="tracking-milestone-sparks" aria-hidden="true">
-                {Array.from({length: sparkCount}, (_, i) => <i key={i} />)}
-              </span>
-            )}
-            <img className="tracking-milestone-temple" src={TEMPLE_ASSETS[temple]} alt="" width={108} height={106} loading="eager" decoding="async" />
-            <span className="tracking-milestone-seal" aria-hidden="true">{seal}</span>
-          </div>
+          <MilestoneTempleStage key={temple} temple={temple} glow={glow} stageLabel={stageLabel} seal={seal} />
           <div className="tracking-milestone-plaque">
             {metric && <span className="tracking-milestone-metric">{metric}</span>}
             <time dateTime={event.date}>{event.date}</time>

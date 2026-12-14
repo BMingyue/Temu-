@@ -139,7 +139,7 @@
 @media (prefers-reduced-motion: no-preference) {
   .tracking-milestones > li:hover .tracking-milestone-stage { transform: translateY(-2px); }
 }
-.tracking-milestone-temple {
+.tracking-milestone-stage > :is(.temple-art, .tracking-milestone-temple) {
   position: relative;
   z-index: 2;
   display: block;
@@ -151,7 +151,7 @@
   pointer-events: none;
 }
 /* Match 3-tier marble terrace scale 1:1 while letting Phoenix & Dragon-Phoenix wings soar majestically above standard temples */
-:is([data-milestone-temple="phoenix"], [data-milestone-temple="dragon_phoenix"]) .tracking-milestone-temple {
+:is([data-milestone-temple="phoenix"], [data-milestone-temple="dragon_phoenix"]) .tracking-milestone-stage > :is(.temple-art, .tracking-milestone-temple) {
   position: absolute;
   left: 50%;
   bottom: 0;
@@ -160,7 +160,182 @@
   max-width: none;
   transform: translateX(-50%);
 }
-/* Shimmering imperial golden aura & rays behind active/peak temples (zero backdrop-filter). */
+/* All parts share the untrimmed artwork rectangle, including the canvas fallback. */
+.temple-art :is(.tracking-milestone-temple, .temple-part, canvas, img) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.temple-part canvas:not([data-ready]),
+.temple-part canvas[data-ready] + img { visibility: hidden; }
+/* At the lip the plume's alpha peak is x=171, the burner is x=181 (360×355).
+   Shift the foot ten source pixels while keeping the upper wisps in place. */
+.temple-smoke {
+  transform-origin: 50% 40%;
+  transform: skewX(4.5deg);
+}
+.tracking-detail-dialog .temple-blessing {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  padding: 0;
+  border: 0;
+  border-radius: .6rem;
+  background: transparent;
+  color: var(--moon-gold);
+}
+:is([data-milestone-temple="phoenix"], [data-milestone-temple="dragon_phoenix"]) .temple-blessing {
+  inset: -16% -7% 0;
+}
+.temple-blessing:focus-visible { outline: 2px solid var(--celadon-deep); outline-offset: 2px; }
+.temple-blessing::before, .temple-pulse {
+  content: "";
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+  background: radial-gradient(ellipse, #ffe59642, transparent 69%);
+}
+.temple-blessing::before { transition: opacity .35s ease; }
+.temple-blessing:is(:hover, :focus-visible)::before { opacity: .62; }
+.temple-pulse {
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 22% 25%, #ffe09c 1px, transparent 3px),
+    radial-gradient(circle at 75% 18%, #fff1bf 1px, transparent 3px),
+    radial-gradient(circle at 88% 61%, #ffcf76 1px, transparent 3px),
+    radial-gradient(circle at 14% 68%, #ffdf92 1px, transparent 3px),
+    radial-gradient(circle, #ffe5a455, #ffe69515 50%, #ffcd7960 63%, transparent 70%);
+  animation: temple-blossom .9s ease-out;
+}
+@keyframes temple-blossom {
+  0% { transform: scale(.35); opacity: 0; }
+  28% { opacity: .9; }
+  100% { transform: scale(1.38); opacity: 0; }
+}
+.temple-candle {
+  position: absolute;
+  z-index: 2;
+  inset: 58% 41% 24%;
+  background: radial-gradient(ellipse, #fff1ae99, #ffb84555 28%, transparent 70%);
+  animation: temple-candle 3.7s ease-in-out infinite;
+  pointer-events: none;
+}
+.temple-art .temple-candle { inset: 62% 43% 22%; }
+@keyframes temple-candle {
+  0%, 100% { transform: scale(.84); opacity: .48; }
+  42% { transform: scale(1.07); opacity: .83; }
+  68% { transform: scale(.95); opacity: .64; }
+}
+.temple-clouds-left { animation: temple-drift 7.5s ease-in-out infinite; }
+.temple-clouds-right { animation: temple-drift 8.8s ease-in-out -4.4s infinite; }
+@keyframes temple-drift {
+  0%, 100% { transform: translate(-2.5px, .45px); }
+  50% { transform: translate(2.5px, -.45px); }
+}
+.temple-lantern-1 { transform-origin: 18.3% 59.7%; --swing: 4.5deg; animation-duration: 4.6s; }
+.temple-lantern-2 { transform-origin: 33.6% 57.7%; --swing: 3.5deg; animation-duration: 3.8s; animation-delay: -1.1s; }
+.temple-lantern-3 { transform-origin: 66.9% 57.7%; --swing: 3.8deg; animation-duration: 4.2s; animation-delay: -1.9s; }
+.temple-lantern-4 { transform-origin: 81.9% 59.7%; --swing: 4.2deg; animation-duration: 4.9s; animation-delay: -.7s; }
+.temple-art :is(.temple-lantern-1, .temple-lantern-2, .temple-lantern-3, .temple-lantern-4) {
+  animation-name: temple-sway;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+}
+@keyframes temple-sway {
+  0%, 100% { transform: rotate(calc(-1 * var(--swing))); opacity: .88; }
+  50% { transform: rotate(var(--swing)); opacity: 1; }
+}
+.temple-sun {
+  transform-origin: 49.9% 28.2%;
+  animation: temple-daylight 5.8s ease-in-out infinite, mingyue-sunbeam-spin 48s linear infinite;
+}
+[data-milestone-temple="phoenix"] .temple-sun {
+  transform-origin: 49.9% 39.2%;
+  animation: mingyue-temple-breathe 5.6s ease-in-out infinite;
+}
+[data-milestone-temple="dragon_phoenix"] .temple-sun {
+  transform-origin: 50% 41.4%;
+  animation-duration: 6.4s, 36s;
+}
+@keyframes temple-daylight {
+  0%, 100% { opacity: .74; }
+  50% { opacity: 1; }
+}
+.temple-crane-left {
+  transform-origin: 18.6% 21.7%;
+  --arc: 2.6px;
+  animation: temple-crane 3.6s ease-in-out infinite;
+}
+.temple-crane-right {
+  transform-origin: 81.9% 25.1%;
+  --arc: -2.6px;
+  animation: temple-crane 4.1s ease-in-out -1.3s infinite;
+}
+@keyframes temple-crane {
+  0%, 100% { transform: translateY(1.4px) rotate(-3deg) scaleY(.94); }
+  32% { transform: translate(var(--arc), -.8px) rotate(1deg) scaleY(1.04); }
+  56% { transform: translateY(-2px) rotate(3deg) scaleY(.98); }
+  80% { transform: translate(calc(-1 * var(--arc)), -.4px) rotate(-1deg) scaleY(1.03); }
+}
+.temple-storm { transform-origin: 51.8% 39.9%; animation: temple-overcast 9s ease-in-out infinite; }
+@keyframes temple-overcast {
+  0%, 100% { transform: translateX(-1.6px) scale(.99); }
+  50% { transform: translateX(1.6px) scale(1.025); }
+}
+.temple-bolt { animation: temple-thunder 5.2s linear infinite; }
+[data-milestone-temple="destroyed"] .temple-art .tracking-milestone-temple {
+  animation: temple-tremor 5.2s linear infinite;
+}
+@keyframes temple-thunder {
+  0%, 68%, 85.5%, 100% { opacity: .12; }
+  75% { opacity: .21; }
+  76% { opacity: .95; }
+  78% { opacity: .24; }
+  80% { opacity: .53; }
+}
+@keyframes temple-tremor {
+  0%, 75%, 81%, 100% { transform: none; }
+  76% { transform: translate(.8px, .3px); }
+  78% { transform: translateX(-.4px); }
+}
+.temple-dragon {
+  transform-origin: 30% 32%;
+  animation: temple-swim 4.8s ease-in-out infinite;
+}
+@keyframes temple-swim {
+  0%, 100% { transform: translateY(1.6px) scale(.99); }
+  50% { transform: translateY(-2px) scale(1.015); }
+}
+/* Body, wing pivots and tail root travel together in a single coordinate space. */
+.temple-flight {
+  --beat: 3.4s;
+  transform-origin: 56.4% 20.9%;
+  animation: temple-hover var(--beat) ease-in-out infinite;
+}
+[data-milestone-temple="dragon_phoenix"] .temple-flight {
+  --beat: 3.9s;
+  transform-origin: 70.5% 28%;
+}
+@keyframes temple-hover {
+  0%, 100% { transform: translateY(1.8px) rotate(-1.6deg); }
+  50% { transform: translateY(-2.2px) rotate(1.6deg); }
+}
+.temple-phoenix-wing-left { transform-origin: 55.5% 22.5%; --down: -11deg; --up: 8deg; }
+.temple-phoenix-wing-right { transform-origin: 61.5% 22%; --down: 10deg; --up: -9deg; }
+.temple-phoenix-wing { transform-origin: 70.5% 28%; --down: 8deg; --up: -10deg; }
+.temple-flight :is(.temple-phoenix-wing-left, .temple-phoenix-wing-right, .temple-phoenix-wing) {
+  animation: temple-wing var(--beat) ease-in-out -.65s infinite;
+}
+@keyframes temple-wing {
+  0%, 100% { transform: rotate(var(--up)) scaleY(1.04); }
+  50% { transform: rotate(var(--down)) scaleY(.92); }
+}
+/* Limit luminance against the dark paper. */
+[data-mingyue-preset="ink-night"] .tracking-milestone-sparks { opacity: .68; }
+[data-mingyue-preset="ink-night"] .tracking-milestone-aura { opacity: .64; }
+[data-mingyue-preset="ink-night"] .temple-blessing { opacity: .78; }
 .tracking-milestone-aura {
   position: absolute;
   inset: -24% -24% -6% -24%;
@@ -199,7 +374,7 @@
     repeating-conic-gradient(from 0deg at 50% 45%, rgba(255, 226, 128, .44) 0deg 6deg, transparent 6deg 15deg);
   -webkit-mask-image: radial-gradient(circle at 50% 45%, #000 24%, transparent 56%);
   mask-image: radial-gradient(circle at 50% 45%, #000 24%, transparent 56%);
-  animation: mingyue-sunbeam-spin 16s linear infinite;
+  animation: mingyue-sunbeam-spin 36s linear infinite;
 }
 [data-milestone-glow="rebirth"] .tracking-milestone-aura {
   background: radial-gradient(circle at 50% 52%, rgba(124, 210, 178, .34) 0%, rgba(240, 204, 122, .14) 34%, transparent 62%);
@@ -278,9 +453,11 @@
   75% { opacity: .65; transform: translateY(-16px) scale(.9); }
   100% { opacity: 0; transform: translateY(-24px) scale(.4); }
 }
+.tracking-milestone-stage[data-playing="false"] * { animation-play-state: paused !important; }
 @media (prefers-reduced-motion: reduce) {
-  .tracking-milestone-aura,
-  .tracking-milestone-sparks i { animation: none; }
+  .tracking-milestone-stage * { animation: none !important; }
+  .temple-part canvas[data-ready] { visibility: hidden; }
+  .temple-part canvas[data-ready] + img { visibility: visible; }
   .tracking-milestone-sparks i { opacity: .65; }
 }
 .tracking-milestone-seal {
@@ -507,7 +684,10 @@
   .tracking-milestone-plaque { padding: .36rem .6rem .44rem; text-align: start; }
   .tracking-milestone-metric { justify-self: start; }
   .tracking-milestone-gap { position: static; grid-column: 2; justify-self: start; translate: none; }
-  :is([data-milestone-temple="phoenix"], [data-milestone-temple="dragon_phoenix"]) .tracking-milestone-temple {
+  :is([data-milestone-temple="phoenix"], [data-milestone-temple="dragon_phoenix"]) .temple-blessing {
+    inset: -8% -4% 0;
+  }
+  :is([data-milestone-temple="phoenix"], [data-milestone-temple="dragon_phoenix"]) .tracking-milestone-stage > :is(.temple-art, .tracking-milestone-temple) {
     width: 112%;
     height: 110%;
   }
