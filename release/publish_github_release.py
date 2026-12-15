@@ -17,7 +17,7 @@ from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 ROOT = Path(__file__).resolve().parents[1]
-REPO = 'BMingyue/Temu-'
+REPO = 'BMingyue/mingyue-workbench'
 API = 'https://api.github.com/repos/' + REPO
 
 

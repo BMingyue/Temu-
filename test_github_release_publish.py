@@ -66,7 +66,7 @@ class ReleasePublishTests(unittest.TestCase):
         return patch.object(pub, 'git', side_effect=lambda *args: replies[args])
 
     def test_source_checks_refs_on_the_matching_github_remote(self):
-        expected_url = 'https://github.com/BMingyue/Temu-'
+        expected_url = 'https://github.com/BMingyue/mingyue-workbench'
         gitee_url = 'https://gitee.com/bao_mingyue/temu-workbench.git'
         for urls, remote in (
             ({'origin': gitee_url, 'github': expected_url + '.git'}, 'github'),
@@ -80,14 +80,14 @@ class ReleasePublishTests(unittest.TestCase):
 
     def test_source_rejects_missing_or_unexpected_github_remote(self):
         for urls in ({}, {'origin': 'https://gitee.com/bao_mingyue/temu-workbench.git',
-                         'github': 'https://github.com/BMingyue/Temu-other.git'}):
+                         'github': 'https://github.com/BMingyue/mingyue-workbench-other.git'}):
             with self.subTest(urls=urls), self.source_git(urls) as git:
                 with self.assertRaisesRegex(RuntimeError, '^Unexpected Git origin$'):
                     pub.check_source(self.plan)
                 self.assertFalse(any(args[0] == 'ls-remote' for args, _ in git.call_args_list))
 
     def test_source_rejects_wrong_main_or_missing_tag_on_github(self):
-        urls = {'github': 'https://github.com/BMingyue/Temu-.git'}
+        urls = {'github': 'https://github.com/BMingyue/mingyue-workbench.git'}
         main = 'refs/heads/main'
         tag = 'refs/tags/' + self.plan['tag']
         commit = self.plan['commit']

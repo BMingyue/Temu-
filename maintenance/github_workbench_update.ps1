@@ -8,8 +8,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:WBRepository = 'BMingyue/Temu-'
-$script:WBApi = 'https://api.github.com/repos/BMingyue/Temu-/releases/latest'
+$script:WBRepository = 'BMingyue/mingyue-workbench'
+$script:WBApi = 'https://api.github.com/repos/BMingyue/mingyue-workbench/releases/latest'
 
 function Get-WBVersion([string]$Value) {
     if ($Value -notmatch '^\d{4}\.\d{2}\.\d{2}\.\d{1,4}$') { throw '发布版本号无效。' }
@@ -84,7 +84,7 @@ function Get-WBAsset($Release, [string]$Name) {
     $Asset = $Matches[0]
     $Uri = $null
     if (-not [Uri]::TryCreate([string]$Asset.browser_download_url, [UriKind]::Absolute, [ref]$Uri)) { throw '发布文件地址无效。' }
-    $ExpectedPath = '/BMingyue/Temu-/releases/download/' + [string]$Release.tag_name + '/' + $Name
+    $ExpectedPath = '/BMingyue/mingyue-workbench/releases/download/' + [string]$Release.tag_name + '/' + $Name
     if ($Uri.Scheme -ne 'https' -or $Uri.Host -cne 'github.com' -or $Uri.Port -ne 443 -or $Uri.UserInfo -or
         $Uri.Query -or $Uri.Fragment -or [Uri]::UnescapeDataString($Uri.AbsolutePath) -cne $ExpectedPath) {
         throw ('发布文件地址不属于指定仓库和版本：' + $Name)

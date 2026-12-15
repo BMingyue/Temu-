@@ -19,7 +19,7 @@ function Write-WBFixture([string]$Path, [string]$Text) {
 }
 function New-WBAsset([string]$Name, [long]$Size = 123) {
     return [pscustomobject]@{ name = $Name; state = 'uploaded'; size = $Size;
-        browser_download_url = 'https://github.com/BMingyue/Temu-/releases/download/v2026.11.02.1/' + $Name }
+        browser_download_url = 'https://github.com/BMingyue/mingyue-workbench/releases/download/v2026.11.02.1/' + $Name }
 }
 function New-WBRelease {
     return [pscustomobject]@{ tag_name = 'v2026.11.02.1'; draft = $false; prerelease = $false;

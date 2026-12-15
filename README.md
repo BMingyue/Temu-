@@ -76,8 +76,8 @@ All runtime databases, credentials, browser profiles, cookies, and logs stay str
 
 1. Clone the repository:
    ```bash
-   git clone https://github.com/BMingyue/Temu-.git
-   cd Temu-
+   git clone https://github.com/BMingyue/mingyue-workbench.git
+   cd mingyue-workbench
    ```
 2. Start the workbench via the launcher:
    - Double-click **`启动明月工作台.cmd`** (automatically sets up Python/frontend dependencies, registers the HKCU Native Messaging Host, starts `18769` + `5173`, and opens `http://127.0.0.1:5173/`).
@@ -147,8 +147,8 @@ Licensed under the [MIT License](LICENSE).
 
 1. 克隆或拉取仓库并切换到 `main` 分支：
    ```bash
-   git clone https://github.com/BMingyue/Temu-.git
-   cd Temu-
+   git clone https://github.com/BMingyue/mingyue-workbench.git
+   cd mingyue-workbench
    git checkout main
    ```
 2. 双击根目录 **`启动明月工作台.cmd`**（自动复用本机 Python 环境、补齐 `requirements.txt` 依赖、首次源码启动自动安装前端依赖，并自动注册扩展强制重启通道后打开 `http://127.0.0.1:5173/`）。
