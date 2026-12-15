@@ -24,6 +24,7 @@ const toolDetails: Record<(typeof tools)[number]['id'], string> = {
   filetools: '迁移超长文件名并核对处理结果',
   more: '打开辅助工具与工作台设置',
   images: '进入上新与生图画布（18030）',
+  'image-stamp': '预览并批量添加左上角红字角标，默认保留原图',
   'price-review': '查看核价档位、SKU 明细和价格预设',
   traffic: '查询历史采集页面',
   overview: '复盘导入的经营数据',

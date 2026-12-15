@@ -7,6 +7,7 @@ import operations
 import sync_audit
 import collector_control
 import image_studio_bridge
+import image_stamp
 import activity_jobs
 import activity_enrollment
 import price_window
@@ -804,6 +805,25 @@ class Handler(BaseHTTPRequestHandler):
     import colleague_browser
     return self.reply(colleague_browser.open_browser(DATA,body.get('target','store')))
    if self.path=='/api/image-studio/start': return self.reply(image_studio_bridge.start(DATA))
+   if self.path=='/api/launch/image-stamp/pick':
+    return self.reply(image_stamp.pick_local_path(body.get('mode', 'folder')))
+   if self.path=='/api/launch/image-stamp/open-output':
+    return self.reply(image_stamp.open_output_path(body.get('path')))
+   if self.path in ('/api/launch/image-stamp/scan', '/api/launch/image-stamp/run'):
+    options = {
+     'target_path': body.get('target_path'),
+     'text': body.get('text', image_stamp.DEFAULT_TEXT),
+     'scope': body.get('scope', 'prefixes'),
+     'prefixes': body.get('prefixes', image_stamp.DEFAULT_PREFIXES),
+    }
+    if self.path.endswith('/scan'):
+     return self.reply(image_stamp.scan_target(**options))
+    output_mode = body.get('output_mode', 'new_folder')
+    if output_mode == 'in_place' and body.get('confirm_in_place') is not True:
+     raise ValueError('覆盖原图前请先勾选确认')
+    return self.reply(image_stamp.run_stamp(
+     **options, output_mode=output_mode, output_dir=body.get('output_dir', ''),
+    ))
    if self.path=='/api/workbench/restart':
     global RESTART_PENDING
     if body.get('confirm') != 'restart-workbench': raise ValueError('请先确认重启工作台')
@@ -882,6 +902,8 @@ class Handler(BaseHTTPRequestHandler):
     return self.reply({'ok':True})
    return self.reply({'error':'未知入口'},404)
   except (ValueError,KeyError,TypeError) as e:
+   if self.path.startswith('/api/launch/image-stamp/') and isinstance(e, (json.JSONDecodeError, UnicodeDecodeError)):
+    return self.reply({'error':'打标请求必须是有效的 UTF-8 JSON'},400)
    if self.path=='/api/bridge/collector':collector.record_attempt(connect,'rejected',str(e))
    return self.reply({'error':str(e)},400)
   except Exception as e: return self.reply({'error':'本地处理失败：'+str(e)},500)

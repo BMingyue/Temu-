@@ -47,7 +47,13 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_error(413)
         body = self._body_chunks(size) if size else None
         headers = {k:v for k,v in self.headers.items() if k.lower() not in HOP_HEADERS | {'host'}}
-        connection = http.client.HTTPConnection('127.0.0.1', BACKEND_PORT, timeout=60)
+        # The native picker may wait 120 seconds and batches can contain 5,000 images.
+        timeout = {
+            '/api/launch/image-stamp/pick': 130,
+            '/api/launch/image-stamp/scan': 180,
+            '/api/launch/image-stamp/run': 7200,
+        }.get(self.path, 60)
+        connection = http.client.HTTPConnection('127.0.0.1', BACKEND_PORT, timeout=timeout)
         started = False
         try:
             connection.request(self.command, self.path, body=body, headers=headers)

@@ -20,6 +20,7 @@ import Traffic from './traffic';
 import Collector from './collector';
 import Patrol, {type PatrolGuideActions, type PatrolGuideEntry, type PatrolSummary} from './patrol';
 import ImageStudio from './image-studio';
+import ImageStamp from './image-stamp';
 import FileTools from './file-tools';
 import MoreTools from './more-tools';
 import Qualification from './qualification';
@@ -1608,8 +1609,10 @@ function WorkbenchContent() {
             </section>
           </>
         )}
+        {tab === 'image-stamp' && <ImageStamp />}
         {tab === 'images' && (
           <ImageStudio
+            onOpenStampTool={() => setTab('image-stamp')}
             initialStudioOnline={studioOnline}
             sidebarCollapsed={sidebarCollapsed}
             onToggleSidebar={() => setSidebarCollapsed((v) => !v)}

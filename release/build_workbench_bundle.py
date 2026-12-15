@@ -17,7 +17,7 @@ NAME = 'Temu-Workbench-Windows-x64-' + RELEASE
 COMPONENTS = json.loads((ROOT / 'workbench-components.json').read_text(encoding='utf-8-sig'))
 PRODUCTION = (
     'backend.py','merchant.py','collector.py','operations.py','sync_audit.py',
-    'collector_control.py','browser_runtime.py','image_studio_bridge.py','activity_jobs.py',
+    'collector_control.py','browser_runtime.py','image_studio_bridge.py','image_stamp.py','activity_jobs.py',
     'activity_enrollment.py','price_window.py','feature_tools.py','patrol_health.py','patrol_traffic.py','colleague_browser.py',
     'windows_notifier.py','native_host.py','register_native_host.py',
     'price_review.py','price_adjustment_sheet.py','product_tracking.py',

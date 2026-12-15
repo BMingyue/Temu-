@@ -9,6 +9,7 @@ import {
   Play,
   RefreshCw,
   Sparkles,
+  Stamp,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 
@@ -41,10 +42,12 @@ const DEFAULT_BASE = 'http://127.0.0.1:18030';
 export default function ImageStudio({
   sidebarCollapsed = false,
   onToggleSidebar,
+  onOpenStampTool,
   initialStudioOnline = null,
 }: {
   sidebarCollapsed?: boolean;
   onToggleSidebar?: () => void;
+  onOpenStampTool?: () => void;
   initialStudioOnline?: boolean | null;
 }) {
   const [activeView, setActiveView] = useState<string>(CANVAS_TABS[0].id);
@@ -192,6 +195,13 @@ export default function ImageStudio({
               <Sparkles size={13} />
               {batchStatusLabel}
             </span>
+          )}
+
+          {onOpenStampTool && (
+            <Button variant="outline" size="sm" onClick={onOpenStampTool}>
+              <Stamp size={14} />
+              角标打标
+            </Button>
           )}
 
           {onToggleSidebar && !immersive && (

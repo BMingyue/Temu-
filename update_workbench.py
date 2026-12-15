@@ -18,7 +18,7 @@ from workbench_processes import is_link_path, listener_roots, service_root, stop
 ROOT = Path(__file__).resolve().parent
 ROOT_FILES = {
     'backend.py','merchant.py','collector.py','operations.py','sync_audit.py',
-    'collector_control.py','browser_runtime.py','image_studio_bridge.py','activity_jobs.py',
+    'collector_control.py','browser_runtime.py','image_studio_bridge.py','image_stamp.py','activity_jobs.py',
     'activity_enrollment.py','price_window.py','feature_tools.py','patrol_health.py','patrol_traffic.py','colleague_browser.py',
     'price_review.py','price_adjustment_sheet.py','product_tracking.py',
     'product_operations.py','product_rules.py','launcher.py','service_supervisor.py',
