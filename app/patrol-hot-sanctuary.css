@@ -101,7 +101,7 @@
 }
 .sanctuary-seat[data-tier="phoenix"] { --paint: var(--cinnabar); --light: #fa9454; }
 .sanctuary-seat[data-tier="crane"] { --paint: var(--celadon); --light: #74c0ba; }
-.sanctuary-seat[data-trend="surging"] { --tone: var(--heartbeat-green); --flight: 4s; --wingbeat: 2.5s; }
+.sanctuary-seat[data-trend="surging"] { --tone: var(--heartbeat-green); }
 .sanctuary-seat[data-trend="declining"] {
   --tone: var(--heartbeat-paused);
   --light: #b4493c;
@@ -120,7 +120,7 @@
   place-items: center;
   position: relative;
   width: 100%;
-  height: 128px;
+  aspect-ratio: 16 / 9;
   border-radius: inherit;
   overflow: hidden;
   color: var(--paint);
@@ -139,13 +139,9 @@
   height: 78%;
   aspect-ratio: 1;
   border-radius: 50%;
-  background: linear-gradient(165deg, color-mix(in srgb, var(--light) 28%, transparent), transparent);
-  border-top: 1px solid color-mix(in srgb, var(--light) 78%, transparent);
-  outline: 1px solid color-mix(in srgb, var(--light) 32%, transparent);
-  outline-offset: 5px;
-  box-shadow: 0 0 26px 5px color-mix(in srgb, var(--light) 22%, transparent);
+  background: radial-gradient(circle at 48% 42%, color-mix(in srgb, var(--light) 36%, transparent), transparent 70%);
+  box-shadow: 0 0 26px 5px color-mix(in srgb, var(--light) 15%, transparent);
 }
-.sanctuary-seat:hover .sanctuary-moon { background-color: color-mix(in srgb, var(--light) 20%, transparent); }
 .sanctuary-clouds {
   position: absolute;
   width: 110%;
@@ -165,21 +161,31 @@
   position: absolute;
   height: 100%;
   aspect-ratio: 1;
+}
+.sanctuary-art[data-cinema="true"] {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  aspect-ratio: auto;
+}
+.sanctuary-cinema { object-fit: contain; }
+[data-trend="steady"] .sanctuary-art:not([data-cinema]) {
   animation: sanctuary-float var(--flight) ease-in-out infinite;
 }
-[data-tier="phoenix"] .sanctuary-art { aspect-ratio: 280 / 220; height: 112%; }
+[data-tier="phoenix"] .sanctuary-art:not([data-cinema]) { aspect-ratio: 280 / 220; height: 112%; }
 [data-tier="crane"] .sanctuary-art { aspect-ratio: 280 / 210; height: 110%; }
-[data-trend="surging"] .sanctuary-art { animation-name: sanctuary-rise; }
-[data-trend="declining"] .sanctuary-art { animation-name: sanctuary-sink; transform: translateY(4%) rotate(6deg); }
-.sanctuary-art > img, .sanctuary-art canvas {
+[data-trend="declining"] .sanctuary-art:not([data-cinema]) {
+  animation: sanctuary-sink var(--flight) ease-in-out infinite;
+  transform: translateY(4%) rotate(6deg);
+}
+.sanctuary-art img, .sanctuary-art canvas, .sanctuary-spiral {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   pointer-events: none;
 }
-[data-trend="declining"] .sanctuary-art img { filter: saturate(.68) brightness(.91); }
-[data-tier="dragon"][data-trend="declining"] .sanctuary-art img { filter: hue-rotate(-24deg) saturate(.84) brightness(.85); }
+[data-trend="declining"] .sanctuary-art:not([data-cinema]) img { filter: saturate(.68) brightness(.91); }
 .sanctuary-seal {
   position: absolute;
   top: 10px;
@@ -217,22 +223,6 @@
   background: color-mix(in srgb, var(--tone) 9%, transparent);
 }
 
-.sanctuary-dragon-head {
-  transform-origin: 50.5% 33%;
-  animation: sanctuary-nod var(--flight) ease-in-out infinite;
-}
-[data-trend="declining"] .sanctuary-dragon-head { transform: rotate(8deg); animation-name: sanctuary-bow; }
-.sanctuary-dragon-claws {
-  transform-origin: 37.5% 42.5%;
-  animation: sanctuary-grasp var(--wingbeat) ease-in-out infinite;
-}
-.sanctuary-art .sanctuary-pearl {
-  inset: 20% auto auto 78%;
-  width: 26%;
-  height: 26%;
-  filter: drop-shadow(0 0 5px #ffab30);
-  animation: sanctuary-orbit 6s linear infinite;
-}
 .sanctuary-phoenix-tail {
   transform-origin: 55% 42%;
   animation: sanctuary-tail var(--flight) ease-in-out infinite;
@@ -252,36 +242,36 @@
   transform: rotate(calc(-13deg * var(--direction, 1))) scale(.9);
   animation-name: sanctuary-fold;
 }
-[data-trend="surging"] .sanctuary-phoenix-body {
-  transform-origin: 60% 37%;
-  animation: sanctuary-sing 5s ease-in-out infinite;
+[data-tier="crane"][data-trend="surging"] .sanctuary-art {
+  perspective: 520px;
+  height: 100%;
 }
-.sanctuary-call {
-  position: absolute;
-  top: 23%;
-  left: 75%;
-  color: #ec8c27;
+.sanctuary-spiral {
+  transform-style: preserve-3d;
+  animation: sanctuary-climb 6.8s linear infinite;
 }
-.sanctuary-call i {
-  position: absolute;
-  inset: -5px;
-  border: 1px solid;
-  border-radius: 50%;
-  opacity: 0;
-  animation: sanctuary-echo 5s ease-out infinite;
+.sanctuary-spiral img { transform: rotateX(12deg); }
+.sanctuary-spiral :is(.sanctuary-crane-wing-top, .sanctuary-crane-wing-bottom) {
+  animation: sanctuary-gather 1.7s ease-in-out infinite;
 }
-.sanctuary-call i:nth-child(2) { --echo: .28s; }
-.sanctuary-call i:nth-child(3) { --echo: .56s; }
-[data-trend="steady"] .sanctuary-call i { animation-duration: 9s; color: var(--moon-gold); }
-.sanctuary-seat * { animation-delay: calc(var(--phase) + var(--echo, 0s)); }
-.sanctuary-seat:not([data-live]) * { animation-play-state: paused; }
+.sanctuary-seat * { animation-delay: var(--phase); }
+.sanctuary-seat:not([data-live]) * { animation-play-state: paused !important; }
 
 @keyframes sanctuary-float {
   50% { transform: translate(2%, -3%) rotate(-3deg); }
 }
-@keyframes sanctuary-rise {
-  0%, 100% { transform: translate(-3%, 4%) rotate(2deg); }
-  48% { transform: translate(4%, -5%) rotate(-6deg); }
+@keyframes sanctuary-climb {
+  0% { transform: translate3d(-5%, 10%, -24px) rotateY(0deg) rotate(-9deg); }
+  20% { transform: translate3d(6%, 4%, 16px) rotateY(65deg) rotate(-15deg); }
+  30% { transform: translate3d(8%, 0, 10px) rotateY(119deg) rotate(-13deg); }
+  50% { transform: translate3d(0, -6%, -18px) rotateY(180deg) rotate(-9deg); }
+  70% { transform: translate3d(-7%, -10%, 0) rotateY(245deg) rotate(-13deg); }
+  80% { transform: translate3d(-9%, -6%, 10px) rotateY(299deg) rotate(-5deg); }
+  100% { transform: translate3d(-5%, 10%, -24px) rotateY(360deg) rotate(-9deg); }
+}
+@keyframes sanctuary-gather {
+  0%, 100% { transform: rotateX(24deg) rotate(calc(-6deg * var(--direction, 1))) scaleY(.92); }
+  52% { transform: rotateX(48deg) rotate(calc(-16deg * var(--direction, 1))) scaleY(.82); }
 }
 @keyframes sanctuary-sink {
   50% { transform: translate(-2%, 7%) rotate(9deg); }
@@ -298,13 +288,6 @@
   45% { opacity: .55; }
   to { opacity: 0; transform: translate(5%, -20%); }
 }
-@keyframes sanctuary-nod { 50% { transform: rotate(-9deg); } }
-@keyframes sanctuary-bow { 50% { transform: rotate(14deg); } }
-@keyframes sanctuary-grasp { 54% { transform: rotate(10deg) scale(1.08); } }
-@keyframes sanctuary-orbit {
-  50% { transform: translate(6%, -20%) rotate(180deg); }
-  to { transform: rotate(360deg); }
-}
 @keyframes sanctuary-tail { 50% { transform: rotate(8deg); } }
 @keyframes sanctuary-wing {
   0%, 100% { transform: rotate(calc(12deg * var(--direction, 1))); }
@@ -313,13 +296,6 @@
 @keyframes sanctuary-fold {
   55% { transform: rotate(calc(-6deg * var(--direction, 1))) scale(.94); }
 }
-@keyframes sanctuary-sing { 10%, 50% { transform: rotate(0); } 21%, 32% { transform: rotate(-10deg); } }
-@keyframes sanctuary-echo {
-  19% { opacity: 0; transform: scale(.45); }
-  22% { opacity: .9; }
-  47%, 100% { opacity: 0; transform: scale(4); }
-}
-
 @container (max-width: 880px) {
   .sanctuary-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
@@ -327,7 +303,6 @@
   .sanctuary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .sanctuary-header [role="group"] { width: 100%; justify-content: center; }
   .sanctuary-header button { flex: 1; padding-inline: 4px; font-size: 12px; }
-  .sanctuary-sky { height: clamp(88px, 26cqw, 122px); }
   .sanctuary-seal { left: 5px; top: 6px; font-size: 11px; line-height: 1.15; }
   .sanctuary-name { font-size: 13px; gap: 4px; padding-inline: 6px; }
   .sanctuary-name img { width: 20px; height: 20px; }

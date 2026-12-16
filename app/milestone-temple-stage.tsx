@@ -1,6 +1,6 @@
 'use client';
 
-import {useEffect, useLayoutEffect, useRef, useState} from 'react';
+import {useEffect, useId, useLayoutEffect, useRef, useState} from 'react';
 import {playMingyueSound} from './mingyue-sound';
 
 const TEMPLE_ASSETS = {
@@ -148,12 +148,32 @@ function WaveLayerCanvas({src, wave, playing}: {src: string; wave: Wave; playing
   </span>;
 }
 
+function SongWave() {
+  const flame = useId();
+  return <svg className="temple-song-ring" viewBox="0 0 120 120" focusable="false">
+    <defs>
+      <linearGradient id={flame} x1="0" x2="1" y1="0" y2="0">
+        <stop stopColor="#ff451b" stopOpacity="0" />
+        <stop offset=".54" stopColor="#ff7125" />
+        <stop offset=".7" stopColor="#fffde3" />
+        <stop offset=".83" stopColor="#ffbe42" />
+        <stop offset="1" stopColor="#dc3016" />
+      </linearGradient>
+    </defs>
+    <path fill={`url(#${flame})`} d="M12 2Q55 8 73 32L65 11 95 41 90 29 105 50 119 57 101 63
+      107 76 96 72 78 102 80 88Q57 111 18 118Q59 95 69 75L36 83 77 60 20 40 67 46Q54 19 12 2Z" />
+    <path fill="#fffceb" d="M42 16Q122 56 44 107Q108 57 42 16M59 56L108 57 66 63Z" />
+  </svg>;
+}
+
 function PhoenixCall() {
   return <span className="temple-phoenix-call" aria-hidden="true">
     <span className="temple-crown" />
-    <span className="temple-song-ring" />
-    <span className="temple-song-ring" />
-    <span className="temple-song-ring" />
+    <span className="temple-beak-flash" />
+    <SongWave />
+    <SongWave />
+    <SongWave />
+    <span className="temple-song-sparks"><i /><i /><i /><i /><i /></span>
     <span className="temple-feather-dust"><i /><i /><i /></span>
   </span>;
 }

@@ -14,7 +14,7 @@ type Props = {mall: string; active: boolean; onGoToTrackingList?: (spu: string) 
 const asset = (name: string) => '/assets/mingyue/sanctuary/' + name + '.webp';
 const rank = {dragon: 3, phoenix: 2, crane: 1};
 const beasts = {
-  dragon: {label: '金龙', layers: ['body', 'claws', 'head'], surging: '吐珠聚鳞', declining: '断鳞浴血', steady: '睥睨盘游'},
+  dragon: {label: '金龙', layers: [], surging: '龙啸金霖', declining: '断鳞浴血', steady: '御风盘游'},
   phoenix: {label: '朱雀凤凰', layers: ['tail', 'wing-left', 'body', 'wing-right'], surging: '浴火涅槃', declining: '落羽折翼', steady: '清霄盘旋'},
   crane: {label: '丹顶仙鹤', layers: ['wing-top', 'body', 'wing-bottom'], surging: '青云直上', declining: '寒雾折羽', steady: '松风鹤影'},
 };
@@ -121,59 +121,116 @@ function useBeasts(mall: string, active: boolean) {
   return {seats, reload: () => reload.current()};
 }
 
-const sprites = new Map<string, HTMLImageElement>();
-function particleSprite(tier: BeastTier, rising: boolean) {
-  if (tier === 'crane') return;
-  const name = tier === 'dragon' ? (rising ? 'scale-gold' : 'scale-blood') : (rising ? 'feather-flame' : 'feather-drop');
-  let image = sprites.get(name);
-  if (!image) {
-    image = new Image();
-    image.src = asset('prop-' + name);
-    sprites.set(name, image);
-  }
-  return image;
-}
+let fallenFeather: HTMLImageElement | undefined;
 
-// The canvas covers the animal's own artboard, so wing tips stay aligned at every card width.
-function paintParticles(context: CanvasRenderingContext2D, seat: Seat, time: number) {
-  const rising = seat.trend === 'surging';
-  const dragon = seat.tier === 'dragon';
-  const crane = seat.tier === 'crane';
-  const sprite = particleSprite(seat.tier, rising);
-  const {width, height} = context.canvas;
-  context.clearRect(0, 0, width, height);
-  context.fillStyle = rising ? '#ffcb58' : crane ? '#e6f6ff' : '#b4432a';
-  for (let index = 0; index < 20; index++) {
-    const phase = (time / (3.2 + index % 4 * 0.47) + index * 0.618) % 1;
-    const angle = phase * Math.PI * 2 + index * 2.4;
-    const side = index % 2 ? 1 : -1;
-    const fleck = index >= 7;
-    let x, y;
-    if (dragon) {
-      x = 0.49 + Math.sin(angle) * (rising ? 0.48 - 0.35 * phase : 0.18 + phase * 0.2);
-      y = rising ? 1 - phase * 0.74 : 0.36 + phase * 0.68;
-    } else {
-      const shoulder = crane ? 0.5 : 0.61;
-      x = shoulder + side * (0.18 + phase * 0.18) + 0.06 * Math.sin(angle);
-      const wing = side < 0 ? 0.29 : 0.48;
-      y = rising ? (crane || fleck ? 1 : wing + 0.12) * (1 - phase) : wing + phase * (1.04 - wing);
-    }
+function paintPhoenix(context: CanvasRenderingContext2D, time: number, fading: boolean) {
+  if (fading && !fallenFeather) {
+    fallenFeather = new Image();
+    fallenFeather.src = asset('prop-feather-drop');
+  }
+  // Wisps start along the trailing feathers and curl up towards the shoulders.
+  const plume = context.createLinearGradient(0, 196, 0, 45);
+  if (fading) {
+    plume.addColorStop(0, '#51393700');
+    plume.addColorStop(.48, '#4d40456b');
+    plume.addColorStop(1, '#72666800');
+  } else {
+    plume.addColorStop(0, '#e7381200');
+    plume.addColorStop(.4, '#f54919');
+    plume.addColorStop(.72, '#ffbe39');
+    plume.addColorStop(1, '#fff2a700');
+  }
+  context.fillStyle = plume;
+  for (let index = 0; index < (fading ? 4 : 10); index++) {
+    const phase = (time / (fading ? 4 : 1.9) + index * .618) % 1;
+    const root = 64 + (index * 53) % 220;
+    const curl = Math.sin(index + phase * Math.PI * 2) * 19;
+    const x = root - phase * 26;
+    const y = (root < 140 ? 192 : 146) - phase * 59;
+    const spread = fading ? 30 : 7 + index % 6;
+    const reach = fading ? 22 : 40 + index % 3 * 9;
+    context.globalAlpha = Math.sin(phase * Math.PI) * .83;
+    context.beginPath();
+    context.moveTo(x, y);
+    context.bezierCurveTo(x - reach, y - 6, x + curl, y - 48, x - reach, y - 64);
+    context.bezierCurveTo(x + curl + spread, y - 54, x - reach + spread, y - 15, x, y);
+    context.fill();
+  }
+  for (let index = 0; index < (fading ? 15 : 28); index++) {
+    const phase = (time / (2.1 + index % 4 * .49) + index * .618) % 1;
+    const angle = phase * Math.PI * 2 + index;
+    const dropping = fading && index < 6;
+    const x = 38 + (index * 47) % 244 + Math.sin(angle) * 17;
+    const y = dropping ? 77 + phase * 170 : 214 - phase * 198;
     context.save();
-    context.globalAlpha = Math.sin(Math.PI * phase) * 0.94;
-    context.translate(width * x, height * y);
-    context.rotate(angle * side);
-    if (fleck) {
-      context.fillRect(-1.5, -2, 3, 4);
-    } else if (sprite?.naturalWidth) {
-      const size = (dragon ? 32 : 38) + index % 3 * 5;
-      context.scale(0.75 + Math.sin(angle * 2) * 0.25, 1);
-      context.drawImage(sprite, -size / 2, -size / 2, size, size);
-    } else if (crane) {
+    context.translate(x, y);
+    context.rotate(dropping ? angle : Math.cos(angle) * .4 + .45);
+    context.globalAlpha = Math.sin(phase * Math.PI) * (fading && !dropping ? .52 : .95);
+    if (dropping) {
+      if (fallenFeather?.naturalWidth) context.drawImage(fallenFeather, -21, -21, 42, 42);
+    } else {
+      context.fillStyle = fading ? '#b34b2c' : index % 3 ? '#ffae25' : '#ed5521';
       context.beginPath();
-      context.ellipse(0, 0, rising ? 1 : 4, rising ? 4 : 13, 0, 0, Math.PI * 2);
+      context.ellipse(0, 0, 1.5, 2 + index % 4, 0, 0, Math.PI * 2);
       context.fill();
     }
     context.restore();
+  }
+}
+
+function paintCrane(context: CanvasRenderingContext2D, time: number, rising: boolean) {
+  if (rising) {
+    // Keep the helix facing the viewer even as the bird turns edge-on.
+    const wind = context.createLinearGradient(38, 0, 282, 0);
+    wind.addColorStop(0, '#46aaad');
+    wind.addColorStop(.42, '#fffef5');
+    wind.addColorStop(.74, '#f6cb72');
+    wind.addColorStop(1, '#5ab7b4');
+    context.strokeStyle = wind;
+    context.lineCap = 'round';
+    for (let index = 0; index < 4; index++) {
+      const phase = (time / 3.6 + index / 4) % 1;
+      const y = 274 - phase * 296;
+      const radius = 132 - phase * 48;
+      context.globalAlpha = Math.sin(phase * Math.PI) * .87;
+      for (const offset of [0, 6]) {
+        context.lineWidth = offset ? 1 : 3;
+        context.beginPath();
+        context.moveTo(123, y + 38 + offset);
+        context.bezierCurveTo(160 - radius * 1.7, y + 55, 160 - radius, y + 10, 160, y + offset);
+        context.bezierCurveTo(160 + radius, y - 10, 160 + radius * 1.7, y - 55, 197, y - 38 - offset);
+        context.stroke();
+      }
+    }
+  }
+  for (let index = 0; index < 18; index++) {
+    const phase = (time / (3.2 + index % 4 * .47) + index * .618) % 1;
+    const angle = phase * Math.PI * 2 + index * 2.4;
+    const side = index % 2 ? 1 : -1;
+    const x = rising ? 160 + Math.sin(angle) * (143 - phase * 50)
+      : 160 + side * (58 + phase * 58) + 19 * Math.sin(angle);
+    const y = rising ? 248 * (1 - phase) : 75 + phase * 175;
+    context.globalAlpha = Math.sin(Math.PI * phase) * .94;
+    context.fillStyle = rising ? ['#fffef6', '#dfa952', '#55aeaf'][index % 3] : '#c2d6e2';
+    context.beginPath();
+    context.ellipse(x, y, 2, !rising && index < 7 ? 13 : 5, angle, 0, Math.PI * 2);
+    context.fill();
+  }
+}
+
+function paintParticles(context: CanvasRenderingContext2D, seat: Seat, time: number) {
+  context.clearRect(0, 0, context.canvas.width, context.canvas.height);
+  if (seat.tier === 'phoenix') paintPhoenix(context, time, seat.trend === 'declining');
+  if (seat.tier === 'crane') paintCrane(context, time, seat.trend === 'surging');
+}
+
+function setLive(card: HTMLButtonElement, live: boolean) {
+  if (card.hasAttribute('data-live') === live) return;
+  card.toggleAttribute('data-live', live);
+  const cinema = card.querySelector<HTMLImageElement>('.sanctuary-cinema');
+  if (cinema) {
+    const source = card.dataset.tier + '-' + card.dataset.trend;
+    cinema.src = asset(source + (live ? '-anim' : '-poster'));
   }
 }
 
@@ -184,6 +241,7 @@ function useStageMotion(seats: Seat[], active: boolean) {
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
     const cards = Array.from(grid.current.querySelectorAll<HTMLButtonElement>('.sanctuary-seat'));
     const visible = new Set<HTMLButtonElement>();
+    let disposed = false;
     const painters = new Map<HTMLButtonElement, (time: number) => void>();
     let frame = 0;
     let last = 0;
@@ -197,7 +255,7 @@ function useStageMotion(seats: Seat[], active: boolean) {
     function sync() {
       const enabled = !document.hidden && !reduced.matches;
       for (const card of visible) {
-        card.toggleAttribute('data-live', enabled);
+        setLive(card, enabled);
         if (!enabled) painters.delete(card);
         else if (!painters.has(card)) {
           const context = card.querySelector('canvas')?.getContext('2d');
@@ -212,13 +270,14 @@ function useStageMotion(seats: Seat[], active: boolean) {
       }
     }
     const observer = new IntersectionObserver(entries => {
+      if (disposed) return;
       for (const entry of entries) {
         const card = entry.target as HTMLButtonElement;
-        if (entry.isIntersecting) visible.add(card);
+        if (entry.isIntersecting && card.isConnected) visible.add(card);
         else {
           visible.delete(card);
           painters.delete(card);
-          card.removeAttribute('data-live');
+          setLive(card, false);
         }
       }
       sync();
@@ -227,9 +286,12 @@ function useStageMotion(seats: Seat[], active: boolean) {
     document.addEventListener('visibilitychange', sync);
     reduced.addEventListener('change', sync);
     return () => {
+      disposed = true;
       observer.disconnect();
       cancelAnimationFrame(frame);
-      visible.forEach(card => card.removeAttribute('data-live'));
+      visible.forEach(card => setLive(card, false));
+      visible.clear();
+      painters.clear();
       reduced.removeEventListener('change', sync);
       document.removeEventListener('visibilitychange', sync);
     };
@@ -239,6 +301,10 @@ function useStageMotion(seats: Seat[], active: boolean) {
 
 function BeastScene({seat}: {seat: Seat}) {
   const {tier, trend} = seat;
+  const cinema = tier === 'dragon' || (tier === 'phoenix' && trend === 'surging');
+  const climbing = tier === 'crane' && trend === 'surging';
+  const layers = !cinema && beasts[tier].layers.map(layer => <img key={layer} src={asset(tier + '-' + layer)}
+    className={'sanctuary-' + tier + '-' + layer} alt="" draggable={false} loading="lazy" />);
   return <span className="sanctuary-sky" aria-hidden="true">
     <span className="sanctuary-moon" />
     <svg className="sanctuary-clouds" viewBox="0 0 300 120" preserveAspectRatio="none" fill="none" stroke="currentColor">
@@ -246,14 +312,12 @@ function BeastScene({seat}: {seat: Seat}) {
       <path d="M312 43Q290 42 278 53T246 59C232 53 248 40 253 49Q255 55 249 53M305 54Q289 55 282 62Q269 73 243 65T201 68M300 67Q277 78 257 73T228 70M190 94Q214 82 248 91T305 81M210 95Q225 90 248 96T310 84" />
       <path d="M0 111Q50 101 90 110T160 108T230 108T307 100M55 107Q89 99 114 105T180 98" />
     </svg>
-    <span className="sanctuary-art">
-      {beasts[tier].layers.map(layer => <img key={layer} src={asset(tier + '-' + layer)}
-        className={'sanctuary-' + tier + '-' + layer} alt="" draggable={false} loading="lazy" />)}
-      {tier === 'dragon' && trend === 'surging' &&
-        <img className="sanctuary-pearl" src={asset('prop-dragon-pearl')} alt="" />}
-      {tier === 'phoenix' && trend !== 'declining' &&
-        <span className="sanctuary-call"><i /><i />{trend === 'surging' && <i />}</span>}
-      {trend !== 'steady' && <canvas width={320} height={tier === 'dragon' ? 320 : 248} />}
+    <span className="sanctuary-art" data-cinema={cinema || undefined}>
+      {cinema ? <img className="sanctuary-cinema" src={asset(tier + '-' + trend + '-poster')}
+        alt="" draggable={false} /> : <>
+        {climbing ? <span className="sanctuary-spiral">{layers}</span> : layers}
+        {(tier === 'phoenix' || trend !== 'steady') && <canvas width={320} height={248} />}
+      </>}
     </span>
   </span>;
 }
