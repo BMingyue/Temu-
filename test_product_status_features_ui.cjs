@@ -431,6 +431,71 @@ test('trash categories preserve filtered selection and page copying, and new pro
   assert.deepEqual(writes, []);
 });
 
+test('order counts combine with category exclusions and reset the batch without selecting missing data', async t => {
+  const counts = [0, 6, 1, 6, null];
+  const rows = products.map((item, index) => ({
+    ...item, orders7d:counts[index], yesterdayOrders:index, todayOrders:0, orders3d:index + 1, totalOrders:index + 10,
+  }));
+  const {page, errors, writes} = await openPage(t, {statusFixtures:{[mall]:{products:rows}}});
+  const range = page.getByRole('group', {name:'订单量筛选'});
+  const min = range.getByLabel('最低订单量');
+  const max = range.getByLabel('最高订单量');
+  const period = range.getByLabel('订单统计周期');
+  const list = page.locator('.product-status-list');
+  const ids = () => list.locator('tr[data-spu-id]').evaluateAll(rows => rows.map(row=>row.dataset.spuId));
+  assert.equal(await period.inputValue(), 'orders7d');
+  await range.getByRole('button',{name:'零单'}).click();
+  assert.deepEqual(await ids(), ['11101']);
+  await range.getByRole('button',{name:'有订单'}).click();
+  assert.deepEqual(await ids(), ['11102','11103','11104']);
+  await min.fill('6');
+  await max.fill('6');
+  assert.deepEqual(await ids(), ['11102','11104']);
+  await page.getByLabel('商品类目筛选', {exact:true}).selectOption('毛毯');
+  assert.deepEqual(await ids(), ['11102']);
+  await list.getByRole('button',{name:'全选当前筛选（1）'}).click();
+  await list.getByRole('button',{name:'排除商品类目'}).click();
+  assert.deepEqual(await ids(), ['11104']);
+  await list.getByText('已选 0 / 1 条',{exact:true}).waitFor();
+  await list.getByRole('button',{name:'智能生成调价表格（当前筛选 1 个 SPU）'}).waitFor();
+  await page.getByLabel('商品类目筛选',{exact:true}).selectOption('');
+  await page.getByLabel('平台类目筛选',{exact:true}).selectOption('id:7');
+  await list.getByRole('button',{name:'排除平台类目'}).click();
+  assert.deepEqual(await ids(), ['11102']);
+  await page.getByLabel('平台类目筛选',{exact:true}).selectOption('');
+  await min.fill('7');
+  await range.getByRole('alert').waitFor();
+  assert.deepEqual(await ids(), []);
+  for (const value of ['-1', '1.5', '1e2']) {
+    await min.fill(value);
+    assert.match(await range.getByRole('alert').innerText(), /非负整数/);
+    assert.deepEqual(await ids(), []);
+  }
+  await min.fill('2');
+  await max.fill('3');
+  await period.selectOption('yesterdayOrders');
+  assert.deepEqual(await ids(), ['11103','11104']);
+  await list.getByText('昨日 2 单',{exact:true}).waitFor();
+  await period.selectOption('orders3d');
+  assert.deepEqual(await ids(), ['11102','11103']);
+  await period.selectOption('todayOrders');
+  assert.deepEqual(await ids(), []);
+  await period.selectOption('totalOrders');
+  await max.fill('');
+  assert.equal((await ids()).length, 5);
+  await min.fill('12');
+  assert.deepEqual(await ids(), ['11103','11104','11105']);
+  await page.getByRole('button',{name:'清除筛选',exact:true}).click();
+  assert.equal(await period.inputValue(), 'orders7d');
+  assert.equal((await ids()).length, 5);
+  await max.fill('0');
+  await page.getByLabel('商品状态店铺',{exact:true}).selectOption('222');
+  await list.getByLabel('选择商品状态 SPU 22201').waitFor();
+  assert.equal(await max.inputValue(), '');
+  assert.deepEqual(errors, []);
+  assert.deepEqual(writes, []);
+});
+
 test('date nodes group by SPU, combine with dates and existing filters, and clear together', async t => {
   const {page, errors, writes} = await openPage(t);
   const time = page.getByRole('group', {name: '加站时间筛选', exact: true});

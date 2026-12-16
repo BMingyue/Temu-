@@ -49,6 +49,14 @@ export function useBatchSelection<T>(rows: T[], scope: string, keyOf: (row: T) =
     isSelected: (row: T) => keys.has(keyOf(row)),
     toggle: (row: T, checked: boolean) => {const next = new Set(keys); if (checked) next.add(keyOf(row)); else next.delete(keyOf(row)); update(next);},
     selectAll: () => update(new Set(rows.map(keyOf))),
+    invertSelection: () => {
+      const next = new Set<string>();
+      for (const row of rows) {
+        const key = keyOf(row);
+        if (!keys.has(key)) next.add(key);
+      }
+      update(next, onlySelected, 1);
+    },
     selectCurrentPage: () => update(new Set(pageRows.map(keyOf))),
     clear: () => update(new Set(), false),
     toggleView: () => update(keys, !onlySelected, 1),
@@ -131,6 +139,8 @@ function BatchSelectionToolsContent<T>({selection, total, label, copyFields, col
     <div className="batch-selection-actions">
       <strong>已选 {count} / {total} 条</strong>
       <Button variant="outline" disabled={!total} onClick={selection.selectAll}>全选当前筛选（{total}）</Button>
+      <Button variant="outline" disabled={!total} onClick={selection.invertSelection}
+        title="反转当前筛选下所有页的勾选状态">反选当前筛选</Button>
       <Button variant="outline" disabled={!count} onClick={selection.clear}>清空选择</Button>
       {copyFields.map(field => {
         const values = fieldValues(selection.selectedRows, field);

@@ -131,6 +131,18 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,inventoryMonitoring,health:{i
   assert.equal(await group.getByText('全选包含当前筛选的所有页',{exact:false}).count(),0);
   await page.getByLabel('选择流量待关注 SPU 300',{exact:true}).check();
   await group.getByRole('button',{name:'仅看所选',exact:true}).click();
+  const invert=group.getByRole('button',{name:'反选当前筛选',exact:true});
+  await invert.click();
+  await group.getByText('已选 54 / 55 条',{exact:true}).waitFor();
+  assert.equal(await page.getByLabel('选择流量待关注 SPU 300',{exact:true}).count(),0);
+  await group.getByRole('button',{name:'复制所选 SPU',exact:true}).click();
+  const invertedIds=(await page.evaluate(()=>window.__copied)).split('\n');
+  assert.equal(invertedIds.length,54);
+  assert(invertedIds.includes('354')&&!invertedIds.includes('300'));
+  await invert.click();
+  await group.getByText('已选 1 / 55 条',{exact:true}).waitFor();
+  assert(await page.getByLabel('选择流量待关注 SPU 300',{exact:true}).isChecked());
+  result.checks.push('仅看所选时跨页反选，复制不含原商品，再次反选恢复原勾选');
   await page.keyboard.press('Control+k');
   const search=guide.getByRole('combobox');
   await search.fill('354');
@@ -270,7 +282,20 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,inventoryMonitoring,health:{i
   result.checks.push('策略原因内重算类目数量，分类全选、复制和 CSV 只包含筛中的商品');
 
   const healthCategoryFilters=filteredHealth.getByRole('group',{name:'健康预警类目筛选',exact:true});
+  const excludeHealth=filteredHealth.getByRole('button',{name:'排除健康预警类目',exact:true});
+  assert(await excludeHealth.isDisabled());
+  await healthCategoryFilters.getByRole('button',{name:'T恤（2）',exact:true}).click();
+  await filteredHealth.getByRole('button',{name:'全选当前筛选（2）',exact:true}).click();
+  await excludeHealth.click();
+  assert.deepEqual(await visibleSpus(filteredHealth),['SPU 602','SPU 604']);
+  assert.equal(await filteredHealth.locator('article input:checked').count(),0);
+  assert.equal(await excludeHealth.getAttribute('aria-pressed'),'true');
   await reasonFilters.getByRole('button',{name:'有活动无加速器（3）',exact:true}).click();
+  assert.deepEqual(await visibleSpus(filteredHealth),['SPU 602']);
+  await filteredHealth.getByRole('button',{name:'一键去开流量加速器（1）',exact:true}).waitFor();
+  await excludeHealth.click();
+  assert.deepEqual(await visibleSpus(filteredHealth),['SPU 601','SPU 603']);
+  result.checks.push('排除 T 恤后保留地垫和毛毯、清空勾选，叠加原因后只保留符合的地垫');
   assert.deepEqual(await categoryButtons(healthCategoryFilters),['全部类目（3）','T恤（2）','地垫（1）']);
   await healthCategoryFilters.getByRole('button',{name:'T恤（2）',exact:true}).click();
   assert.deepEqual(await visibleSpus(filteredHealth),['SPU 601','SPU 603']);
@@ -308,6 +333,10 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,inventoryMonitoring,health:{i
   assert(await trafficPanel.getByText('类目：'+longCategory,{exact:false}).isVisible());
   await trafficCategoryFilters.getByRole('button',{name:'未分类（1）',exact:true}).click();
   assert.deepEqual(await visibleSpus(trafficPanel),['SPU 803']);
+  await trafficPanel.getByRole('button',{name:'排除流量待关注类目'}).click();
+  assert.deepEqual(await visibleSpus(trafficPanel),['SPU 801','SPU 802']);
+  await trafficCategoryFilters.getByRole('button',{name:'全部类目（3）'}).click();
+  assert.deepEqual(await visibleSpus(trafficPanel),['SPU 801','SPU 802','SPU 803']);
   assert.deepEqual(await visibleSpus(strategyPanel),['SPU 705']);
   result.checks.push('流量类目单独生效，兼容平台类目兜底与混合清单的未分类商品');
 

@@ -1236,13 +1236,23 @@ h2 {
 .product-status-head .filterbar,
 .product-status-list .filterbar { gap: 6px; margin-bottom: 6px; }
 .product-status-list .filterbar > select { min-width: min(126px, 100%); }
-.product-status-list .filterbar > [aria-label='平台类目筛选'] { max-width: min(242px, 100%) !important; }
-.product-status-list .filterbar > [aria-label='商品类目筛选'] { max-width: min(155px, 100%) !important; }
+.product-status-list .filterbar [aria-label='平台类目筛选'] { max-width: min(242px, 100%) !important; }
+.product-status-list .filterbar [aria-label='商品类目筛选'] { max-width: min(155px, 100%) !important; }
 .product-status-list .site-join-filter { padding: 6px 10px; margin-block: 6px; }
 .product-status-list .site-join-controls + .site-join-controls { margin-top: 4px; }
 .product-status-list input:not([type='checkbox']),
 .product-status-list select,
 .product-status-head select { min-height: 32px; padding-block: 3px; }
+.order-period-controls, .order-range-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  white-space: nowrap;
+}
+.order-period-controls select { width: auto; }
+.order-range-controls input { width: 6.8em; min-width: 0; }
+.order-range-controls button { flex-shrink: 0; }
 .product-filter-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 14px; margin: 6px 0; }
 .product-filter-summary .panelnote,
 .product-filter-hint { margin: 0; }
