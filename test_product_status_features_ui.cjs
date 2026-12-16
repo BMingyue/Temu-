@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const {mkdtemp, realpath, rm} = require('node:fs/promises');
+const {mkdir, mkdtemp, realpath, rm} = require('node:fs/promises');
 const {basename, dirname, join} = require('node:path');
 const {chromium} = require(process.env.WORKBENCH_TEST_PLAYWRIGHT || './local_tools/dxm-uploader/_internal/playwright/driver/package');
 const {after, before, test} = require('node:test');
@@ -427,6 +427,54 @@ test('trash categories preserve filtered selection and page copying, and new pro
   const newShopAll = filters.getByRole('button', {name: '全部（1）', exact: true});
   assert.equal(await newShopAll.getAttribute('aria-pressed'), 'true');
   assert.deepEqual(await rows.evaluateAll(elements => elements.map(row => row.dataset.spuId)), ['90001']);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(writes, []);
+});
+
+test('business and platform categories support multiple inclusions, exclusions and resets', async t => {
+  const rows = products.map((item, index) => ({
+    ...item, orders7d: index,
+    ...(index === 2 ? {categoryName:'T恤', platformCategoryId:'9', platformCategoryPath:['服装', 'T恤']} : {}),
+  }));
+  const {page, errors, writes} = await openPage(t, {statusFixtures:{[mall]:{products:rows}}});
+  const ids = () => page.locator('.product-status-list tr[data-spu-id]').evaluateAll(rows => rows.map(row => row.dataset.spuId));
+  const desktop = page.viewportSize();
+  const evidence = process.env.WORKBENCH_TEST_EVIDENCE_DIR;
+  if (evidence) await mkdir(evidence, {recursive:true});
+  for (const [label, first, second] of [['商品类目','毛毯','T恤'], ['平台类目','id:8','id:9']]) {
+    const group = page.getByRole('group', {name:label + '条件'});
+    const select = group.getByLabel(label + '筛选', {exact:true});
+    const button = name => group.getByRole('button', {name, exact:true});
+    await button('排除' + label).click();
+    await select.selectOption(first);
+    assert.deepEqual(await ids(), ['11101','11103','11104','11105']);
+    await select.selectOption(second);
+    assert.deepEqual(await ids(), ['11101','11104','11105']);
+    assert.equal(await select.locator('option').filter({hasText:/^✓ /}).count(), 2);
+    if (label === '平台类目') await button('移除 服装 > T恤').waitFor();
+    await button('仅看' + label).click();
+    assert.deepEqual(await ids(), ['11102','11103']);
+    await select.selectOption(second);
+    assert.deepEqual(await ids(), ['11102']);
+    await select.selectOption(second);
+    await button('排除' + label).click();
+    const minimum = page.getByLabel('最低订单量');
+    await minimum.fill('1');
+    assert.deepEqual(await ids(), ['11104','11105']);
+    await minimum.fill('');
+    for (const width of [desktop.width, 375]) {
+      await page.setViewportSize({...desktop, width});
+      if (evidence) await group.screenshot({path:join(evidence,'status-' + label + '-' + width + '.png')});
+      assert(await group.evaluate(node => node.scrollWidth <= node.clientWidth &&
+        node.getBoundingClientRect().right <= innerWidth && document.documentElement.scrollWidth <= innerWidth));
+    }
+    await page.setViewportSize(desktop);
+    await button('移除 毛毯').click();
+    assert.deepEqual(await ids(), ['11101','11102','11104','11105']);
+    await button('清空').click();
+    assert.equal((await ids()).length, 5);
+    assert.equal(await button('仅看' + label).getAttribute('aria-pressed'), 'true');
+  }
   assert.deepEqual(errors, []);
   assert.deepEqual(writes, []);
 });

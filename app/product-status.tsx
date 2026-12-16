@@ -9,7 +9,7 @@ import PriceAdjustmentModal,{isUnjoinedPriceVariant,priceTierLabels,type PriceAd
 import {useWorkbenchMode} from './workbench-mode';
 import {useTrafficAcceleratorEntry} from './traffic-accelerator-bridge';
 
-import {allCategories, CategorySelect, matchesCategory} from './category-filter';
+import {allCategories, CategorySelect, matchesCategory, useCategoryFilter} from './category-filter';
 import {defaultOrderFilter, OrderCountFilter, orderCountLabel, orderRange, type OrderPeriod} from './order-count-filter';
 import {BatchSelectionTools,useBatchSelection} from './batch-selection';
 import {openProductImagePreview, ProductTitlePreview, sanitizeImageList} from './product-image-preview';
@@ -100,8 +100,6 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
  const [joinDates,setJoinDates]=useState<string[]>([]);
  const [joinStart,setJoinStart]=useState(''),[joinEnd,setJoinEnd]=useState('');
  const [showSingleDateNodes,setShowSingleDateNodes]=useState(false);
- const [category,setCategory]=useState(allCategories);
- const [platformCategory,setPlatformCategory]=useState(allCategories);
  const [orderFilter,setOrderFilter]=useState(defaultOrderFilter);
  const orders=useMemo(()=>orderRange(orderFilter),[orderFilter]);
  const [selectedPriceTiers,setSelectedPriceTiers]=useState<PriceTier[]>([]);
@@ -171,8 +169,8 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
   for(const row of data.products||[]){const node=platformLeaf(row),saved=counts.get(node.key);if(saved)saved.count++;else counts.set(node.key,{...node,count:1})}
   return [...counts.values()].sort((a,b)=>Number(['missing','conflict'].includes(a.key))-Number(['missing','conflict'].includes(b.key))||a.label.localeCompare(b.label,'zh-CN'));
  },[data,mall]);
- useEffect(()=>{if(data?.mallId===mall&&category.value&&!categories.some(item=>item.name===category.value))setCategory(allCategories)},[data,mall,category,categories]);
- useEffect(()=>{if(data?.mallId===mall&&platformCategory.value&&!platformCategories.some(item=>item.key===platformCategory.value))setPlatformCategory(allCategories)},[data,mall,platformCategory,platformCategories]);
+ const [category, setCategory] = useCategoryFilter(categories.map(item => item.name));
+ const [platformCategory, setPlatformCategory] = useCategoryFilter(platformCategories.map(item => item.key));
  const searchQuery=useMemo(()=>parseBatchSearchQuery(query),[query]);
  const candidates=useMemo(()=>{
   if(!data||data.mallId!==mall)return [];
@@ -185,7 +183,7 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
     ...(row.activityNames||[]),...(row.tags||[])]))return false;
    return pool!=='on_sale'||matchesCategory(category,row.categoryName||'未分类')
     &&(!onlyHot||row.isHot)&&(!onlyLowStock||hasStockAlert(row))
-    &&(!platformCategory.value||matchesCategory(platformCategory,platformLeaf(row).key))
+    &&(!platformCategory.values.length||matchesCategory(platformCategory,platformLeaf(row).key))
     &&(activity==='all'||row.activityStatus===activity)
     &&(boost==='all'||row.acceleratorSwitchStatus===boost
       ||(boost==='long_term'&&row.longTermBoost===true)
@@ -392,14 +390,12 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
       仅看低库存（{data?.products?.[0]?.stockThreshold != null ? '< ' + data.products[0].stockThreshold : '低于本店阈值'}） · {data?.products?.filter(hasStockAlert).length ?? 0}
      </button>
      <CategorySelect label="平台类目" filter={platformCategory} onChange={setPlatformCategory} width={300}
-       title={platformCategories.find(item=>item.key===platformCategory.value)?.label||'按商品所属的末级平台类目筛选，保留完整路径区分同名类目'}>
-      <option value="">全部平台类目（{data?.products?.length??0}）</option>
-      {platformCategories.map(item=><option key={item.key} value={item.key}>{item.label}（{item.count}）</option>)}
-     </CategorySelect>
-     <CategorySelect label="商品类目" filter={category} onChange={setCategory} width={180}>
-      <option value="">全部业务类目（{data?.products?.length??0}）</option>
-      {categories.map(item=><option key={item.name} value={item.name}>{item.name}（{item.count}）</option>)}
-     </CategorySelect>
+       title="按商品所属的末级平台类目筛选，保留完整路径区分同名类目"
+       allLabel={'全部平台类目（' + (data?.products?.length ?? 0) + '）'}
+       options={platformCategories.map(item => ({value: item.key, label: item.label, count: item.count}))}/>
+     <CategorySelect label="商品类目" filter={category} onChange={setCategory} width={180}
+       allLabel={'全部业务类目（' + (data?.products?.length ?? 0) + '）'}
+       options={categories.map(item => ({value: item.name, label: item.name, count: item.count}))}/>
       <select aria-label="活动状态筛选" value={activity} onChange={event=>setActivity(event.target.value)}><option value="all">全部活动状态</option><option value="enrolled">有报名记录</option><option value="none">当前无生效活动</option><option value="unknown">活动待确认</option></select>
      <select aria-label="加速器状态筛选" value={boost} onChange={event=>setBoost(event.target.value)}>
        <option value="all">全部加速器状态</option><option value="enabled">已开启</option>
@@ -459,12 +455,12 @@ export default function ProductStatus({preferredMall='',clientId='',mode='produc
    </fieldset>}
    {pool==='on_sale'&&data?.mallId===mall&&<div className="product-filter-summary">
     <p className="panelnote" aria-label="类目筛选结果">
-     当前{category.value?(category.exclude?'排除':'')+'「'+category.value+'」':'全部类目'}
-     {platformCategory.value&&' · '+(platformCategory.exclude?'排除':'')+(platformCategories.find(item=>item.key===platformCategory.value)?.label||'所选平台类目')}
+     {category.values.length ? (category.mode === 'exclude' ? '排除' : '仅看') + category.values.length + ' 个业务类目' : '全部业务类目'}
+     {platformCategory.values.length > 0 && ' · ' + (platformCategory.mode === 'exclude' ? '排除' : '仅看') + platformCategory.values.length + ' 个平台类目'}
      {' · 符合筛选 '}{rows.length} / {data.products.length} 个 SPU
     </p>
     <p className="panelnote" aria-label="筛选商品报名情况">有报名 {rows.filter(row=>row.activityStatus==='enrolled').length} · 当前无生效活动 {rows.filter(row=>row.activityStatus==='none').length} · 待确认 {rows.filter(row=>row.activityStatus==='unknown').length}</p>
-    {(category.value||platformCategory.value||query||orders.active||onlyHot||onlyLowStock||activity!=='all'||boost!=='all'||joinTimeActive||priceFilterActive)&&
+    {(category.values.length>0||platformCategory.values.length>0||query||orders.active||onlyHot||onlyLowStock||activity!=='all'||boost!=='all'||joinTimeActive||priceFilterActive)&&
      <Button variant="ghost" onClick={()=>{
       setCategory(allCategories);setPlatformCategory(allCategories);setOrderFilter(defaultOrderFilter);
       setOnlyHot(false);setOnlyLowStock(false);setQuery('');setActivity('all');setBoost('all');

@@ -250,7 +250,7 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,inventoryMonitoring,health:{i
   await refresh();
   await page.getByRole('heading',{name:'健康预警 · 待处理 4',exact:true}).waitFor();
   await dismiss();
-  const categoryButtons=group=>group.getByRole('button').allTextContents();
+  const categoryButtons=group=>group.locator('.category-choice').allTextContents();
   const visibleSpus=panel=>panel.locator('article strong').allTextContents();
   const strategyProductFilters=strategyPanel.getByRole('group',{name:'策略与价格监控类目筛选',exact:true});
   await strategyFilters.getByRole('button',{name:'可报活动未报名（4）',exact:true}).click();
@@ -272,18 +272,50 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,inventoryMonitoring,health:{i
   assert.deepEqual(categoryRows.map(row=>row.match(/^"(\d+)"/)[1]),['701','702']);
   assert(categoryRows.every(row=>row.includes('"T恤"')));
   await strategyProductFilters.getByRole('button',{name:'地垫（1）',exact:true}).click();
+  assert.deepEqual(await visibleSpus(strategyPanel),['SPU 701','SPU 702','SPU 703']);
+  await strategyProductFilters.getByText('仅看 2 类').waitFor();
+  await strategyProductFilters.getByRole('button',{name:'T恤（2）',exact:true}).click();
   assert.deepEqual(await visibleSpus(strategyPanel),['SPU 703']);
   assert.equal(await strategyPanel.locator('article input:checked').count(),0);
   assert(await strategyPanel.getByRole('button',{name:'导出所选 CSV',exact:true}).isDisabled());
   await strategyFilters.getByRole('button',{name:'待调价对齐（1）',exact:true}).click();
   assert.deepEqual(await categoryButtons(strategyProductFilters),['全部类目（1）','毛毯（1）']);
-  assert.equal(await strategyProductFilters.getByRole('button',{pressed:true}).innerText(),'全部类目（1）');
+  assert.equal(await strategyProductFilters.getByRole('button',{name:/^全部类目/,pressed:true}).innerText(),'全部类目（1）');
   assert.deepEqual(await visibleSpus(strategyPanel),['SPU 705']);
   result.checks.push('策略原因内重算类目数量，分类全选、复制和 CSV 只包含筛中的商品');
 
   const healthCategoryFilters=filteredHealth.getByRole('group',{name:'健康预警类目筛选',exact:true});
-  const excludeHealth=filteredHealth.getByRole('button',{name:'排除健康预警类目',exact:true});
-  assert(await excludeHealth.isDisabled());
+  const healthButton = name => healthCategoryFilters.getByRole('button', {name, exact:true});
+  const excludeHealth = healthButton('排除所选');
+  assert(await excludeHealth.isEnabled());
+  await healthButton('排除 T恤').click();
+  assert.deepEqual(await visibleSpus(filteredHealth), ['SPU 602','SPU 604']);
+  await healthButton('排除 地垫').click();
+  assert.deepEqual(await visibleSpus(filteredHealth), ['SPU 604']);
+  await healthCategoryFilters.getByText('已排除 2 类').waitFor();
+  await healthCategoryFilters.screenshot({path:path.join(evidence,'patrol-excluded.png')});
+  await healthButton('取消排除 地垫').click();
+  await healthButton('取消排除 T恤').click();
+  assert.equal(await healthButton('仅看所选').getAttribute('aria-pressed'),'true');
+  assert.equal(await filteredHealth.locator('article').count(),4);
+  result.checks.push('从全部连续一步排除两类，逐项取消后恢复全部');
+  await excludeHealth.click();
+  await healthCategoryFilters.getByText('点击下方类目即可排除').waitFor();
+  await healthButton('地垫（1）').click();
+  await healthButton('毛毯（1）').click();
+  assert.deepEqual(await visibleSpus(filteredHealth), ['SPU 601','SPU 603']);
+  await healthButton('仅看所选').click();
+  assert.deepEqual(await visibleSpus(filteredHealth), ['SPU 602','SPU 604']);
+  await reasonFilters.getByRole('button',{name:'有活动无加速器（3）',exact:true}).click();
+  assert.deepEqual(await visibleSpus(filteredHealth), ['SPU 602']);
+  await reasonFilters.getByRole('button',{name:'全部（4）',exact:true}).click();
+  assert.deepEqual(await visibleSpus(filteredHealth), ['SPU 602']);
+  result.checks.push('原因切换只剔除失效类目，返回全部后不重新带入旧选择');
+  await healthButton('排除 T恤').click();
+  assert.deepEqual(await visibleSpus(filteredHealth), ['SPU 602','SPU 604']);
+  assert.equal(await healthButton('取消排除 T恤').count(),1);
+  await healthButton('全部类目（4）').click();
+  result.checks.push('空选切排除、批量反转与从仅看直接排除另一类');
   await healthCategoryFilters.getByRole('button',{name:'T恤（2）',exact:true}).click();
   await filteredHealth.getByRole('button',{name:'全选当前筛选（2）',exact:true}).click();
   await excludeHealth.click();
@@ -293,11 +325,11 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,inventoryMonitoring,health:{i
   await reasonFilters.getByRole('button',{name:'有活动无加速器（3）',exact:true}).click();
   assert.deepEqual(await visibleSpus(filteredHealth),['SPU 602']);
   await filteredHealth.getByRole('button',{name:'一键去开流量加速器（1）',exact:true}).waitFor();
-  await excludeHealth.click();
+  await healthButton('仅看所选').click();
   assert.deepEqual(await visibleSpus(filteredHealth),['SPU 601','SPU 603']);
   result.checks.push('排除 T 恤后保留地垫和毛毯、清空勾选，叠加原因后只保留符合的地垫');
   assert.deepEqual(await categoryButtons(healthCategoryFilters),['全部类目（3）','T恤（2）','地垫（1）']);
-  await healthCategoryFilters.getByRole('button',{name:'T恤（2）',exact:true}).click();
+  assert.equal(await healthButton('T恤（2）').getAttribute('aria-pressed'),'true');
   assert.deepEqual(await visibleSpus(filteredHealth),['SPU 601','SPU 603']);
   assert.equal(await filteredHealth.getByText('类目：T恤',{exact:false}).count(),2);
   assert(await filteredHealth.getByRole('button',{name:'全选当前筛选（2）',exact:true}).isVisible());
@@ -322,7 +354,7 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,inventoryMonitoring,health:{i
   await search.press('Enter');
   await filteredHealth.locator('article[data-guide-highlight]').filter({hasText:'SPU 604'}).waitFor();
   assert.equal(await reasonFilters.getByRole('button',{pressed:true}).innerText(),'全部（4）');
-  assert.equal(await healthCategoryFilters.getByRole('button',{pressed:true}).innerText(),'全部类目（4）');
+  assert.equal(await healthCategoryFilters.getByRole('button',{name:/^全部类目/,pressed:true}).innerText(),'全部类目（4）');
   result.checks.push('健康原因与类目联动，玉兔可恢复两项筛选以定位隐藏商品');
 
   trafficPanel=page.locator('#patrol-traffic');
@@ -332,8 +364,16 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,inventoryMonitoring,health:{i
   assert.deepEqual(await visibleSpus(trafficPanel),['SPU 802']);
   assert(await trafficPanel.getByText('类目：'+longCategory,{exact:false}).isVisible());
   await trafficCategoryFilters.getByRole('button',{name:'未分类（1）',exact:true}).click();
+  assert.deepEqual(await visibleSpus(trafficPanel),['SPU 802','SPU 803']);
+  const desktop = page.viewportSize();
+  await page.setViewportSize({width:375,height:820});
+  await trafficCategoryFilters.screenshot({path:path.join(evidence,'patrol-included-375.png')});
+  assert(await trafficCategoryFilters.evaluate(group => group.scrollWidth <= group.clientWidth &&
+    group.getBoundingClientRect().right <= innerWidth && document.documentElement.scrollWidth <= innerWidth));
+  await page.setViewportSize(desktop);
+  await trafficCategoryFilters.getByRole('button',{name:longCategory+'（1）',exact:true}).click();
   assert.deepEqual(await visibleSpus(trafficPanel),['SPU 803']);
-  await trafficPanel.getByRole('button',{name:'排除流量待关注类目'}).click();
+  await trafficCategoryFilters.getByRole('button',{name:'排除所选'}).click();
   assert.deepEqual(await visibleSpus(trafficPanel),['SPU 801','SPU 802']);
   await trafficCategoryFilters.getByRole('button',{name:'全部类目（3）'}).click();
   assert.deepEqual(await visibleSpus(trafficPanel),['SPU 801','SPU 802','SPU 803']);
@@ -406,7 +446,7 @@ const snapshot=mall=>({mallId:mall,generatedAt:now,inventoryMonitoring,health:{i
   assert((await section('商品流量待关注 · 待处理 1').innerText()).includes('爆品 · 疑似调价单'));
   result.checks.push('爆品高危预警置顶展示、库存总览卡突出爆品活动库存不足且提供查看全程追踪入口');
   const filterLayoutFits=()=>page.locator('#patrol-health,#patrol-traffic,#patrol-strategy,#patrol-inventory').evaluateAll(panels=>
-   panels.every(panel=>panel.scrollWidth<=panel.clientWidth&&Array.from(panel.querySelectorAll('.patrol-filters'))
+   panels.every(panel=>panel.scrollWidth<=panel.clientWidth&&Array.from(panel.querySelectorAll('.patrol-filters,.patrol-category-filter,.category-choices'))
     .every(group=>group.scrollWidth<=group.clientWidth)));
   assert(await filterLayoutFits(),'desktop patrol filter rows fit within their panels');
   await page.setViewportSize({width:375,height:820});

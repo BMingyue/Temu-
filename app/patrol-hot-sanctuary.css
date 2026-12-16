@@ -173,12 +173,12 @@
   animation: sanctuary-float var(--flight) ease-in-out infinite;
 }
 [data-tier="phoenix"] .sanctuary-art:not([data-cinema]) { aspect-ratio: 280 / 220; height: 112%; }
-[data-tier="crane"] .sanctuary-art { aspect-ratio: 280 / 210; height: 110%; }
+[data-tier="crane"] .sanctuary-art:not([data-cinema]) { aspect-ratio: 280 / 210; height: 110%; }
 [data-trend="declining"] .sanctuary-art:not([data-cinema]) {
   animation: sanctuary-sink var(--flight) ease-in-out infinite;
   transform: translateY(4%) rotate(6deg);
 }
-.sanctuary-art img, .sanctuary-art canvas, .sanctuary-spiral {
+.sanctuary-art img, .sanctuary-art canvas {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -242,36 +242,11 @@
   transform: rotate(calc(-13deg * var(--direction, 1))) scale(.9);
   animation-name: sanctuary-fold;
 }
-[data-tier="crane"][data-trend="surging"] .sanctuary-art {
-  perspective: 520px;
-  height: 100%;
-}
-.sanctuary-spiral {
-  transform-style: preserve-3d;
-  animation: sanctuary-climb 6.8s linear infinite;
-}
-.sanctuary-spiral img { transform: rotateX(12deg); }
-.sanctuary-spiral :is(.sanctuary-crane-wing-top, .sanctuary-crane-wing-bottom) {
-  animation: sanctuary-gather 1.7s ease-in-out infinite;
-}
 .sanctuary-seat * { animation-delay: var(--phase); }
 .sanctuary-seat:not([data-live]) * { animation-play-state: paused !important; }
 
 @keyframes sanctuary-float {
   50% { transform: translate(2%, -3%) rotate(-3deg); }
-}
-@keyframes sanctuary-climb {
-  0% { transform: translate3d(-5%, 10%, -24px) rotateY(0deg) rotate(-9deg); }
-  20% { transform: translate3d(6%, 4%, 16px) rotateY(65deg) rotate(-15deg); }
-  30% { transform: translate3d(8%, 0, 10px) rotateY(119deg) rotate(-13deg); }
-  50% { transform: translate3d(0, -6%, -18px) rotateY(180deg) rotate(-9deg); }
-  70% { transform: translate3d(-7%, -10%, 0) rotateY(245deg) rotate(-13deg); }
-  80% { transform: translate3d(-9%, -6%, 10px) rotateY(299deg) rotate(-5deg); }
-  100% { transform: translate3d(-5%, 10%, -24px) rotateY(360deg) rotate(-9deg); }
-}
-@keyframes sanctuary-gather {
-  0%, 100% { transform: rotateX(24deg) rotate(calc(-6deg * var(--direction, 1))) scaleY(.92); }
-  52% { transform: rotateX(48deg) rotate(calc(-16deg * var(--direction, 1))) scaleY(.82); }
 }
 @keyframes sanctuary-sink {
   50% { transform: translate(-2%, 7%) rotate(9deg); }

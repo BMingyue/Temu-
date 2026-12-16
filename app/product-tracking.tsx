@@ -3,7 +3,7 @@
 import {batchSearchHint, batchSearchPlaceholder, handleBatchSearchPaste, matchesBatchSearch, parseBatchSearchQuery, skuSearchFields} from './batch-search';
 import {useCallback, useEffect, useMemo, useRef, useState, type FormEvent} from 'react';
 import {Button} from '@/components/ui/button';
-import {allCategories, CategorySelect, matchesCategory} from './category-filter';
+import {CategorySelect, matchesCategory, useCategoryFilter} from './category-filter';
 import {BatchSelectionTools, useBatchSelection} from './batch-selection';
 import CollectorProgress, {collectionPercent, FullCollectionButton, isCollecting, useCollectorControl, wakeCollector} from './collector-progress';
 import {MingyueNumber, MingyueSkeleton, mingyueToast} from './mingyue-motion';
@@ -323,11 +323,11 @@ function TrackingList({overview, pending, onDates, open, onMark}: {
 }) {
   const [view, setView] = useState<keyof typeof views>('all');
   const [stage, setStage] = useState('');
-  const [category, setCategory] = useState(allCategories);
   const [lowOnly, setLowOnly] = useState(false);
   const [sort, setSort] = useState<keyof typeof sortOptions>('orders');
   const [search, setSearch] = useState('');
   const categories = useMemo(() => [...new Set(overview.products.map(categoryOf))].sort((a, b) => a.localeCompare(b, 'zh')), [overview.products]);
+  const [category, setCategory] = useCategoryFilter(categories);
   const query = useMemo(() => parseBatchSearchQuery(search), [search]);
   const rows = useMemo(() => {
     return overview.products.filter(p => {
@@ -365,10 +365,8 @@ function TrackingList({overview, pending, onDates, open, onMark}: {
     <div className="tracking-filters">
       <label>生命周期<select value={stage} onChange={e => setStage(e.target.value)}><option value="">全部阶段</option>
         {Object.entries(stages).map(([key, label]) => <option value={key} key={key}>{label}</option>)}</select></label>
-      <CategorySelect label="单品类目" filter={category} onChange={setCategory}>
-        <option value="">全部类目</option>
-        {categories.map(label => <option key={label}>{label}</option>)}
-      </CategorySelect>
+      <CategorySelect label="单品类目" filter={category} onChange={setCategory} allLabel="全部类目"
+        options={categories.map(label => ({value: label, label}))}/>
       <label className="tracking-search">搜索<input type="search" value={search} onChange={e => setSearch(e.target.value)} placeholder={batchSearchPlaceholder} onPaste={event => handleBatchSearchPaste(event, search, setSearch)}/></label>{batchSearchHint(query) && <small className="panelnote" role="status">{batchSearchHint(query)}</small>}
       <Button size="sm" variant={lowOnly ? 'default' : 'outline'} aria-pressed={lowOnly} onClick={() => setLowOnly(!lowOnly)}>仅看低库存（&lt; {overview.settings.low_stock_threshold}）</Button>
     </div>

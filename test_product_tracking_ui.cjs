@@ -20,7 +20,7 @@ const products = Array.from({length: 22}, (_, i) => {
   const hasLowActivityStock = i === 1 || i === 2;
   const skcId = String(6201 + i);
   return {spuId: String(5101 + i), skcIds: [skcId], skuIds: [String(17001 + i)], skuCodes: ['SKU-MY-' + (17001 + i)],
-    title: '测试单品 ' + (i + 1), categoryName: i === 1 ? '毛毯' : '地垫',
+    title: '测试单品 ' + (i + 1), categoryName: i === 1 ? '毛毯' : i === 3 ? 'T恤' : '地垫',
     images: [], skus: [{...sku, skcId}], skuCount: 1, activityNames: [], accelerators: [], saleStatusLabel: '在售',
     siteJoinDate: day(i < 2 ? -10 : -50), productAgeDate: day(i < 2 ? -10 : -50), productAgeSource: 'site_join', productAgeDays: i < 2 ? 10 : 50,
     stockThreshold: 10, minAvailableStock: hasLowStock ? 0 : 15, hasLowStock, hasLowActivityStock,
@@ -615,6 +615,31 @@ async function run() {
     assert.equal(await tracking.locator('.tracking-row').count(), 2);
     await button(tracking, '全部单品').click();
     assert.equal(await tracking.locator('.tracking-row').count(), 22);
+    const category = tracking.getByLabel('单品类目筛选', {exact:true});
+    const categoryGroup = tracking.getByRole('group', {name:'单品类目条件'});
+    const visibleIds = () => tracking.locator('.tracking-row').evaluateAll(rows => rows.map(row => row.dataset.spu).sort());
+    await category.selectOption('毛毯');
+    await category.selectOption('T恤');
+    assert.deepEqual(await visibleIds(), ['5102','5104']);
+    await button(categoryGroup, '排除单品类目').click();
+    const otherIds = products.map(item => item.spuId).filter(id => !['5102','5104'].includes(id)).sort();
+    assert.deepEqual(await visibleIds(), otherIds);
+    const desktopSize = page.viewportSize();
+    await page.setViewportSize({width:375,height:850});
+    assert(await categoryGroup.evaluate(group => group.scrollWidth <= group.clientWidth &&
+      group.getBoundingClientRect().right <= innerWidth && document.documentElement.scrollWidth <= innerWidth));
+    if (evidence) await categoryGroup.screenshot({path:join(evidence,'tracking-category-375.png')});
+    await page.setViewportSize(desktopSize);
+    await button(categoryGroup, '移除 毛毯').click();
+    assert.equal((await visibleIds()).length, 21);
+    await category.selectOption('T恤');
+    assert.equal((await visibleIds()).length, 22);
+    await button(categoryGroup, '排除单品类目').click();
+    await category.selectOption('地垫');
+    assert.deepEqual(await visibleIds(), ['5102','5104']);
+    await button(categoryGroup, '清空').click();
+    assert.equal((await visibleIds()).length, 22);
+    console.log('通过：追踪类目多选、反转、移除、先排除后选择、清空及 375px 布局。');
     await tracking.getByRole('searchbox').fill('6202');
     assert.equal(await tracking.locator('.tracking-row').count(), 1);
     await tracking.getByRole('searchbox').fill('17001 SKU-MY-17004');
@@ -860,7 +885,12 @@ async function run() {
     await button(stockType, /店铺可售库存/).click();
     assert.equal(await stock.locator('article').count(), 1);
     await button(stockType, /活动剩余库存/).click();
-    await button(stockCategory, /毛毯/).click();
+    await button(stockCategory, '排除 地垫').click();
+    assert.equal(await hotStock.count(), 0);
+    await button(stockCategory, '排除 毛毯').click();
+    assert.equal(await stock.locator('article').count(), 0);
+    await button(stockCategory, '全部类目（2）').click();
+    await button(stockCategory, '毛毯（1）').click();
     assert.equal(await hotStock.count(), 0);
     await page.keyboard.press('Control+k');
     const guide = page.getByRole('dialog', {name: /青瓷玉兔向导/});

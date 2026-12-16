@@ -178,42 +178,17 @@ function paintPhoenix(context: CanvasRenderingContext2D, time: number, fading: b
   }
 }
 
-function paintCrane(context: CanvasRenderingContext2D, time: number, rising: boolean) {
-  if (rising) {
-    // Keep the helix facing the viewer even as the bird turns edge-on.
-    const wind = context.createLinearGradient(38, 0, 282, 0);
-    wind.addColorStop(0, '#46aaad');
-    wind.addColorStop(.42, '#fffef5');
-    wind.addColorStop(.74, '#f6cb72');
-    wind.addColorStop(1, '#5ab7b4');
-    context.strokeStyle = wind;
-    context.lineCap = 'round';
-    for (let index = 0; index < 4; index++) {
-      const phase = (time / 3.6 + index / 4) % 1;
-      const y = 274 - phase * 296;
-      const radius = 132 - phase * 48;
-      context.globalAlpha = Math.sin(phase * Math.PI) * .87;
-      for (const offset of [0, 6]) {
-        context.lineWidth = offset ? 1 : 3;
-        context.beginPath();
-        context.moveTo(123, y + 38 + offset);
-        context.bezierCurveTo(160 - radius * 1.7, y + 55, 160 - radius, y + 10, 160, y + offset);
-        context.bezierCurveTo(160 + radius, y - 10, 160 + radius * 1.7, y - 55, 197, y - 38 - offset);
-        context.stroke();
-      }
-    }
-  }
+function paintCrane(context: CanvasRenderingContext2D, time: number) {
   for (let index = 0; index < 18; index++) {
     const phase = (time / (3.2 + index % 4 * .47) + index * .618) % 1;
     const angle = phase * Math.PI * 2 + index * 2.4;
     const side = index % 2 ? 1 : -1;
-    const x = rising ? 160 + Math.sin(angle) * (143 - phase * 50)
-      : 160 + side * (58 + phase * 58) + 19 * Math.sin(angle);
-    const y = rising ? 248 * (1 - phase) : 75 + phase * 175;
+    const x = 160 + side * (58 + phase * 58) + 19 * Math.sin(angle);
+    const y = 75 + phase * 175;
     context.globalAlpha = Math.sin(Math.PI * phase) * .94;
-    context.fillStyle = rising ? ['#fffef6', '#dfa952', '#55aeaf'][index % 3] : '#c2d6e2';
+    context.fillStyle = '#c2d6e2';
     context.beginPath();
-    context.ellipse(x, y, 2, !rising && index < 7 ? 13 : 5, angle, 0, Math.PI * 2);
+    context.ellipse(x, y, 2, index < 7 ? 13 : 5, angle, 0, Math.PI * 2);
     context.fill();
   }
 }
@@ -221,7 +196,7 @@ function paintCrane(context: CanvasRenderingContext2D, time: number, rising: boo
 function paintParticles(context: CanvasRenderingContext2D, seat: Seat, time: number) {
   context.clearRect(0, 0, context.canvas.width, context.canvas.height);
   if (seat.tier === 'phoenix') paintPhoenix(context, time, seat.trend === 'declining');
-  if (seat.tier === 'crane') paintCrane(context, time, seat.trend === 'surging');
+  if (seat.tier === 'crane') paintCrane(context, time);
 }
 
 function setLive(card: HTMLButtonElement, live: boolean) {
@@ -301,8 +276,8 @@ function useStageMotion(seats: Seat[], active: boolean) {
 
 function BeastScene({seat}: {seat: Seat}) {
   const {tier, trend} = seat;
-  const cinema = tier === 'dragon' || (tier === 'phoenix' && trend === 'surging');
-  const climbing = tier === 'crane' && trend === 'surging';
+  const cinema = tier === 'dragon' || (tier === 'phoenix' && trend === 'surging')
+    || (tier === 'crane' && trend === 'surging');
   const layers = !cinema && beasts[tier].layers.map(layer => <img key={layer} src={asset(tier + '-' + layer)}
     className={'sanctuary-' + tier + '-' + layer} alt="" draggable={false} loading="lazy" />);
   return <span className="sanctuary-sky" aria-hidden="true">
@@ -315,8 +290,8 @@ function BeastScene({seat}: {seat: Seat}) {
     <span className="sanctuary-art" data-cinema={cinema || undefined}>
       {cinema ? <img className="sanctuary-cinema" src={asset(tier + '-' + trend + '-poster')}
         alt="" draggable={false} /> : <>
-        {climbing ? <span className="sanctuary-spiral">{layers}</span> : layers}
-        {(tier === 'phoenix' || trend !== 'steady') && <canvas width={320} height={248} />}
+        {layers}
+        {(tier === 'phoenix' || trend === 'declining') && <canvas width={320} height={248} />}
       </>}
     </span>
   </span>;

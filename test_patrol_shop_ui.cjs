@@ -87,7 +87,13 @@ async function checkLongTermBoost(page, refresh, applyPreset, shot) {
   assert.equal(await cards.count(), 1);
   await scope.getByRole('button', {name:/无活动已豁免/}).click();
   assert.equal(await cards.count(), 20);
-  await section.getByRole('button', {name:/地垫/}).click();
+  const categories = section.getByRole('group', {name:'流量长期加速中类目筛选'});
+  await categories.getByRole('button', {name:'排除 地垫'}).click();
+  assert.equal(await cards.count(), 19);
+  await categories.getByRole('button', {name:'排除 毛毯'}).click();
+  assert.equal(await cards.count(), 0);
+  await categories.getByRole('button', {name:'全部类目（20）'}).click();
+  await categories.getByRole('button', {name:'地垫（1）'}).click();
   assert.equal(await cards.count(), 1);
   await cards.getByRole('button', {name:'查看全程追踪'}).waitFor();
   for (const selector of ['.product-thumb-preview-btn', '.panelnote .product-title-preview-btn']) {
@@ -265,13 +271,17 @@ async function checkSanctuary(page, applyPreset, shot, refresh) {
     ['phoenix', 'surging'], ['phoenix', 'steady'], ['phoenix', 'declining'],
     ['crane', 'surging'], ['crane', 'declining'], ['crane', 'steady'],
   ]);
-  assert.deepEqual(await page.evaluate(() => window.initialPosters), [true, true, true, true]);
+  assert.deepEqual(await page.evaluate(() => window.initialPosters), [true, true, true, true, true]);
   assert.equal(await page.locator('.sanctuary-call').count(), 0);
   assert.deepEqual(await stage.locator('.sanctuary-badge').evaluateAll(nodes => nodes.slice(0, 3).map(node => node.title)),
     ['龙啸金霖', '御风盘游', '断鳞浴血']);
   assert.match(await seats.nth(1).innerText(), /稳态 · 7日 486 单/);
   assert.match(await seats.nth(2).innerText(), /峰值 128 单/);
   assert.match(await seats.nth(5).innerText(), /36% 落羽折翼/);
+  assert.match(await seats.nth(6).innerText(), /青云直上/);
+  for (const index of [7, 8]) {
+    assert.equal(await seats.nth(index).locator('.sanctuary-art:not([data-cinema]) img').count(), 3);
+  }
   assert.match(await seats.nth(8).innerText(), /稳态 · 7日 72 单/);
   await seats.nth(9).scrollIntoViewIfNeeded();
   await seats.nth(9).locator('.sanctuary-name img[hidden]').waitFor({state: 'attached'});
@@ -293,7 +303,12 @@ async function checkSanctuary(page, applyPreset, shot, refresh) {
   await page.waitForFunction(() => document.querySelectorAll('.sanctuary-seat[data-live]').length === 8);
   await stage.evaluate(node => Promise.all([...node.querySelectorAll('img')].map(image => image.decode())));
   const files = fs.readdirSync('public/assets/mingyue/sanctuary').filter(name => name.endsWith('.webp'));
-  assert.equal(files.length, 23);
+  assert.equal(files.length, 25);
+  for (const name of files.filter(name => /-(anim|poster)\.webp$/.test(name))) {
+    const webp = fs.readFileSync(path.join('public/assets/mingyue/sanctuary', name));
+    const animated = webp.toString('ascii', 12, 16) === 'VP8X' && Boolean(webp[20] & 0x02);
+    assert.equal(animated, name.endsWith('-anim.webp'), name);
+  }
   const decoded = await page.evaluate(async names => Promise.all(names.map(async name => {
     const image = new Image();
     image.src = '/assets/mingyue/sanctuary/' + name;
@@ -303,7 +318,7 @@ async function checkSanctuary(page, applyPreset, shot, refresh) {
   assert(decoded.every(Boolean));
   const layout = async () => {
     const cinema = stage.locator('.sanctuary-art[data-cinema="true"]');
-    assert.equal(await cinema.count(), 4);
+    assert.equal(await cinema.count(), 5);
     assert(await cinema.evaluateAll(boards => boards.every(board => {
       const image = board.querySelector('img.sanctuary-cinema');
       if (!image || board.childElementCount !== 1) return false;
@@ -343,14 +358,14 @@ async function checkSanctuary(page, applyPreset, shot, refresh) {
     await layout();
     if (preset === 'celadon-soft') await shot('sanctuary-375');
   }
-  result.checks.push('23 张 WebP 解码成功，四主题桌面及 375px 瑞兽台无溢出、无毛玻璃');
+  result.checks.push('25 张 WebP 解码成功，四主题桌面及 375px 瑞兽台无溢出、无毛玻璃');
 
   await page.setViewportSize({width: 1540, height: 1040});
   await applyPreset('celadon-soft');
   await position();
   const canvases = stage.locator('.sanctuary-art canvas');
   assert.deepEqual(await canvases.evaluateAll(nodes => nodes.map(node => node.closest('button').dataset.spu)),
-    ['905', '906', '907', '908']);
+    ['905', '906', '908']);
   const frames = () => canvases.evaluateAll(nodes => nodes.map(node => node.toDataURL()));
   const assertMotion = async running => {
     await page.waitForFunction(live => document.querySelectorAll('.sanctuary-seat[data-live]').length === (live ? 8 : 0), running);
@@ -362,12 +377,12 @@ async function checkSanctuary(page, applyPreset, shot, refresh) {
       await image.decode();
       return new URL(image.currentSrc).pathname;
     })));
-    const names = ['dragon-surging', 'dragon-steady', 'dragon-declining', 'phoenix-surging'];
+    const names = ['dragon-surging', 'dragon-steady', 'dragon-declining', 'phoenix-surging', 'crane-surging'];
     assert.deepEqual(sources, names.map(name => '/assets/mingyue/sanctuary/' + name + (running ? '-anim' : '-poster') + '.webp'));
     const before = await frames();
     await page.clock.runFor(190);
     const after = await frames();
-    assert.equal(after.length, 4);
+    assert.equal(after.length, 3);
     after.forEach((frame, index) => assert.equal(frame !== before[index], running, '画布 ' + index));
   };
   await assertMotion(true);
@@ -400,7 +415,7 @@ async function checkSanctuary(page, applyPreset, shot, refresh) {
   await position();
   await page.waitForFunction(() => document.querySelector('.sanctuary-seat[data-live]'));
   await assertMotion(true);
-  result.checks.push('四组动图首帧海报、可见播放与四个画布启停');
+  result.checks.push('五组动图首帧海报、可见播放与三个画布启停');
   result.checks.push('减弱动效、后台和滚出停帧，后台不轮询，恢复后使用版本标记并保留 204 画面');
 
   const dialog = page.getByRole('dialog', {name: '单品全程监控'});
@@ -439,11 +454,11 @@ async function checkSanctuary(page, applyPreset, shot, refresh) {
     if (canvas.isConnected) throw Error('画布未卸载');
     return canvas.toDataURL();
   }));
-  assert(await page.evaluate(() => window.detachedCinema.length === 4 &&
+  assert(await page.evaluate(() => window.detachedCinema.length === 5 &&
     window.detachedCinema.every(image => !image.isConnected && image.src.endsWith('-poster.webp'))));
   const stopped = await detachedFrame();
   await page.clock.runFor(200);
-  assert.equal(stopped.length, 4);
+  assert.equal(stopped.length, 3);
   assert.deepEqual(await detachedFrame(), stopped);
   result.checks.push('键鼠原地弹出单品全程监控，保存标记立即刷新一次，跳转单品追踪定位原 SPU 并停帧');
 }
@@ -842,7 +857,7 @@ async function checkSanctuary(page, applyPreset, shot, refresh) {
   const located=page.locator('#patrol-traffic [data-guide-highlight]').filter({hasText:'SPU 11100000003'});
   await located.waitFor();
   assert.equal(await located.evaluate(el=>el===document.activeElement),true);
-  assert.equal(await trafficFilters.getByRole('button',{pressed:true}).innerText(),'全部类目（2）');
+  assert.equal(await trafficFilters.getByRole('button',{name:/^全部类目/,pressed:true}).innerText(),'全部类目（2）');
   await located.waitFor({state:'detached'});
   await chooseGuide('订单',/^取消订单/);
   await panel.locator('[data-guide-highlight]').filter({hasText:'取消订单'}).waitFor();

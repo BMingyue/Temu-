@@ -8,7 +8,7 @@ import {Button} from '@/components/ui/button';
 import {useWorkbenchMode} from './workbench-mode';
 import {useMingyueDialog} from './mingyue-rabbit';
 
-import {allCategories, chooseCategory, ExcludeCategory, matchesCategory, type CategoryFilter} from './category-filter';
+import {allCategories, matchesCategory, PatrolCategoryFilters, useCategoryFilter} from './category-filter';
 import {batchCellText,type BatchColumn,type BatchSelection,BatchSelectionTools,useBatchSelection} from './batch-selection';
 import {MingyueNumber, MingyueSkeleton, mingyueToast} from './mingyue-motion';
 import {openProductImagePreview, ProductTitlePreview, sanitizeImageList} from './product-image-preview';
@@ -194,25 +194,11 @@ function PatrolFilters({label, value, options, onChange}: {
   </div>;
 }
 
-function filterAlertCategories<T extends Alert>(items: T[], filter: CategoryFilter) {
+function useAlertCategories<T extends Alert>(items: T[]) {
   const options = categoryFilterOptions(items);
-  const active = options.some(option => option.value === filter.value) ? filter : allCategories;
-  const rows = active.value ? items.filter(item => matchesCategory(active, alertCategory(item) || '未分类')) : items;
-  return {options, active, rows};
-}
-
-function PatrolCategoryFilters({label, filter, options, onChange}: {
-  label: string;
-  filter: CategoryFilter;
-  options: ReturnType<typeof categoryFilterOptions>;
-  onChange: (next: CategoryFilter) => void;
-}) {
-  if (!options.length) return null;
-  return <div className="patrol-category-filter" data-excluding={filter.exclude}>
-    <PatrolFilters label={label + '类目筛选'} value={filter.value} options={options}
-      onChange={value => onChange(chooseCategory(filter, value))}/>
-    <ExcludeCategory label={label + '类目'} filter={filter} onChange={onChange}/>
-  </div>;
+  const [active, setCategory] = useCategoryFilter(options.map(option => option.value));
+  const rows = active.values.length ? items.filter(item => matchesCategory(active, alertCategory(item) || '未分类')) : items;
+  return {options, active, rows, setCategory};
 }
 
 function exportPatrolCsv<T>(items: T[], columns: BatchColumn<T>[], filename: string) {
@@ -249,10 +235,9 @@ function LongTermBoostSection({monitoring, renderRows}: {
 }) {
   const [expanded, setExpanded] = useState(false);
   const [scope, setScope] = useState('');
-  const [category, setCategory] = useState(allCategories);
   const {items, totalCount, exemptedNoActivityCount, withActivityCount} = monitoring;
   const scoped = scope ? items.filter(item => item.exemptScope === scope) : items;
-  const {options, active:activeCategory, rows:filtered} = filterAlertCategories(scoped, category);
+  const {options, active:activeCategory, rows:filtered, setCategory} = useAlertCategories(scoped);
   const batch = useBatchSelection<Alert>(filtered, JSON.stringify([scope, activeCategory]), item => item.alertKey);
   const label = '流量长期加速中';
   return <section className="panel patrol-list" id="patrol-long-term-boost" aria-labelledby="patrol-long-term-title">
@@ -267,10 +252,7 @@ function LongTermBoostSection({monitoring, renderRows}: {
       </button>
     </div>
     {expanded && <div id="patrol-long-term-details">
-      <PatrolFilters label={label + '状态筛选'} value={scope} onChange={value => {
-        setScope(value);
-        setCategory(allCategories);
-      }} options={[
+      <PatrolFilters label={label + '状态筛选'} value={scope} onChange={setScope} options={[
         {value:'', label:'全部', count:totalCount},
         {value:'no_activity', label:'无活动已豁免', count:exemptedNoActivityCount},
         {value:'enrolled', label:'已报活动', count:withActivityCount},
@@ -376,12 +358,8 @@ export default function Patrol({
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [expanded, setExpanded] = useState<Partial<Record<PatrolDetail, boolean>>>({});
   const [healthReason, setHealthReason] = useState('');
-  const [healthCategory, setHealthCategory] = useState(allCategories);
-  const [trafficCategory, setTrafficCategory] = useState(allCategories);
   const [strategyCategory, setStrategyCategory] = useState('');
-  const [strategyProductCategory, setStrategyProductCategory] = useState(allCategories);
   const [inventoryType, setInventoryType] = useState('');
-  const [inventoryCategory, setInventoryCategory] = useState(allCategories);
   const [status, setStatus] = useState('');
   const [dismissal, setDismissal] = useState<{key: string; at: number} | null>(null);
   const [collectionBusy, setCollectionBusy] = useState(false);
@@ -653,11 +631,11 @@ export default function Patrol({
   healthItems.forEach(item => item.reasons.forEach(reason => reasonCounts.set(reason, (reasonCounts.get(reason) || 0) + 1)));
   const activeHealthReason = reasonCounts.size > 1 && reasonCounts.has(healthReason) ? healthReason : '';
   const reasonFilteredHealth = activeHealthReason ? healthItems.filter(item => item.reasons.includes(activeHealthReason)) : healthItems;
-  const {options:healthCategoryOptions, active:activeHealthCategory, rows:filteredHealth} =
-    filterAlertCategories(reasonFilteredHealth, healthCategory);
+  const {options:healthCategoryOptions, active:activeHealthCategory, rows:filteredHealth, setCategory:setHealthCategory} =
+    useAlertCategories(reasonFilteredHealth);
   const trafficItems = (current?.trafficAttention.items || []).filter(item => !item.cleared);
-  const {options:trafficCategoryOptions, active:activeTrafficCategory, rows:filteredTraffic} =
-    filterAlertCategories(trafficItems, trafficCategory);
+  const {options:trafficCategoryOptions, active:activeTrafficCategory, rows:filteredTraffic, setCategory:setTrafficCategory} =
+    useAlertCategories(trafficItems);
   const strategy = current?.strategyMonitoring;
   const strategyItems = (strategy?.items || []).filter(item => !item.cleared);
   const strategyCounts: Record<StrategyCategory, number> = {
@@ -666,8 +644,8 @@ export default function Patrol({
   };
   const reasonFilteredStrategy = strategyCategory
     ? strategyItems.filter(item => item.categories?.some(category => category === strategyCategory)) : strategyItems;
-  const {options:strategyCategoryOptions, active:activeStrategyProductCategory, rows:filteredStrategy} =
-    filterAlertCategories(reasonFilteredStrategy, strategyProductCategory);
+  const {options:strategyCategoryOptions, active:activeStrategyProductCategory, rows:filteredStrategy, setCategory:setStrategyProductCategory} =
+    useAlertCategories(reasonFilteredStrategy);
   const trafficCoverage = current?.trafficAttention.coverage;
   const trafficComplete = !!trafficCoverage && trafficCoverage.fresh === trafficCoverage.total && trafficCoverage.unknown === 0 && trafficCoverage.stale === 0;
   const healthBatch = useBatchSelection(filteredHealth, JSON.stringify([preferredMall, 'health', activeHealthReason, activeHealthCategory]), item => item.alertKey);
@@ -681,8 +659,8 @@ export default function Patrol({
   const threshold = inventory?.items?.[0]?.stockThreshold;
   const stockLimit = threshold == null ? '低于本店阈值' : '< ' + threshold;
   const inventoryByType = inventoryItems.filter(item => matchesInventoryType(item, inventoryType));
-  const {options:inventoryCategoryOptions, active:activeInventoryCategory, rows:filteredInventory} =
-    filterAlertCategories(inventoryByType, inventoryCategory);
+  const {options:inventoryCategoryOptions, active:activeInventoryCategory, rows:filteredInventory, setCategory:setInventoryCategory} =
+    useAlertCategories(inventoryByType);
   const inventoryBatch = useBatchSelection(filteredInventory, JSON.stringify([preferredMall, 'inventory', inventoryType, activeInventoryCategory]), item => item.alertKey);
 
   async function updateNotifySettings(patch: Record<string, unknown>) {
