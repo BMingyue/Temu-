@@ -161,6 +161,16 @@ function background(options={}) {
   };
 }
 
+test('the global handoff requires a US product helper, same seller identity and a unique site rail',()=>{
+  const url=FLOW_URL+'?wb_product_status=owned';
+  const h=page({url,activeUS:true});
+  assert.equal(h.context.wbTemuGlobalFlowControl(MALL),true);
+  assert.equal(h.us.clicks,0);
+  for(const options of [{url:FLOW_URL},{url,cookie:''},{url,cookie:'mallid=456'},{url,noBar:true},{url,activeGlobal:true}]){
+    assert.equal(page(options).context.wbTemuGlobalFlowControl(MALL),false);
+  }
+});
+
 test('automatic flow launches a private US helper from global goods, activities and flow pages',async()=>{
   for (const path of ['/goods/list','/activity/marketing-activity/log',FLOW_PATH]) {
     const h=background({sourceUrl:GLOBAL+path});

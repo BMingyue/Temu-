@@ -25,7 +25,7 @@
   }
   const initial=await waitInfo('等待商品分页加载');
   const total=initial.total,size=initial.pageSize,seen=new Set(),pages=[],items=[];let rowCount=0,previousPage='',lastIdentityError='';
-  const summary=complete=>({version:'2.0.0',started,finished:new Date().toISOString(),complete,total,scanned:seen.size,rowsRead:rowCount,uniqueSpu:new Set(items.map(item=>item.id)).size,matched:items.filter(item=>item.matched).length,pages,items});
+  const summary=complete=>({version:'2.0.1',started,finished:new Date().toISOString(),complete,total,scanned:seen.size,rowsRead:rowCount,uniqueSpu:new Set(items.map(item=>item.id)).size,matched:items.filter(item=>item.matched).length,pages,items});
   function validate(info){
    if(info.pageSize!==size)throw Error('运行中更改了每页条数，已停止；请在停止状态设置好后重新扫描');
    const completed=mutable?Number(options.completedCount?.()||0):0;

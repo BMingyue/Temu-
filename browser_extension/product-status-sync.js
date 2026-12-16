@@ -72,7 +72,8 @@ async function wbProductWait(tabId, expectedUrl, {
       if (redirect) {
         const now = Date.now();
         authDeadline ??= now + crossOriginGraceMs;
-        if (tab.status === "complete" && !tab.pendingUrl) completeAuthDeadline ??= now + 2500;
+        // A completed SSO document can still be waiting for the global catalog redirect.
+        if (requiresUs && tab.status === "complete" && !tab.pendingUrl) completeAuthDeadline ??= now + 2500;
         const remaining = Math.min(authDeadline,completeAuthDeadline ?? authDeadline) - now;
         if (remaining <= 0) throw redirect;
         await new Promise(resolve => setTimeout(resolve,Math.min(500,remaining)));
@@ -362,17 +363,30 @@ async function wbAcceleratorStatusTick(sourceTab, force=false, expectedMall="", 
       targets=await readTargets();
     } catch (targetError) {
       const reason=String(targetError?.message||targetError||"");
-      if (!force && reason.includes("超过12小时") && typeof wbProductStatusTick === "function") {
-        if (Date.now()<Number((await wbAutoRead()).productRetryAt||0)) {
+      if (reason.includes("超过12小时") && typeof wbProductStatusTick === "function") {
+        if(context.command?.kind==="full_sync" && (!context.command.stages?.length || context.command.stages.includes("products"))){
+          throw Error("本轮在售商品未能生成有效快照，加速器已停止，避免使用过期清单");
+        }
+        const previous=await wbAutoRead();
+        if ((!force || context.scheduled) && (!previous.productMallId || previous.productMallId===mall) &&
+            Date.now()<Number(previous.productRetryAt||0)) {
           throw Error("在售商品快照已过期，正在等待商品同步重试");
         }
-        await report("检测到商品快照已过期，正在先自动静默补采在售商品与活动…");
-        wbAutoRunning=false;
+        await report("商品快照已过期，正在先补采同店在售商品…");
+        // Use the same collection and cancellation signal. Do not start an unrelated activity scan.
+        const originalStage=context.stage;
+        context.stage="products";
+        if(standalone)wbAutoRunning=false;
         try {
-          const product=await wbProductStatusTick(sourceTab, true, mall, onProgress);
+          const product=await wbProductStatusTick(sourceTab,true,mall,onProgress,context);
           if(product?.authPaused||product?.error===WB_AUTH_REQUIRED)throw wbAuthError();
+          if(product?.error||product?.productError)throw Error(product.error||product.productError);
+          context.checkCancelled?.();
+        } finally {
+          if(standalone)wbAutoRunning=true;
+          context.stage=originalStage;
+          await wbReleaseStageWorker(context);
         }
-        finally { wbAutoRunning=true; }
         targets=await readTargets();
       } else {
         throw targetError;

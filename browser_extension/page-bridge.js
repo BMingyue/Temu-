@@ -701,7 +701,12 @@
     try{return decodeURIComponent(match?.[1]||"")}catch{return String(match?.[1]||"")}
   };
   const adsCurrentRegionText = () => [...document.querySelectorAll("button,[role='button'],header,nav,div,span")]
-    .filter(element=>element.offsetParent!==null)
+    .filter(element=>{
+      // Avoid forcing layout and reading innerText on the entire ad list for every report.
+      const text=element.textContent ?? element.innerText ?? "";
+      return text.length<120 && text.includes("当前区域") &&
+        (element.offsetParent!==null || element.getClientRects?.().length);
+    })
     .map(element=>String(element.innerText||element.textContent||"").replace(/\s+/g," ").trim())
     .filter(text=>/^当前区域\s*[:：]\s*\S/.test(text)&&text.length<80)
     .sort((left,right)=>left.length-right.length)[0]||"";

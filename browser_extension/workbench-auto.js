@@ -241,7 +241,9 @@ async function wbResolveCrossOriginAuth(error,sourceTab,mall){
   const latest=await chrome.tabs.get(current.id).catch(()=>null);
   if(identity?.success===true&&wbSameReadyTab(current,latest)){
    if(String(identity.current_mall_id)!==mall)return '当前商家后台已切换店铺，本轮同步已停止';
-   return `另一站点（${error.authOrigin}）会话尚未同步，请先在浏览器打开确认一次该站点页面；当前主站在线，已暂缓本项自动同步`;
+   const hint=error.authOrigin==='https://agentseller.temu.com'?
+    '请在美国站「商品流量」右上角切到「全球」，核对同店后重试':'请先在浏览器打开确认一次该站点页面';
+   return `另一站点（${error.authOrigin}）会话尚未同步，${hint}；当前主站在线，已暂缓本项自动同步`;
   }
  }
  if(!expired)return `另一站点（${error.authOrigin}）会话尚未同步，已暂缓本项采集；请确认该站点已登录`;
@@ -312,7 +314,7 @@ async function wbPrepareManualSourceTab(tab,force,state){
 }
 async function wbAutoCall(tabId,command,payload={}, {readyTimeout=10000}={}){
  const timeout=command==='ACTIVITIES'?1020000:['PRODUCTS','ADS_REPORTS','ORDERS','MONEY'].includes(command)?600000:
-  ['VERIFY_SELLER_SHOP','ADS_AUTH_STATUS'].includes(command)?15000:180000;
+  ['VERIFY_SELLER_SHOP','ADS_AUTH_STATUS','ADS_SELECT_US','ADS_SELECT_SHOP'].includes(command)?15000:180000;
  const ownership=wbLiveSilentTabs.get(tabId),track=ownership?.track;
  const suppressAuthTrip=ownership?.isolateAuth;
  let lastError;
@@ -357,7 +359,7 @@ async function wbAutoCall(tabId,command,payload={}, {readyTimeout=10000}={}){
    track?.checkCancelled();
    lastError=error;
    if(!suppressAuthTrip&&await wbPauseOnAuthError(error))throw wbAuthError(error.authUrl);
-   if(!wbTransientTabMessageError(error)||attempt===2)throw error;
+   if(command==='ADS_SELECT_US'||command==='ADS_SELECT_SHOP'||!wbTransientTabMessageError(error)||attempt===2)throw error;
    await wbTabMessageSleep(250*(attempt+1));
   }finally{
    clearTimeout(timer);
@@ -381,6 +383,115 @@ async function wbReleaseStageWorker(context) {
 }
 function wbScopeMismatch(error){
  return /mallid|店铺.*(?:不匹配|不一致|变化|切换)|(?:其他|另一)店铺|静默采集页面已变化/i.test(String(error?.message || error));
+}
+
+// Use the same site rail as the US seller's 商品流量 page, never an account
+// selection or consent control. A direct global login can target another store.
+async function wbCatalogViaUsSite(context,sourceTab,failure){
+ const worker=context.worker;
+ const globalOrigin='https://agentseller.temu.com';
+ const current=await chrome.tabs.get(worker.id);
+ const owned=tab=>tab && !tab.active && tab.windowId===worker.windowId &&
+  tab.cookieStoreId===worker.cookieStoreId && wbLiveSilentTabs.get(worker.id)?.mall===worker.mall;
+ if(!owned(current) || current.pendingUrl || current.url!==failure.authUrl ||
+    new URL(current.url).pathname!=='/auth/authentication' || failure.authOrigin!==globalOrigin)throw failure;
+ const path='/main/flux-analysis';
+ const usPage=new URL(path,WB_US_SELLER_ORIGIN);
+ usPage.searchParams.set(worker.param,worker.marker);
+ await context.checkCancelled?.();
+ await chrome.tabs.update(worker.id,{url:usPage.href,active:false});
+ await wbTabMessageSleep(500);
+ const verify=async tab=>{
+  const identity=await wbSellerIdentity(tab,{verifiedOnly:true});
+  if(!identity?.success || String(identity.current_mall_id)!==worker.mall){
+   if(identity?.scopeMismatch || identity?.success)throw Error('跨站恢复页面店铺不匹配，本批未保存');
+   throw failure;
+  }
+ };
+ let clicked=false;
+ for(let i=0;i<20;i++){
+  await context.checkCancelled?.();
+  const tab=await chrome.tabs.get(worker.id);
+  if(!owned(tab))throw failure;
+  if(tab.status==='complete' && !tab.pendingUrl && tab.url===usPage.href){
+   await verify(tab);
+   const source=await chrome.tabs.get(sourceTab.id);
+   if(!wbSameReadyTab(sourceTab,source))throw failure;
+   await verify(source);
+   await context.checkCancelled?.();
+   const [frame]=await chrome.scripting.executeScript({
+    target:{tabId:worker.id,frameIds:[0]},args:[usPage.href,worker.mall],
+    func:(expected,mall)=>location.href===expected && globalThis.wbTemuGlobalFlowControl?.(mall)===true
+   });
+   clicked=frame?.result===true;
+   break;
+  }
+  await wbTabMessageSleep(500);
+ }
+ if(!clicked)throw failure;
+ for(let i=0;i<30;i++){
+  await context.checkCancelled?.();
+  await wbTabMessageSleep(500);
+  const tab=await chrome.tabs.get(worker.id);
+  if(!owned(tab))throw failure;
+  const destination=new URL(tab.url);
+  if(destination.origin===globalOrigin && destination.pathname===path &&
+     tab.status==='complete' && !tab.pendingUrl){
+   await verify(tab);
+   if(!wbSameReadyTab(tab,await chrome.tabs.get(worker.id)))throw failure;
+   return;
+  }
+  if(tab.url!==usPage.href && (destination.origin!==globalOrigin ||
+     ![path,'/auth/authentication'].includes(destination.pathname)))throw failure;
+ }
+ throw failure;
+}
+
+// A passive visit to the normal catalog can complete the platform's own site handoff.
+// Keep it inside the existing helper. Never submit login forms or change the seller.
+async function wbRestoreCatalogSession(context, sourceTab, url, options, failure) {
+ const worker=context.worker;
+ const owner=wbLiveSilentTabs.get(worker.id);
+ if(!failure.crossOriginAuth || failure.authOrigin!==url.origin ||
+    url.origin!=='https://agentseller.temu.com' || options.sourceOrigin!==WB_US_SELLER_ORIGIN ||
+    worker.param!=='wb_product_status' || context.catalogVisitTried ||
+    owner?.sourceTabId!==sourceTab.id || owner.mall!==worker.mall)throw failure;
+ const initial=await chrome.tabs.get(worker.id);
+ if(initial.active || initial.pendingUrl || initial.status!=='complete')throw failure;
+ const current=await chrome.tabs.get(sourceTab.id);
+ if(!wbSameReadyTab(sourceTab,current))throw failure;
+ const verified=await wbSellerIdentity(current,{verifiedOnly:true});
+ if(!verified?.success || String(verified.current_mall_id)!==worker.mall)throw failure;
+ const helper=await chrome.tabs.get(worker.id);
+ if(helper.active || helper.pendingUrl || helper.status!=='complete' ||
+    helper.windowId!==worker.windowId || helper.cookieStoreId!==worker.cookieStoreId ||
+    helper.url!==failure.authUrl)throw failure;
+ const location=new URL(helper.url);
+ if(location.pathname!=='/auth/authentication' && helper.url!==url.href)throw failure;
+ context.catalogVisitTried=true;
+ await context.checkCancelled?.();
+ const catalog=new URL('/goods/list',url.origin);
+ await chrome.tabs.update(worker.id,{url:catalog.href,active:false});
+ await wbTabMessageSleep(500);
+ try{
+  await wbProductWait(worker.id,catalog.href,{...options,crossOriginGraceMs:3500});
+  const ready=await chrome.tabs.get(worker.id);
+  if(ready.active || ready.pendingUrl || new URL(ready.url).origin!==catalog.origin ||
+     new URL(ready.url).pathname!==catalog.pathname)throw failure;
+  const identity=await wbSellerIdentity(ready,{verifiedOnly:true});
+  if(!identity?.success || String(identity.current_mall_id)!==worker.mall){
+   if(identity?.scopeMismatch || identity?.success)throw Error('商品恢复页面店铺不匹配，本批未保存');
+   throw failure;
+  }
+  if(!wbSameReadyTab(ready,await chrome.tabs.get(worker.id)))throw failure;
+ }catch(error){
+  if(!error?.crossOriginAuth)throw error;
+  await wbCatalogViaUsSite(context,sourceTab,error);
+ }
+ await context.checkCancelled?.();
+ await chrome.tabs.update(worker.id,{url:url.href,active:false});
+ await wbTabMessageSleep(500);
+ await wbProductWait(worker.id,url.href,options);
 }
 
 async function wbStageWorker(context,origin,path,param,mall,sourceTab){
@@ -408,7 +519,29 @@ async function wbStageWorker(context,origin,path,param,mall,sourceTab){
   context.worker={id:created.id,origin,mall,param,marker,windowId:sourceTab.windowId,cookieStoreId:sourceTab.cookieStoreId};
   context.onWorkerTab?.(created.id);
   await context.checkCancelled?.();
-  await wbProductWait(created.id,url.href,{sourceOrigin,crossOriginGraceMs:8000,expectedMall:mall,checkCancelled:context.checkCancelled});
+  const options={sourceOrigin,crossOriginGraceMs:8000,expectedMall:mall,checkCancelled:context.checkCancelled};
+  try{
+   await wbProductWait(created.id,url.href,options);
+  }catch(error){
+   if(!error?.crossOriginAuth || param!=='wb_product_status')throw error;
+   await wbRestoreCatalogSession(context,sourceTab,url,options,error);
+  }
+  await context.checkCancelled?.();
+  if(param==='wb_product_status' && sourceOrigin!==origin){
+   // SSO can land on the correct listing after stripping the worker query string.
+   const landed=await chrome.tabs.get(created.id);
+   const finalUrl=new URL(landed.url);
+   if(finalUrl.origin===origin && finalUrl.pathname===path && !finalUrl.search &&
+      !landed.active && !landed.pendingUrl && landed.status==='complete'){
+    const proof=await wbSellerIdentity(landed,{verifiedOnly:true});
+    if(!proof?.success || String(proof.current_mall_id)!==mall)throw Error('商品同步页面店铺不匹配，本批未保存');
+    await context.checkCancelled?.();
+    if(!wbSameReadyTab(landed,await chrome.tabs.get(landed.id)))throw Error('商品同步页面已变化，本批未保存');
+    await chrome.tabs.update(created.id,{url:url.href,active:false});
+    await wbTabMessageSleep(500);
+    await wbProductWait(created.id,url.href,options);
+   }
+  }
   await context.checkCancelled?.();
   context.worker.ready=true;
  }
@@ -709,8 +842,9 @@ async function wbOrdersTick(sourceTab,force=false,expectedMall='',onProgress=asy
  });
 }
 
+const wbAdsTabMissing=error=>/no tab with id|invalid tab id/i.test(String(error?.message||error));
 const wbAdsScope=mall=>WB_ADS_ORIGIN+':'+mall;
-const wbAdsLoginMessage='商品推广后台尚未登录，请先在商家后台左侧点击一次「商品推广」后再采集';
+const wbAdsLoginMessage='商品推广后台尚未登录，请先在商家后台左侧点击一次「商品推广」，完成美国站登录或授权后重试商品推广';
 const wbAdsLoginError=error=>error?.authExpired===true||globalThis.wbIsAuthExpiredError?.(error)||
  /广告平台尚未登录|商品推广后台尚未登录/.test(String(error?.message||error));
 
@@ -825,31 +959,118 @@ async function wbAdsTick(tab,force=false,expectedMall="",onProgress=async()=>{},
    await wbReleaseStageWorker(context);
    const param='wb_auto_ads',marker=crypto.randomUUID();
    const list=WB_ADS_ORIGIN+'/ad-list.html?'+param+'='+marker;
-   const entry=WB_ADS_ORIGIN+'/index.html?source=2&seller_source=11&'+param+'='+marker;
-   const created=await wbCreateSilentTab(list,{sourceOrigin,sourceTabId:tab.id,mall,
-    windowId:tab.windowId,cookieStoreId:tab.cookieStoreId,isolateAuth:true,track:context.collection?context:undefined});
-   worker={id:created.id,param,marker,windowId:tab.windowId,cookieStoreId:tab.cookieStoreId,suppressAuthTrip:true};
-   context.worker=worker;
-   context.onWorkerTab?.(created.id);
-   const verify=async()=>{
-    const auth=await wbAutoCall(worker.id,'ADS_AUTH_STATUS',{currentOnly:true});
-    if(auth.usRegionSelected!==true)throw Error('商品推广当前不是美国区，请在推广平台左上角切换为「美国」后再采集');
-    if(String(auth.mallId||'')!==mall)throw Error('商品推广当前店铺与工作台所选店铺不一致，请在推广平台切回当前店铺后再采集');
+   // Use the same US entry as the US seller center's 商品推广 link.
+   const entry=WB_ADS_ORIGIN+'/index.html?adAreaOverride=1&source=1&seller_source=12&'+param+'='+marker;
+   const openWorker=async()=>{
+    const created=await wbCreateSilentTab(list,{sourceOrigin,sourceTabId:tab.id,mall,
+     windowId:tab.windowId,cookieStoreId:tab.cookieStoreId,isolateAuth:true,track:context.collection?context:undefined});
+    worker={id:created.id,param,marker,windowId:tab.windowId,cookieStoreId:tab.cookieStoreId,suppressAuthTrip:true};
+    context.worker=worker;
+    context.onWorkerTab?.(created.id);
    };
-   try{
-    await wbAdsReady(worker,context);
-    await verify();
-   }catch(error){
-    if(!wbAdsLoginError(error))throw error;
+   let switchAttempted=false;
+   let shopAttempted=false;
+   const readScope=async(allowShopSwitch=false)=>{
+    const auth=await wbAutoCall(worker.id,'ADS_AUTH_STATUS',{currentOnly:true});
+    if(String(auth.mallId||'')===mall)return auth;
+    const currentName=String(auth.mallName||'').trim();
+    const targetName=String(name).trim();
+    const shop=currentName&&targetName?'（推广：'+currentName.slice(0,60)+'，任务：'+targetName.slice(0,60)+'）':'';
+    const mismatch=Error('商品推广当前店铺与工作台所选店铺不一致'+shop+'，请在推广平台切回当前店铺后再采集');
+    if(!allowShopSwitch || shopAttempted || !currentName || !targetName || currentName===targetName ||
+       !/^\d+$/.test(String(auth.mallId||'')))throw mismatch;
+
+    const account=await wbAutoCall(worker.id,'ADS_AUTH_STATUS',{currentOnly:false});
+    const shops=Array.isArray(account.shops)?account.shops:[];
+    const unique=(id,label)=>{
+     const candidates=shops.filter(item=>String(item.mall_id)===id || String(item.name).trim()===label);
+     return candidates.length===1 && String(candidates[0].mall_id)===id && String(candidates[0].name).trim()===label;
+    };
+    if(String(account.mallId)!==String(auth.mallId) || !unique(String(auth.mallId),currentName) ||
+       !unique(mall,targetName))throw mismatch;
     await checkRunning();
-    await chrome.tabs.update(worker.id,{url:entry});
-    const path=await wbAdsReady(worker,context,true);
-    if(path==='/index.html'){
-     await wbAutoCall(worker.id,'ADS_AUTH_STATUS',{currentOnly:true});
+    await checkSeller();
+    const source=await chrome.tabs.get(sourceTab.id);
+    if(!sameSession(source) || !wbSellerUrl(source.url) || await wbSellerMallCookie(source)!==mall)throw mismatch;
+    shopAttempted=true;
+    await onProgress('正在切换到任务对应的推广店铺并复核',{current:0,total:dates.length,unit:'天'});
+    try{
+     await wbAutoCall(worker.id,'ADS_SELECT_SHOP',{mallId:mall,currentName,targetName,marker});
+    }catch(error){
+     if(!wbTransientTabMessageError(error))throw error;
+    }
+    for(let attempt=0;attempt<8;attempt++){
+     await checkRunning();
+     await wbTabMessageSleep(500);
+     await wbAdsReady(worker,context,true);
+     const confirmed=await wbAutoCall(worker.id,'ADS_AUTH_STATUS',{currentOnly:true});
+     if(String(confirmed.mallId)===String(auth.mallId))continue;
+     if(String(confirmed.mallId)!==mall || String(confirmed.mallName).trim()!==targetName)throw mismatch;
+     await checkSeller();
+     // Discard the prior shop's report page and restore the owned marker after navigation.
      await chrome.tabs.update(worker.id,{url:list});
      await wbAdsReady(worker,context);
+     return readScope();
     }
-    await verify();
+    throw Error('商品推广切换后未确认目标店铺，本批不保存');
+   };
+   const verify=async(allowSwitch=false)=>{
+    const auth=await readScope(allowSwitch);
+    if(auth.usRegionSelected===true)return;
+    if(!allowSwitch || switchAttempted || (auth.regionText && !/全球/.test(auth.regionText))){
+     throw Error('商品推广当前不是美国区，本批不保存');
+    }
+    await checkRunning();
+    await checkSeller();
+    switchAttempted=true;
+    await onProgress('正在切换商品推广至美国区并复核店铺',{current:0,total:dates.length,unit:'天'});
+    try{
+     await wbAutoCall(worker.id,'ADS_SELECT_US',{mallId:mall,marker});
+    }catch(error){
+     // Navigation may close the response port after the single click. Verify before proceeding.
+     if(!wbTransientTabMessageError(error))throw error;
+    }
+    for(let attempt=0;attempt<6;attempt++){
+     await checkRunning();
+     await wbTabMessageSleep(500);
+     await wbAdsReady(worker,context);
+     const confirmed=await readScope();
+     if(confirmed.usRegionSelected===true && /美国/.test(confirmed.regionText||''))return;
+    }
+    throw Error('商品推广未确认切换至美国区，本批不保存');
+   };
+   const prepareScope=async()=>{
+    try{
+     await wbAdsReady(worker,context);
+     await verify(true);
+    }catch(error){
+     if(!wbAdsLoginError(error))throw error;
+     await checkRunning();
+     await chrome.tabs.update(worker.id,{url:entry});
+     const path=await wbAdsReady(worker,context,true);
+     if(path==='/index.html'){
+      await wbAutoCall(worker.id,'ADS_AUTH_STATUS',{currentOnly:true});
+      await chrome.tabs.update(worker.id,{url:list});
+      await wbAdsReady(worker,context);
+     }
+     await verify(true);
+    }
+   };
+   for(let attempt=0;attempt<2;attempt++){
+    try{
+     await openWorker();
+     await prepareScope();
+     break;
+    }catch(error){
+     // A closed helper can be replaced once, only before switches or report reads.
+     if(!wbAdsTabMissing(error) || attempt || shopAttempted || switchAttempted)throw error;
+     await checkRunning();
+     const source=await chrome.tabs.get(sourceTab.id).catch(()=>null);
+     if(!sameSession(source) || !wbSellerUrl(source.url) || await wbSellerMallCookie(source)!==mall)throw error;
+     if(worker && await chrome.tabs.get(worker.id).catch(()=>null))throw error;
+     await wbReleaseStageWorker(context);
+     await onProgress('推广临时页已关闭，正在重新打开并核对店铺',{current:0,total:dates.length,unit:'天'});
+    }
    }
    const checkList=async()=>{
     const page=await chrome.tabs.get(worker.id);
@@ -901,7 +1122,8 @@ async function wbAdsTick(tab,force=false,expectedMall="",onProgress=async()=>{},
    if(truncated)await onProgress(earliestNotice(earliest),{current:ordered.length,total:ordered.length,unit:'天',items_collected:saved});
    return finish(`商品推广已同步 ${saved} 天`+(truncated?'，'+earliestNotice(earliest):''));
   }catch(error){
-   const message=wbAdsLoginError(error)?wbAdsLoginMessage:String(error?.message||error);
+   const message=wbAdsLoginError(error)?wbAdsLoginMessage:
+    wbAdsTabMissing(error)?'推广采集页面已关闭，请保留商家后台页面后重试商品推广':String(error?.message||error);
    if(key&&!((await wbAutoRead()).authPaused)&&!context.cancelled?.()){
     await wbAutoWrite(state=>{
      const last=state.scopes?.[key]||{},adsFailures=Number(last.adsFailures||0)+1;

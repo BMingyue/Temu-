@@ -647,8 +647,26 @@ async function runAds(){
     finish("广告完成",`${shop.name} 待保存广告已写入本机`);await save();return;
   }
   state.message="正在核对当前浏览器广告店铺";await save();
-  const auth=await collect(tabId,"ADS_AUTH_STATUS",{},30000,runGeneration,1);
-  if(auth.usRegionSelected!==true)throw new Error(`广告平台当前不是美国区（${auth.regionText||auth.siteId||"区域未知"}），请手动选择“美国”后重试；本次没有保存广告数据`);
+  const generation=runGeneration;
+  const mallId=String(shop.mall_id||"");
+  const readScope=()=>collect(tabId,"ADS_AUTH_STATUS",{currentOnly:true},30000,generation,1);
+  let auth=await readScope();
+  if(mallId && String(auth.mallId)===mallId && !auth.usRegionSelected && (!auth.regionText || /全球/.test(auth.regionText))){
+    state.message="正在自动切换商品推广至美国区";
+    await save();
+    try{
+      await collect(tabId,"ADS_SELECT_US",{mallId},15000,generation,1);
+    } catch(error){
+      if(!/message (?:channel|port) closed|receiving end does not exist|页面已刷新/i.test(String(error.message)))throw error;
+    }
+    for(let attempt=0;attempt<6;attempt++){
+      await new Promise(resolve=>setTimeout(resolve,500));
+      auth=await readScope();
+      if(String(auth.mallId)!==mallId || (auth.usRegionSelected && /美国/.test(auth.regionText||"")))break;
+    }
+    if(!/美国/.test(auth.regionText||""))throw Error("商品推广未确认切换至美国区，本次没有保存广告数据");
+  }
+  if(auth.usRegionSelected!==true)throw Error("广告平台当前不是美国区，本次没有保存广告数据");
   if(String(auth.mallId||"")!==String(shop.mall_id||""))throw new Error(`当前浏览器广告店铺已变化：任务店铺 ${shop.name}，当前店铺 ${auth.mallName||auth.mallId||"未知"}；已停止以避免数据串店`);
   const range=adsCollectionRange();
   let dates=range.dates;
@@ -656,7 +674,7 @@ async function runAds(){
   catch(error){log(`${shop.name} 广告采集计划暂不可用，改用最近30天兜底采集：${friendlyErrorMessage(error)}`);logTechnicalError(error);}
   if(!dates.length){finish("广告无需更新",`${shop.name} 广告日期已完整，无需重复采集`);await save();return;}
   let result;
-  try{result=await collect(tabId,"ADS_REPORTS",{dates},600000,runGeneration,1);}catch(error){
+  try{result=await collect(tabId,"ADS_REPORTS",{dates,mallId},600000,generation,1);}catch(error){
     const reason=friendlyErrorMessage(error);
     if(/未登录|登录已失效|插件刚刚更新|任务已停止/.test(reason))throw error;
     finish("广告未采集，已跳过",`${shop.name} 可能没有广告数据或当前店铺无广告权限，已跳过并继续下一店：${reason}`);await save();return;

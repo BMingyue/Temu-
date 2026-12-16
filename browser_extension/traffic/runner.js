@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  const version = '2.0.0';
+  const version = '2.0.1';
   if (globalThis.__temuTrafficAssistant?.version === version) { globalThis.__temuTrafficAssistant.show(); return; }
   if (globalThis.__temuTrafficAssistant?.state.running || globalThis.__temuTrafficAssistant?.state.starting) return;
   document.querySelectorAll('[data-traffic-assistant]').forEach(el => el.remove());
@@ -450,13 +450,13 @@
         await gate();
         modal = D.priceDialog();
         const currentPlan = R.pricePlan(D.readPriceRows(modal), activeConfig, product);
-        const current = currentPlan.find(x => x.matchedSkuId === item.matchedSkuId && R.spec(x.spec) === R.spec(item.spec));
+        const current = currentPlan.find(x => x.matchedSkuId === item.matchedSkuId && R.skuKey(x.spec) === R.skuKey(item.spec));
         if (!current || currentPlan.length !== initialPlan.length) throw new Error('填写过程中SKU列表发生变化');
         D.setValue(current.input, current.price); await settle(Math.min(activeConfig.delayMs, 40));
       }
       modal = D.priceDialog();
       const finalPlan = R.pricePlan(D.readPriceRows(modal), activeConfig, product);
-      if (finalPlan.length !== initialPlan.length || finalPlan.some(x => !initialPlan.some(y => x.matchedSkuId === y.matchedSkuId && R.spec(x.spec) === R.spec(y.spec)))) throw new Error('确认前SKU集合发生变化');
+      if (finalPlan.length !== initialPlan.length || finalPlan.some(x => !initialPlan.some(y => x.matchedSkuId === y.matchedSkuId && R.skuKey(x.spec) === R.skuKey(y.spec)))) throw new Error('确认前SKU集合发生变化');
       D.verifyValues(finalPlan);
       if (!D.is14Selected(D.drawer())) throw new Error('确认价格前，持续14天已不再选中');
       phase('确认填写的申报价');

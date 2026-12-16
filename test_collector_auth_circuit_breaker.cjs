@@ -231,6 +231,75 @@ test('a short cross-origin SSO page can return to agentseller.temu.com/goods/lis
   assert.deepEqual(h.closed,[h.created[0].id]);
 });
 
+test('SSO returning to the plain catalog restores the marker before collecting',async()=>{
+  const h=await harness();
+  h.setRedirect(()=>h.navigations.length===1?{url:OTHER_SELLER+'/goods/list',status:'complete'}:{});
+  const result=await h.context.wbProductStatusTick(h.tabs.get(1));
+  assert.ok(result.productFinishedAt);
+  assert.equal(h.uploads.length,2);
+  assert.deepEqual(h.navigations,[h.navigations[0],h.navigations[0]]);
+});
+
+test('delayed SSO has time to finish without another navigation',async()=>{
+  const h=await harness();
+  const began=h.now();
+  h.setRedirect(()=>({url:CROSS_AUTH,status:'complete'}));
+  h.onSleep(()=>{
+    if(h.now()-began>=4000)h.tabs.get(h.created[0].id).url=h.navigations[0];
+  });
+  assert.ok((await h.context.wbProductStatusTick(h.tabs.get(1))).productFinishedAt);
+  assert.equal(h.navigations.length,1);
+  assert.equal(h.uploads.length,2);
+});
+
+test('one normal catalog visit restores the marker on the same helper and saves both datasets',async()=>{
+  const h=await harness();
+  h.setRedirect(()=>h.navigations.length===1?{url:CROSS_AUTH,status:'complete'}:{});
+  assert.ok((await h.context.wbProductStatusTick(h.tabs.get(1))).productFinishedAt);
+  assert.deepEqual(h.navigations,[h.navigations[0],OTHER_SELLER+'/goods/list',h.navigations[0]]);
+  assert.equal(h.created.length,1);
+  assert.equal(h.uploads.length,2);
+  assert.deepEqual(h.closed,[h.created[0].id]);
+});
+
+test('global catalog recovery uses the same US helper once and requires identical merchant after the site handoff',async()=>{
+  for(const mode of ['ok','changed','stuck','active']){
+    const h=await harness();
+    const flow='/main/flux-analysis';
+    let clicks=0;
+    h.setRedirect(url=>new URL(url).origin===OTHER_SELLER && !clicks?{url:CROSS_AUTH,status:'complete'}:{});
+    h.context.chrome.scripting.executeScript=async({target,args})=>{
+      const helper=h.tabs.get(target.tabId);
+      assert.notEqual(target.tabId,1);
+      assert.equal(helper.url,args[0]);
+      assert.equal(args[1],'123');
+      assert.equal(new URL(helper.url).origin,SELLER);
+      assert.equal(new URL(helper.url).pathname,flow);
+      clicks++;
+      helper.url=mode==='stuck'?CROSS_AUTH:OTHER_SELLER+flow;
+      if(mode==='active')helper.active=true;
+      if(mode==='changed')h.setAuth(id=>id===1?loggedIn:{...loggedIn,current_mall_id:'456'});
+      return [{result:true}];
+    };
+    const result=await h.context.wbProductStatusTick(h.tabs.get(1));
+    assert.equal(clicks,1,mode);
+    assert.equal(h.created.length,1);
+    assert.equal(h.uploads.length,mode==='ok'?2:0,mode);
+    assert.equal(Boolean(result.productFinishedAt),mode==='ok',mode);
+    assert.equal(h.storage[AUTO].authPaused,false);
+  }
+});
+
+test('catalog handoff cannot continue if the global page belongs to another shop',async()=>{
+  const h=await harness();
+  h.setRedirect(()=>h.navigations.length===1?{url:CROSS_AUTH,status:'complete'}:{});
+  h.setAuth(id=>id===1?loggedIn:{...loggedIn,current_mall_id:'456'});
+  const result=await h.context.wbProductStatusTick(h.tabs.get(1));
+  assert.match(result.productError,/店铺不匹配/);
+  assert.equal(h.uploads.length,0);
+  assert.equal(h.navigations.length,2);
+});
+
 test('cross-origin product page logged into a different shop reports actionable shop mismatch without global pause',async()=>{
   const source={...updated(1),url:SELLER+'/main/flux-analysis'};
   const h=await harness({initialTabs:[source]});
@@ -256,7 +325,8 @@ test('settled cross-origin authentication backs off products without blocking fl
   await h.context.wbBackgroundCollect();
 
   const {productRetryAt,productError,authPaused,flowFinishedAt}=h.storage[AUTO];
-  assert.equal(h.now()-began,2500);
+  assert.equal(h.now()-began,12500);
+  assert.equal(h.navigations.filter(url=>url===OTHER_SELLER+'/goods/list').length,1);
   assert.equal(productRetryAt-h.now(),3*60000);
   assert.match(productError,/另一站点.*当前主站在线/);
   assert.equal(h.context.wbIsAuthExpiredError({crossOriginAuth:true,authExpired:true,message:CROSS_AUTH}),false);
@@ -268,7 +338,8 @@ test('settled cross-origin authentication backs off products without blocking fl
   assert.deepEqual(h.closed,h.created.map(tab=>tab.id));
   assert.deepEqual(h.storage[SILENT],[]);
   assert.ok(h.posted.every(body=>body.auto_state.auth_paused===false));
-  assert.ok(h.calls.every(call=>call.id!==h.created[0].id),'authentication helper must not receive data messages');
+  assert.deepEqual(h.calls.filter(call=>call.id===h.created[0].id).map(call=>call.command),['USER_INFO'],
+    'only inspect identity on the US page, never send data commands to a blocked worker');
 
   h.advance(60000);
   await h.context.wbBackgroundCollect();
@@ -437,6 +508,36 @@ test('all three forced stages wait for a refreshing seller source before verifyi
 
 const acceleratorTargets=Array.from({length:337},(_,index)=>String(1000+index));
 const ACCELERATOR_BATCH_PAUSE_MS=4000;
+
+test('forced accelerator with expired catalog refreshes products once in the same collection',async()=>{
+  const h=await harness();
+  h.setRedirect(false);
+  h.setTargetError('本店在售商品快照已超过12小时');
+  const send=h.context.chrome.tabs.sendMessage;
+  h.context.chrome.tabs.sendMessage=async(id,msg)=>{
+    const reply=await send(id,msg);
+    if(msg.command==='PRODUCTS')h.setTargetError('');
+    return reply;
+  };
+  const track={stage:'accelerators',collection:{},command:{kind:'accelerator_status'},checkCancelled(){}};
+  const result=await h.context.wbAcceleratorStatusTick(h.tabs.get(1),true,'123',async()=>{},track);
+  await h.context.wbReleaseStageWorker(track);
+  assert.ok(result.acceleratorFinishedAt,result.error);
+  assert.equal(track.stage,'accelerators');
+  assert.deepEqual(h.calls.map(c=>c.command).filter(c=>['PRODUCTS','ACTIVITIES','ACCELERATORS_QUERY'].includes(c)),['PRODUCTS','ACCELERATORS_QUERY']);
+  assert.equal(h.closed.length,2);
+});
+
+test('failed full sync dependency never starts a second product scan or accepts stale targets',async()=>{
+  const h=await harness();
+  h.setRedirect(false);
+  h.setTargetError('本店在售商品快照已超过12小时');
+  const track={stage:'accelerators',collection:{},command:{kind:'full_sync'},checkCancelled(){}};
+  const result=await h.context.wbAcceleratorStatusTick(h.tabs.get(1),true,'123',async()=>{},track);
+  assert.match(result.acceleratorError,/避免使用过期/);
+  assert.equal(h.created.length,0);
+  assert.equal(h.uploads.length,0);
+});
 
 test('accelerator finishes all four paced batches after source, silent tab and USER_INFO readiness flicker',async()=>{
   const h=await harness({targetIds:acceleratorTargets});

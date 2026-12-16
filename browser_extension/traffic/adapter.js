@@ -1,6 +1,6 @@
 (function (root) {
   'use strict';
-  const version = '1.1.0';
+  const version = '1.1.1';
   const R = root.TrafficRules;
   const ROWS = 'tr,[role="row"],[data-row-key],[class*="table-row"],[class*="tableRow"],[class*="table_row"]';
   const OVERLAYS = '[role="dialog"],[aria-modal="true"],[class*="modal-content"],[class*="modalContent"],[class*="ModalContent"],[class*="drawer-content"],[class*="drawerContent"],[class*="DrawerContent"]';
@@ -202,6 +202,25 @@
     if (!m) throw new Error('无法识别' + label);
     return R.cents(m[1]);
   }
+  function skuLabel(cell) {
+    // Beast can shorten the visible SKU in narrow worker windows. Read the full
+    // label from this cell only, never from the adjacent SKC or a different row.
+    if (!cell || !visible(cell)) throw new Error('未识别可见SKU规格单元格');
+    const shown = text(cell).trim();
+    const labels = [cell, ...cell.querySelectorAll('[title]')]
+      .filter(visible).map(node => node.getAttribute('title')?.trim()).filter(Boolean);
+    const full = labels[0] || shown;
+    const key = R.skuKey(full);
+    if (!key || /\.{2,}|…/.test(key)) throw new Error('加速器未显示完整SKU规格');
+    if (labels.some(label => R.skuKey(label) !== key)) throw new Error('同一行出现多个不同的SKU规格');
+    if (shown && R.skuKey(shown) !== key) {
+      const parts = compact(shown).split(/\.{2,}|…/);
+      const title = compact(full);
+      const truncated = parts.length === 2 && title.startsWith(parts[0]) && title.endsWith(parts[1]);
+      if (!truncated) throw new Error('SKU显示文字与完整规格不一致');
+    }
+    return full;
+  }
   function readPriceRows(modal) {
     if (!/CNY|人民币/.test(text(modal))) throw new Error('价格窗口未明确标记人民币CNY');
     if (modal.querySelector('[class*="virtual"],[data-virtualized],[aria-rowcount]')) throw new Error('价格窗口含虚拟列表，无法确认已读到全部SKU');
@@ -223,8 +242,7 @@
     return bodyRows.map(row => {
       const columns = cells(row), input = row.querySelector('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])');
       if (!visible(row) || !visible(input) || disabled(input) || input.readOnly) throw new Error('SKU输入框不可编辑');
-      const skuCell = columns[skuIndex];
-      const full = skuCell?.getAttribute('title') || skuCell?.querySelector('[title]')?.getAttribute('title') || text(skuCell).trim();
+      const full = skuLabel(columns[skuIndex]);
       const dailyRaw = text(columns[dailyIndex]);
       const daily = /[¥￥]|CNY/.test(dailyRaw) ? amount(dailyRaw, '日常申报价') : R.cents(dailyRaw.trim());
       const referenceMatch = text(row).match(/参考申报价格?(?:上限)?\s*[:：]\s*((?:[¥￥]|CNY)\s*\d+(?:\.\d{1,2})?)(?![\d.])/i);
@@ -244,6 +262,56 @@
       if (!item.input.isConnected || R.cents(item.input.value) !== item.target) throw new Error('填写后的价格校验不通过：' + item.spec);
     }
   }
+  function tierColumns(scope, label) {
+    // Some SKC blocks only print the header above the first color. Accept a
+    // continuation only directly below the same column, never an adjacent discount.
+    const selector = '[class*="flux-shift-table_rightCnt__"]';
+    const columns = [...scope.querySelectorAll(selector)].filter(column => !column.querySelector(selector));
+    const result = [];
+    for (const column of columns) {
+      const titles = [...column.querySelectorAll('[class*="flux-shift-table_skcItemTit__"]')]
+        .map(title => compact(text(title))).filter(Boolean);
+      if (titles.length) {
+        if (titles.every(title => title === label)) result.push({column, continuation: false});
+        continue;
+      }
+      if (!result.length || !visible(column)) continue;
+      const above = result[result.length - 1].column.getBoundingClientRect();
+      const rect = column.getBoundingClientRect();
+      if (rect.width > 0 && rect.top >= above.bottom - 1 &&
+          Math.abs(rect.left - above.left) <= 1 && Math.abs(rect.right - above.right) <= 1 &&
+          column.querySelector('[class*="flux-shift-table_skuItem__"]')) {
+        result.push({column, continuation: true});
+      }
+    }
+    return result;
+  }
+  function stagedAmount(cell) {
+    const raw = text(cell);
+    if ((raw.match(/¥|￥|CNY/gi) || []).length !== 1) throw new Error('档位对应申报价不唯一或缺失');
+    return amount(raw, '对应申报价');
+  }
+  function checkStagedRows(plan, values) {
+    function fail(detail) {
+      const priceCheck = {
+        expected: plan.map(item => ({spec: item.spec, price: R.money(item.target)})),
+        actual: values.map(item => ({spec: item.spec, price: R.money(item.value)}))
+      };
+      throw Object.assign(new Error('加权档位的规格与申报价不一致，' + detail), {priceCheck});
+    }
+    if (values.length !== plan.length) fail('调价窗口有 ' + plan.length + ' 行，档位有 ' + values.length + ' 行');
+    const remaining = new Map(plan.map(item => [R.skuKey(item.spec), item]));
+    if (remaining.size !== plan.length) fail('调价窗口规格重复');
+    for (const row of values) {
+      const key = R.skuKey(row.spec);
+      const item = remaining.get(key);
+      if (!item) fail('档位规格重复或未匹配，' + row.spec.slice(0, 48));
+      if (row.value !== item.target) {
+        fail(item.spec + ' 目标 ¥' + R.money(item.target) + '，档位显示 ¥' + R.money(row.value));
+      }
+      remaining.delete(key);
+    }
+  }
   function verifyStagedPrices(el, plan) {
     // Temu renders one SKU column beside the tier cards. Use its row structure;
     // the selected class is itemActive (capital A), and currency symbols are nested.
@@ -253,22 +321,36 @@
       const tier = one([...table.children].filter(node => visible(node) && [...node.classList].some(name => name.startsWith('flux-shift-table_itemActive__'))), '已选中的加权档位');
       if ([...tier.classList].some(name => name.startsWith('flux-shift-table_beforeItem__'))) throw new Error('当前选中的是加速前档位');
       const info = one([...table.children].filter(node => [...node.classList].some(name => name.startsWith('flux-shift-table_infoItem__'))), '加权SKU区域');
-      const columns = (scope, label) => [...scope.querySelectorAll('[class*="flux-shift-table_rightCnt__"]')].filter(column => [...column.querySelectorAll('[class*="flux-shift-table_skcItemTit__"]')].some(title => compact(text(title)) === label));
-      const specs = columns(info, 'SKU信息'), prices = columns(tier, '对应申报价格');
+      const specs = tierColumns(info, 'SKU信息'), prices = tierColumns(tier, '对应申报价格');
       if (!specs.length || specs.length !== prices.length) throw new Error('加权档位的SKU分组与价格列不对应');
       const values = [];
+      // Wrapped headings can shift every price row, including subsequent colors.
+      // Only account for measured header heights, never infer an offset from prices.
+      let headerOffset = 0;
+      const headingHeight = group => {
+        const header = group.column.querySelector('[class*="flux-shift-table_skcItemTit__"]');
+        return header?.getBoundingClientRect().height || 0;
+      };
       for (let index = 0; index < specs.length; index++) {
-        const skuRows = [...specs[index].querySelectorAll('[class*="flux-shift-table_skuItem__"]')];
-        const priceRows = [...prices[index].querySelectorAll('[class*="flux-shift-table_skuItem__"]')];
+        const skuRows = [...specs[index].column.querySelectorAll('[class*="flux-shift-table_skuItem__"]')];
+        const priceRows = [...prices[index].column.querySelectorAll('[class*="flux-shift-table_skuItem__"]')];
         if (!skuRows.length || skuRows.length !== priceRows.length) throw new Error('加权档位的SKU行与对应价格行数量不一致');
         if (skuRows.some(row => !visible(row)) || priceRows.some(row => !visible(row))) throw new Error('加权档位存在不可读取的规格或价格行');
-        // innerText excludes the inline STYLE inserted by Beast ellipsis. textContent
-        // incorrectly prepends that CSS to the SKU; the exported HTML had stripped it.
-        skuRows.forEach((row, rowIndex) => values.push({spec: text(row).trim(), value: amount(text(priceRows[rowIndex]), '对应申报价')}));
+        headerOffset += headingHeight(specs[index]) - headingHeight(prices[index]);
+        skuRows.forEach((row, rowIndex) => {
+          const priceRow = priceRows[rowIndex];
+          if (specs[index].continuation || prices[index].continuation) {
+            const sku = row.getBoundingClientRect();
+            const price = priceRow.getBoundingClientRect();
+            const offset = Math.abs((sku.top + sku.bottom - price.top - price.bottom) / 2 - headerOffset);
+            if (offset > Math.min(sku.height, price.height) / 2) {
+              throw new Error('加权档位续行规格与价格未对齐');
+            }
+          }
+          values.push({spec: skuLabel(row), value: stagedAmount(priceRow)});
+        });
       }
-      const priceCheck = {expected:plan.map(item => ({spec:item.spec, price:R.money(item.target)})), actual:values.map(item => ({spec:item.spec, price:R.money(item.value)}))};
-      if (values.length !== plan.length || new Set(values.map(value => R.spec(value.spec))).size !== values.length || plan.some(item => values.filter(value => R.spec(value.spec) === R.spec(item.spec) && value.value === item.target).length !== 1)) throw Object.assign(new Error('加权档位的规格与申报价不一致'), {priceCheck});
-      return priceCheck;
+      return checkStagedRows(plan, values);
     }
     // Require one selected tier and compare SKU -> corresponding declared price, irrespective of row order.
     const selected = [...el.querySelectorAll('[class*="selected"],[class*="checked"],[class*="active"],[aria-checked="true"],[data-state="checked"]')].filter(node => visible(node) && compact(text(node)).includes('对应申报价格'));
@@ -282,9 +364,8 @@
       if (!header) throw new Error('未识别加权档位的价格表头');
       const labels = cells(header).map(cell => compact(text(cell)));
       const specIndex = labels.indexOf('SKU信息'), priceIndex = labels.indexOf('对应申报价格');
-      const values = rows.filter(row => row !== header).map(row => ({spec: text(cells(row)[specIndex]).trim(), value: amount(text(cells(row)[priceIndex]), '对应申报价')}));
-      if (values.length !== plan.length || plan.some(item => values.filter(x => R.spec(x.spec) === R.spec(item.spec) && x.value === item.target).length !== 1)) throw new Error('加权档位的规格与申报价不一致');
-      return;
+      const values = rows.filter(row => row !== header).map(row => ({spec: skuLabel(cells(row)[specIndex]), value: stagedAmount(cells(row)[priceIndex])}));
+      return checkStagedRows(plan, values);
     }
     // Temu may render the SKU column once, beside all three tier cards. Pair by row position,
     // using full SKU text and only the corresponding-price column, never by a bag of prices.
@@ -296,11 +377,13 @@
       const rect = node.getBoundingClientRect(), x = rect.left + rect.width / 2;
       return x >= column.left - 35 && x <= column.right + 35 && rect.top > column.top;
     });
+    if (amounts.length !== plan.length) throw new Error('加权档位的对应价格行数与调价窗口不一致');
     const used = new Set();
     for (const item of plan) {
-      const specs = [...el.querySelectorAll('span,div,p,td,[title]')].filter(node => visible(node) && R.spec(node.getAttribute('title') || text(node)) === R.spec(item.spec));
+      const specs = [...el.querySelectorAll('span,div,p,td,[title]')].filter(node => visible(node) && R.skuKey(node.getAttribute('title') || text(node)) === R.skuKey(item.spec));
       const leaves = specs.filter(node => !specs.some(child => child !== node && node.contains(child)));
       const sku = one(leaves, '加权档位完整规格' + item.spec), rect = sku.getBoundingClientRect();
+      if (R.skuKey(skuLabel(sku)) !== R.skuKey(item.spec)) throw new Error('无法确认加权档位规格');
       const matches = amounts.filter(node => {
         const r = node.getBoundingClientRect();
         return Math.abs(r.top + r.height / 2 - rect.top - rect.height / 2) <= Math.max(9, rect.height * .55);

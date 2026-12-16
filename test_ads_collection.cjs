@@ -78,10 +78,27 @@ function worker(options = {}) {
       sendMessage:async (id, message) => {
         assert.equal(id, 2);
         if (message.command === 'ADS_AUTH_STATUS') {
+          if(options.closeBeforeAuth && (created.length===1 || options.closeBeforeAuth==='always')){
+            tabs.delete(id);
+            throw Error('No tab with id: '+id);
+          }
           if (options.loggedOut || options.sso && urls.length === 1) {
             return {success:false, authExpired:true, error:'广告平台尚未登录'};
           }
-          return auth;
+          return plain(auth);
+        }
+        if(message.command==='ADS_SELECT_SHOP'){
+          assert.equal(message.payload.targetName,'当前店');
+          assert.equal(message.payload.currentName,'原店');
+          assert.equal(message.payload.marker,new URL(tabs.get(id).url).searchParams.get('wb_auto_ads'));
+          options.onShop(auth);
+          return {success:true};
+        }
+        if(message.command==='ADS_SELECT_US'){
+          assert.equal(message.payload.mallId,'123');
+          assert.equal(message.payload.marker,new URL(tabs.get(id).url).searchParams.get('wb_auto_ads'));
+          options.onSelect?.(auth);
+          return {success:true};
         }
         assert.equal(message.command, 'ADS_REPORTS');
         reportsCalls.push(plain(message.payload));
@@ -111,7 +128,7 @@ function worker(options = {}) {
       static now() { return now; }
     }, Intl, URL, AbortSignal, chrome, crypto:{randomUUID},
     setTimeout:(fn, delay) => {
-      if (delay === 250) { now += delay; queueMicrotask(fn); return undefined; }
+      if (delay === 250 || delay === 500) { now += delay; queueMicrotask(fn); return undefined; }
       return setTimeout(fn, delay);
     },
     clearTimeout, setInterval, clearInterval,
@@ -175,7 +192,7 @@ test('coverage unavailable falls back to seven days initially or manually, two d
 });
 
 for (const [name, options, error, retries] of [
-  ['non-US region', {auth:{usRegionSelected:false, regionText:'当前区域：全球'}}, /不是美国区/, 0],
+  ['unconfirmed region', {auth:{usRegionSelected:false, regionText:'当前区域：全球'}}, /未确认切换/, 0],
   ['different shop', {auth:{mallId:'456',mallName:'另一店'}}, /店铺.*不一致/, 0],
   ['seller changes during report', {switchSeller:true}, /商家后台当前店铺已变化/, 0],
   ['unsigned ad page', {loggedOut:true}, /请先在商家后台左侧点击一次「商品推广」/, 1],
@@ -185,7 +202,7 @@ for (const [name, options, error, retries] of [
   test(name + ' prevents saving and releases the ads helper without pausing the seller', async () => {
     const h = worker(options);
     assert.match((await h.tick()).adsError, error);
-    assert.equal(h.urls.filter(url => url.includes('/index.html?source=2&seller_source=11&wb_auto_ads=')).length, retries);
+    assert.equal(h.urls.filter(url => url.includes('/index.html?adAreaOverride=1&source=1&seller_source=12&wb_auto_ads=')).length, retries);
     assert.deepEqual(h.uploads, []);
     assert.deepEqual(h.closed, [2]);
     assert.equal(h.state[autoKey].authPaused, false);
@@ -196,6 +213,65 @@ for (const [name, options, error, retries] of [
     assert.deepEqual(plain(await h.sandbox.wbDueStages('ads', h.source, '123', h.state[autoKey])), []);
   });
 }
+
+test('promotion helper changes the same shop from global to US once and verifies before saving',async()=>{
+  let selected=0;
+  const h=worker({auth:{usRegionSelected:false,regionText:'当前区域：全球（除美国,欧区）'},
+    onSelect(auth){selected++;Object.assign(auth,{usRegionSelected:true,regionText:'当前区域：美国'})}});
+  assert.ok((await h.tick()).adsFinishedAt);
+  assert.equal(selected,1);
+  assert.equal(h.uploads.length,1);
+});
+
+test('promotion helper cannot switch a different shop or accept shop drift or an unconfirmed site',async()=>{
+  for(const mode of ['wrong','drift','eu','ambiguous']){
+    let selected=0;
+    const h=worker({auth:{mallId:mode==='wrong'?'456':'123',usRegionSelected:false,regionText:mode==='eu'?'当前区域：欧区':'当前区域：全球'},
+      onSelect(auth){
+        selected++;
+        Object.assign(auth,{mallId:mode==='drift'?'456':'123',usRegionSelected:true,regionText:mode==='ambiguous'?'':'当前区域：美国'});
+      }});
+    assert.ok((await h.tick()).adsError);
+    assert.equal(selected,['wrong','eu'].includes(mode)?0:1);
+    assert.deepEqual(h.reportsCalls,[]);
+    assert.deepEqual(h.uploads,[]);
+  }
+});
+
+test('replace a lost promotion tab once before reading, never retry indefinitely',async()=>{
+  for(const mode of ['once','always']){
+    const h=worker({closeBeforeAuth:mode});
+    const result=await h.tick();
+    assert.equal(h.created.length,2);
+    assert.equal(h.uploads.length,mode==='once'?1:0);
+    if(mode==='always')assert.match(result.adsError,/页面已关闭/);
+  }
+});
+
+test('only a unique signed-in shop may be selected and must be confirmed before US selection',async()=>{
+  for(const mode of ['ok','duplicate','sameName','missing','stuck','wrong','sourceChanged']){
+    const events=[];
+    const shops=[{mall_id:'456',name:'原店'},{mall_id:'123',name:'当前店'}];
+    if(mode==='duplicate')shops.push({...shops[1]});
+    if(mode==='sameName')shops.push({mall_id:'789',name:'当前店'});
+    if(mode==='missing')shops.pop();
+    const h=worker({auth:{mallId:'456',mallName:'原店',shops,usRegionSelected:false,regionText:'当前区域：全球'},
+      onShop(auth){
+        events.push('shop');
+        if(mode==='stuck')return;
+        if(mode==='sourceChanged')h.source.mall='789';
+        Object.assign(auth,{mallId:mode==='wrong'?'789':'123',mallName:'当前店'});
+      },
+      onSelect(auth){
+        events.push('US');
+        Object.assign(auth,{usRegionSelected:true,regionText:'当前区域：美国'});
+      }});
+    await h.tick();
+    assert.deepEqual(events,mode==='ok'?['shop','US']:['stuck','wrong','sourceChanged'].includes(mode)?['shop']:[],mode);
+    assert.equal(h.uploads.length,mode==='ok'?1:0,mode);
+    assert.equal(h.reportsCalls.length,mode==='ok'?1:0,mode);
+  }
+});
 
 test('a recovered SSO entry returns to the report list and saves', async () => {
   const h = worker({sso:true});

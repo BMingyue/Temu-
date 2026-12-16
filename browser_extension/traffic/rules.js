@@ -55,11 +55,26 @@
     const [, width, height, unit] = matches[0];
     return {width: Number(width), height: Number(height), unit};
   }
+  // A size alone cannot identify a shirt. Only canonicalize a complete color/size pair.
+  function apparelSpec(value) {
+    const key = spec(value).replace(/[‐‑−]/g, '-');
+    const parts = key.split('-');
+    if (parts.length !== 2) return null;
+    const sizeIndex = parts.findIndex(part => /^(?:x{0,3}s|m|x{0,5}l|[2-5]xl)$/.test(part));
+    if (sizeIndex < 0) return null;
+    const color = parts[1 - sizeIndex];
+    if (!/^(?:[\u4e00-\u9fff]+色|black|white)$/.test(color)) return null;
+    const size = parts[sizeIndex].replace(/^([2-5])xl$/, (_, count) => 'x'.repeat(Number(count)) + 'l');
+    return color + '-' + size;
+  }
+  function skuKey(value) {
+    return apparelSpec(value) || spec(value);
+  }
   const words = value => value.split('-').sort().join('-');
   function matchSkuToPlan(sku, skus) {
-    const key = spec(sku);
+    const key = skuKey(sku);
     if (!key || /\.{2,}|…/.test(key)) throw new Error('未识别完整规格：' + sku);
-    const variants = skus.map(item => ({item, key: spec(item.specification)}));
+    const variants = skus.map(item => ({item, key: skuKey(item.specification)}));
     let matches = variants.filter(variant => variant.key === key);
     if (!matches.length) {
       const size = dimensions(key);
@@ -91,8 +106,8 @@
     const entry = config.plan?.products?.[product?.id];
     if (!Array.isArray(entry?.skus)) throw new Error('工作台活动价计划未找到此商品');
     const usedSpecs = new Set(), usedSkus = new Set();
-    return skus.map(sku => {
-      const key = spec(sku.spec);
+    const plan = skus.map(sku => {
+      const key = skuKey(sku.spec);
       if (usedSpecs.has(key)) throw new Error('页面出现重复规格，无法唯一确认：' + sku.spec);
       const matched = matchSkuToPlan(sku.spec, entry.skus);
       const matchedSkuId = String(matched.skuId ?? '').trim();
@@ -110,6 +125,10 @@
       }
       return {...sku, target, price: money(target), activityPrice: money(activity), matchedSkuId};
     });
+    if (entry.skus.some(item => apparelSpec(item.specification)) && usedSkus.size !== entry.skus.length) {
+      throw new Error('调价窗口服饰规格不齐，工作台有 ' + entry.skus.length + ' 个，页面有 ' + usedSkus.size + ' 个，已安全跳过');
+    }
+    return plan;
   }
   const MAX_CONSECUTIVE_UNKNOWN = 3;
   const MAX_TOTAL_UNKNOWN = 10;
@@ -158,7 +177,7 @@
       lastResHasMsg: value.lastResHasMsg === true
     };
   }
-  const api = {normalize, spec, cents, money, defaults, validate, matchSkuToPlan, matchProduct, pricePlan,
+  const api = {normalize, spec, skuKey, cents, money, defaults, validate, matchSkuToPlan, matchProduct, pricePlan,
     pendingEntries, pendingPatch, unknownLimitReached, unknownLimitMessage, sanitizeOutcomeDebug};
   root.TrafficRules = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
