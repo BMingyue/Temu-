@@ -169,6 +169,14 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(other_shop['message'], '已请求立即采集，等待同店插件领取')
         self.assertEqual(commands[other_shop['command_id']]['message'], '等待登录这家店的浏览器插件领取采集任务')
 
+    def test_order_deadlines_require_a_current_client_and_policy(self):
+        schedule = {'claim':True, 'scheduled_stages':['order_deadlines'],
+                    'auto_state':{'enabled':True,'policy_revision':1}}
+        self.assertIsNone(self.bridge(version='0.33.8', **schedule)['command'])
+        reply = self.bridge(version='0.33.9', **schedule)
+        self.assertTrue(reply['supports_order_deadlines'])
+        self.assertEqual(reply['command']['kind'], 'order_deadlines')
+
     def test_automatic_claim_requires_due_stages_current_policy_and_v2(self):
         schedule = {'claim':True, 'scheduled_stages':['flow'], 'auto_state':{'enabled':True,'policy_revision':1}}
         for patch in ({'scheduled_stages':[]}, {'claim':False}, {'version':'0.23.0'},

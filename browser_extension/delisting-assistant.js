@@ -42,6 +42,10 @@
   root.id = ROOT_ID;
   let els = null;
   let chatScope = null;
+  let platformStage = '打开客服前';
+  let previousNotices = null;
+  let lastLimit = null;
+  let pendingChatEntries = null;
   let shadowHosts = null;
   let shadowObserver;
   let textRevision = 0;
@@ -57,7 +61,7 @@
     <style>
       #${ROOT_ID}, #${ROOT_ID} * { box-sizing: border-box; }
       #${ROOT_ID} { font-family: system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif; color: #172033; }
-      #${ROOT_ID} .bda-panel { position: fixed; right: 18px; bottom: 18px; z-index: 2147483647; width: 390px; max-width: calc(100vw - 16px); max-height: calc(100vh - 36px); overflow: auto; border: 1px solid #cfd7e6; border-radius: 14px; background: #fff; box-shadow: 0 16px 50px rgba(24,39,75,.22); }
+      #${ROOT_ID} .bda-panel { position: fixed; right: 18px; bottom: 78px; z-index: 2147483647; width: 390px; max-width: calc(100vw - 16px); max-height: calc(100vh - 36px); overflow: auto; border: 1px solid #cfd7e6; border-radius: 14px; background: #fff; box-shadow: 0 16px 50px rgba(24,39,75,.22); }
       #${ROOT_ID} .bda-hidden { display: none; }
       #${ROOT_ID} .bda-head { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; justify-content: space-between; padding: 13px 15px; color: #fff; background: linear-gradient(135deg,#2468f2,#5b3ee4); }
       #${ROOT_ID} .bda-title { font-size: 16px; font-weight: 750; }
@@ -87,7 +91,7 @@
       #${ROOT_ID} .bda-progress > i { display: block; width: 0%; height: 100%; background: #2468f2; transition: width .2s ease; }
       #${ROOT_ID} .bda-log { max-height: 126px; margin-top: 9px; overflow: auto; border: 1px solid #e0e5ed; border-radius: 7px; padding: 7px 8px; color: #5d687a; background: #fafbfc; font: 11px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace; white-space: pre-wrap; }
       #${ROOT_ID} .bda-note { margin-top: 9px; color: #7a8495; font-size: 11px; line-height: 1.45; }
-      #${ROOT_ID} .bda-fab { position: fixed; right: 18px; bottom: 18px; z-index: 2147483647; display: none; width: 48px; height: 48px; border: 0; border-radius: 50%; color: #fff; background: #2468f2; box-shadow: 0 9px 25px rgba(36,104,242,.35); font-size: 12px; font-weight: 750; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
+      #${ROOT_ID} .bda-fab { position: fixed; right: 78px; bottom: 18px; z-index: 2147483647; display: none; width: 48px; height: 48px; border: 0; border-radius: 50%; color: #fff; background: #2468f2; box-shadow: 0 9px 25px rgba(36,104,242,.35); font-size: 12px; font-weight: 750; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
       #${ROOT_ID} .bda-fab[data-wb-dragging] { cursor: grabbing; box-shadow: 0 12px 30px rgba(36,104,242,.45); }
       #${ROOT_ID} .bda-hidden + .bda-fab { display: block; }
     </style>
@@ -239,13 +243,17 @@
   }
 
   function bindEvents() {
-    const showPanel = () => els.panel.classList.remove('bda-hidden');
+    let panelDrag;
+    const showPanel = () => {
+      els.panel.classList.remove('bda-hidden');
+      panelDrag?.raise?.();
+    };
     if (globalThis.WorkbenchPanelDrag) {
-      globalThis.WorkbenchPanelDrag.bind(els.panel, {
+      panelDrag = globalThis.WorkbenchPanelDrag.bind(els.panel, {
         handle: els.panel.querySelector('.bda-head'), key: 'workbench.delisting.panel.position.v1',
       });
       globalThis.WorkbenchPanelDrag.bind(els.fab, {
-        buttonHandle: els.fab, key: 'workbench.delisting.fab.position.v1',
+        buttonHandle: els.fab, skin:'orb', key: 'workbench.delisting.fab.position.v1',
         onClick: showPanel, legacyPosition: persisted.fabPosition,
         onReset: () => {
           const saved = loadPersisted();
@@ -482,6 +490,10 @@
       shadowObserver?.disconnect();
       shadowHosts = null;
       chatScope = null;
+      platformStage = '打开客服前';
+      previousNotices = null;
+      lastLimit = null;
+      pendingChatEntries = null;
       textRevision += 1;
     }
   }
@@ -573,6 +585,7 @@
       for (let attempt = 0; attempt <= config.retry; attempt += 1) {
         try {
           await gate(claim.id, 'prepare');
+          await waitForLimitToClear();
           if (!ready) {
             await ensureChatReady();
             ready = true;
@@ -631,6 +644,9 @@
   }
 
   async function ensureChatReady({forceRefresh = false} = {}) {
+    platformStage = '打开客服前';
+    assertPlatformReady();
+    if (pendingChatEntries) return waitForChatReply();
     updateStatus(forceRefresh ? '正在刷新客服下架入口…' : '正在打开客服会话…');
     if (!forceRefresh && chatText('发商品', {latest: true})) return;
 
@@ -666,15 +682,28 @@
     }, 15000, '未找到客服消息输入框');
     if (next.entry) return;
     const {editor} = next;
-    const priorEntries = new Set(chatTextCandidates('发商品'));
+    platformStage = '发送“商品下架”前';
     setControlValue(editor, '商品下架');
-    const send = await waitFor(() => chatText('发送', {latest: true}), 5000, '未找到客服“发送”按钮');
+    const send = await waitFor(() => {
+      const button = chatText('发送', {latest: true});
+      return usable(button) ? button : null;
+    }, 5000, '客服“发送”按钮未就绪，尚未点击发送');
+    if (findChatEditor() !== editor || normalizeText(editor.value ?? editor.textContent) !== '商品下架') {
+      throw Object.assign(Error('客服输入内容已变化，未点击发送'), {code: 'chatChanged'});
+    }
+    const priorEntries = new Set(chatTextCandidates('发商品'));
+    beginPlatformAction('点击发送“商品下架”后');
+    pendingChatEntries = priorEntries;
     safeClick(send);
-    const freshEntry = await waitFor(() => {
-      const current = chatTextCandidates('发商品');
-      const fresh = current.find(node => !priorEntries.has(node));
-      return fresh || null;
-    }, 20000, '客服未返回“发商品”入口，请稍后重试');
+    return waitForChatReply();
+  }
+
+  async function waitForChatReply() {
+    platformStage = '点击发送“商品下架”后';
+    const freshEntry = await waitFor(() =>
+      chatTextCandidates('发商品').findLast(node => !pendingChatEntries.has(node)),
+    20000, '未收到新的“发商品”入口，已停止以免重复发送', {timeoutCode: 'chatUnconfirmed'});
+    pendingChatEntries = null;
     log('客服下架入口已准备好');
     return freshEntry;
   }
@@ -687,14 +716,11 @@
     }
   }
 
-  function assertPlatformReady() {
-    const issue = platformIssue();
-    if (issue) throw issue;
-  }
-
   async function submitOne(id, dryRun, config) {
     await waitWhilePaused();
     if (state.stopping) throw stopped();
+    platformStage = '打开“发商品”前';
+    assertPlatformReady();
     if (findConfirmDialog()) {
       const error = new Error('页面已有待处理的“确认下架”弹窗，请先核对上一条结果');
       error.noRetry = true;
@@ -704,9 +730,11 @@
 
     let dialog = findDelistingDialog();
     if (!dialog) {
-      const sendProduct = await waitFor(() => chatText('发商品', {latest: true}), 12000, '未找到“发商品”入口');
+      const sendProduct = pendingChatEntries ? await waitForChatReply()
+        : await waitFor(() => chatText('发商品', {latest: true}), 12000, '未找到“发商品”入口');
       let wrongDialog = findSitePublishSearch();
       if (!wrongDialog) {
+        beginPlatformAction('点击“发商品”后');
         safeClick(sendProduct);
         try {
           const opened = await waitFor(() => findDelistingDialog() || findSitePublishSearch(), 6000, '下架商品表单未弹出');
@@ -727,11 +755,13 @@
           await waitFor(() => !findSitePublishSearch(), 2000, '无法关闭“商品发布到站点”搜索框，请手动关闭');
         }
         const freshEntry = await ensureChatReady({forceRefresh: true});
+        beginPlatformAction('点击新“发商品”后');
         safeClick(freshEntry);
         dialog = await waitFor(findDelistingDialog, 12000, '下架商品表单未弹出');
       }
     }
 
+    beginPlatformAction('填写下架表单时');
     await selectField(dialog, '商品ID', config.idType);
     const idInput = await waitFor(() => findIdInput(dialog), 5000, '未找到商品编号输入框');
     setControlValue(idInput, id);
@@ -756,6 +786,7 @@
       if (!validForm()) throw Error('申请下架前表单已变化，请核实商品编号和原因');
       const priorSuccess = new Map(submissionNotices().map(element => [element, normalizedText(element)]));
       const priorFailure = new Map(submissionFailureNotices().map(element => [element, normalizedText(element)]));
+      platformStage = '点击“申请下架”后';
       safeClick(apply);
       const result = await waitFor(() => {
         const failure = newSubmissionFailure(priorFailure);
@@ -779,6 +810,7 @@
         if (!usable(confirm) || findConfirmDialog() !== result.confirmation || findConfirmButton(result.confirmation) !== confirm) {
           throw Error('确认下架前弹窗已变化，请核实处理结果');
         }
+        platformStage = '点击“确认下架”后';
         safeClick(confirm);
         let closedAt = 0;
         const confirmed = await waitFor(() => {
@@ -1179,18 +1211,78 @@
     }
   }
 
-  function platformIssue() {
-    const options = {exact: false, selector: NOTICE_SELECTOR, keepNode: true};
-    const limited = textCandidates(['请求过于频繁', '操作过于频繁', '操作频繁', '系统繁忙', '请求频繁'], options)
-      .find(el => !isChatHistoryNoise(el));
-    if (limited) return Object.assign(Error(normalizedText(limited)), {code: 'rateLimited'});
-    const disconnected = textCandidates(['客服连接断开', '服务不可用', '客服已断开'], options)
-      .find(el => !isChatHistoryNoise(el));
-    if (disconnected) return Object.assign(Error(normalizedText(disconnected)), {code: 'disconnected'});
-    return null;
+  const LIMIT_TEXT = /(?:访问|请求|操作)(?:过于|太|过)?频繁|系统繁忙/;
+  const OFFLINE_TEXT = /客服连接断开|服务不可用|客服已断开/;
+  const POPUP_SELECTOR = '.el-message,.ant-message-notice,[class*="toast" i],[data-testid*="toast" i]';
+
+  function platformNotices() {
+    const notices = new Map();
+    // Chat transcripts can be live regions. A live region alone is not a current warning.
+    const candidates = new Set(queryDeep(NOTICE_SELECTOR + ',' + POPUP_SELECTOR));
+    for (const scope of searchScopes(document)) {
+      for (const {element, text} of indexText(scope)) {
+        if (LIMIT_TEXT.test(text) || OFFLINE_TEXT.test(text)) candidates.add(element);
+      }
+    }
+    for (const element of candidates) {
+      const raw = briefText(element);
+      if (raw.length > 240 || !(LIMIT_TEXT.test(raw) || OFFLINE_TEXT.test(raw))) continue;
+      if (excluded(element) || !isVisible(element) || element.closest('[aria-hidden="true"],[hidden]')) continue;
+      const text = normalizeText(element.innerText ?? element.textContent);
+      const offline = text.match(OFFLINE_TEXT);
+      const match = offline || text.match(LIMIT_TEXT);
+      if (!match) continue;
+      const popup = element.closest(POPUP_SELECTOR);
+      const alert = element.closest('[role="alert"],[aria-live="assertive"]');
+      const history = element.closest(CHAT_SELECTOR + ',[role="log"],[data-message],[class*="message-item" i]');
+      const active = Boolean(popup || (alert && !history));
+      notices.set(element, {text, active, phrase: match[0], code: offline ? 'disconnected' : 'rateLimited'});
+    }
+    return notices;
   }
 
-  async function waitFor(predicate, timeoutMs, errorMessage, {observing = false} = {}) {
+  function beginPlatformAction(stage) {
+    // Snapshot text as well as node identity: Temu may reuse a message node.
+    previousNotices = assertPlatformReady();
+    platformStage = stage;
+  }
+
+  function assertPlatformReady() {
+    const current = platformNotices();
+    let issue = null;
+    for (const [element, notice] of current) {
+      const changed = previousNotices && previousNotices.get(element)?.text !== notice.text;
+      const disconnected = notice.code === 'disconnected' && !isChatHistoryNoise(element);
+      if (!notice.active && !changed && !disconnected) continue;
+      issue = {element, ...notice};
+      if (notice.code === 'disconnected') break;
+    }
+    // A hidden notice that reappears later must count as new, even with identical text.
+    if (previousNotices) {
+      for (const node of previousNotices.keys()) {
+        if (!current.has(node)) previousNotices.delete(node);
+      }
+    }
+    if (!issue) return current;
+    if (issue.code === 'rateLimited') lastLimit = issue;
+    throw Object.assign(Error(platformStage + '，页面提示“' + issue.phrase + '”'), {code: issue.code});
+  }
+
+  async function waitForLimitToClear() {
+    if (!lastLimit) return;
+    const deadline = Date.now() + 6000;
+    while (platformNotices().get(lastLimit.element)?.text === lastLimit.text) {
+      if (state.stopping) throw stopped();
+      if (Date.now() >= deadline) {
+        throw Object.assign(Error('同一条“' + lastLimit.phrase + '”提示仍在显示，已停止，未重复操作'),
+          {code: 'limitStillVisible'});
+      }
+      await sleep(200);
+    }
+    lastLimit = null;
+  }
+
+  async function waitFor(predicate, timeoutMs, errorMessage, {observing = false, timeoutCode} = {}) {
     let deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       if (!observing) {
@@ -1206,7 +1298,7 @@
       if (value) return value;
       await sleep(60);
     }
-    throw new Error(errorMessage || '等待页面响应超时');
+    throw Object.assign(new Error(errorMessage || '等待页面响应超时'), {code: timeoutCode});
   }
 
   async function waitWhilePaused() {

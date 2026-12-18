@@ -57,7 +57,7 @@
     <style>
       #${ROOT_ID}, #${ROOT_ID} * { box-sizing: border-box; }
       #${ROOT_ID} { font-family: system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif; color: #172033; }
-      #${ROOT_ID} .wbsp-panel { position: fixed; right: 18px; bottom: 18px; z-index: 2147483647; width: 390px; max-width: calc(100vw - 16px); max-height: calc(100vh - 36px); overflow: auto; border: 1px solid #cfd7e6; border-radius: 14px; background: #fff; box-shadow: 0 16px 50px rgba(24,39,75,.22); }
+      #${ROOT_ID} .wbsp-panel { position: fixed; right: clamp(18px, 100vw - 406px, 424px); bottom: 78px; z-index: 2147483647; width: 390px; max-width: calc(100vw - 16px); max-height: calc(100vh - 36px); overflow: auto; border: 1px solid #cfd7e6; border-radius: 14px; background: #fff; box-shadow: 0 16px 50px rgba(24,39,75,.22); }
       #${ROOT_ID} .wbsp-hidden { display: none; }
       #${ROOT_ID} .wbsp-head { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; justify-content: space-between; padding: 13px 15px; color: #fff; background: linear-gradient(135deg,#0f766e,#115e59); }
       #${ROOT_ID} .wbsp-title { font-size: 16px; font-weight: 750; }
@@ -87,7 +87,7 @@
       #${ROOT_ID} .wbsp-progress > i { display: block; width: 0%; height: 100%; background: #0f766e; transition: width .2s ease; }
       #${ROOT_ID} .wbsp-log { max-height: 126px; margin-top: 9px; overflow: auto; border: 1px solid #e0e5ed; border-radius: 7px; padding: 7px 8px; color: #5d687a; background: #fafbfc; font: 11px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace; white-space: pre-wrap; }
       #${ROOT_ID} .wbsp-note { margin-top: 9px; color: #7a8495; font-size: 11px; line-height: 1.45; }
-      #${ROOT_ID} .wbsp-fab { position: fixed; right: 76px; bottom: 18px; z-index: 2147483647; display: none; width: 54px; height: 54px; border: 0; border-radius: 50%; color: #fff; background: #0f766e; box-shadow: 0 9px 25px rgba(15,118,110,.35); font-size: 12px; font-weight: 750; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
+      #${ROOT_ID} .wbsp-fab { position: fixed; right: 138px; bottom: 18px; z-index: 2147483647; display: none; width: 54px; height: 54px; border: 0; border-radius: 50%; color: #fff; background: #0f766e; box-shadow: 0 9px 25px rgba(15,118,110,.35); font-size: 12px; font-weight: 750; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
       #${ROOT_ID} .wbsp-fab[data-wb-dragging] { cursor: grabbing; box-shadow: 0 12px 30px rgba(15,118,110,.45); }
       #${ROOT_ID} .wbsp-hidden + .wbsp-fab { display: block; }
     </style>
@@ -218,13 +218,17 @@
   }
 
   function bindEvents() {
-    const showPanel = () => els.panel.classList.remove('wbsp-hidden');
+    let panelDrag;
+    const showPanel = () => {
+      els.panel.classList.remove('wbsp-hidden');
+      panelDrag?.raise?.();
+    };
     if (globalThis.WorkbenchPanelDrag) {
-      globalThis.WorkbenchPanelDrag.bind(els.panel, {
+      panelDrag = globalThis.WorkbenchPanelDrag.bind(els.panel, {
         handle: els.panel.querySelector('.wbsp-head'), key: 'workbench.sitePublish.panel.position.v1',
       });
       globalThis.WorkbenchPanelDrag.bind(els.fab, {
-        buttonHandle: els.fab, key: 'workbench.sitePublish.fab.position.v1',
+        buttonHandle: els.fab, skin:'orb', key: 'workbench.sitePublish.fab.position.v1',
         onClick: showPanel,
       });
     } else {

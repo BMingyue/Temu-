@@ -377,11 +377,19 @@
       await finishIfReady(run);
       return {status: snapshot(run)};
     }
+    if (!claim.noRetry && ['limitStillVisible', 'chatUnconfirmed', 'chatChanged'].includes(message.code)) {
+      run.ids.unshift(claim.id);
+      worker.claim = null;
+      if (!run.stopping) stop(run, String(message.message).slice(0, 180) + '，未提交的编号已保留');
+      await finishIfReady(run);
+      return {ok: true, status: snapshot(run)};
+    }
     if (message.code === 'rateLimited' && !claim.noRetry) {
       // Transient throttling before submission: return the ID to the queue and auto-resume after cooldown.
       run.ids.unshift(claim.id);
       worker.claim = null;
-      addLog(run, `窗口 #${worker.index} · ${claim.id}：触发平台繁忙提示，已放回队列待冷却后继续`);
+      const detail = String(message.message || '平台提示繁忙').slice(0, 120);
+      addLog(run, `窗口 #${worker.index} · ${claim.id}：${detail}，尚未申请下架，已放回队列`);
       pauseForRateLimit(run);
       if (run.rateLimitHits >= 6) stop(run, '平台连续限流 6 次，已安全停止，请稍后重试');
       await finishIfReady(run);

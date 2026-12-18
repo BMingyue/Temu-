@@ -92,7 +92,7 @@ def orders_coverage(connect, body):
     return {'mall_id': mall, 'requested_dates': days, 'present_dates': present,
             'finalized_dates': finalized, 'missing_dates': missing,
             'missing_money_dates': sorted(missing_money), 'refresh_dates': refresh,
-            'fetch_dates': fetch, 'complete': not fetch}
+            'fetch_dates': fetch, 'complete': not fetch, 'order_deadlines': True}
 
 
 def orders_money_cache(connect, body):

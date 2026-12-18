@@ -538,6 +538,23 @@ def _collector_source_freshness(connect, mall, now=None):
     return sources
 
 
+def order_deadlines(connect, mall):
+    # Read membership and rows in the same transaction, including a confirmed empty scan.
+    with connect() as db:
+        if not db.in_transaction:
+            db.execute('BEGIN')
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='collector_snapshots'").fetchone():
+            return None
+        snapshot = db.execute("""SELECT captured,row_count FROM collector_snapshots
+                                 WHERE dataset='order_deadlines' AND mall_id=?""", (mall,)).fetchone()
+        if not snapshot:
+            return None
+        rows = [json.loads(row['payload']) for row in collector.current_records(db, 'order_deadlines', mall)]
+        if len(rows) != snapshot['row_count']:
+            return None
+        return {'captured': snapshot['captured'], 'items': [row for row in rows if row['stage'] != 'closed']}
+
+
 def snapshot(connect, mall_id, now=None, *, refresh=None):
     mall = _mall(mall_id)
     now = now or datetime.now(timezone.utc)
@@ -569,6 +586,7 @@ def snapshot(connect, mall_id, now=None, *, refresh=None):
             'sources': sources,
             'health': {'items': health, 'unclearedCount': len(uncleared_health),
                        'hotUnclearedCount': sum(item['priority'] == 'hot' for item in uncleared_health)},
+            'orderDeadlines': order_deadlines(connect, mall),
             'trafficAttention': traffic, 'shopAttention':shop, 'strategyMonitoring': strategy, 'window': window,
             'inventoryMonitoring': inventory, 'longTermBoostMonitoring': long_term, 'pending': pending,
             # warnModal: any uncleared alerts (dismissible UI). forceModal kept as alias for older clients.

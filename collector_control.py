@@ -78,19 +78,19 @@ def _load(path):
 STAGE_LABELS = {
     'products': '在售商品', 'activities': '当前活动报名', 'accelerators': '加速器状态',
     'flow': '店铺流量', 'ads': '商品推广', 'daily_audit': '每日必做巡检',
-    'orders': '订单与出单价',
+    'orders': '订单与出单价', 'order_deadlines': '订单时效',
 }
 LEGACY_FULL_SYNC = ['products', 'activities', 'accelerators', 'flow']
 PARALLEL_FULL_SYNC_VERSION = (0,31,0)
 TASK_STAGES = {
     'product_status': ['products', 'activities'], 'accelerator_status': ['accelerators'],
     'full_sync': [*LEGACY_FULL_SYNC, 'ads', 'orders'],
-    'orders': ['orders'],
+    'orders': ['orders'], 'order_deadlines': ['order_deadlines'],
     'flow': ['flow'], 'ads': ['ads'], 'analytics': ['flow', 'ads'], 'daily_audit': ['daily_audit'],
 }
 MIN_VERSION = {'product_status': (0,19,2), 'accelerator_status': (0,20,10),
                'full_sync': (0,21,0), 'daily_audit': (0,18,3), 'ads': (0,28,7), 'analytics': (0,28,7),
-               'orders': (0,29,0)}
+               'orders': (0,29,0), 'order_deadlines': (0,33,9)}
 LIVE = {'queued', 'running'}
 TERMINAL = {'finished', 'partial', 'cancelled', 'failed'}
 
@@ -504,7 +504,7 @@ def scheduled_command(state, identity, client, stages):
         return None
     if not isinstance(stages, list) or not stages or not all(isinstance(key,str) for key in stages):
         return None
-    kind = next((kind for kind in ('product_status','accelerator_status','flow','ads')
+    kind = next((kind for kind in ('product_status','accelerator_status','flow','ads','order_deadlines')
                  if all(key in TASK_STAGES[kind] for key in stages)), None)
     if not kind or not compatible({'kind':kind, 'stages':stages}, identity['version']):
         return None
@@ -627,5 +627,5 @@ def bridge(data, body):
                       and (not item.get('target_client') or item['target_client']==client_id)
                       and (not item.get('claimed_by') or item['claimed_by']==client_id) for item in state['commands'])
         write(data, state)
-        return {'command':command, 'pending':pending, 'cancel_requested':cancel_requested, 'supports_schedule':True,
+        return {'command':command, 'pending':pending, 'cancel_requested':cancel_requested, 'supports_schedule':True, 'supports_order_deadlines':True,
                 'auto_policy':_policy_for(state,client_id,mall)}

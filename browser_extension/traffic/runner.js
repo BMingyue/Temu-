@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  const version = '2.0.1';
+  const version = '2.0.2';
   if (globalThis.__temuTrafficAssistant?.version === version) { globalThis.__temuTrafficAssistant.show(); return; }
   if (globalThis.__temuTrafficAssistant?.state.running || globalThis.__temuTrafficAssistant?.state.starting) return;
   document.querySelectorAll('[data-traffic-assistant]').forEach(el => el.remove());
@@ -20,11 +20,60 @@
       .panel,.miniBar{position:fixed;right:18px;top:70px;max-width:calc(100vw - 16px)}.panel{width:410px;max-height:calc(100vh - 16px);display:flex;flex-direction:column;background:#f7faf8;border:1px solid #d3e1d7;border-radius:16px;box-shadow:0 16px 58px #173e2b30;overflow:hidden}.header{display:flex;align-items:center;gap:12px;padding:18px;background:#edf4ee;border-bottom:1px solid #dce7df}.logo{font-size:24px;background:#176e50;color:white;width:40px;height:40px;border-radius:12px;text-align:center}.name{font-size:17px;font-weight:700}.sub,.muted{color:#76877e;font-size:11px}.header .tools{margin-left:auto;display:flex;gap:4px}.tools button{border:0;background:transparent;padding:3px 7px}.body{padding:18px;overflow:auto}.badge{display:inline-block;background:#e1eee5;border:1px solid #c9ddce;border-radius:20px;padding:2px 9px;color:#216440;font-size:11px}.intro{margin:9px 0 16px;color:#61776a;font-size:12px}.label{display:block;font-size:12px;font-weight:600;margin:13px 0 5px}.hint{font-size:11px;color:#7a8c80;margin:5px 0}.grid{display:grid;grid-template-columns:1fr 78px 28px;gap:6px;margin-bottom:7px}.grid button{padding:3px}.tablehead{font-size:11px;color:#76877e}.row{display:flex;gap:8px;margin-top:10px}.row>*{flex:1}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:14px 0}.stat{padding:10px 4px;background:white;border:1px solid #dce6de;border-radius:9px;text-align:center}.stat b{display:block;font-size:21px;color:#176e50}.stat span{font-size:10px;color:#7b8b80}.status{background:#eaf1ec;border-radius:9px;padding:11px;margin:11px 0;overflow-wrap:anywhere}.logs{background:white;border:1px solid #e0e8e1;border-radius:9px;max-height:200px;overflow:auto}.log{padding:8px 10px;border-bottom:1px solid #edf1ed;font-size:11px;overflow-wrap:anywhere}.log:last-child{border:0}.log[data-kind="failed"],.log[data-kind="unknown"]{color:#a24b37}.log[data-kind="success"]{color:#176e50}.log small{display:block;color:#92a094}.footer{padding:12px 18px;border-top:1px solid #dce7df;background:#f1f6f2;font-size:10px;color:#7d8b82}.sectionTitle{font-size:12px;font-weight:700;margin:15px 0 8px}.tiny{font-size:11px;padding:6px 8px}.mini{display:none;background:#176e50;color:white;box-shadow:0 5px 24px #163f2b30;border-radius:12px;border:0;max-width:230px;padding:12px 16px}.collapsed .panel{display:none}.collapsed .mini{display:block}.hidden{display:none!important}details{font-size:11px;color:#647a6c;margin-top:12px}summary{cursor:pointer}#errors{color:#a04432;font-size:12px;white-space:pre-wrap;margin-top:8px}.progress{height:3px;background:#deebe1;overflow:hidden}.progress.running:after{content:"";display:block;background:#3c946e;width:40%;height:100%;animation:move 1.8s infinite}@keyframes move{from{transform:translateX(-110%)}to{transform:translateX(350%)}}
       :host([data-operating="true"]) .panel,:host([data-operating="true"]) .miniBar{left:16px;right:auto;top:74px}.miniBar{display:none;align-items:center;gap:5px;max-width:390px}.collapsed .miniBar{display:flex}.miniActions{display:flex;gap:4px}.miniActions button{background:#f7faf8;padding:9px 10px;white-space:nowrap}.miniBar .mini{font-size:12px;padding:10px 12px}
       :host([data-traffic-worker]){top:8px;right:8px;pointer-events:none}#workerStatus{background:#176e50;color:#fff;padding:5px 10px;border-radius:8px;max-width:300px;overflow-wrap:anywhere}.row label{min-width:0}.row select{display:block;width:100%;font:inherit;border:1px solid #d8e2dc;border-radius:7px;padding:8px;color:#29473c;background:white}.progress.running.determinate:after{width:var(--completed,0%);animation:none;transition:width .2s}
+      :host{top:0;right:0}
+      #wrap{position:fixed;right:22px;top:76px;max-width:calc(100vw - 16px)}
+      #wrap .panel,#wrap .miniBar{position:relative;inset:auto}
+      #wrap .panel{
+        width:min(408px,calc(100vw - 16px));height:min(650px,76vh);max-height:calc(100vh - 16px);
+        min-width:min(320px,calc(100vw - 16px));min-height:min(234px,calc(100vh - 16px));
+        resize:both;box-sizing:border-box;
+      }
+      #wrap .header{flex:none;gap:10px;padding:12px 15px!important;background:var(--my-tint)!important;
+        border-bottom:1px solid var(--my-line);position:relative!important}
+      #wrap .header .logo{display:grid;place-items:center;width:34px;height:34px;flex:0 0 34px;
+        border:1px solid var(--my-gold);border-radius:50%;background:var(--my-deep);color:#fae5b4;
+        font:700 20px var(--my-title);margin-right:0}
+      #wrap .name{font:700 18px/1.35 var(--my-title)}
+      #wrap .sub{font:11px/1.5 "Microsoft YaHei",sans-serif;letter-spacing:.4px}
+      #wrap .body{min-height:0;flex:auto;overflow:auto;overscroll-behavior:contain;padding:14px 16px}
+      #wrap .tools{gap:2px}
+      #wrap .badge{padding:3px 10px;font-size:12px;font-weight:600}
+      #wrap .status{padding:11px 13px;margin:10px 0;border:1px solid var(--my-line);line-height:1.6}
+      #wrap .status p{margin:4px 0 8px}
+      #wrap fieldset{min-inline-size:0}
+      #wrap .row{margin-top:8px;flex-wrap:wrap}
+      #wrap .label{font-size:12px;margin:9px 0 4px}
+      #wrap .label :is(input,select){margin-top:5px}
+      #wrap input,#wrap select{min-width:0;height:36px;box-sizing:border-box}
+      #wrap .stats{gap:5px;grid-template-columns:repeat(3,1fr)!important}
+      #wrap .stat{display:flex;align-items:center;justify-content:space-between;gap:4px;padding:7px 9px}
+      #wrap .stat b{font-size:17px;order:2}
+      #wrap .stat span{font-size:12px}
+      #wrap .hint,#wrap details,#wrap .footer{font-size:12px}
+      #wrap .actionDock{flex:none;padding:10px 16px 7px;background:var(--my-tint);border-top:1px solid var(--my-line)}
+      #wrap .actionDock .row{margin:0}
+      #wrap .actionDock button{min-height:36px;font-size:13px!important}
+      #wrap .footer{padding:7px 4px 0;border:0;color:var(--my-muted)!important;font-size:11px;
+        text-align:center;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+      #wrap .progress{flex:none}
+      #wrap .miniBar{max-width:calc(100vw - 16px);flex-wrap:wrap;gap:6px;
+        padding:5px;border-radius:14px;background:var(--my-sheet);border:1px solid var(--my-line);box-shadow:var(--my-shadow)}
+      #wrap .mini{background:var(--my-deep)!important;color:#f9e9c4!important;
+        box-shadow:none;border-radius:9px!important;max-width:100%;overflow-wrap:anywhere}
+      #wrap .mini::before{content:"⠿";padding-right:8px;font-size:16px;vertical-align:middle}
+      #wrap .miniActions button{padding:8px}
+      #wrap .miniActions{flex-wrap:wrap}
+      @media(max-width:380px){
+        #wrap .header{padding:8px!important;gap:6px}
+        #wrap .header .logo{display:none}
+        #wrap .body{padding:10px}
+        #wrap .stats{grid-template-columns:repeat(2,1fr)!important}
+      }
     </style>
     <div id="wrap"><div class="miniBar"><button class="mini" id="expand">↗ 流量加速助手</button><div class="miniActions hidden" id="miniActions"><button id="miniPause">暂停</button><button class="danger" id="miniStop">停止</button></div></div><div class="panel">
-      <div class="header"><div class="logo">↗</div><div><div class="name">流量加速助手</div><div class="sub">TEMU · 美国站 · v${version}</div></div><div class="tools"><button id="collapse" title="收起">—</button><button id="hide" title="隐藏面板">×</button></div></div>
+      <div class="header"><div class="logo" aria-hidden="true">月</div><div><div class="name">流量加速助手</div><div class="sub">TEMU · 美国站 · v${version}</div></div><div class="tools"><button id="collapse" title="收起">—</button><button id="hide" title="隐藏面板">×</button></div></div>
       <div id="progress" class="progress"></div><div class="body">
-        <span class="badge">工作台联动 · 持续14天 · 活动价 + ¥1</span>
+        <span class="badge">工作台联动 · 持续 14 天 · <span id="markupLabel">活动价加价</span></span>
         <section class="status" aria-label="工作台联动状态"><strong>工作台联动状态</strong><p id="planStatus" role="status">正在读取同店活动价计划…</p>
         <button id="refreshPlan" class="tiny" type="button">刷新工作台规则</button></section>
         <div id="prefillStatus" class="status hidden" role="status" style="border:1px solid #b7d1bc;background:#eef4e9"></div>
@@ -32,11 +81,15 @@
         <label class="label" for="markupYuan">活动价加价（元，默认 1）</label><input id="markupYuan" type="number" min="0" max="1000" step="0.01" required>
         <div class="row"><label class="label" for="concurrency">并发窗口数（1～4，默认2）<input id="concurrency" type="number" min="1" max="4" step="1"></label><label class="label" for="windowMode">运行方式<select id="windowMode"><option value="tiled">自动平铺小窗口</option><option value="tabs">后台标签页</option></select></label></div>
         <details><summary>更多设置</summary><label class="label" for="maxPages">最多扫描页数</label><input id="maxPages" type="number" min="1" max="2000"><label class="label" for="scanPageSeconds">扫描翻页间隔（秒，0～120，默认2秒）</label><input id="scanPageSeconds" type="number" min="0" max="120" step="0.1"><label class="label" for="delayMs">操作间隔（毫秒，80～10000，默认150）</label><input id="delayMs" type="number" min="80" max="10000"></details></fieldset>
-        <div id="errors"></div><div class="row" id="startActions"><button id="scan">只读扫描</button><button class="primary" id="start">一键开启</button></div><div class="hint">“只读扫描”只读取列表和翻页，不打开报名窗口或填写价格。扫描总数必须与网站总数一致。</div>
-        <div class="row hidden" id="runActions"><button id="pause">暂停</button><button id="stop" class="danger">停止</button></div>
+        <div id="errors"></div><div class="hint">“只读扫描”只读取列表和翻页，不打开报名窗口或填写价格。扫描总数必须与网站总数一致。</div>
         <div class="stats" style="grid-template-columns:repeat(6,1fr)"><div class="stat"><b id="read">0</b><span>已读取</span></div><div class="stat"><b id="matched">0</b><span>符合</span></div><div class="stat"><b id="seen">0</b><span>已处理</span></div><div class="stat"><b id="success">0</b><span>成功</span></div><div class="stat"><b id="failed">0</b><span>失败</span></div><div class="stat"><b id="unknown">0</b><span>待核实</span></div></div>
         <div id="status" class="status">就绪 · 建议先仅扫描，核对匹配范围。</div><div id="workerSummary" class="hint hidden"></div><div class="sectionTitle">处理记录</div><div class="logs" id="logs"><div class="log">尚未运行</div></div><div class="row"><button id="exportResults" class="tiny">导出结果CSV</button><button id="diagnose" class="tiny">导出页面诊断</button></div>
-      </div><div class="footer">操作范围为已核对的美国站店铺 · 处理记录保存在本机</div>
+      </div>
+      <div class="actionDock">
+        <div class="row" id="startActions"><button id="scan">只读扫描</button><button class="primary" id="start">一键开启</button></div>
+        <div class="row hidden" id="runActions"><button id="pause">暂停</button><button id="stop" class="danger">停止</button></div>
+        <div class="footer">美国站 · 记录保存在本机 · 拖动右下角调整大小</div>
+      </div>
     </div></div><div id="workerStatus" class="hidden" role="status"></div>`;
   document.documentElement.append(host);
   const $ = id => shadow.getElementById(id);
@@ -98,10 +151,15 @@
     }
     await chrome.storage.local.set(patch);
   }
+  function updateMarkupLabel() {
+    const amount = $('markupYuan').value;
+    $('markupLabel').textContent = amount ? '活动价 + ¥' + amount : '待填写加价金额';
+  }
   function populate(config) {
     const {plan, ...settings} = R.validate(config);
     loadedConfig = settings;
     $('markupYuan').value = loadedConfig.markupCents / 100;
+    updateMarkupLabel();
     $('maxPages').value = loadedConfig.maxPages; $('delayMs').value = loadedConfig.delayMs; $('scanPageSeconds').value = loadedConfig.scanPageDelayMs / 1000;
     $('concurrency').value = loadedConfig.concurrency; $('windowMode').value = loadedConfig.windowMode;
   }
@@ -767,6 +825,7 @@
     $('status').after(box);
   }
   globalThis.__temuTrafficAssistant = {version,show() {
+    delete host.dataset.trafficDismissed;
     host.style.display = '';
     if (!state.worker) {
       $('wrap').classList.remove('collapsed');
@@ -806,19 +865,42 @@
   };
   $('pause').onclick = togglePause; $('miniPause').onclick = togglePause;
   $('stop').onclick = requestStop; $('miniStop').onclick = requestStop;
+  $('markupYuan').addEventListener('input', updateMarkupLabel);
   $('collapse').onclick = () => $('wrap').classList.add('collapsed');
   const expand = () => $('wrap').classList.remove('collapsed');
   if (globalThis.WorkbenchPanelDrag) {
-    globalThis.WorkbenchPanelDrag.bind(shadow.querySelector('.panel'), {
-      handle: shadow.querySelector('.header'), key: 'workbench.traffic.panel.position.v1',
+    // Both views share one fixed origin. Changes in log height or task state
+    // must not send a manually positioned window back to the default corner.
+    const panel = shadow.querySelector('.panel');
+    const panelDrag = globalThis.WorkbenchPanelDrag.bind($('wrap'), {
+      handle: shadow.querySelector('.header'), extraHandles: [shadow.querySelector('.footer'), $('expand')],
+      buttonHandle: $('expand'), key:'workbench.traffic.panel.position.v1', skin:'traffic', onClick:expand,
+      onReset() {
+        panel.style.removeProperty('width');
+        panel.style.removeProperty('height');
+        expand();
+      },
     });
-    globalThis.WorkbenchPanelDrag.bind(shadow.querySelector('.miniBar'), {
-      handle: $('expand'), buttonHandle: $('expand'), key: 'workbench.traffic.mini.position.v1', onClick: expand,
+    // Anchor the top left before native CSS resizing, even on the first use.
+    panel.addEventListener('pointerdown', event => {
+      const rect = panel.getBoundingClientRect();
+      if (event.clientX >= rect.right - 16 && event.clientY >= rect.bottom - 16) panelDrag?.pin?.();
     });
   } else {
     $('expand').onclick = expand;
   }
-  $('hide').onclick = () => { if (state.running) $('wrap').classList.add('collapsed'); else host.style.display = 'none'; };
+  $('hide').onclick = () => {
+    if (state.running || state.starting) {
+      $('wrap').classList.add('collapsed');
+      return;
+    }
+    host.dataset.trafficDismissed = 'true';
+    host.style.display = 'none';
+    const key = 'workbench.panel.visibility.v1';
+    chrome.storage.local.get(key).then(saved =>
+      chrome.storage.local.set({[key]:{...saved[key], traffic:false}})
+    ).catch(() => {});
+  };
   $('refreshPlan').onclick = () => { if (!state.running && !state.starting && !state.prefilling) void refreshPlan(prefilledMall).catch(() => {}); };
   $('exportResults').onclick = () => {
     const rows = [['运行ID', '页码', '商品ID(goodsId)', 'SPU ID', '商品', '类目', '活动标签', '结果', '原因', '规格目标价CNY', '规格活动价CNY', '时间UTC']];

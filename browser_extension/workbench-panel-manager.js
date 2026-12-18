@@ -27,11 +27,19 @@
     return [...document.querySelectorAll(panel.selector)].filter((element) => !element.closest?.(`#${ROOT_ID}`));
   }
   function applyPanel(panel) {
+    if (panel.key === 'priceReview') {
+      const launcher = document.getElementById?.('wbPriceReviewFab');
+      if (launcher) {
+        if (settings.priceReview === false) launcher.style.setProperty('display', 'none', 'important');
+        else launcher.style.removeProperty('display');
+      }
+    }
     for (const element of managedElements(panel)) {
       const visible = panel.key === 'priceReview'
         ? settings.priceReview !== false && element.dataset.priceReviewOpen === 'true'
         : settings[panel.key] === true;
       if (visible || (panel.key === 'traffic' && element.dataset.trafficRunning === 'true')) {
+        if (panel.key === 'traffic' && element.dataset.trafficDismissed === 'true' && !element.dataset.trafficRunning) continue;
         element.style.removeProperty('display');
         element.removeAttribute('data-wb-manager-hidden');
       } else {
@@ -69,12 +77,32 @@
       .actions button{flex:1;border:1px solid #86443b;border-radius:6px;padding:6px;background:#f1e1d5;color:#75372e;cursor:pointer}
       .actions [data-action="all"]{border-color:#3f6761;background:#304951;color:#f8f4ea}
       .actions button:hover{filter:brightness(1.08)}
+      .menu{width:304px;padding:0 14px 12px}
+      .menu .head{margin:0 0 10px;padding:10px 0;min-height:48px!important}
+      .head b{font:inherit}
+      .hint{font-size:12px;color:var(--my-muted);margin:0 0 10px}
+      .item{position:relative;padding:8px 10px;border-radius:8px;gap:10px;line-height:1.45}
+      .item:hover{background:var(--my-tint)}
+      .item:has(:checked){color:var(--my-accent);font-weight:600}
+      .item span{order:-1;flex:1}
+      .item input{appearance:none;margin:0;width:32px;height:18px;border:1px solid var(--my-line);
+        border-radius:12px;background:var(--my-line);cursor:pointer;position:relative}
+      .item input::after{content:"";width:12px;height:12px;position:absolute;left:2px;top:2px;
+        border-radius:50%;background:var(--my-field);box-shadow:0 1px 3px #17273540}
+      .item input:checked{background:var(--my-accent);border-color:var(--my-accent)}
+      .item input:checked::after{left:16px}
+      .item[data-group]{margin-top:5px;padding-top:10px;border-top:1px solid var(--my-line)}
+      .actions{border-color:var(--my-line)}
+      .actions button{min-height:34px}
+      .fab{display:grid;place-items:center}
+      .issue{margin:8px 0 0;font-size:12px;color:var(--my-red)}
+      .issue:empty{display:none}
     </style>
     <button class="fab" type="button" title="拖动调整位置；双击恢复右下角；单击展开工具" aria-label="页面工具：可拖动，双击恢复默认位置">工具</button>
     <section class="menu" hidden aria-label="工作台浮层开关">
       <div class="head"><b>明月器匣 · 页面工具</b><button class="close" type="button" title="关闭">×</button></div>
-      <p class="hint">双击悬浮球可回位 · 所有工具均可拖拽</p>
-      <div class="items"></div>
+      <p class="hint">拖动标题或悬浮球移位，双击回位</p>
+      <div class="items"></div><p class="issue" role="status"></p>
       <div class="actions"><button type="button" data-action="none">全部隐藏</button><button type="button" data-action="all">全部显示</button></div>
     </section>`;
   const fab = shadow.querySelector('.fab');
@@ -84,10 +112,27 @@
   for (const panel of PANELS) {
     const label = document.createElement('label');
     label.className = 'item';
+    if (['price', 'flow', 'delisting'].includes(panel.key)) label.dataset.group = panel.key;
     label.innerHTML = `<input type="checkbox" data-key="${panel.key}"><span>${panel.label}</span>`;
     label.querySelector('input').addEventListener('change', async (event) => {
-      settings[panel.key] = event.currentTarget.checked;
-      if(panel.key === 'traffic' && settings.traffic){try{const result=await chrome.runtime.sendMessage({type:'WORKBENCH_OPEN_TRAFFIC_ACCELERATOR'});if(!result?.ok)throw Error(result?.error||'面板打开失败')}catch(error){settings.traffic=false;event.currentTarget.checked=false;alert(String(error.message||error))}}
+      const input = event.currentTarget;
+      const issue = shadow.querySelector('.issue');
+      issue.textContent = '';
+      settings[panel.key] = input.checked;
+      if (panel.key === 'traffic' && input.checked) {
+        input.disabled = true;
+        try {
+          const result = await chrome.runtime.sendMessage({type:'WORKBENCH_OPEN_TRAFFIC_ACCELERATOR'});
+          if (!result?.ok) throw Error(result?.error || '面板打开失败');
+          menu.hidden = true;
+        } catch (error) {
+          settings.traffic = false;
+          input.checked = false;
+          issue.textContent = String(error.message || error);
+        } finally {
+          input.disabled = false;
+        }
+      }
       applyPanel(panel);
       await save().catch(() => {});
     });
@@ -108,15 +153,23 @@
   }
   shadow.querySelector('.close').addEventListener('click', () => { menu.hidden = true; });
   shadow.querySelector('[data-action="none"]').addEventListener('click', async () => { settings = Object.fromEntries(PANELS.map((panel) => [panel.key, false])); renderChecks(); applyAll(); await save().catch(() => {}); });
-  shadow.querySelector('[data-action="all"]').addEventListener('click', async () => { settings = Object.fromEntries(PANELS.map((panel) => [panel.key, true])); renderChecks(); applyAll(); await save().catch(() => {}); });
+  shadow.querySelector('[data-action="all"]').addEventListener('click', async () => {
+    settings = Object.fromEntries(PANELS.map(panel => [panel.key, true]));
+    for (const element of document.querySelectorAll('[data-traffic-assistant]')) {
+      delete element.dataset.trafficDismissed;
+    }
+    renderChecks();
+    applyAll();
+    await save().catch(() => {});
+  });
 
   (document.documentElement || document.body).appendChild(host);
   if (globalThis.WorkbenchPanelDrag) {
     globalThis.WorkbenchPanelDrag.bind(host, {
-      handle: fab, buttonHandle: fab, key: POSITION_KEY, onClick: toggleMenu, onPosition: alignMenu,
+      handle: fab, buttonHandle: fab, skin:'launcher', key: POSITION_KEY, onClick: toggleMenu, onPosition: alignMenu,
       onReset: () => { menu.hidden = true; },
     });
-    new ResizeObserver(alignMenu).observe(menu);
+    globalThis.WorkbenchPanelDrag.bindCard?.(fab, menu, shadow.querySelector('.head'), 'workbench.panel.menu.position.v1');
   } else {
     fab.addEventListener('click', toggleMenu);
   }

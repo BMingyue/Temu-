@@ -2225,7 +2225,7 @@
       fab.id = 'wbPriceReviewFab';
       fab.setAttribute('aria-label', '上新核价快捷入口');
       fab.innerHTML = `<style>
-        #wbPriceReviewFab{position:fixed;right:18px;bottom:132px;z-index:2147483647;font:12px/1.4 system-ui,"Microsoft YaHei",sans-serif;color:#1f2c36}
+        #wbPriceReviewFab{position:fixed;right:198px;bottom:18px;z-index:2147483647;font:12px/1.4 system-ui,"Microsoft YaHei",sans-serif;color:#1f2c36}
         #wbPriceReviewFab[hidden]{display:none}
         #wbPriceReviewFab .pr-fab{box-sizing:border-box;width:48px;height:48px;border:1px solid #c8a86b;border-radius:50%;
           background:linear-gradient(145deg,#413434,#211e25);color:#f3e3bd;font:700 14px KaiTi,STKaiti,"Noto Serif SC",serif;
@@ -2331,10 +2331,11 @@
       document.documentElement.appendChild(fab);
       if (globalThis.WorkbenchPanelDrag) {
         globalThis.WorkbenchPanelDrag.bind(fab, {
-          handle: trigger, buttonHandle: trigger, key: 'workbench.priceReview.fab.position.v1',
+          handle: trigger, buttonHandle: trigger, skin:'launcher', key: 'workbench.priceReview.fab.position.v1',
           onClick: toggleCard, onPosition: alignCard, onReset: () => { card.hidden = true; },
         });
-        new ResizeObserver(alignCard).observe(card);
+        globalThis.WorkbenchPanelDrag.bindCard?.(trigger, card, card.querySelector('.pr-head'),
+          'workbench.priceReview.card.position.v1', {side:true});
       } else {
         trigger.addEventListener('click', toggleCard);
       }

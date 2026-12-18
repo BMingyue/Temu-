@@ -1618,10 +1618,116 @@
         headers.some(([,value]) => String(value) !== String(mallId))) throw Error("订单采集店铺不匹配，本批未保存");
     if (!headers.length) requestHeaders.mallid = String(mallId);
   }
-  async function orders({startDate, endDate, requestHeaders = {}, capturedPayload = null, mallId, marker}) {
+  // Only read operation nodes. A tracking number or a label purchase is not proof of dispatch.
+  const operationFields = {
+    createdAt: ["parentOrderTime", "parentCreateTime", "orderCreateTime", "createTime"],
+    readyAt: ["parentOrderPendingShipmentTime", "parentPendingShipmentTime", "parentOrderWaitShipTime",
+      "parentWaitShipTime", "parentOrderReadyToShipTime", "orderWaitShipTime", "waitShipTime", "pendingShipmentTime", "orderReadyToShipTime", "readyToShipTime"],
+    shipBy: ["expectShipLatestTime", "expectShipLatest", "expectLatestShipTime", "latestShipTime", "latestShipmentTime",
+      "requiredLatestShipTime", "requireLatestShipTime", "shipDeadline", "shipDeadlineTime", "latestDeliveryToCarrierTime"],
+    shippedAt: ["actualShipTime", "actualShipmentTime", "realShipTime", "shipTime", "shippedTime"],
+    deliverBy: ["expectDeliveryLatestTime", "expectDeliveryLatest", "expectLatestDeliveryTime", "latestDeliveryTime", "estimatedDeliveryTime",
+      "expectDeliveryTime", "expectedDeliveryTime", "expectArriveTime", "estimatedArrivalTime", "expectReceiveTime"],
+    signedAt: ["actualSignTime", "signTime", "signedTime", "actualReceiptTime", "receiptTime",
+      "actualReceiveTime", "actualDeliveryTime", "deliveredTime"],
+  };
+
+  function operationTime(value) {
+    let at;
+    if (value == null) return null;
+    const raw = String(value).trim();
+    if (/^\d{10}(?:\d{3})?$/.test(raw)) {
+      at = Number(raw) * (raw.length === 10 ? 1000 : 1);
+    } else {
+      const match = raw.match(/^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d(?:\.\d+)?)(Z|[+-]\d\d:\d\d)?$/);
+      if (!match) return null;
+      const calendar = Date.parse(match[1] + "T00:00:00Z");
+      if (!Number.isFinite(calendar) || new Date(calendar).toISOString().slice(0,10) !== match[1]) return null;
+      at = Date.parse(match[1] + "T" + match[2] + (match[3] || "+08:00"));
+    }
+    return at >= Date.UTC(2020,0,1) && at < Date.UTC(2100,0,1) ? new Date(at).toISOString() : null;
+  }
+
+  function operationNodes(source) {
+    const nodes = {};
+    for (const [node, names] of Object.entries(operationFields)) {
+      for (const name of names) {
+        const prefixed = "parent" + name[0].toUpperCase() + name.slice(1);
+        const time = operationTime(source[name + "Str"]) || operationTime(source[name]) ||
+          operationTime(source[prefixed + "Str"]) || operationTime(source[prefixed]);
+        if (time) {
+          nodes[node] = time;
+          break;
+        }
+      }
+    }
+    return nodes;
+  }
+
+  // The native page can expose additional field spellings. Bind labels to a
+  // single PO only, and only when the header explicitly confirms UTC+8.
+  function visibleOperationNodes() {
+    const visible = new Map();
+    if (!document.querySelectorAll) return visible;
+    const headers = Array.from(document.querySelectorAll("th, [role=columnheader]"));
+    if (!headers.some(cell => /操作节点.*UTC\+0?8/.test(cell.textContent.replace(/\s/g,"")))) return visible;
+    const labels = {createdAt:"订单创建时间", readyAt:"订单待发货时间", shipBy:"要求最晚发货时间",
+      shippedAt:"实际发货时间", deliverBy:"预计送达时间", signedAt:"实际签收时间"};
+    for (const row of document.querySelectorAll("tr, [role=row]")) {
+      const text = row.innerText || "";
+      const parents = new Set(text.match(/\bPO-\d+-\d+\b/g));
+      if (parents.size !== 1 || !text.includes("要求最晚发货时间")) continue;
+      const nodes = {};
+      for (const [name, label] of Object.entries(labels)) {
+        const raw = text.match(new RegExp(label + "\\s*[:：]\\s*(\\d{4}-\\d\\d-\\d\\d\\s+\\d\\d:\\d\\d:\\d\\d)"));
+        const value = raw && operationTime(raw[1].replace(/\s+/g," "));
+        if (value) nodes[name] = value;
+      }
+      visible.set([...parents][0], nodes);
+    }
+    return visible;
+  }
+
+  function deadlineRow(item, fulfillmentMode, queryType, visible) {
+    const parent = item.parentOrderMap;
+    const nodes = {...operationNodes(item), ...operationNodes(parent)};
+    const children = item.orderList.filter(order => ![5,6].includes(Number(order.orderStatus)));
+    const pending = children.filter(order => [2,3].includes(Number(order.orderStatus)));
+    const relevant = queryType === 2 && pending.length ? pending : children;
+    const childNodes = relevant.map(operationNodes);
+    for (const name of Object.keys(operationFields)) {
+      const times = childNodes.map(child => child[name]).filter(Boolean).sort();
+      if (!nodes[name] && times.length && times.length === childNodes.length) {
+        nodes[name] = ["shippedAt","signedAt"].includes(name) ? times.at(-1) : times[0];
+      }
+    }
+    const observed = visible.get(String(parent.parentOrderSn).trim());
+    let conflict = false;
+    if (observed) {
+      for (const [name, time] of Object.entries(observed)) {
+        if (nodes[name] && nodes[name].slice(0,19) !== time.slice(0,19)) conflict = true;
+        else nodes[name] = time;
+      }
+    }
+    const status = Number(parent.parentOrderStatus);
+    const partial = status === 3 || (pending.length > 0 && pending.length < item.orderList.length);
+    let stage = queryType === 2 ? "ship" : "deliver";
+    if (status === 5 || status === 6 || !children.length || nodes.signedAt) stage = "closed";
+    else if (conflict) stage = "review";
+    else if (stage === "ship" && !partial && (status === 4 || nodes.shippedAt)) {
+      stage = pending.length || status === 2 ? "review" : "deliver";
+    }
+    else if (stage === "deliver" && (pending.length || status === 2 || partial)) stage = "review";
+    return {parentOrderSn:String(parent.parentOrderSn).trim(), fulfillmentMode, queryType, stage, ...nodes};
+  }
+
+  async function orders({startDate, endDate, requestHeaders = {}, capturedPayload = null, mallId, marker, deadlinesOnly = false}) {
     orderScope(mallId,requestHeaders,marker);
     const rows = [], seen = new Set();
-    const tasks = [[0,2],[0,4],[0,5],[1,2],[1,4],[1,5]];
+    if (deadlinesOnly && (!marker || capturedPayload)) throw Error("时效核对需要独立订单页");
+    const poolTotals = {};
+    const visible = deadlinesOnly ? visibleOperationNodes() : null;
+    const tasks = deadlinesOnly ? [[0,2],[0,4],[1,2],[1,4]] : [[0,2],[0,4],[0,5],[1,2],[1,4],[1,5]];
     for (const [fulfillmentMode, queryType] of tasks) {
       let pageNumber = 1, totalPages = 1;
       let expectedTotal;
@@ -1640,6 +1746,7 @@
           throw Error("订单分页总数缺失或返回不完整，本批未保存");
         }
         expectedTotal = total;
+        poolTotals[fulfillmentMode + ":" + queryType] = total;
         totalPages = Math.max(1, Math.ceil(total / 500));
         for (const item of body.result.pageItems) {
           const parent = item.parentOrderMap || {};
@@ -1648,6 +1755,12 @@
             if (!parentId || poolParents.has(parentId) || !Array.isArray(item.orderList) || !item.orderList.length ||
                 item.orderList.some(order => !order?.orderSn)) throw Error("订单分页身份缺失或重复，本批未保存");
             poolParents.add(parentId);
+            if (deadlinesOnly) {
+              if (seen.has(parentId)) throw Error("扫描期间订单状态发生变化，请重新同步时效");
+              seen.add(parentId);
+              rows.push(deadlineRow(item, fulfillmentMode, queryType, visible));
+              continue;
+            }
           }
           for (const order of item.orderList || []) {
             const productInfoList = Array.isArray(order.productInfoList) ? order.productInfoList : [];
@@ -1655,7 +1768,7 @@
             if (!products.length) throw new Error(`子订单 ${order.orderSn || "未知"} 缺少 productInfoList.productSkuId，已停止以避免写入错误 SKU ID`);
             if (new Set(products.map((product) => String(product.productSkuId))).size > 1) throw new Error(`子订单 ${order.orderSn || "未知"} 包含多个 productSkuId，当前金额无法安全拆分，已停止以避免重复计算`);
             for (const product of products) {
-              const row = {fulfillmentMode, queryType, parentOrderSn: String(parent.parentOrderSn || ""), orderSn: String(order.orderSn || ""), skuId: String(product.productSkuId || ""), temuSkuId: String(order.skuId || ""), productSkcId: String(product.productSkcId || ""), productSpuId: String(product.productSpuId || ""), extCodeList: Array.isArray(order.extCodeList) ? order.extCodeList.map(String).filter(Boolean) : [], originQuantity: Number(product.productQuantity ?? order.originQuantity ?? order.quantity ?? 0), parentConfirmTimeStr: parent.parentConfirmTimeStr || "", money: null};
+              const row = {...operationNodes(parent), ...operationNodes(order), fulfillmentMode, queryType, parentOrderSn: String(parent.parentOrderSn || ""), orderSn: String(order.orderSn || ""), skuId: String(product.productSkuId || ""), temuSkuId: String(order.skuId || ""), productSkcId: String(product.productSkcId || ""), productSpuId: String(product.productSpuId || ""), extCodeList: Array.isArray(order.extCodeList) ? order.extCodeList.map(String).filter(Boolean) : [], originQuantity: Number(product.productQuantity ?? order.originQuantity ?? order.quantity ?? 0), parentConfirmTimeStr: parent.parentConfirmTimeStr || "", money: null};
               const key = `${row.parentOrderSn}|${row.orderSn}|${row.skuId}`;
               if (row.parentOrderSn && row.orderSn && row.skuId && !seen.has(key)) { seen.add(key); rows.push(row); }
             }
@@ -1668,6 +1781,7 @@
     }
     orderScope(mallId,requestHeaders,marker);
     return {success: true, rows, sourceOrigin:location.origin,
+      ...(deadlinesOnly ? {poolTotals} : {}),
       ...(mallId != null ? {sourceMallId:String(mallId),complete:true} : {})};
   }
   function dailyAuditWalk(value, visit, path = [], depth = 0, seen = new Set()) {

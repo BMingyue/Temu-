@@ -1,5 +1,6 @@
 'use client';
 import {readDashboard} from './use-collector-poll';
+import {OrderDeadlines, useDeadlines, type DeadlineSnapshot} from './order-deadlines';
 import PatrolHotSanctuary from './patrol-hot-sanctuary';
 import {FULL_COLLECTION_TITLE, requestFullCollection, wakeCollector} from './collector-progress';
 import {type ReactNode,type Ref,useCallback,useEffect,useImperativeHandle,useRef,useState} from 'react';
@@ -156,6 +157,7 @@ type State = {
   health: {items: Alert[]; unclearedCount: number; hotUnclearedCount?: number};
   pending?: number;
   trafficAttention: {items: Alert[]; available: boolean; gap?: string; unclearedCount?: number; coverage?: TrafficCoverage};
+  orderDeadlines?: DeadlineSnapshot | null;
   shopAttention?: {items: ShopAlert[]; unclearedCount: number; unknownCount: number; freshnessMinutes: number};
   strategyMonitoring?: {items: Alert[]; unclearedCount: number; counts: Record<StrategyCategory, number>; dualBoostHealthyCount: number};
   inventoryMonitoring?: InventoryMonitoring;
@@ -437,6 +439,7 @@ export default function Patrol({
         },
         sources: value.sources,
         shopAttention: value.shopAttention,
+        deadlines: value.orderDeadlines?.captured,
         strategyMonitoring: value.strategyMonitoring,
         inventoryMonitoring: value.inventoryMonitoring,
         longTerm: value.longTermBoostMonitoring?.items.map(item => [item.spuId, item.exemptScope, item.isHot]),
@@ -517,6 +520,7 @@ export default function Patrol({
   }, [load, preferredMall]);
 
   const current = data?.mallId === preferredMall ? data : null;
+  const deadlines = useDeadlines(current?.orderDeadlines);
   const notice = collectionNotice(current?.sources);
   const dismissalKey = `mingyue.patrol.staleNoticeDismissed.${preferredMall}`;
   const showNotice = !settingsOpen && !!notice && dismissal?.key === dismissalKey && Date.now() - dismissal.at >= NOTICE_SNOOZE_MS;
@@ -550,7 +554,7 @@ export default function Patrol({
     setCollectionError('');
   }
 
-  async function collectNow(taskType: 'full_sync' | 'ads' | 'product_status' = 'full_sync') {
+  async function collectNow(taskType: 'full_sync' | 'ads' | 'product_status' | 'order_deadlines' = 'full_sync') {
     if (collectorAuthPaused) {
       setCollectionError(COLLECTOR_LOGIN_REQUIRED);
       return COLLECTOR_LOGIN_REQUIRED;
@@ -587,7 +591,7 @@ export default function Patrol({
         client_id: collectorClientId,
       });
       if (taskType !== 'full_sync') wakeCollector();
-      const feedback = result.command_id ? '已下发后台静默同步。' : result.message || '已下发后台静默同步。';
+      const feedback = taskType === 'order_deadlines' && result.message ? result.message : result.command_id ? '已下发后台静默同步。' : result.message || '已下发后台静默同步。';
       if (scope.current !== preferredMall) return feedback;
       setCollectionFeedback(feedback);
       if (!active || keepNotice) mingyueToast({title: feedback, tone: 'jade', seal: '采'});
@@ -608,7 +612,7 @@ export default function Patrol({
   }));
 
   const signature = current
-    ? [preferredMall, current.window.date, current.window.slot,
+    ? [preferredMall, current.window.date, current.window.slot, deadlines.signature,
       ...current.health.items.filter((i) => !i.cleared).map((i) => i.alertKey),
       ...current.trafficAttention.items.filter((i) => !i.cleared).map((i) => i.alertKey),
       ...(current.inventoryMonitoring?.items || []).filter(item => !item.cleared && item.stockTypes.includes('warehouse')).map(item => item.alertKey),
@@ -622,8 +626,8 @@ export default function Patrol({
   const inventory = current?.inventoryMonitoring;
   const warehousePending = inventory?.warehousePendingCount ?? 0;
   const hotActivityPending = inventory?.hotActivityPendingCount ?? 0;
-  const pendingTotal = current?.pending ?? (healthUncleared + trafficUncleared + shopUncleared + warehousePending);
-  const shouldWarn = !!current && (current.warnModal ?? current.forceModal) && pendingTotal > 0;
+  const pendingTotal = deadlines.pending + (current?.pending ?? (healthUncleared + trafficUncleared + shopUncleared + warehousePending));
+  const shouldWarn = !!current && (deadlines.pending > 0 || (current.warnModal ?? current.forceModal)) && pendingTotal > 0;
   const showWarn = shouldWarn && handled !== signature;
 
   const healthItems = (current?.health.items || []).filter(item => !item.cleared);
@@ -791,6 +795,7 @@ export default function Patrol({
   }
 
   const pendingText = `健康预警 ${healthUncleared} 条、流量待关注 ${trafficUncleared} 条、客服与订单提醒 ${shopUncleared} 项`
+    + (deadlines.pending ? `、订单时效 ${deadlines.pending} 单（发货逾期 ${deadlines.counts.lateShip}，超预计未签收 ${deadlines.counts.lateDelivery}）` : '')
     + (warehousePending ? `、店铺库存补货 ${warehousePending} 件商品` : '') + '未处理'
     + (hotUncleared ? `，其中爆品高危 ${hotUncleared} 件` : '');
   const shopItems: ShopAlert[] = current?.shopAttention?.items || [
@@ -798,7 +803,8 @@ export default function Patrol({
   ].map(([badgeKind, label]) => ({alertKey:badgeKind, badgeKind, label, kind:'shop_attention', spuId:'',
     status:'unknown', cleared:false, message:'尚未采集，请加载最新版助手并保持商家后台登录、页面打开'}));
   const shopUnknown = shopItems.filter(item => item.status === 'unknown').length;
-  const needsReview = shopUnknown > 0 || !trafficComplete || !!notice || !!error || !!inventory?.gap;
+  const deadlinesUnknown = current?.orderDeadlines !== undefined && (!deadlines.fresh || deadlines.counts.review > 0);
+  const needsReview = deadlinesUnknown || shopUnknown > 0 || !trafficComplete || !!notice || !!error || !!inventory?.gap;
 
   useEffect(() => {
     if (!current) {
@@ -824,8 +830,8 @@ export default function Patrol({
         description: `客服与订单提醒 · ${item.status === 'unknown' ? '待核对' : item.cleared ? '已处理' : item.status === 'clear' ? '无红点' : '待处理'}`,
         keywords: []});
     }
-    onPatrolSummary({mallId: current.mallId, entries, needsReview, shopPending: shopUncleared, inventoryPending: warehousePending, pendingTotal});
-  }, [current, needsReview, shopUncleared, warehousePending, pendingTotal, onPatrolSummary, spuTitles]);
+    onPatrolSummary({mallId: current.mallId, entries, needsReview, shopPending: shopUncleared + deadlines.pending, inventoryPending: warehousePending, pendingTotal});
+  }, [current, needsReview, shopUncleared, deadlines.pending, warehousePending, pendingTotal, onPatrolSummary, spuTitles]);
 
   const shopCounts = [shopUncleared || !shopUnknown ? `待处理 ${shopUncleared}` : '', shopUnknown ? `待核对 ${shopUnknown}` : ''].filter(Boolean).join(' · ');
   const quietShopItems = shopItems.filter(item => item.status === 'clear');
@@ -835,7 +841,7 @@ export default function Patrol({
   const healthFolded = healthQuiet && !expanded.health;
   const trafficFolded = trafficQuiet && !expanded.traffic;
   const quietLedger = healthFolded ? (trafficFolded ? 'both' : 'health') : (trafficFolded ? 'traffic' : undefined);
-  const zen = healthUncleared === 0 && trafficUncleared === 0 && shopUncleared === 0 && shopUnknown === 0
+  const zen = !deadlinesUnknown && !deadlines.pending && healthUncleared === 0 && trafficUncleared === 0 && shopUncleared === 0 && shopUnknown === 0
     && !strategy?.unclearedCount && !inventory?.unclearedCount && !inventory?.gap
     && !expanded.shop && !expanded.health && !expanded.traffic;
   const zenCue = useRef({mall: preferredMall, hadPending: false});
@@ -1101,6 +1107,7 @@ export default function Patrol({
           <button type="button" autoFocus className="rabbit-dialog-close" onClick={onCloseSettings}>关闭</button>
         </div>
         {versionWarning}
+        {current && current.orderDeadlines === undefined && <p className="panelnote">订单时效需要重启新版后端并重载明月工作台助手 0.33.9 或以上版本。</p>}
         {settingsBody}
         <div className="patrol-settings-mode">
           <span>{professional ? '当前为专业模式' : '当前为普通模式'} · v{workbenchRelease.version}</span>
@@ -1122,6 +1129,7 @@ export default function Patrol({
         </div>
         {!preferredMall && <p>请从「切换本机店铺」选择单个店铺查看巡店预警。</p>}
         {error && <div className="banner danger" role="alert">{error}</div>}
+        {collectionError && !inventory?.gap && <p role="alert" className="banner danger">{collectionError}</p>}
         {collectionFeedback && <p className="panelnote" role="status">{collectionFeedback}</p>}
         {preferredMall && !current && !error && <div className="patrol-pulse-deck patrol-pulse-skeleton">
           {[0, 1, 2].map(column => <MingyueSkeleton key={column} />)}
@@ -1148,6 +1156,8 @@ export default function Patrol({
           </div>
         )}
       </section>
+      {current && current.orderDeadlines !== undefined && <OrderDeadlines key={preferredMall} summary={deadlines}
+        version={collectorVersion} busy={collectionBusy} sync={() => void collectNow('order_deadlines')} />}
       <PatrolHotSanctuary key={`sanctuary:${preferredMall}`} mall={preferredMall} active={active} onGoToTrackingList={onTrackSpu} />
       {current && <section className="panel patrol-list" id="patrol-shop" ref={shopList} aria-label="客服与订单红点预警">
         {(!shopAllClear || expanded.shop) && <h2>客服与订单提醒 · {shopCounts}</h2>}

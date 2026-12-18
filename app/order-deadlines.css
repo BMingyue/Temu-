@@ -1,0 +1,72 @@
+.order-deadlines {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.order-deadlines .deadline-head {
+  display: flex;
+  align-items: center;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+}
+.order-deadlines .deadline-head h2 { margin: 0; }
+.order-deadlines .deadline-head > button { margin-left: auto; }
+.order-deadlines .deadline-head span, .order-deadlines p { color: var(--ink-muted); }
+.order-deadlines p { margin: 8px 0 0; }
+.order-deadlines .deadline-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(142px,100%), 1fr));
+  gap: 8px;
+  margin-top: 12px;
+}
+.order-deadlines .deadline-filters button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 8px 12px;
+  border: 1px solid var(--moon-hairline);
+  border-radius: 9px;
+  background: var(--moon-porcelain);
+  color: inherit;
+  cursor: pointer;
+}
+.order-deadlines .deadline-filters button:hover,
+.order-deadlines .deadline-filters button[aria-pressed=true] {
+  border-color: currentColor;
+  background: var(--moon-jade-paper);
+}
+.order-deadlines .deadline-filters strong { font-size: 19px; }
+.order-deadlines [data-level=late] { color: var(--cinnabar) !important; }
+.order-deadlines [data-level=soon], .order-deadlines p[role=status] { color: var(--patrol-amber) !important; }
+.order-deadlines .deadline-list { margin-top: 12px; }
+.order-deadlines details {
+  border-top: 1px solid var(--moon-hairline);
+  padding-block: 9px;
+}
+.order-deadlines .deadline-head + details { margin-top: 8px; }
+.order-deadlines summary {
+  cursor: pointer;
+  display: grid;
+  align-items: center;
+  grid-template-columns: 1.1fr .5fr 1.3fr 1fr auto;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+.order-deadlines summary::after { content: '节点 ▾'; color: var(--ink-muted); }
+.order-deadlines details[open] summary::after { content: '收起 ▴'; }
+.order-deadlines .deadline-nodes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(min(260px,100%),1fr));
+  margin-top: 10px;
+  gap: 8px;
+  padding: 12px;
+  background: var(--moon-jade-paper);
+  border-radius: 8px;
+  justify-items: start;
+}
+@media (max-width: 1100px) {
+  .order-deadlines summary { grid-template-columns: 1fr 1fr; }
+}
+@media (max-width: 650px) {
+  .order-deadlines summary { grid-template-columns: 1fr; }
+}

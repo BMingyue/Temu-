@@ -779,16 +779,20 @@ async function wbOrdersTick(sourceTab,force=false,expectedMall='',onProgress=asy
    };
    await guard();
    const range=wbOrderRange(run.command,wbAutoDay());
-   const coverage=await wbOrderBridge('orders-coverage',mall,range);
+   const deadlinesOnly = run.command?.kind === 'order_deadlines';
+   const coverage = deadlinesOnly ? {order_deadlines:true, fetch_dates:[]}
+     : await wbOrderBridge('orders-coverage',mall,range);
    const batches=wbOrderBatches(coverage.fetch_dates,range);
    await guard();
-   if(!batches.length)return {finishedAt:Date.now(),message:'所选区间订单已完整，无需重复补采'};
+   // Older servers cannot accept the new dataset into the outbox.
+   const scanDeadlines = coverage.order_deadlines === true && range.end_date === wbAutoDay();
+   if (!batches.length && !scanDeadlines) return {finishedAt:Date.now(),message:'所选区间订单已完整，无需重复补采'};
    const totalDays=batches.reduce((total,batch)=>total+batch.length,0);
    let savedDays=0,savedRows=0,missingPrices=0,expectedRows=0;
    const counts=()=>({current:savedDays,total:totalDays,unit:'天',items_collected:savedRows,items_total:expectedRows});
    const progress=message=>onProgress(message,counts());
    run.orderProgress=data=>({...counts(),items_total:Math.max(expectedRows,savedRows+(data.stage==='orders'?Number(data.rows)||0:0))});
-   await progress('待采订单 '+totalDays+' 天，正在验证店铺');
+   if (!deadlinesOnly) await progress('待采订单 '+totalDays+' 天，正在验证店铺');
    const worker=await wbStageWorker(run,WB_US_SELLER_ORIGIN,WB_ORDER_PATH,'wb_auto_orders',mall,sourceTab);
    await wbProductGuard(worker.id,mall,storeName,{sourceOrigin:new URL(sourceTab.url).origin,track:run});
    for(const days of batches){
@@ -823,7 +827,30 @@ async function wbOrdersTick(sourceTab,force=false,expectedMall='',onProgress=asy
     missingPrices+=batchMissing;
    }
    await run.checkCancelled?.();
-   const message='订单已同步 '+savedDays+' 天，共 '+savedRows+' 行';
+   let message='订单已同步 '+savedDays+' 天，共 '+savedRows+' 行';
+   if (scanDeadlines) {
+    const endDate = wbAutoDay();
+    const startDate = new Date(Date.parse(endDate) - 89 * 86400000).toISOString().slice(0,10);
+    await guard(worker);
+    await onProgress('核对近90天待发货和已发货未签收的订单时效', deadlinesOnly ? {unit:'单'} : counts());
+    const scan = await wbAutoCall(worker.id, 'ORDERS', {
+      mallId:mall, marker:worker.marker, startDate, endDate, deadlinesOnly:true,
+    });
+    await guard(worker);
+    if (scan.sourceMallId !== mall || scan.sourceOrigin !== WB_US_SELLER_ORIGIN ||
+        scan.complete !== true || !Array.isArray(scan.rows) || !scan.poolTotals) {
+      throw Error('订单时效来源或分页不完整，请重载新版助手后再同步');
+    }
+    const accepted = await wbEnqueue({method:'POST', path:'/api/client/order-deadlines', body:{
+      mall_id:mall, source_mall_id:mall, store_name:storeName, rows:scan.rows,
+      start_date:startDate, end_date:endDate, source_origin:scan.sourceOrigin,
+      crawl_result:{complete:true, total:scan.rows.length, pools:scan.poolTotals},
+    }});
+    if (!accepted || (await wbFlush()).pending) throw Error('订单时效尚未同步至本地工作台');
+    await wbAutoWrite(state => ({scopes:{...state.scopes, ['deadlines:'+mall]:{updatedAt:Date.now()}}}));
+    message = (deadlinesOnly ? '' : message + '，') + '已核对时效 ' + scan.rows.length + ' 单';
+    if (deadlinesOnly) await onProgress(message, {unit:'单', current:scan.rows.length, total:scan.rows.length});
+   }
    if(missingPrices)throw Error(message+'，其中 '+missingPrices+' 行供货价缺失，需补采');
    return {finishedAt:Date.now(),message};
   }catch(error){
@@ -1188,8 +1215,11 @@ async function wbScheduledCollect(tab) {
  try {
   // Recheck manual requests before each automatic stage, including requests
   // received while the previous stage was running.
-  for(const [group,collect] of [['product_status',wbProductStatusTick],['accelerator_status',wbAcceleratorStatusTick],['flow',wbAutoTick],['ads',wbAdsTick]]){
+  let deadlineSupport = false;
+  for(const [group,collect] of [['product_status',wbProductStatusTick],['accelerator_status',wbAcceleratorStatusTick],['flow',wbAutoTick],['order_deadlines',null],['ads',wbAdsTick]]){
+   if (group === 'order_deadlines' && !deadlineSupport) continue;
    const control=await wbControlPoll(tab,null,group);
+   if (control?.supportsOrderDeadlines) deadlineSupport = true;
    if(control?.scheduled){
     // The terminal receipt has been reported and the control lock released.
     // Claim manual work even when the scheduled stage was cancelled or was the last one due.
@@ -1200,7 +1230,7 @@ async function wbScheduledCollect(tab) {
    if(control?.pending||control?.handled||wbAutoRunning||(await wbAutoRead()).authPaused)return wbAutoRead();
    // A V2 backend has arbitrated this stage, even if nothing was due. Older
    // backends and disconnected local services keep the durable outbox runner.
-   if(control?.supportsSchedule)continue;
+   if(control?.supportsSchedule || !collect)continue;
    const result=await collect(tab);
    if(result?.authPaused){
     await wbReportAuthPause(result).catch(()=>{});
@@ -1394,6 +1424,10 @@ async function wbDueStages(group,tab,mall,state){
   if(retryAt>now)return [];
   return due(last.updatedAt)?['flow']:[];
  }
+ if (group === 'order_deadlines') {
+  const updated = scopes['deadlines:'+mall]?.updatedAt || 0;
+  return now - updated >= interval ? ['order_deadlines'] : [];
+ }
  if(group==='ads'){
   const ads=scopes[wbAdsScope(mall)]||{};
   return ads.adsRetryAt>now||!due(ads.adsFinishedAt)?[]:['ads'];
@@ -1469,7 +1503,7 @@ async function wbControlPoll(tab, backgroundIdentity=null, scheduleGroup=null){
     context.auto_state.silent_mode=status.silentMode!==false;
     context.auto_state.policy_revision=Number(status.policyRevision||0);
    }
-   if(scheduleGroup && response.supports_schedule && canClaim && !response.pending && !response.command){
+   if(scheduleGroup && (scheduleGroup !== 'order_deadlines' || response.supports_order_deadlines) && response.supports_schedule && canClaim && !response.pending && !response.command){
     const stages=await wbDueStages(scheduleGroup,tab,mall,status);
     if(stages.length){
      scheduleAttempted=true;
@@ -1494,7 +1528,7 @@ async function wbControlPoll(tab, backgroundIdentity=null, scheduleGroup=null){
     }
    }
    return {handled:!!command,pending:response.pending===true,scheduled:command?.scheduled===true,
-    supportsSchedule:response.supports_schedule===true,stopped};
+    supportsSchedule:response.supports_schedule===true,supportsOrderDeadlines:response.supports_order_deadlines===true,stopped};
   }catch(error){
    const expired=await wbPauseOnAuthError(error,tab?.url);
    if(expired&&!command){

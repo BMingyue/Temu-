@@ -91,6 +91,25 @@ function harness(options={}) {
   return {context,source,identity,tick,calls,uploaded,closed,created,flushed,progress,storage};
 }
 
+test('deadline-only refresh bypasses price and order-day caches, obeys schedule and cancellation',async()=>{
+  const poolTotals={'0:2':0,'0:4':0,'1:2':0,'1:4':0};
+  const h=harness({listResult:{poolTotals}});
+  const due=state=>h.context.wbDueStages('order_deadlines',h.source,'123',state);
+  assert.deepEqual(plain(await due({enabled:true})),['order_deadlines']);
+  assert.deepEqual(plain(await due({enabled:false})),[]);
+  const result=await h.tick({kind:'order_deadlines'});
+  assert.equal(result.finishedAt,now,result.error);
+  assert.equal(h.calls.length,1);
+  assert.equal(h.calls[0][1].deadlinesOnly,true);
+  assert.equal(h.calls[0][1].startDate,'2026-09-13');
+  assert.equal(h.uploaded[0].path,'/api/client/order-deadlines');
+  assert.deepEqual(h.uploaded[0].body.crawl_result.pools,poolTotals);
+  assert.deepEqual(plain(await due(h.storage['workbench.auto.v1'])),[]);
+  const cancelled=harness({listResult:{poolTotals},onOrders:({cancel})=>cancel()});
+  assert.ok((await cancelled.tick({kind:'order_deadlines'})).error);
+  assert.equal(cancelled.uploaded.length,0);
+});
+
 test('default coverage uses seven Beijing dates and an empty result opens no seller tab',async()=>{
   const h=harness({days:[]});
   const result=await h.tick();

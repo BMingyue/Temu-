@@ -2,6 +2,7 @@
 import {useCollectorPoll} from './use-collector-poll';
 import { useState, useEffect, useCallback } from 'react';
 import { Button } from '@/components/ui/button';
+import {beijingTime} from './order-deadlines';
 import SyncAudit from './sync-audit';
 import FlowDetail from './flow-detail';
 import SilentCollectorBar from './silent-collector-bar';
@@ -43,7 +44,14 @@ const columns: Record<string, [string, string][]> = {
     ['statusKey', '来源状态'],
   ],
   orders: [
+    ['parentOrderSn', '父订单'],
     ['parentConfirmTimeStr', '确认时间'],
+    ['createdAt', '订单创建'],
+    ['readyAt', '转待发货'],
+    ['shipBy', '要求最晚发货'],
+    ['shippedAt', '实际发货'],
+    ['deliverBy', '预计送达'],
+    ['signedAt', '实际签收'],
     ['orderSn', '子订单'],
     ['skuId', 'SKU'],
     ['originQuantity', '件数'],
@@ -131,6 +139,9 @@ export default function Collector({
   const records: Row[] = (data?.records?.[kind] || []).filter((row:Row)=>!shop||String(row._mall_id)===shop),
     receipts: Row[] = data?.receipts || [];
   const cell = (r: Row, key: string) => {
+    if (kind === 'orders' && ['createdAt','readyAt','shipBy','shippedAt','deliverBy','signedAt'].includes(key)) {
+      return beijingTime(r[key]);
+    }
     if (kind === 'flow') {
       if (key === 'time_dimension') return dimensions[r[key]] || val(r[key]);
       const v = r.data?.result?.[key];

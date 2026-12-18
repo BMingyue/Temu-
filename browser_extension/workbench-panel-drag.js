@@ -4,6 +4,17 @@
   const margin = 8;
   const dragThreshold = 5;
   const interactive = 'button,input,select,textarea,a,label,[contenteditable="true"],summary,[role="button"]';
+  // Each shadow host is a stacking context. Raise the whole tool when the
+  // user interacts with it, without reparenting forms or moving focus.
+  let foremost;
+  function raise(element) {
+    const layer = element.getRootNode().host || element.closest('#wbPriceReviewFab') || element;
+    if (foremost === layer) return;
+    if (foremost) foremost.style.zIndex = '2147483644';
+    layer.style.zIndex = '2147483647';
+    foremost = layer;
+  }
+
   const positions = ['left', 'top', 'right', 'bottom'];
 
   function clampPosition(left, top, width, height, viewportWidth, viewportHeight) {
@@ -14,7 +25,16 @@
     };
   }
 
-  function bind(element, {handle = element, key, buttonHandle, onClick, onReset, onPosition, legacyPosition} = {}) {
+  function bind(element, {handle = element, extraHandles = [], key, buttonHandle, onClick, onReset,
+                          onPosition, legacyPosition, skin = 'window'} = {}) {
+    const handles = [handle, ...extraHandles];
+    const layer = element.getRootNode().host || element.closest('#wbPriceReviewFab') || element;
+    if (layer !== foremost) layer.style.zIndex = '2147483644';
+    globalThis.WorkbenchPanelTheme?.mount(element, handles, skin);
+    element.addEventListener('pointerdown', () => raise(element), true);
+    element.addEventListener('focusin', () => raise(element));
+    // Only a deliberate interaction changes stacking order. Restoring saved
+    // positions must not steal focus from a tool already in use.
     const storage = globalThis.chrome?.storage?.local;
     const dock = Object.fromEntries(positions.map(side => [side, element.style[side]]));
     let position, drag, clickTimer, suppressUntil = 0, lastDragAt = 0, interacted = false;
@@ -55,75 +75,80 @@
 
     function fromControl(event) {
       const control = event.target.closest?.(interactive);
-      return control && control !== buttonHandle && handle.contains(control);
+      return control && control !== buttonHandle && event.currentTarget.contains(control);
     }
 
-    handle.style.cursor = 'grab';
-    handle.style.touchAction = 'none';
-    if (!handle.title) handle.title = '拖动调整位置 · 双击恢复默认位置';
-    handle.addEventListener('pointerdown', event => {
-      if (event.button !== 0 || drag || fromControl(event)) return;
-      interacted = true;
-      const rect = element.getBoundingClientRect();
-      drag = {id: event.pointerId, x: event.clientX, y: event.clientY, left: rect.left, top: rect.top, moved: false};
-      try { handle.setPointerCapture(event.pointerId); } catch (_) { /* Pointer already released. */ }
-      if (event.target !== buttonHandle) event.preventDefault();
-    });
-    handle.addEventListener('pointermove', event => {
-      if (drag?.id !== event.pointerId) return;
-      const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
-      if (!drag.moved && Math.hypot(dx, dy) < dragThreshold) return;
-      clearTimeout(clickTimer);
-      drag.moved = true;
-      handle.dataset.wbDragging = 'true';
-      handle.style.cursor = 'grabbing';
-      place(drag.left + dx, drag.top + dy);
-      event.preventDefault();
-    });
-
-    function finish(event) {
-      if (drag?.id !== event.pointerId) return;
-      const moved = drag.moved;
-      drag = null;
-      delete handle.dataset.wbDragging;
+    function attach(handle) {
       handle.style.cursor = 'grab';
-      if (handle.hasPointerCapture?.(event.pointerId)) handle.releasePointerCapture(event.pointerId);
-      if (moved) {
-        lastDragAt = Date.now();
-        suppressUntil = lastDragAt + 250;
-        store();
+      handle.style.userSelect = 'none';
+      handle.style.touchAction = 'none';
+      if (!handle.title) handle.title = '拖动调整位置 · 双击恢复默认位置';
+      handle.addEventListener('pointerdown', event => {
+        if (event.button !== 0 || event.isPrimary === false || drag || fromControl(event)) return;
+        raise(element);
+        interacted = true;
+        const rect = element.getBoundingClientRect();
+        drag = {id: event.pointerId, x: event.clientX, y: event.clientY, left: rect.left, top: rect.top, moved: false};
+        try { handle.setPointerCapture(event.pointerId); } catch (_) { /* Pointer already released. */ }
+        if (!buttonHandle?.contains(event.target)) event.preventDefault();
+      });
+      handle.addEventListener('pointermove', event => {
+        if (drag?.id !== event.pointerId) return;
+        const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+        if (!drag.moved && Math.hypot(dx, dy) < dragThreshold) return;
+        clearTimeout(clickTimer);
+        drag.moved = true;
+        handle.dataset.wbDragging = 'true';
+        handle.style.cursor = 'grabbing';
+        place(drag.left + dx, drag.top + dy);
         event.preventDefault();
+      });
+
+      function finish(event) {
+        if (drag?.id !== event.pointerId) return;
+        const moved = drag.moved;
+        drag = null;
+        delete handle.dataset.wbDragging;
+        handle.style.cursor = 'grab';
+        if (handle.hasPointerCapture?.(event.pointerId)) handle.releasePointerCapture(event.pointerId);
+        if (moved) {
+          lastDragAt = Date.now();
+          suppressUntil = lastDragAt + 250;
+          store();
+          event.preventDefault();
+        }
       }
+      for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) handle.addEventListener(type, finish);
+      handle.addEventListener('click', event => {
+        if (fromControl(event)) return;
+        if (event.detail && Date.now() < suppressUntil) {
+          suppressUntil = 0;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          return;
+        }
+        if (!onClick || !buttonHandle?.contains(event.target)) return;
+        clearTimeout(clickTimer);
+        const afterDrag = lastDragAt && Date.now() - lastDragAt < 600;
+        const detail = afterDrag && event.detail === 2 ? 1 : event.detail;
+        if (detail === 0) onClick(event);
+        else if (detail === 1) clickTimer = setTimeout(() => onClick(event), 280);
+      }, true);
+      handle.addEventListener('dblclick', event => {
+        if (fromControl(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (Date.now() < suppressUntil || (lastDragAt && Date.now() - lastDragAt < 600)) return;
+        clearTimeout(clickTimer);
+        interacted = true;
+        position = undefined;
+        Object.assign(element.style, dock);
+        storage?.remove(key).catch(() => {});
+        onReset?.();
+        reclamp();
+      });
     }
-    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) handle.addEventListener(type, finish);
-    handle.addEventListener('click', event => {
-      if (fromControl(event)) return;
-      if (event.detail && Date.now() < suppressUntil) {
-        suppressUntil = 0;
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        return;
-      }
-      if (!onClick || !buttonHandle?.contains(event.target)) return;
-      clearTimeout(clickTimer);
-      const afterDrag = lastDragAt && Date.now() - lastDragAt < 600;
-      const detail = afterDrag && event.detail === 2 ? 1 : event.detail;
-      if (detail === 0) onClick(event);
-      else if (detail === 1) clickTimer = setTimeout(() => onClick(event), 280);
-    }, true);
-    handle.addEventListener('dblclick', event => {
-      if (fromControl(event)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (Date.now() < suppressUntil || (lastDragAt && Date.now() - lastDragAt < 600)) return;
-      clearTimeout(clickTimer);
-      interacted = true;
-      position = undefined;
-      Object.assign(element.style, dock);
-      storage?.remove(key).catch(() => {});
-      onReset?.();
-      reclamp();
-    });
+    handles.forEach(attach);
 
     // The layout can change when a panel opens, changes size, or becomes visible.
     const observer = new ResizeObserver(reclamp);
@@ -135,10 +160,32 @@
         place(savedPosition.left, savedPosition.top);
       }
     }).catch(() => {});
-    return {reclamp, get positioned() { return !!position; }};
+    function pin() {
+      interacted = true;
+      const rect = element.getBoundingClientRect();
+      place(rect.left, rect.top);
+    }
+    return {reclamp, pin, raise: () => raise(element), get positioned() { return !!position; }};
+  }
+
+  const floatingCards = new WeakMap();
+  function bindCard(anchor, card, handle, key, options = {}) {
+    card.style.position = 'fixed';
+    Object.assign(card.style, {left:'var(--wb-dock-left)', top:'var(--wb-dock-top)', right:'auto', bottom:'auto'});
+    const align = () => alignCard(anchor, card, {...options, fixed:true});
+    const controller = bind(card, {handle, key, onReset:align});
+    floatingCards.set(card, controller);
+    new ResizeObserver(align).observe(card);
+    return controller;
   }
 
   function alignCard(anchor, card, {side = false, fixed = false} = {}) {
+    const floating = floatingCards.get(card);
+    if (floating?.positioned) {
+      card.style.maxHeight = 'min(84vh, calc(100vh - 16px))';
+      return;
+    }
+    if (floating) fixed = true;
     if (card.hidden || !anchor.offsetWidth) return;
     const rect = anchor.getBoundingClientRect();
     const width = card.offsetWidth;
@@ -169,5 +216,5 @@
   }
 
   if (typeof module !== 'undefined' && module.exports) module.exports = {clampPosition};
-  else globalThis.WorkbenchPanelDrag ??= {bind, alignCard};
+  else globalThis.WorkbenchPanelDrag ??= {bind, bindCard, alignCard};
 })();

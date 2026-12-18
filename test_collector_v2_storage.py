@@ -38,6 +38,11 @@ class StorageTests(unittest.TestCase):
 
     def ingest(self, path, rows, mall='12', observed=None, **fields):
         self.sequence += 1
+        if path == '/api/client/order-deadlines':
+            end = (observed or self.now).astimezone(collector.BEIJING).date()
+            fields.update(start_date=(end-timedelta(days=89)).isoformat(), end_date=end.isoformat(),
+                          source_origin=collector.ORDER_US_ORIGIN,
+                          crawl_result=dict(complete=True, total=0, pools={'0:2':0, '0:4':0, '1:2':0, '1:4':0}))
         return collector.ingest({
             'id': f'{self.sequence:064x}', 'path': path, 'observed_at': (observed or self.now).isoformat(),
             'body': {'mall_id': mall, 'source_mall_id': mall, collector.PATHS[path][1]: rows, **fields}

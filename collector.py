@@ -6,7 +6,9 @@ from unicodedata import category
 from urllib.parse import urlparse
 from datetime import datetime,timezone,date,timedelta
 
+ORDER_NODES = ('createdAt', 'readyAt', 'shipBy', 'shippedAt', 'deliverBy', 'signedAt')
 PATHS={
+ '/api/client/order-deadlines':('order_deadlines','rows'),
  '/api/client/shop-alerts':('shop_alerts','rows'),
  '/api/client/products/upload':('products','rows'),
  '/api/client/products/activities/upload':('activities','rows'),
@@ -18,16 +20,17 @@ PATHS={
  '/api/client/daily-audits':('daily','rows'),
  '/api/client/products/accelerators/upload':('accelerators','rows'),
 }
-LABELS={'products':'商品目录','activities':'活动价格','orders':'订单明细','returns':'退货退款','shipping':'精准物流费用','ads':'广告日报','flow':'店铺流量','daily':'每日必做巡检','accelerators':'商品加速器状态','shop_alerts':'店铺菜单提醒'}
+LABELS={'order_deadlines':'订单时效','products':'商品目录','activities':'活动价格','orders':'订单明细','returns':'退货退款','shipping':'精准物流费用','ads':'广告日报','flow':'店铺流量','daily':'每日必做巡检','accelerators':'商品加速器状态','shop_alerts':'店铺菜单提醒'}
 SITE_JOIN_FIELDS=('siteJoinDate','siteJoinTime','siteJoinSource')
 SKU_SITE_REVIEW_FIELDS=('sitePriceReviewStatus','skuSiteReviewState','skuSiteJoined','skuSiteReviewSource')
 US_FLUX_URL = 'https://agentseller-us.temu.com/main/flux-analysis'
 BEIJING = timezone(timedelta(hours=8))
 FIELDS={
+ 'order_deadlines':['parentOrderSn', 'fulfillmentMode', 'queryType', 'stage', *ORDER_NODES],
  'shop_alerts':['kind','status','count','countLowerBound','evidence','source','sourceUrl','targetUrl'],
  'products':['spuId','skcId','skuId','skuCode','title','imageUrl','declaredPrice','skuCategory','properties','specification','lifecycleStatus','priceAdjustable','onSale','saleStatusSource','currency','categoryId','categoryName','categoryPath','categoryIds','categorySource','productCreatedDate','productCreatedTime','availableStock','stockSource',*SITE_JOIN_FIELDS,*SKU_SITE_REVIEW_FIELDS],
  'activities':['enrollId','spuId','skcId','skuId','skuCode','siteId','siteName','activityType','activityTypeName','activityName','statusKey','sessionStatus','sessionStatusTag','cancelReviewStatus','sessionStartTime','sessionEndTime','enrollTime','activityStock','remainingStock','currency','dailyPrice','activityPrice','discountRate','properties'],
- 'orders':['fulfillmentMode','queryType','parentOrderSn','orderSn','skuId','temuSkuId','productSkcId','productSpuId','extCodeList','originQuantity','parentConfirmTimeStr','money','recoveredFromReturnRefund'],
+ 'orders':['fulfillmentMode','queryType','parentOrderSn','orderSn','skuId','temuSkuId','productSkcId','productSpuId','extCodeList','originQuantity','parentConfirmTimeStr','money','recoveredFromReturnRefund',*ORDER_NODES],
  'returns':['parentAfterSalesSn','afterSalesSn','parentOrderSn','orderSn','productSkuId','temuSkuId','productSkcId','productSpuId','afterSalesType','afterSalesTypeDesc','afterSalesStatus','afterSalesStatusDesc','createdAt','completedAt','applyReturnGoodsNumber','returnGoodsNumber','rejectGoodsNumber','orderGoodsNumber','reasonCode','reasonDesc','goodsName','goodsSpec'],
  'shipping':['parent_order_sn','package_sn','tracking_no','carrier','service_name','lookup_status','online_shipping_amount_usd','source'],
  'ads':['date','response_ok','values'], 'flow':['time_dimension','data'],
@@ -143,7 +146,7 @@ def validated_growth(row):
 
 
 def key_for(kind,row):
- needed={'products':['spuId','skcId'],'activities':['enrollId','skuId'],'orders':['parentOrderSn','orderSn','skuId'],'returns':['afterSalesSn','productSkuId'],'shipping':['parent_order_sn'],'ads':['date'],'flow':['time_dimension'],'daily':['date'],'accelerators':['spuId','siteName'],'shop_alerts':['kind']}[kind]
+ needed={'order_deadlines':['parentOrderSn'],'products':['spuId','skcId'],'activities':['enrollId','skuId'],'orders':['parentOrderSn','orderSn','skuId'],'returns':['afterSalesSn','productSkuId'],'shipping':['parent_order_sn'],'ads':['date'],'flow':['time_dimension'],'daily':['date'],'accelerators':['spuId','siteName'],'shop_alerts':['kind']}[kind]
  for key in needed:
   if row.get(key) is None or str(row[key]).strip()=='':raise ValueError(f'{LABELS[kind]}缺少标识：{key}')
  if kind in ('products','accelerators'):
@@ -217,7 +220,7 @@ def key_for(kind,row):
  for key in ['declaredPrice','dailyPrice','activityPrice','money','originQuantity','applyReturnGoodsNumber','returnGoodsNumber','online_shipping_amount_usd','price']:
   val=row.get(key)
   if val is not None and (isinstance(val,bool) or not isinstance(val,(int,float)) or val<0):raise ValueError('商品/订单数值无效：'+key)
- identifiers={'products':['spuId','skcId','skuId'],'activities':['enrollId','skuId','siteId'],'orders':['parentOrderSn','orderSn','skuId'],'returns':['afterSalesSn','productSkuId'],'shipping':['parent_order_sn','package_sn','tracking_no'],'ads':['date'],'flow':['time_dimension'],'daily':['date'],'accelerators':['spuId','siteName','skuId'],'shop_alerts':['kind']}[kind]
+ identifiers={'order_deadlines':['parentOrderSn'],'products':['spuId','skcId','skuId'],'activities':['enrollId','skuId','siteId'],'orders':['parentOrderSn','orderSn','skuId'],'returns':['afterSalesSn','productSkuId'],'shipping':['parent_order_sn','package_sn','tracking_no'],'ads':['date'],'flow':['time_dimension'],'daily':['date'],'accelerators':['spuId','siteName','skuId'],'shop_alerts':['kind']}[kind]
  return json.dumps([str(row.get(k,'')) for k in identifiers],ensure_ascii=False)
 
 # Keep the four-column archive format used by older workbenches. The expression
@@ -496,6 +499,38 @@ def check_mall_fields(value, mall):
         if field in value and str(value[field]).strip() != mall:
             raise ValueError('采集来源店铺与目标店铺不一致')
 
+def validate_deadlines(body, mall, observed):
+    if str(body.get('source_mall_id')) != mall or body.get('source_origin') != ORDER_US_ORIGIN:
+        raise ValueError('订单时效来源不匹配')
+    start = date.fromisoformat(str(body.get('start_date')))
+    end = date.fromisoformat(str(body.get('end_date')))
+    captured = datetime.fromisoformat(observed)
+    if (end - start).days != 89 or (captured.astimezone(BEIJING).date() - end).days not in (0, 1):
+        raise ValueError('订单时效采集区间无效')
+    if captured > datetime.now(timezone.utc) + timedelta(minutes=2):
+        raise ValueError('订单时效采集时间超前')
+    counts = {'0:2': 0, '0:4': 0, '1:2': 0, '1:4': 0}
+    identities = set()
+    for row in body['rows']:
+        parent = row.get('parentOrderSn')
+        if not isinstance(parent, str) or not re.fullmatch(r'[A-Za-z0-9-]{1,80}', parent) or parent in identities:
+            raise ValueError('订单时效父订单标识无效或重复')
+        identities.add(parent)
+        pool = f"{row.get('fulfillmentMode')}:{row.get('queryType')}"
+        if pool not in counts or row.get('stage') not in ('ship','deliver','closed','review'):
+            raise ValueError('订单时效状态无效')
+        counts[pool] += 1
+        for field in ORDER_NODES:
+            if field in row:
+                row[field] = timestamp(row[field])
+    meta = body.get('crawl_result')
+    if (not isinstance(meta, dict) or meta.get('complete') is not True or meta.get('pools') != counts
+            or meta.get('total') != len(identities)):
+        raise ValueError('订单时效分页不完整，保留上次结果')
+    check_mall_fields(meta, mall)
+    body['crawl_result'] = {'complete': True, 'pools': counts, 'total': len(identities)}
+
+
 def ingest(envelope,connect):
  if not isinstance(envelope,dict) or envelope.get('path') not in PATHS:raise ValueError('不支持的采集结果类型')
  cid=envelope.get('id','')
@@ -512,6 +547,11 @@ def ingest(envelope,connect):
  for row in rows:
   if not isinstance(row,dict):raise ValueError('记录必须是对象')
   check_mall_fields(row,mall)
+ if kind == 'order_deadlines':
+  body = {k:v for k,v in body.items() if k in ('mall_id','source_mall_id','store_name','collector_browser',
+          'collector_client_id','rows','source_origin','start_date','end_date','crawl_result')}
+  body['rows'] = [{k:v for k,v in row.items() if k in FIELDS[kind]} for row in rows]
+  validate_deadlines(body, mall, observed)
  if kind=='shop_alerts':
   body={k:v for k,v in body.items() if k in ('mall_id','source_mall_id','store_name','collector_browser','collector_client_id','rows')}
   if isinstance(body.get('rows'),list):body['rows']=[{k:v for k,v in row.items() if k in FIELDS[kind]} if isinstance(row,dict) else row for row in body['rows']]
@@ -547,7 +587,7 @@ def ingest(envelope,connect):
   if complete:
    day_status = 2 if verified_us else int(bool(normalized))
   order_days=[(mall,(start+timedelta(days=n)).isoformat(),observed,day_status) for n in range((end-start).days+1)]
- is_complete=complete_snapshot(kind,list(normalized.values()),source_meta)
+ is_complete=kind=='order_deadlines' or complete_snapshot(kind,list(normalized.values()),source_meta)
  if kind=='activities' and source_meta.get('enrollment_scope')=='current' and not is_complete:raise ValueError('当前活动筛选或分页未确认完整，保留上次状态')
  receipt={'id':cid,'fingerprint':fingerprint,'dataset':kind,'label':LABELS[kind],'mall_id':mall,'shop':str(body.get('store_name',''))[:200], 'browser':str(body.get('collector_browser',''))[:40],'client_id':str(body.get('collector_client_id',''))[:80],'observed_at':observed,'rows':len(normalized),'source_path':envelope['path'],'start_date':body.get('start_date'),'end_date':body.get('end_date'),'coverage':'完整当前快照' if is_complete else '采集器本批结果，未确认全量','source_meta':source_meta,'source_total':body.get('total_count')}
  with connect() as db:

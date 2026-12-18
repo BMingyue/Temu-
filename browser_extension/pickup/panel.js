@@ -63,7 +63,7 @@
   (document.documentElement || document.body).appendChild(host);
   const byId = id => shadow.getElementById(id);
   globalThis.WorkbenchPanelDrag.bind(host, {
-    handle: shadow.querySelector("h1"),
+    handle: shadow.querySelector("h1"), skin:"pickup",
     key: "workbench.pickup.panel.position.v1"
   });
   if (!usSite) {

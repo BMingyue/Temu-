@@ -26,7 +26,7 @@ let edgeItems=[row('cancellations','Edge 店待处理订单',{count:7})];
 const localItems=[row('refunds','历史店待核对退款',{status:'unknown'})];
 const shopRows=[{mall_id:'111',name:'巡店测试店铺',captured}];
 let healthItems=[], trafficItems=[];
-let longTermBoostMonitoring;
+let longTermBoostMonitoring, orderDeadlines;
 let importedSpuTitles=[];
 let autoPolicy={enabled:true,interval_minutes:60};
 let notifyPolicy={enabled:true,repeatMinutes:10,sound:true};
@@ -39,7 +39,7 @@ const snapshot=mall=>{
  const shopItems=mall==='222'?edgeItems:mall==='333'?localItems:items;
  const health=mall==='111'?healthItems:[];
  const traffic=mall==='111'?trafficItems:[];
- return {mallId:mall,generatedAt:captured,sources,health:{items:health,unclearedCount:health.length},
+ return {mallId:mall,generatedAt:captured,sources,orderDeadlines,health:{items:health,unclearedCount:health.length},
  ...(mall==='111' && longTermBoostMonitoring ? {longTermBoostMonitoring, pending:0, forceModal:false,
    inventoryMonitoring:{items:[],unclearedCount:0,warehousePendingCount:0,stockCoverage:{observedSkus:21,totalSkus:21,missingSkus:0}}} : {}),
  trafficAttention:{items:traffic,available:true,unclearedCount:traffic.length,
@@ -582,6 +582,68 @@ async function checkSanctuary(page, applyPreset, shot, refresh) {
   assert.equal(await notice.count(),0);
   assert((await page.getByRole('alertdialog').innerText()).includes('客服与订单提醒 2 项'));
   await page.getByRole('button',{name:'知道了',exact:true}).click();
+  collectorVersion='0.33.9';
+  await pollHeartbeat();
+  const deadlines = page.getByRole('region',{name:'订单时效'});
+  const now = await page.evaluate(()=>Date.now());
+  const at = minutes => new Date(now + minutes * 60000).toISOString();
+  orderDeadlines = {captured:at(0),items:[
+    {parentOrderSn:'PO-211-00000000000000001',stage:'ship',shipBy:at(456),createdAt:at(-2500),readyAt:at(-2410),deliverBy:at(16000)},
+    {parentOrderSn:'PO-2',stage:'ship',shipBy:at(-80)},
+    {parentOrderSn:'PO-3',stage:'deliver',deliverBy:at(-30)},
+    {parentOrderSn:'PO-4',stage:'deliver',deliverBy:at(60)},
+    {parentOrderSn:'PO-5',stage:'ship'},
+    {parentOrderSn:'PO-6',stage:'deliver',deliverBy:at(3200)},
+  ]};
+  await refresh();
+  await page.getByRole('alertdialog').filter({hasText:'订单时效 4 单'}).waitFor();
+  await page.locator('.sidebar-badge-dot').filter({hasText:'6'}).first().waitFor();
+  await page.getByRole('button',{name:'知道了',exact:true}).click();
+  for (const label of ['发货逾期','超预计未签收','发货临期','送达临期','待核对']) {
+    await deadlines.getByRole('button',{name:label+' 1',exact:true}).click();
+    assert.equal(await deadlines.locator('summary').count(),1);
+  }
+  await deadlines.getByRole('button',{name:'发货临期 1'}).click();
+  await deadlines.locator('summary').click();
+  assert.match(await deadlines.innerText(), /剩余 7 小时/);
+  await deadlines.getByText(/实际签收/).waitFor();
+  await deadlines.screenshot({path:path.join(evidence,'order-deadlines.png'),scale:'css'});
+  await page.setViewportSize({width:375,height:850});
+  await page.clock.runFor(500);
+  await deadlines.scrollIntoViewIfNeeded();
+  await page.waitForFunction(()=>document.querySelector('.order-deadlines')?.clientWidth >= 320);
+  assert(await deadlines.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  await deadlines.screenshot({path:path.join(evidence,'order-deadlines-small.png'),scale:'css'});
+  await page.setViewportSize({width:1540,height:1040});
+  if (process.env.WB_DEADLINES_ONLY) {
+    expectedTaskType = 'order_deadlines';
+    await deadlines.getByRole('button',{name:'同步订单时效'}).click();
+    await page.getByText('已下发后台静默同步。',{exact:true}).first().waitFor();
+    assert.equal(result.writes.at(-1).body.task_type, expectedTaskType);
+  }
+  orderDeadlines = {captured:at(0),items:[{parentOrderSn:'PO-7',stage:'ship',shipBy:at(1)}]};
+  await refresh();
+  await deadlines.getByText('PO-7').waitFor();
+  await page.clock.fastForward(75000);
+  await deadlines.getByRole('button',{name:'发货逾期 1'}).waitFor();
+  await page.getByRole('alertdialog').filter({hasText:'发货逾期 1'}).waitFor();
+  orderDeadlines = {...orderDeadlines,captured:at(-181)};
+  await refresh();
+  await deadlines.getByText(/时效数据已过期/).waitFor();
+  assert.doesNotMatch(await page.getByRole('alertdialog').innerText(), /订单时效/);
+  await page.getByRole('button',{name:'知道了',exact:true}).click();
+  orderDeadlines = undefined;
+  collectorVersion='0.20.20';
+  await pollHeartbeat();
+  await refresh();
+  await deadlines.waitFor({state:'detached'});
+  result.checks.push('时效汇总与弹窗、五种筛选、倒计时和操作节点、窄屏、数据过期撤警');
+  if (process.env.WB_DEADLINES_ONLY) {
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(result.external, []);
+    console.log('order deadlines UI passed');
+    return;
+  }
   const support=panel.getByRole('article',{name:'客服中心 / 消费者咨询预警'}),refund=panel.getByRole('article',{name:'退货 / 退款预警'});
   assert((await support.innerText()).includes('有红点'));assert(!(await support.innerText()).includes('99'));
   assert(!(await support.innerText()).includes('采集：'));

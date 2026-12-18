@@ -50,7 +50,7 @@ class ExtensionPackageTests(unittest.TestCase):
                 self.assertEqual(len(scripts), 1)
                 for host in ('agentseller.temu.com', 'agentseller-us.temu.com'):
                     self.assertIn(f'https://{host}/*', scripts[0]['matches'])
-                for name in ('price-review.js', 'workbench-sync.js', 'workbench-panel-drag.js', 'workbench-panel-manager.js', 'page-bridge.js'):
+                for name in ('price-review.js', 'workbench-sync.js', 'workbench-panel-theme.js', 'workbench-panel-drag.js', 'workbench-panel-manager.js', 'page-bridge.js'):
                     self.assertEqual(archive.read(name), (source / name).read_bytes())
 
     def test_chrome_and_edge_packages_use_service_worker_and_contain_fix(self):

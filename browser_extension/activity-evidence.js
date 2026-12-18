@@ -619,7 +619,7 @@
   document.documentElement.appendChild(button);
   if (globalThis.WorkbenchPanelDrag) {
     globalThis.WorkbenchPanelDrag.bind(button, {
-      buttonHandle: button, key: "workbench.activityEvidence.fab.position.v1", onClick: () => capture(),
+      buttonHandle: button, skin:"activity", key: "workbench.activityEvidence.fab.position.v1", onClick: () => capture(),
     });
   } else {
     button.addEventListener("click", capture);

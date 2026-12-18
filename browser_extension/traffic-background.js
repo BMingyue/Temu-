@@ -99,7 +99,7 @@
   }
   async function injectPanel(tabId) {
     await chrome.scripting.executeScript({target:{tabId},world:'MAIN',files:['traffic/identity-reader.js']});
-    await chrome.scripting.executeScript({target:{tabId},files:['workbench-panel-drag.js','traffic/rules.js','traffic/adapter.js','traffic/scan-only.js','traffic/records-transfer.js','traffic/runner.js']});
+    await chrome.scripting.executeScript({target:{tabId},files:['workbench-panel-theme.js','workbench-panel-drag.js','traffic/rules.js','traffic/adapter.js','traffic/scan-only.js','traffic/records-transfer.js','traffic/runner.js']});
   }
   async function openPanel(sender, expectedMallId, spuIds) {
     if (spuIds?.length) {

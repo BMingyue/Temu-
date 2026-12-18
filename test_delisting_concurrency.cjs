@@ -387,6 +387,175 @@ test('DOM fixture fills only the first ID in dry-run and finds local portal choi
   }
 });
 
+async function startSingleDelisting(page, dryRun = false) {
+  await page.evaluate(dryRun => {
+    window.confirm = () => true;
+    document.querySelector('#bda-ids').value = '766677778888';
+    document.querySelector('#bda-concurrency').value = '1';
+    document.querySelector('#bda-delay').value = '0';
+    document.querySelector('#bda-reason').value = '亏损下架';
+    document.querySelector('#bda-dry-run').checked = dryRun;
+    document.querySelector('[data-act="start"]').click();
+  }, dryRun);
+}
+
+test('single page ignores old customer service messages, hidden text and static help before sending', async t => {
+  const browser = await chromium.launch({
+    executablePath: process.env.WORKBENCH_TEST_CHROME || path.resolve('runtime/gpt-chrome/chrome-win64/chrome.exe'),
+    headless: true
+  });
+  t.after(() => browser.close());
+  const app = coordinator({origin: GLOBAL});
+  const {page} = await fixture(browser, app, 1);
+  await page.evaluate(() => {
+    const chat = document.querySelector('[data-chat]');
+    chat.removeAttribute('data-chat');
+    chat.insertAdjacentHTML('afterbegin', '<div aria-live="polite"><div class="message-item">系统繁忙，请稍后再试</div></div>');
+    document.body.insertAdjacentHTML('beforeend', '<div>遇到请求过于频繁怎么办？</div><div role="alert">提示<span hidden>操作频繁</span></div>');
+    document.querySelector('#entry').remove();
+    window.fixture.keywords = [];
+    const send = document.querySelector('#send');
+    send.disabled = true;
+    chat.querySelector('textarea').oninput = () => setTimeout(() => { send.disabled = false; }, 100);
+    send.onclick = () => {
+      window.fixture.keywords.push(chat.querySelector('textarea').value);
+      const link = document.createElement('a');
+      link.textContent = '发商品';
+      link.onclick = () => { document.querySelector('#form').hidden = false; };
+      chat.append(link);
+    };
+  });
+  await startSingleDelisting(page, true);
+  await page.waitForFunction(() => /演练完成|流程中断/.test(document.querySelector('[data-role="status-text"]').textContent),
+    null, {timeout: 5000});
+  assert.match(await page.locator('[data-role="status-text"]').textContent(), /演练完成/);
+  assert.deepEqual(await page.evaluate(() => window.fixture.keywords), ['商品下架']);
+  assert.equal(await page.locator('#idInput').inputValue(), '766677778888');
+  assert.deepEqual(await page.evaluate(() => window.fixture.applied), []);
+});
+
+test('a real limit on opening the product link cools once and retains the unsubmitted ID', async t => {
+  const browser = await chromium.launch({
+    executablePath: process.env.WORKBENCH_TEST_CHROME || path.resolve('runtime/gpt-chrome/chrome-win64/chrome.exe'),
+    headless: true
+  });
+  t.after(() => browser.close());
+  const app = coordinator({origin: GLOBAL});
+  const {page} = await fixture(browser, app, 1);
+  await page.evaluate(() => {
+    window.fixture.opens = 0;
+    document.querySelector('#entry').onclick = () => {
+      window.fixture.opens++;
+      const toast = document.querySelector('#toast');
+      toast.textContent = '访问过于频繁，请稍后重试';
+      toast.hidden = false;
+    };
+  });
+  await startSingleDelisting(page);
+  await page.waitForFunction(() => window.fixture.sends.some(m => m.type === 'DELISTING_WORKER_REPORT'), null, {timeout: 3000});
+  await page.waitForFunction(() => document.querySelector('[data-role="log"]').textContent.includes('冷却'));
+  const log = await page.locator('[data-role="log"]').textContent();
+  assert.match(log, /发商品.*访问过于频繁/);
+  app.advance(4000);
+  await page.waitForFunction(() => window.fixture.sends.filter(m => m.type === 'DELISTING_WORKER_GATE').length >= 2);
+  await page.waitForTimeout(400);
+  const result = await page.evaluate(() => window.fixture);
+  assert.equal(result.opens, 1);
+  assert.equal(result.sends.filter(m => m.code === 'rateLimited').length, 1);
+  assert.deepEqual(result.applied, []);
+  assert.equal(app.saved[PENDING]?.length || 0, 0);
+  await page.evaluate(() => {
+    document.querySelector('#toast').hidden = true;
+    document.querySelector('#entry').onclick = () => { document.querySelector('#form').hidden = false; };
+  });
+  await page.waitForFunction(() => window.fixture.confirmed === 1, null, {timeout: 5000});
+  assert.deepEqual(await page.evaluate(() => window.fixture.applied.map(row => row.id)), ['766677778888']);
+});
+
+test('persistent alert before any click stops once with the ID still available', async t => {
+  const browser = await chromium.launch({
+    executablePath: process.env.WORKBENCH_TEST_CHROME || path.resolve('runtime/gpt-chrome/chrome-win64/chrome.exe'),
+    headless: true
+  });
+  t.after(() => browser.close());
+  const app = coordinator({origin: GLOBAL});
+  const {page} = await fixture(browser, app, 1);
+  await page.evaluate(() => {
+    const toast = document.querySelector('#toast');
+    toast.textContent = '操作过于频繁';
+    toast.hidden = false;
+    window.fixture.opens = 0;
+    document.querySelector('#entry').onclick = () => { window.fixture.opens++; };
+  });
+  await startSingleDelisting(page);
+  await page.waitForFunction(() => document.querySelector('[data-role="log"]').textContent.includes('冷却'));
+  app.advance(4000);
+  await page.waitForFunction(() => window.fixture.sends.filter(m => m.type === 'DELISTING_WORKER_GATE').length >= 2);
+  await page.waitForFunction(() => document.querySelector('[data-role="status-text"]').textContent.includes('仍在显示'),
+    null, {timeout: 9500});
+  const result = await page.evaluate(() => window.fixture);
+  assert.equal(result.opens, 0);
+  assert.equal(result.sends.filter(m => m.code === 'rateLimited').length, 1);
+  assert.equal(app.saved[PENDING]?.length || 0, 0);
+  await page.locator('[data-act="keep-failed"]').evaluate(el => el.click());
+  assert.equal(await page.locator('#bda-ids').inputValue(), '766677778888');
+});
+
+test('new inline limit after apply leaves the ID pending even when both dialogs disappear', async t => {
+  const browser = await chromium.launch({
+    executablePath: process.env.WORKBENCH_TEST_CHROME || path.resolve('runtime/gpt-chrome/chrome-win64/chrome.exe'),
+    headless: true
+  });
+  t.after(() => browser.close());
+  const app = coordinator({origin: GLOBAL});
+  const {page} = await fixture(browser, app, 1);
+  await page.evaluate(() => {
+    const reply = document.createElement('span');
+    reply.textContent = '系统繁忙';
+    document.querySelector('[data-chat]').append(reply);
+    document.querySelector('#confirm').onclick = () => {
+      window.fixture.confirmed++;
+      document.querySelector('#confirmation').hidden = true;
+      document.querySelector('#form').hidden = true;
+      reply.textContent = '访问频繁，请稍后再试';
+    };
+  });
+  await startSingleDelisting(page);
+  await page.waitForFunction(() => document.querySelector('[data-role="log"]').textContent.includes('已进入提交阶段'),
+    null, {timeout: 6000});
+  const result = await page.evaluate(() => window.fixture);
+  assert.equal(result.applied.length, 1);
+  assert.equal(result.confirmed, 1);
+  assert.deepEqual(app.saved[PENDING].map(record => record.id), ['766677778888']);
+  assert.match(await page.locator('[data-role="log"]').textContent(), /确认下架.*访问频繁/);
+});
+
+test('missing chat reply stops before application instead of resending the keyword on retry', async t => {
+  const browser = await chromium.launch({
+    executablePath: process.env.WORKBENCH_TEST_CHROME || path.resolve('runtime/gpt-chrome/chrome-win64/chrome.exe'),
+    headless: true
+  });
+  t.after(() => browser.close());
+  const app = coordinator({origin: GLOBAL});
+  const {page} = await fixture(browser, app, 1);
+  await page.evaluate(() => {
+    document.querySelector('#entry').remove();
+    window.fixture.keywords = [];
+    document.querySelector('#send').onclick = () => {
+      window.fixture.keywords.push(document.querySelector('[data-chat] textarea').value);
+      const now = Date.now;
+      setTimeout(() => { Date.now = () => now() + 21000; }, 100);
+    };
+  });
+  await startSingleDelisting(page);
+  await page.waitForFunction(() => document.querySelector('[data-role="status-text"]').textContent.includes('以免重复发送'),
+    null, {timeout: 5000});
+  const result = await page.evaluate(() => window.fixture);
+  assert.deepEqual(result.keywords, ['商品下架']);
+  assert.deepEqual(result.applied, []);
+  assert.equal(app.saved[PENDING]?.length || 0, 0);
+});
+
 test('compact background worker performs the confirmation countdown and uses the background timer', async () => {
   const browser = await chromium.launch({
     executablePath: process.env.WORKBENCH_TEST_CHROME || path.resolve('runtime/gpt-chrome/chrome-win64/chrome.exe'),

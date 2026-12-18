@@ -24,7 +24,7 @@
   }
  }
  if (drag) {
-  drag.bind(host,{handle:root.querySelector('.flow-grip'),key:'workbench.localFlow.bar.position.v1',onPosition:alignPanels});
+  drag.bind(host,{handle:root.querySelector('.bar'),skin:'bar',key:'workbench.localFlow.bar.position.v1',onPosition:alignPanels});
   for (const id of panels) {
    const panel=$(id);
    panelDrags.set(id,drag.bind(panel,{
